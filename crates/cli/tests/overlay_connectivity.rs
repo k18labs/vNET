@@ -741,6 +741,39 @@ fn route_ownership_removes_only_tagged_ipv6_orphan() {
     });
 }
 
+fn assert_ambiguous_cleanup(
+    router: &RouterNamespace,
+    interface: &str,
+    prefix: &str,
+    command: &mut Command,
+    snapshot: impl Fn() -> String,
+) {
+    let before = snapshot();
+    let context = OverlayContext::new(
+        InterfaceName::new(interface).unwrap(),
+        Some(NamespaceName::new(&router.0).unwrap()),
+        254,
+    );
+    let mut backend = LinuxBackend::new();
+    let state = backend.inspect(&context).unwrap();
+    let route = state
+        .routes
+        .iter()
+        .find(|r| r.prefix.to_string() == prefix)
+        .unwrap();
+    assert!(state.ambiguous_routes.contains(route));
+    assert!(
+        backend
+            .remove_route(&context, route)
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+    );
+    assert_eq!(snapshot(), before);
+    assert_overlay_error(command.output().unwrap(), "ambiguous");
+    assert_eq!(snapshot(), before);
+}
+
 #[test]
 #[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
 fn route_ownership_ambiguous_ipv6_gateway_preserves_all_candidates() {
@@ -783,29 +816,105 @@ fn route_ownership_ambiguous_ipv6_gateway_preserves_all_candidates() {
         let before = snapshot();
         assert_eq!(before.lines().count(), 3);
         assert!(before.contains("via fd42::2"));
-        let context = OverlayContext::new(
-            InterfaceName::new(interface).unwrap(),
-            Some(NamespaceName::new(&router.0).unwrap()),
-            254,
+        assert_ambiguous_cleanup(router, interface, prefix, &mut command, snapshot);
+    });
+}
+
+#[test]
+#[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
+fn route_ownership_selector_ipv6_object_on_another_device_stops_cleanup() {
+    with_orphan_routes("nh6", |router, interface, mut command| {
+        let prefix = "fd42:2::/64";
+        router.exec("ip", &["link", "add", "other", "type", "dummy"]);
+        router.exec("ip", &["link", "set", "other", "up"]);
+        router.exec(
+            "ip",
+            &["-6", "addr", "add", "fd42::1/64", "dev", "other", "nodad"],
         );
-        let mut backend = LinuxBackend::new();
-        let inspection = backend.inspect(&context).unwrap();
-        let route = inspection
-            .routes
-            .iter()
-            .find(|route| route.prefix.to_string() == prefix)
-            .unwrap();
-        assert!(inspection.ambiguous_routes.contains(route));
+        router.exec(
+            "ip",
+            &[
+                "-6", "nexthop", "add", "id", "7", "via", "fd42::2", "dev", "other",
+            ],
+        );
+        for destination in ["fd42:1::/64", prefix] {
+            router.exec(
+                "ip",
+                &[
+                    "-6",
+                    "route",
+                    "add",
+                    destination,
+                    "dev",
+                    interface,
+                    "proto",
+                    "242",
+                    "metric",
+                    "4242",
+                ],
+            );
+        }
+        router.exec(
+            "ip",
+            &[
+                "-6", "route", "append", prefix, "nhid", "7", "proto", "242", "metric", "4242",
+            ],
+        );
+        let snapshot = || router.exec("ip", &["-6", "-d", "-j", "route", "show", "proto", "242"]);
+        let before = snapshot();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&before).unwrap();
+        assert_eq!(rows.len(), 3);
         assert!(
-            backend
-                .remove_route(&context, route)
-                .unwrap_err()
-                .to_string()
-                .contains("ambiguous")
+            rows.iter()
+                .any(|row| row["nhid"] == 7 && row["dev"] == "other"),
+            "expected expanded nexthop in {before}"
         );
-        assert_eq!(snapshot(), before);
-        assert_overlay_error(command.output().unwrap(), "ambiguous");
-        assert_eq!(snapshot(), before);
+        assert_ambiguous_cleanup(router, interface, prefix, &mut command, snapshot);
+    });
+}
+
+#[test]
+#[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
+fn route_ownership_selector_ipv4_scope_preserves_gateway_and_removes_direct_route() {
+    with_orphan_routes("scope4", |router, interface, mut command| {
+        let prefix = "10.254.2.0/24";
+        router.exec("ip", &["address", "add", "10.254.9.1/32", "dev", interface]);
+        router.exec(
+            "ip",
+            &[
+                "route",
+                "add",
+                prefix,
+                "via",
+                "10.253.0.2",
+                "dev",
+                interface,
+                "onlink",
+                "proto",
+                "242",
+                "metric",
+                "4242",
+            ],
+        );
+        router.exec(
+            "ip",
+            &[
+                "route", "append", prefix, "dev", interface, "scope", "link", "proto", "242",
+                "metric", "4242",
+            ],
+        );
+        let show = |scope| {
+            router.exec(
+                "ip",
+                &["-4", "route", "show", "scope", scope, "exact", prefix],
+            )
+        };
+        let gateway = show("global");
+        assert!(gateway.contains("via 10.253.0.2"));
+        assert!(show("link").contains(prefix));
+        run(&mut command);
+        assert_eq!(show("global"), gateway);
+        assert!(show("link").is_empty());
     });
 }
 

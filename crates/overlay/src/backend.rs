@@ -620,13 +620,21 @@ pub(super) fn inspect_routes(
             })
             .transpose()?;
         let on_device = row["dev"].as_str() == Some(context.interface().as_str());
-        let uses_device = on_device
+        let ipv6 = matches!(prefix, IpNet::V6(_));
+        // IPv6 handles nexthop objects before it compares the output interface,
+        // even if iproute2 expands the object into a different top-level dev.
+        let matches_device = on_device
             || row["nexthops"].as_array().is_some_and(|hops| {
                 hops.iter()
                     .any(|hop| hop["dev"].as_str() == Some(context.interface().as_str()))
             })
-            || (row.get("nhid").is_some() && row.get("dev").is_none());
-        if uses_device {
+            || (row.get("nhid").is_some() && (ipv6 || row.get("dev").is_none()));
+        // Tagged IPv4 deletes explicitly select unicast and link scope. Keep
+        // the broader destination/device/protocol check for legacy IPv4 boot routes.
+        let matches_type_and_scope = ipv6
+            || protocol == "3"
+            || (route_type == "unicast" && scope.as_deref() == Some("link"));
+        if matches_device && matches_type_and_scope {
             metrics_by_destination
                 .entry((prefix, protocol.clone()))
                 .or_default()

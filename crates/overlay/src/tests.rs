@@ -460,6 +460,80 @@ fn ambiguous_deletion_selectors_stop_the_entire_batch() {
 }
 
 #[test]
+fn deletion_selectors_include_expanded_ipv6_nexthop_objects() {
+    let desired = config(vec![]);
+    let rows = r#"[
+        {"dst":"fd42:1::/64","dev":"vnet42","table":42,"protocol":242,"metric":4242},
+        {"dst":"fd42:2::/64","dev":"vnet42","table":42,"protocol":242,"metric":4242},
+        {"dst":"fd42:2::/64","dev":"other","nhid":7,"table":42,"protocol":242,"metric":4242}
+    ]"#;
+    let mut backend = MockBackend::default();
+    crate::backend::inspect_routes(
+        rows,
+        &desired.context,
+        "::/0",
+        &BTreeSet::new(),
+        &mut backend.state,
+    )
+    .unwrap();
+    assert!(matches!(
+        reconcile(&mut backend, &desired),
+        Err(ReconcileError::AmbiguousRoute(_))
+    ));
+    assert!(backend.operations.is_empty());
+}
+
+#[test]
+fn deletion_selectors_distinguish_ipv4_scope_and_type() {
+    let desired = config(vec![]);
+    let rows = r#"[
+        {"dst":"10.2.0.0/16","dev":"vnet42","scope":"link","table":42,"protocol":242,"metric":4242},
+        {"dst":"10.2.0.0/16","dev":"vnet42","scope":0,"gateway":"10.3.0.1","table":42,"protocol":242,"metric":4242},
+        {"dst":"10.2.0.0/16","dev":"vnet42","scope":"253","type":"local","table":42,"protocol":242,"metric":4242}
+    ]"#;
+    let mut backend = MockBackend::default();
+    crate::backend::inspect_routes(
+        rows,
+        &desired.context,
+        "0.0.0.0/0",
+        &BTreeSet::new(),
+        &mut backend.state,
+    )
+    .unwrap();
+    reconcile(&mut backend, &desired).unwrap();
+    assert!(backend.operations.contains(&"route-10.2.0.0/16".into()));
+    assert!(
+        backend
+            .state
+            .reserved_prefixes
+            .contains(&"10.2.0.0/16".parse().unwrap())
+    );
+}
+
+#[test]
+fn legacy_ipv4_wildcard_metric_keeps_the_broader_ambiguity_check() {
+    let desired = config(vec![]);
+    let rows = r#"[
+        {"dst":"10.2.0.0/16","dev":"vnet42","scope":"link","table":42,"protocol":"boot"},
+        {"dst":"10.2.0.0/16","dev":"vnet42","scope":"global","table":42,"protocol":"boot","metric":17}
+    ]"#;
+    let mut backend = MockBackend::default();
+    crate::backend::inspect_routes(
+        rows,
+        &desired.context,
+        "0.0.0.0/0",
+        &["10.2.0.0/16".parse().unwrap()].into(),
+        &mut backend.state,
+    )
+    .unwrap();
+    assert!(matches!(
+        reconcile(&mut backend, &desired),
+        Err(ReconcileError::AmbiguousRoute(_))
+    ));
+    assert!(backend.operations.is_empty());
+}
+
+#[test]
 fn reconcile_is_idempotent_after_restart_inspection() {
     let desired = config(vec![peer("node", KEY_A, &["10.1.0.0/24"])]);
     let mut first = MockBackend::default();
