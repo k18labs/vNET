@@ -320,14 +320,15 @@ impl IdentityStore {
 
     /// Builds desired overlay state from the active authorization view.
     ///
-    /// This is only a configuration bridge. It does not start an agent or an
-    /// authenticated control transport.
+    /// The caller assigns local tunnel addresses explicitly. Authorized prefixes
+    /// describe routing to remote peers.
     pub fn overlay_config(
         &self,
         network: &str,
         local_identity: &str,
         private_key: PrivateKey,
         context: OverlayContext,
+        local_addresses: BTreeSet<IpNet>,
         listen_port: Option<u16>,
     ) -> Result<OverlayConfig, OverlayBridgeError> {
         let authorized = self.authorized_peers(network)?;
@@ -338,7 +339,6 @@ impl IdentityStore {
         if local.tunnel_public_key != private_key.public_key().as_str() {
             return Err(OverlayBridgeError::LocalKeyMismatch);
         }
-        let local_addresses: BTreeSet<_> = local.allowed_prefixes.iter().copied().collect();
         let peers = authorized
             .into_iter()
             .filter(|peer| peer.identity != local_identity)
@@ -775,7 +775,7 @@ mod tests {
     }
 
     #[test]
-    fn active_authorization_builds_local_addresses_and_dynamic_remote_peers() {
+    fn active_authorization_builds_dynamic_remote_peers() {
         let store = IdentityStore::in_memory().unwrap();
         let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
         let remote_key = enroll_overlay_node(&store, "node-b", KEY_B, "10.21.0.0/24");
@@ -783,15 +783,64 @@ mod tests {
         store.set_endpoint("node-b", endpoint).unwrap();
 
         let config = store
-            .overlay_config("blue", "node-a", local_key, overlay_context(), Some(51820))
+            .overlay_config(
+                "blue",
+                "node-a",
+                local_key,
+                overlay_context(),
+                BTreeSet::new(),
+                Some(51820),
+            )
             .unwrap();
 
-        let expected_addresses: BTreeSet<IpNet> = ["10.20.0.1/24".parse().unwrap()].into();
-        assert_eq!(config.local_addresses(), &expected_addresses);
         assert_eq!(config.peers().len(), 1);
         assert_eq!(config.peers()[0].identity().to_string(), "node-b");
         assert_eq!(config.peers()[0].public_key(), &remote_key.public_key());
         assert_eq!(config.peers()[0].endpoint(), Some(endpoint));
+    }
+
+    #[test]
+    fn explicit_overlay_addresses_are_separate_from_peer_routing_prefixes() {
+        let store = IdentityStore::in_memory().unwrap();
+        let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.0/24");
+        let remote_key = enroll_overlay_node(&store, "node-b", KEY_B, "10.21.0.0/24");
+
+        let local = store
+            .overlay_config(
+                "blue",
+                "node-a",
+                local_key.clone(),
+                overlay_context(),
+                [prefix("10.20.0.7/32"), prefix("fd42::7/128")].into(),
+                Some(51820),
+            )
+            .unwrap();
+        assert_eq!(
+            local.local_addresses(),
+            &[prefix("10.20.0.7/32"), prefix("fd42::7/128")].into()
+        );
+        assert_eq!(local.peers().len(), 1);
+        assert_eq!(
+            local.peers()[0].allowed_prefixes(),
+            &[prefix("10.21.0.0/24")].into()
+        );
+
+        let remote = store
+            .overlay_config(
+                "blue",
+                "node-b",
+                remote_key,
+                overlay_context(),
+                [prefix("10.21.0.8/32")].into(),
+                Some(51821),
+            )
+            .unwrap();
+        assert_eq!(remote.peers().len(), 1);
+        assert_eq!(remote.peers()[0].public_key(), &local_key.public_key());
+        assert_eq!(
+            remote.peers()[0].allowed_prefixes(),
+            &[prefix("10.20.0.0/24")].into()
+        );
     }
 
     #[test]
@@ -817,12 +866,12 @@ mod tests {
         let store = IdentityStore::in_memory().unwrap();
         let key = PrivateKey::parse(KEY_A).unwrap();
         assert!(
-            matches!(store.overlay_config("blue", "missing", key.clone(), overlay_context(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "missing")
+            matches!(store.overlay_config("blue", "missing", key.clone(), overlay_context(), BTreeSet::new(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "missing")
         );
         enroll(&store, "node-a", key.public_key().as_str(), "10.20.0.1/24");
         store.revoke("node-a").unwrap();
         assert!(
-            matches!(store.overlay_config("blue", "node-a", key, overlay_context(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "node-a")
+            matches!(store.overlay_config("blue", "node-a", key, overlay_context(), BTreeSet::new(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "node-a")
         );
     }
 
@@ -832,7 +881,14 @@ mod tests {
         enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
         let wrong = PrivateKey::parse(KEY_B).unwrap();
         assert!(matches!(
-            store.overlay_config("blue", "node-a", wrong, overlay_context(), None),
+            store.overlay_config(
+                "blue",
+                "node-a",
+                wrong,
+                overlay_context(),
+                BTreeSet::new(),
+                None
+            ),
             Err(OverlayBridgeError::LocalKeyMismatch)
         ));
     }
@@ -854,7 +910,14 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            store.overlay_config("blue", "node-a", local_key, overlay_context(), None),
+            store.overlay_config(
+                "blue",
+                "node-a",
+                local_key,
+                overlay_context(),
+                BTreeSet::new(),
+                None
+            ),
             Err(OverlayBridgeError::Overlay(
                 vnet_overlay::ConfigError::PrefixConflict { .. }
             ))

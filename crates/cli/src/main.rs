@@ -54,6 +54,11 @@ enum Command {
         #[command(subcommand)]
         command: IdentityCommand,
     },
+    /// Manage a network's WireGuard overlay.
+    Overlay {
+        #[command(subcommand)]
+        command: OverlayCommand,
+    },
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -136,6 +141,109 @@ enum IdentityCommand {
         identity: String,
         address: std::net::SocketAddr,
     },
+}
+
+#[derive(Subcommand)]
+enum OverlayCommand {
+    /// Apply current identity authorization to the network's router namespace.
+    Reconcile(OverlayReconcileArgs),
+}
+
+#[derive(clap::Args)]
+struct OverlayReconcileArgs {
+    #[arg(long, value_name = "NAME")]
+    network: String,
+    #[arg(long, value_name = "NODE_ID")]
+    identity: String,
+    #[arg(long, value_name = "PATH")]
+    private_key_file: PathBuf,
+    /// Local tunnel addresses to assign to the interface.
+    #[arg(long, value_name = "CIDR", required = true, num_args = 1..)]
+    address: Vec<ipnet::IpNet>,
+    #[arg(long, value_name = "PORT")]
+    listen_port: u16,
+    #[arg(long, value_name = "NAME", default_value = "vnet-wg0")]
+    interface: String,
+}
+
+#[cfg(target_os = "linux")]
+fn read_wireguard_private_key(path: &Path) -> Result<vnet_overlay::PrivateKey> {
+    use std::{
+        io::Read,
+        os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    };
+
+    // A canonical key is 44 ASCII bytes, with an optional LF or CRLF.
+    const MAX_KEY_BYTES: u64 = 46;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        // O_NONBLOCK lets us check the opened file type without blocking on a FIFO.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open WireGuard private key file {}", path.display()))?;
+    let metadata = file.metadata()?;
+    anyhow::ensure!(
+        metadata.is_file(),
+        "WireGuard private key file must be a regular file"
+    );
+    anyhow::ensure!(
+        metadata.permissions().mode() & (0o7777 & !0o600) == 0,
+        "WireGuard private key file must have mode 0600 or stricter"
+    );
+    anyhow::ensure!(
+        metadata.len() <= MAX_KEY_BYTES,
+        "WireGuard private key file size exceeds {MAX_KEY_BYTES} bytes"
+    );
+
+    let mut key = String::new();
+    file.take(MAX_KEY_BYTES + 1)
+        .read_to_string(&mut key)
+        .with_context(|| format!("read WireGuard private key file {}", path.display()))?;
+    anyhow::ensure!(
+        key.len() as u64 <= MAX_KEY_BYTES,
+        "WireGuard private key file size exceeds {MAX_KEY_BYTES} bytes"
+    );
+    if key.ends_with('\n') {
+        key.pop();
+        if key.ends_with('\r') {
+            key.pop();
+        }
+    }
+    Ok(vnet_overlay::PrivateKey::parse(key)?)
+}
+
+#[cfg(target_os = "linux")]
+fn reconcile_overlay(db: &Path, args: OverlayReconcileArgs) -> Result<()> {
+    use vnet_overlay::{
+        InterfaceName, LinuxBackend, NamespaceName, OverlayContext, SocketNamespace,
+    };
+
+    require_state_database(db)?;
+    let store = Store::open(db)?;
+    store.get_network(&args.network)?;
+    let key = read_wireguard_private_key(&args.private_key_file)?;
+    let identity_db = db.with_extension("identity.db");
+    let identities = IdentityStore::open(&identity_db)
+        .with_context(|| format!("open identity database {}", identity_db.display()))?;
+    let namespace = NamespaceName::new(vnet_dataplane::router_namespace_name(&args.network))?;
+    let context = OverlayContext::new(InterfaceName::new(args.interface)?, Some(namespace), 254)
+        .with_socket_namespace(SocketNamespace::Root);
+    let desired = identities.overlay_config(
+        &args.network,
+        &args.identity,
+        key,
+        context,
+        args.address.into_iter().collect(),
+        Some(args.listen_port),
+    )?;
+    vnet_overlay::reconcile(&mut LinuxBackend::new(), &desired)?;
+    println!("reconciled WireGuard overlay for {}", args.network);
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn reconcile_overlay(_db: &Path, _args: OverlayReconcileArgs) -> Result<()> {
+    require_linux()
 }
 
 fn require_linux() -> Result<()> {
@@ -322,6 +430,9 @@ fn main() -> Result<ExitCode> {
                 ),
             }
         }
+        Command::Overlay {
+            command: OverlayCommand::Reconcile(args),
+        } => reconcile_overlay(&cli.db, args)?,
         Command::Identity { command } => match command {
             IdentityCommand::Endpoint { identity, address } => {
                 let path = cli.db.with_extension("identity.db");

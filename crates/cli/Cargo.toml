@@ -31,6 +31,10 @@ vnet-core = { path = "../core" }
 vnet-dataplane = { path = "../dataplane" }
 vnet-identity = { path = "../identity" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+vnet-overlay = { path = "../overlay" }
+
 [dev-dependencies]
 rcgen = { version = "=0.14.7", features = ["ring"] }
 # Keep rcgen's certificate-test dependency graph at the patched release.

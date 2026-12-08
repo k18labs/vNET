@@ -187,12 +187,17 @@ impl Backend for LinuxBackend {
         let socket_namespace = Self::socket_namespace(context);
         let target_namespace = context.namespace();
         let target_exists = Self::interface_exists(context)?;
-        let socket_exists = if target_exists {
-            false
-        } else {
-            Self::interface_exists_in(socket_namespace, context.interface().as_str())?
-        };
-        if !target_exists && !socket_exists {
+        if !target_exists {
+            let interface = context.interface().as_str();
+            if socket_namespace != target_namespace
+                && Self::interface_exists_in(socket_namespace, interface)?
+            {
+                let namespace = socket_namespace.unwrap_or("root");
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("interface {interface} already exists in the {namespace} namespace"),
+                ));
+            }
             let mut add = Self::command_in(socket_namespace, "ip");
             add.args([
                 "link",

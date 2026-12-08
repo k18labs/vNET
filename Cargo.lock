@@ -1741,6 +1741,7 @@ dependencies = [
  "axum-server",
  "clap",
  "ipnet",
+ "libc",
  "rcgen",
  "rustls",
  "rustls-pemfile",
@@ -1754,6 +1755,7 @@ dependencies = [
  "vnet-core",
  "vnet-dataplane",
  "vnet-identity",
+ "vnet-overlay",
 ]
 
 [[package]]
