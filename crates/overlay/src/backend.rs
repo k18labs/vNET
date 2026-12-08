@@ -19,6 +19,8 @@ pub struct BackendState {
     pub routes: BTreeSet<ObservedRoute>,
     /// Destinations occupied by foreign or protected routes in this table.
     pub reserved_prefixes: BTreeSet<IpNet>,
+    /// Foreign destinations affected by address assignment in the main or local table.
+    pub address_reservations: BTreeSet<IpNet>,
     /// Connected kernel routes on this device, matched to an inspected interface address.
     pub connected_prefixes: BTreeSet<IpNet>,
     /// A foreign unicast default occupies only the exact default destination.
@@ -165,6 +167,34 @@ impl LinuxBackend {
             Err(command_error(output))
         }
     }
+    /// Remove only a recorded interface created for this membership, including
+    /// when the caller supplies a different interface name on revocation.
+    pub fn retire_member(&mut self, context: &OverlayContext) -> io::Result<()> {
+        let mut target = context.clone();
+        if let Some(record) = ownership::read(context)? {
+            if record["target"] != ownership::namespace_id(context.namespace())? {
+                return Ok(());
+            }
+            if record["owner"] != serde_json::json!(context.owner().map(ToString::to_string)) {
+                return Err(invalid("interface ownership belongs to another identity"));
+            }
+            target.set_interface(
+                InterfaceName::new(
+                    record["interface"]
+                        .as_str()
+                        .ok_or_else(|| invalid("invalid interface ownership record"))?,
+                )
+                .map_err(|_| invalid("invalid interface ownership record"))?,
+            );
+        }
+        if Self::interface_is_up(target.namespace(), target.interface().as_str())?.is_some() {
+            ownership::verify(&target)?;
+            let mut del = Self::command(&target, "ip");
+            del.args(["link", "del", "dev", target.interface().as_str()]);
+            Self::checked(del)?;
+        }
+        Ok(())
+    }
     fn set_key_and_port(
         namespace: Option<&str>,
         interface: &str,
@@ -220,9 +250,11 @@ impl LinuxBackend {
 impl Backend for LinuxBackend {
     type Error = io::Error;
     fn inspect(&mut self, context: &OverlayContext) -> io::Result<BackendState> {
+        ownership::verify_root(context)?;
         let mut state = BackendState::default();
         if let Some(up) = Self::interface_is_up(context.namespace(), context.interface().as_str())?
         {
+            ownership::verify(context)?;
             let mut addresses = Self::command(context, "ip");
             addresses.args(["-o", "address", "show", "dev", context.interface().as_str()]);
             state.interface_configured = up;
@@ -255,7 +287,11 @@ impl Backend for LinuxBackend {
         let target_namespace = context.namespace();
         let interface = context.interface().as_str();
         let target_exists = Self::interface_is_up(target_namespace, interface)?.is_some();
-        if !target_exists {
+        if target_exists {
+            ownership::verify(context)?;
+            Self::set_key_and_port(target_namespace, interface, key, port)?;
+        } else {
+            ownership::check_other_interface(context)?;
             if socket_namespace != target_namespace
                 && Self::interface_is_up(socket_namespace, interface)?.is_some()
             {
@@ -265,50 +301,59 @@ impl Backend for LinuxBackend {
                     format!("interface {interface} already exists in the {namespace} namespace"),
                 ));
             }
+            let mut receipt = ownership::new_record(context)?;
             let mut add = Self::command_in(socket_namespace, "ip");
-            add.args([
-                "link",
-                "add",
-                "dev",
-                context.interface().as_str(),
-                "type",
-                "wireguard",
-            ]);
+            add.args(["link", "add", "dev", interface, "type", "wireguard"]);
             Self::checked(add)?;
-        }
-        let configure_namespace = if target_exists {
-            target_namespace
-        } else {
-            socket_namespace
-        };
-        let setup =
-            Self::set_key_and_port(configure_namespace, interface, key, port).and_then(|()| {
-                if !target_exists && socket_namespace != target_namespace {
-                    let mut move_interface = Self::command_in(socket_namespace, "ip");
-                    let target = target_namespace.unwrap_or("1");
-                    move_interface.args(["link", "set", "dev", interface, "netns", target]);
-                    Self::checked(move_interface)?;
+            let mut location = socket_namespace;
+            let setup = (|| {
+                let mut mark = Self::command_in(location, "ip");
+                mark.args([
+                    "link",
+                    "set",
+                    "dev",
+                    interface,
+                    "alias",
+                    receipt["alias"]
+                        .as_str()
+                        .expect("generated interface alias"),
+                ]);
+                Self::checked(mark)?;
+                Self::set_key_and_port(location, interface, key, port)?;
+                if location != target_namespace {
+                    let mut mov = Self::command_in(location, "ip");
+                    mov.args([
+                        "link",
+                        "set",
+                        "dev",
+                        interface,
+                        "netns",
+                        target_namespace.unwrap_or("1"),
+                    ]);
+                    Self::checked(mov)?;
+                    location = target_namespace;
                 }
-                Ok(())
-            });
-        if let Err(error) = setup {
-            if !target_exists {
-                let mut delete = Self::command_in(socket_namespace, "ip");
-                delete.args(["link", "del", "dev", interface]);
-                if let Err(rollback) = Self::checked(delete) {
+                receipt["object"] = ownership::link_object(context)?.into();
+                ownership::write(context, &receipt)
+            })();
+            if let Err(error) = setup {
+                let mut del = Self::command_in(location, "ip");
+                del.args(["link", "del", "dev", interface]);
+                if let Err(rollback) = Self::checked(del) {
                     return Err(io::Error::new(
                         error.kind(),
                         format!("{error}; cleanup of new interface {interface} failed: {rollback}"),
                     ));
                 }
+                return Err(error);
             }
-            return Err(error);
         }
         let mut up = Self::command(context, "ip");
         up.args(["link", "set", "dev", context.interface().as_str(), "up"]);
         Self::checked(up)
     }
     fn upsert_address(&mut self, context: &OverlayContext, address: IpNet) -> io::Result<()> {
+        ownership::verify(context)?;
         let mut c = Self::command(context, "ip");
         c.args([
             "address",
@@ -320,6 +365,7 @@ impl Backend for LinuxBackend {
         Self::checked(c)
     }
     fn remove_address(&mut self, context: &OverlayContext, address: IpNet) -> io::Result<()> {
+        ownership::verify(context)?;
         let mut c = Self::command(context, "ip");
         c.args([
             "address",
@@ -331,6 +377,7 @@ impl Backend for LinuxBackend {
         Self::checked(c)
     }
     fn upsert_peer(&mut self, context: &OverlayContext, peer: &PeerState) -> io::Result<()> {
+        ownership::verify(context)?;
         let mut c = Self::command(context, "wg");
         c.args([
             "set",
@@ -356,6 +403,7 @@ impl Backend for LinuxBackend {
         Self::checked(c)
     }
     fn remove_peer(&mut self, context: &OverlayContext, key: &PublicKey) -> io::Result<()> {
+        ownership::verify(context)?;
         let mut c = Self::command(context, "wg");
         c.args([
             "set",
@@ -367,6 +415,7 @@ impl Backend for LinuxBackend {
         Self::checked(c)
     }
     fn upsert_route(&mut self, context: &OverlayContext, route: &RouteState) -> io::Result<()> {
+        ownership::verify(context)?;
         let mut c = Self::command(context, "ip");
         c.args([
             "route",
@@ -384,6 +433,7 @@ impl Backend for LinuxBackend {
         Self::checked(c)
     }
     fn remove_route(&mut self, context: &OverlayContext, route: &ObservedRoute) -> io::Result<()> {
+        ownership::verify(context)?;
         if &route.device != context.interface()
             || route.table != context.route_table()
             || !route.direct_unicast()
@@ -432,6 +482,8 @@ impl Backend for LinuxBackend {
         Self::checked(c)
     }
 }
+
+mod ownership;
 
 fn inspect_wg(
     context: &OverlayContext,
@@ -566,6 +618,45 @@ fn connected_route(
         })
 }
 
+fn local_address_route(
+    route: &ObservedRoute,
+    row: &serde_json::Value,
+    addresses: &BTreeSet<IpNet>,
+) -> bool {
+    if route.protocol != "2" || route.metric.unwrap_or(0) != 0 || !plain_attributes(row, true) {
+        return false;
+    }
+    addresses.iter().any(|address| {
+        let host = IpNet::from(address.addr()) == route.prefix;
+        match (address, route.prefix) {
+            (IpNet::V6(_), IpNet::V6(_)) => {
+                host && matches!(route.route_type.as_str(), "local" | "2")
+                    && matches!(route.scope.as_deref(), None | Some("global"))
+            }
+            (IpNet::V4(a), IpNet::V4(p)) => {
+                let src = row["prefsrc"]
+                    .as_str()
+                    .and_then(|s| s.parse::<std::net::Ipv4Addr>().ok());
+                // Linux uses the primary address as prefsrc for same-subnet secondaries.
+                let primary = src.is_some_and(|ip| {
+                    addresses.iter().any(|address|
+                    matches!(address,IpNet::V4(v) if v.addr()==ip && v.trunc()==a.trunc()))
+                });
+                primary
+                    && match (route.route_type.as_str(), route.scope.as_deref()) {
+                        ("local" | "2", Some("254" | "host")) => host,
+                        ("broadcast" | "3", Some("link")) => {
+                            p.prefix_len() == 32
+                                && (a.network() == p.addr() || a.broadcast() == p.addr())
+                        }
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    })
+}
+
 pub(super) fn inspect_routes(
     text: &str,
     context: &OverlayContext,
@@ -577,6 +668,7 @@ pub(super) fn inspect_routes(
     // Table and device are scoped below. Keep duplicate rows, including routes
     // with forwarding attributes absent from the deletion command.
     let mut metrics_by_destination = BTreeMap::<(IpNet, String), Vec<u32>>::new();
+    let mut unknown_v6_protocol = BTreeSet::new();
     for row in rows {
         let table = match route_label(&row, "table")?.as_deref() {
             None | Some("main") => 254,
@@ -586,7 +678,7 @@ pub(super) fn inspect_routes(
                 .parse()
                 .map_err(|_| invalid("invalid route table identifier"))?,
         };
-        if table != context.route_table() {
+        if table != context.route_table() && table != 254 && table != 255 {
             continue;
         }
         let dst = row["dst"]
@@ -621,48 +713,90 @@ pub(super) fn inspect_routes(
             .transpose()?;
         let on_device = row["dev"].as_str() == Some(context.interface().as_str());
         let ipv6 = matches!(prefix, IpNet::V6(_));
-        // IPv6 handles nexthop objects before it compares the output interface,
-        // even if iproute2 expands the object into a different top-level dev.
-        let matches_device = on_device
-            || row["nexthops"].as_array().is_some_and(|hops| {
-                hops.iter()
-                    .any(|hop| hop["dev"].as_str() == Some(context.interface().as_str()))
-            })
-            || (row.get("nhid").is_some() && (ipv6 || row.get("dev").is_none()));
-        // Tagged IPv4 deletes explicitly select unicast and link scope. Keep
-        // the broader destination/device/protocol check for legacy IPv4 boot routes.
+        let device_route = on_device.then(|| ObservedRoute {
+            prefix,
+            table,
+            device: context.interface().clone(),
+            protocol: protocol.clone(),
+            metric,
+            route_type: route_type.clone(),
+            scope: scope.clone(),
+        });
+        if table == 255
+            && device_route
+                .as_ref()
+                .is_some_and(|r| local_address_route(r, &row, &state.local_addresses))
+        {
+            continue;
+        }
+        if table != context.route_table() {
+            let own_connected = table == 254
+                && device_route.as_ref().is_some_and(|r| {
+                    r.direct_unicast()
+                        && plain_attributes(&row, true)
+                        && connected_route(r, &row, &state.local_addresses)
+                });
+            if !own_connected && (prefix.prefix_len() != 0 || route_type != "unicast") {
+                state.address_reservations.insert(prefix);
+            }
+            continue;
+        }
+        let hops = row["nexthops"].as_array();
+        let dev = context.interface().as_str();
+        let object = row.get("nhid").is_some();
+        // ip6_route_del tests each sibling protocol. A multipath dump reports only
+        // the first protocol. Nexthop objects bypass the output-device check.
+        let source_default = ["from", "src"].iter().all(|field| {
+            row.get(field)
+                .is_none_or(|value| matches!(value.as_str(), Some("all" | "::/0" | "0/0")))
+        });
+        let matches_device = if ipv6 {
+            source_default
+                && (object
+                    || on_device
+                    || hops.is_some_and(|h| h.iter().any(|hop| hop["dev"] == dev)))
+        } else {
+            // fib_nh_match rejects objects with oif and checks the first inline hop.
+            let zero_tos = ["tos", "dscp"].iter().all(|key| {
+                row.get(key).is_none_or(|v| {
+                    v.as_u64() == Some(0) || matches!(v.as_str(), Some("0" | "0x00" | "0x0"))
+                })
+            });
+            !object
+                && zero_tos
+                && (on_device
+                    || hops
+                        .and_then(|h| h.first())
+                        .is_some_and(|hop| hop["dev"] == dev))
+        };
         let matches_type_and_scope = ipv6
             || protocol == "3"
             || (route_type == "unicast" && scope.as_deref() == Some("link"));
         if matches_device && matches_type_and_scope {
-            metrics_by_destination
-                .entry((prefix, protocol.clone()))
-                .or_default()
-                .push(metric.unwrap_or(0));
+            if ipv6 && !object && hops.is_some() {
+                unknown_v6_protocol.insert((prefix, metric));
+            } else {
+                metrics_by_destination
+                    .entry((prefix, protocol.clone()))
+                    .or_default()
+                    .push(metric.unwrap_or(0));
+            }
         }
-        if on_device {
-            let route = ObservedRoute {
-                prefix,
-                table,
-                device: context.interface().clone(),
-                protocol,
-                metric,
-                route_type: route_type.clone(),
-                scope,
-            };
-            if route.direct_unicast() && plain_attributes(&row, route.protocol == "2") {
-                if connected_route(&route, &row, &state.local_addresses) {
-                    state.connected_prefixes.insert(prefix);
-                    continue;
-                }
-                if route.tagged() || (route.legacy() && owners.contains(&prefix)) {
-                    state.routes.insert(route);
-                    continue;
-                }
-                if route.legacy() {
-                    state.unclaimed_legacy_prefixes.insert(prefix);
-                    continue;
-                }
+        if let Some(route) = device_route
+            && route.direct_unicast()
+            && plain_attributes(&row, route.protocol == "2")
+        {
+            if connected_route(&route, &row, &state.local_addresses) {
+                state.connected_prefixes.insert(prefix);
+                continue;
+            }
+            if route.tagged() || (route.legacy() && owners.contains(&prefix)) {
+                state.routes.insert(route);
+                continue;
+            }
+            if route.legacy() {
+                state.unclaimed_legacy_prefixes.insert(prefix);
+                continue;
             }
         }
         if prefix.prefix_len() == 0 && route_type == "unicast" {
@@ -676,7 +810,9 @@ pub(super) fn inspect_routes(
             let matches = metrics
                 .iter()
                 .filter(|metric| route.wildcard_metric() || Some(**metric) == route.metric);
-            if matches.take(2).count() == 2 {
+            if matches.take(2).count() == 2
+                || unknown_v6_protocol.contains(&(route.prefix, route.metric))
+            {
                 state.ambiguous_routes.insert(route.clone());
             }
         }

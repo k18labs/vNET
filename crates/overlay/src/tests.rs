@@ -2,11 +2,12 @@ use crate::*;
 use ipnet::IpNet;
 use std::{collections::BTreeSet, net::SocketAddr};
 
-const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
 const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
 #[derive(Default)]
 struct MockBackend {
+    conflict_after_inspect: Option<IpNet>,
     fail_peer_update: bool,
     state: BackendState,
     operations: Vec<String>,
@@ -14,7 +15,11 @@ struct MockBackend {
 impl Backend for MockBackend {
     type Error = std::io::Error;
     fn inspect(&mut self, _: &OverlayContext) -> Result<BackendState, Self::Error> {
-        Ok(self.state.clone())
+        let snapshot = self.state.clone();
+        if let Some(prefix) = self.conflict_after_inspect.take() {
+            self.state.reserved_prefixes.insert(prefix);
+        }
+        Ok(snapshot)
     }
     fn configure_interface(
         &mut self,
@@ -116,6 +121,147 @@ fn config(peers: Vec<PeerConfig>) -> OverlayConfig {
         peers,
     )
     .unwrap()
+}
+
+#[test]
+fn final_local_addresses_respect_workload_hosts_and_subnets() {
+    for (address, protected) in [
+        ("10.0.1.2/32", "10.0.1.2/32"),
+        ("10.0.1.1/24", "10.0.1.2/32"),
+        ("fd00::1/64", "fd00::/48"),
+    ] {
+        let desired = config(vec![])
+            .with_local_addresses([address.parse().unwrap()].into())
+            .unwrap();
+        let mut b = MockBackend::default();
+        b.state.reserved_prefixes.insert(protected.parse().unwrap());
+        assert!(matches!(
+            reconcile(&mut b, &desired),
+            Err(ReconcileError::RouteConflict(_))
+        ));
+        assert!(b.operations.is_empty());
+    }
+}
+
+#[test]
+fn final_local_address_protects_other_kernel_tables() {
+    let desired = config(vec![])
+        .with_local_addresses(["10.1.2.1/24".parse().unwrap()].into())
+        .unwrap();
+    let mut b = MockBackend::default();
+    b.state
+        .local_addresses
+        .insert("10.1.2.2/24".parse().unwrap());
+    for row in [
+        r#"{"dst":"10.1.2.0/24","table":"main","dev":"vnet42","protocol":"kernel","scope":"link","metric":77,"prefsrc":"10.1.2.2"}"#,
+        r#"{"dst":"10.1.2.2","table":"local","dev":"vnet42","protocol":"kernel","type":"prohibit"}"#,
+    ] {
+        b.state.address_reservations.clear();
+        crate::backend::inspect_routes(
+            &format!("[{row}]"),
+            &desired.context,
+            "0.0.0.0/0",
+            &BTreeSet::new(),
+            &mut b.state,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                reconcile(&mut b, &desired),
+                Err(ReconcileError::RouteConflict(_))
+            ),
+            "{row}"
+        );
+        assert!(b.operations.is_empty());
+    }
+}
+
+#[test]
+fn final_revocation_survives_conflicting_route() {
+    let old = config(vec![peer("old", KEY_B, &["10.0.0.1/32"])]);
+    let mut b = MockBackend::default();
+    reconcile(&mut b, &old).unwrap();
+    let desired = config(vec![peer("new", KEY_A, &["10.1.0.0/24"])]);
+    b.state
+        .reserved_prefixes
+        .insert("10.1.0.2/32".parse().unwrap());
+    let routes = b.state.routes.clone();
+    assert!(reconcile(&mut b, &desired).is_err());
+    assert!(b.state.peers.is_empty());
+    assert_eq!(b.state.routes, routes);
+}
+
+#[test]
+fn final_install_rechecks_overlaps() {
+    let desired = config(vec![peer("new", KEY_A, &["10.1.0.0/24"])]);
+    let mut b = MockBackend {
+        conflict_after_inspect: Some("10.1.0.3/32".parse().unwrap()),
+        ..Default::default()
+    };
+    assert!(reconcile(&mut b, &desired).is_err());
+    assert!(b.state.routes.is_empty());
+}
+
+#[test]
+fn final_delete_selector_equivalence() {
+    let mut mismatches = Vec::new();
+    for (dst, default, extra, ambiguous) in [
+        (
+            "fd00::/64",
+            "::/0",
+            serde_json::json!({"protocol":99,"nexthops":[{"dev":"other"},{"dev":"vnet42"}]}),
+            true,
+        ),
+        (
+            "fd00::/64",
+            "::/0",
+            serde_json::json!({"from":"fd01::/64","dev":"vnet42"}),
+            false,
+        ),
+        (
+            "10.0.0.0/24",
+            "0.0.0.0/0",
+            serde_json::json!({"tos":"0x10","dev":"vnet42"}),
+            false,
+        ),
+        (
+            "10.0.0.0/24",
+            "0.0.0.0/0",
+            serde_json::json!({"nhid":7,"dev":"vnet42"}),
+            false,
+        ),
+        (
+            "10.0.0.0/24",
+            "0.0.0.0/0",
+            serde_json::json!({"nexthops":[{"dev":"other"},{"dev":"vnet42"}]}),
+            false,
+        ),
+    ] {
+        let direct = serde_json::json!({"dst":dst,"scope":if default=="::/0" {"global"} else {"link"},"dev":"vnet42","protocol":242,"metric":4242,"table":42});
+        let mut foreign = direct.clone();
+        foreign.as_object_mut().unwrap().remove("dev");
+        foreign
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let mut state = BackendState::default();
+        crate::backend::inspect_routes(
+            &serde_json::json!([direct, foreign]).to_string(),
+            &config(vec![]).context,
+            default,
+            &BTreeSet::new(),
+            &mut state,
+        )
+        .unwrap();
+        if state.ambiguous_routes.is_empty() == ambiguous {
+            mismatches.push(extra);
+        }
+        assert!(state.reserved_prefixes.contains(&dst.parse().unwrap()));
+    }
+    assert!(
+        mismatches.is_empty(),
+        "mismatched deletion selectors: {mismatches:?}"
+    );
 }
 
 #[test]
@@ -238,8 +384,8 @@ fn reconcile_removes_stale_state_before_installing_authorized_route() {
         ..Default::default()
     };
     reconcile(&mut backend, &desired).unwrap();
-    assert!(backend.operations[0].starts_with("route-"));
-    assert!(backend.operations[1].starts_with("peer-"));
+    assert!(backend.operations[0].starts_with("peer-"));
+    assert!(backend.operations[1].starts_with("route-"));
     assert_eq!(
         backend.state.routes,
         [mock_route(&desired.context, "10.1.0.0/24".parse().unwrap())].into()

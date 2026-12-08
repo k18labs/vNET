@@ -154,6 +154,14 @@ fn check_key_error(setup: impl FnOnce(&Path), expected: &str) {
 }
 
 #[test]
+fn final_rejects_private_key_removal_sentinel() {
+    check_key_error(
+        |path| write_key_file(path, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 0o600),
+        "all-zero",
+    );
+}
+
+#[test]
 fn rejects_invalid_private_key_contents() {
     check_key_error(
         |path| write_key_file(path, "not a WireGuard key", 0o600),
@@ -464,7 +472,7 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
             &left_network,
             "left",
             &left_key_file,
-            &["10.254.0.7/24"],
+            &["192.0.2.7/32"],
             left_endpoint.port(),
         ));
     };
@@ -474,7 +482,7 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
             &right_network,
             "right",
             &right_key_file,
-            &["10.254.1.8/24"],
+            &["192.0.2.8/32"],
             right_endpoint.port(),
         )
         .args(["--interface", &right_if]));
@@ -538,8 +546,8 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
     assert!(v6_route().contains("fd42:1::/64"));
     let left_before = snapshot(&left_router, left_if);
     let right_before = snapshot(&right_router, &right_if);
-    assert!(left_before[0].contains("10.254.0.7/24"));
-    assert!(right_before[0].contains("10.254.1.8/24"));
+    assert!(left_before[0].contains("192.0.2.7/32"));
+    assert!(right_before[0].contains("192.0.2.8/32"));
     let left_allowed: Vec<_> = left_before[2].split_whitespace().collect();
     assert_eq!(left_allowed[0], right_key.public_key().as_str());
     assert_eq!(
@@ -651,7 +659,7 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
         .lines()
         .filter_map(|line| line.split_whitespace().next())
         .collect();
-    assert_eq!(remaining_prefixes, ["10.254.0.0/24"]);
+    assert!(remaining_prefixes.is_empty());
     assert!(v6_route().is_empty());
 }
 
@@ -698,16 +706,9 @@ fn with_orphan_routes(label: &str, check: impl FnOnce(&RouterNamespace, &str, Co
     let key_file = dir.0.join("local.key");
     write_key_file(&key_file, key.expose_secret(), 0o600);
     let interface = "vnet-wg0";
-    router.exec(
-        "ip",
-        &["link", "add", "dev", interface, "type", "wireguard"],
-    );
-    router.exec("ip", &["link", "set", interface, "up"]);
-    check(
-        &router,
-        interface,
-        overlay_command(&db, &network, "local", &key_file, &["10.254.9.1/32"], 51820),
-    );
+    let mut command = overlay_command(&db, &network, "local", &key_file, &["10.254.9.1/32"], 51820);
+    run(&mut command);
+    check(&router, interface, command);
 }
 
 #[test]
@@ -753,7 +754,9 @@ fn assert_ambiguous_cleanup(
         InterfaceName::new(interface).unwrap(),
         Some(NamespaceName::new(&router.0).unwrap()),
         254,
-    );
+    )
+    .with_socket_namespace(vnet_overlay::SocketNamespace::Root)
+    .with_owner(vnet_overlay::NodeIdentity::new("local").unwrap());
     let mut backend = LinuxBackend::new();
     let state = backend.inspect(&context).unwrap();
     let route = state
@@ -878,7 +881,7 @@ fn route_ownership_selector_ipv6_object_on_another_device_stops_cleanup() {
 fn route_ownership_selector_ipv4_scope_preserves_gateway_and_removes_direct_route() {
     with_orphan_routes("scope4", |router, interface, mut command| {
         let prefix = "10.254.2.0/24";
-        router.exec("ip", &["address", "add", "10.254.9.1/32", "dev", interface]);
+
         router.exec(
             "ip",
             &[
@@ -948,7 +951,9 @@ fn route_ownership_ambiguous_legacy_ipv4_preserves_all_candidates() {
             InterfaceName::new(interface).unwrap(),
             Some(NamespaceName::new(&router.0).unwrap()),
             254,
-        );
+        )
+        .with_socket_namespace(vnet_overlay::SocketNamespace::Root)
+        .with_owner(vnet_overlay::NodeIdentity::new("local").unwrap());
         let mut backend = LinuxBackend::new();
         let legacy = backend
             .inspect(&context)
@@ -985,9 +990,11 @@ fn route_ownership_ambiguous_legacy_ipv4_preserves_all_candidates() {
         assert_eq!(snapshot(), before);
         assert_overlay_error(command.output().unwrap(), "ambiguous");
         assert_eq!(snapshot(), before);
-        assert_eq!(
-            router.exec("wg", &["show", interface, "peers"]).trim(),
-            key.as_str()
+        assert!(
+            router
+                .exec("wg", &["show", interface, "peers"])
+                .trim()
+                .is_empty()
         );
     });
 }
@@ -1104,10 +1111,19 @@ fn cli_rolls_back_new_interface_when_wireguard_setup_cannot_start() {
             .args(vnet.get_args());
         command
     };
-    let output = reconcile_from_underlay()
-        .env("PATH", &path_without_wg)
-        .output()
-        .unwrap();
+    assert_overlay_error(
+        reconcile_from_underlay().output().unwrap(),
+        "root network namespace",
+    );
+    let mut retry = overlay_command(
+        &db,
+        &network,
+        "node-a",
+        &key_file,
+        &["10.254.0.7/32"],
+        51820,
+    );
+    let output = retry.env("PATH", &path_without_wg).output().unwrap();
     assert_overlay_error(output, "No such file or directory");
     assert!(
         underlay
@@ -1117,9 +1133,327 @@ fn cli_rolls_back_new_interface_when_wireguard_setup_cannot_start() {
     );
     assert!(router.exec("wg", &["show", "interfaces"]).trim().is_empty());
 
-    run(&mut reconcile_from_underlay());
+    retry.env("PATH", std::env::var_os("PATH").unwrap());
+    run(&mut retry);
     assert_eq!(
         router.exec("wg", &["show", "interfaces"]).trim(),
         "vnet-wg0"
+    );
+}
+
+struct TestOverlay {
+    dir: TestDirectory,
+    db: PathBuf,
+    network: String,
+    router: RouterNamespace,
+    store: IdentityStore,
+    port: u16,
+}
+impl TestOverlay {
+    fn new(label: &str) -> Self {
+        let dir = TestDirectory::new();
+        let db = dir.0.join("vnet.db");
+        let network = format!("{label}-{}", std::process::id());
+        let router = RouterNamespace::new(&network);
+        apply_network(&db, &network);
+        let key = generate_key();
+        write_key_file(&dir.0.join("local.key"), key.expose_secret(), 0o600);
+        let store = IdentityStore::open(db.with_extension("identity.db")).unwrap();
+        enroll(&store, &network, "local", &key, "10.0.0.1/32");
+        let port = UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        Self {
+            dir,
+            db,
+            network,
+            router,
+            store,
+            port,
+        }
+    }
+    fn command(&self, addresses: &[&str]) -> Command {
+        overlay_command(
+            &self.db,
+            &self.network,
+            "local",
+            &self.dir.0.join("local.key"),
+            addresses,
+            self.port,
+        )
+    }
+}
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn final_preserves_unowned_tenant_interface() {
+    let test = TestOverlay::new("foreign");
+    test.router
+        .exec("ip", &["link", "add", "vnet-wg0", "type", "wireguard"]);
+    let before = test
+        .router
+        .exec("ip", &["-j", "link", "show", "dev", "vnet-wg0"]);
+    assert_overlay_error(
+        test.command(&["192.0.2.1/32"]).output().unwrap(),
+        "ownership",
+    );
+    assert_eq!(
+        test.router
+            .exec("ip", &["-j", "link", "show", "dev", "vnet-wg0"]),
+        before
+    );
+}
+
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn final_secondary_converges() {
+    let test = TestOverlay::new("secondary");
+    run(&mut test.command(&["192.0.2.1/24", "192.0.2.2/24", "192.0.2.3/24"]));
+    test.router.exec(
+        "sysctl",
+        &[
+            "-qw",
+            "net.ipv4.conf.all.promote_secondaries=0",
+            "net.ipv4.conf.vnet-wg0.promote_secondaries=0",
+        ],
+    );
+    run(&mut test.command(&["192.0.2.2/24"]));
+    assert!(
+        test.router
+            .exec("ip", &["-o", "address", "show", "dev", "vnet-wg0"])
+            .contains("192.0.2.2/24")
+    );
+}
+
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn final_self_revocation_closes_owned_tunnel() {
+    let test = TestOverlay::new("self-revoke");
+    run(&mut test.command(&["192.0.2.2/24"]));
+    test.store.revoke("local").unwrap();
+    assert_overlay_error(
+        test.command(&["192.0.2.2/24"])
+            .args(["--interface", "different"])
+            .output()
+            .unwrap(),
+        "not an active member",
+    );
+    assert!(
+        test.router
+            .exec("wg", &["show", "interfaces"])
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn final_concurrent_reconciliations_read_authorization_in_writer_order() {
+    use std::{
+        process::Stdio,
+        thread,
+        time::{Duration, Instant},
+    };
+    let test = TestOverlay::new("serialize");
+    let mut cmd = test.command(&["192.0.2.2/24"]);
+    run(&mut cmd);
+    let real_ip = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|p| p.join("ip"))
+        .find(|p| p.is_file())
+        .unwrap();
+    // Hold the first reconcile at its first kernel inspection, after it read authorization.
+    let gate = test.dir.0.join("ip");
+    fs::write(
+        &gate,
+        r#"#!/bin/sh
+if mkdir "$VNET_TEST_DIR/ready" 2>/dev/null; then
+    n=0
+    while [ ! -e "$VNET_TEST_DIR/release" ]; do
+        [ "$n" -lt 500 ] || exit 71
+        n=$((n+1))
+        sleep 0.02
+    done
+fi
+exec "$VNET_TEST_IP" "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&gate, Permissions::from_mode(0o700)).unwrap();
+    let mut paths = vec![test.dir.0.clone()];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let mut first = test
+        .command(&["192.0.2.2/24"])
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("VNET_TEST_DIR", &test.dir.0)
+        .env("VNET_TEST_IP", real_ip)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !test.dir.0.join("ready").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "first reconcile never reached kernel inspection"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    test.store.revoke("local").unwrap();
+    let mut second = cmd.stderr(Stdio::piped()).spawn().unwrap();
+    thread::sleep(Duration::from_millis(250));
+    let blocked = second.try_wait().unwrap().is_none();
+    fs::write(test.dir.0.join("release"), "").unwrap();
+    assert!(first.wait().unwrap().success());
+    let outcome = second.wait_with_output().unwrap();
+    assert!(blocked, "second reconcile bypassed the active writer");
+    assert_overlay_error(outcome, "not an active member");
+    assert!(
+        test.router
+            .exec("wg", &["show", "interfaces"])
+            .trim()
+            .is_empty()
+    );
+}
+
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn final_ipv6_mixed_protocol_multipath_is_preserved() {
+    with_orphan_routes("siblings", |router, interface, mut command| {
+        let prefix = "fd42:7::/64";
+        router.exec(
+            "ip",
+            &["-6", "addr", "add", "fd42::1/64", "dev", interface, "nodad"],
+        );
+        for (gateway, proto) in [("fd42::2", "static"), ("fd42::3", "242")] {
+            router.exec(
+                "ip",
+                &[
+                    "-6", "route", "append", prefix, "via", gateway, "dev", interface, "metric",
+                    "4242", "proto", proto,
+                ],
+            );
+        }
+        router.exec(
+            "ip",
+            &[
+                "-6", "route", "append", prefix, "dev", interface, "metric", "4242", "proto", "242",
+            ],
+        );
+        let snapshot = || router.exec("ip", &["-N", "-j", "-6", "route", "show", "exact", prefix]);
+        let before = snapshot();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&before).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r["protocol"] == "4"
+                    && r["nexthops"].as_array().is_some_and(|h| h.len() == 2)),
+            "{before}"
+        );
+        assert_ambiguous_cleanup(router, interface, prefix, &mut command, snapshot);
+    });
+}
+
+#[test]
+#[ignore = "requires root, nftables, ping, iproute2 and WireGuard"]
+fn final_two_overlapping_tenants_and_conflicted_peer_revocation() {
+    let dir = TestDirectory::new();
+    let databases = ["left.db", "right.db"].map(|name| dir.0.join(name));
+    let stores = databases
+        .each_ref()
+        .map(|db| IdentityStore::open(db.with_extension("identity.db")).unwrap());
+    let nodes = ["left", "right"];
+    let workload_addresses = ["10.254.0.2", "10.254.1.2"];
+    let mut pairs = Vec::new();
+    for tenant in ["blue", "green"] {
+        let keys = [generate_key(), generate_key()];
+        let sockets = [0, 1].map(|_| UdpSocket::bind("127.0.0.1:0").unwrap());
+        let endpoints = sockets.each_ref().map(|s| s.local_addr().unwrap());
+        let names = nodes.map(|n| format!("{tenant}-{n}-{}", std::process::id()));
+        let routers = [0, 1].map(|i| AppliedNetwork::new(&databases[i], &names[i], nodes[i]));
+        for (index, store) in stores.iter().enumerate() {
+            for n in 0..2 {
+                enroll(
+                    store,
+                    &names[index],
+                    nodes[n],
+                    &keys[n],
+                    &format!("{}/32", workload_addresses[n]),
+                );
+                store
+                    .set_membership_endpoint(Some(&names[index]), nodes[n], endpoints[n])
+                    .unwrap();
+            }
+        }
+        drop(sockets);
+        let commands = [0, 1].map(|i| {
+            let key = dir.0.join(format!("{tenant}-{i}.key"));
+            write_key_file(&key, keys[i].expose_secret(), 0o600);
+            let mut cmd = overlay_command(
+                &databases[i],
+                &names[i],
+                nodes[i],
+                &key,
+                &["192.0.2.10/32"],
+                endpoints[i].port(),
+            );
+            run(&mut cmd);
+            assert_eq!(
+                routers[i].exec("wg", &["show", "vnet-wg0", "peers"]).trim(),
+                keys[1 - i].public_key().as_str()
+            );
+            cmd
+        });
+        pairs.push((routers, commands));
+    }
+    let ping = |router: &AppliedNetwork| {
+        Command::new("ip")
+            .args([
+                "netns",
+                "exec",
+                &router.workload_ns(),
+                "ping",
+                "-c",
+                "1",
+                "-W",
+                "1",
+                workload_addresses[1],
+            ])
+            .output()
+            .unwrap()
+    };
+    for (routers, _) in &pairs {
+        assert!(ping(&routers[0]).status.success());
+        assert!(
+            !routers[1]
+                .exec("wg", &["show", "vnet-wg0", "latest-handshakes"])
+                .trim()
+                .ends_with("\t0")
+        );
+    }
+    let (routers, commands) = &mut pairs[0];
+    enroll(
+        &stores[0],
+        &routers[0].name,
+        "conflict",
+        &generate_key(),
+        "10.254.8.1/32",
+    );
+    // The added peer overlaps a protected tenant route independently of the removed peer.
+    routers[0].exec(
+        "ip",
+        &["route", "add", "blackhole", "10.254.8.1/32", "metric", "70"],
+    );
+    // Node revocation affects every one of this database's memberships. The green
+    // router keeps its prior configuration until its own manual reconcile.
+    stores[0].revoke("right").unwrap();
+    assert_overlay_error(commands[0].output().unwrap(), "10.254.8.1/32");
+    assert!(
+        routers[0]
+            .exec("wg", &["show", "vnet-wg0", "peers"])
+            .is_empty()
+    );
+    assert_eq!(ping(&routers[0]).status.code(), Some(1));
+    assert!(
+        routers[0]
+            .exec("ip", &["route", "show", "exact", "10.254.8.1/32"])
+            .contains("blackhole")
     );
 }

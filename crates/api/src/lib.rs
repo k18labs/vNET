@@ -567,6 +567,7 @@ async fn enroll_node(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RotateIdentityKey {
+    network: Option<String>,
     expected_current_key: String,
     new_key: String,
 }
@@ -574,6 +575,7 @@ struct RotateIdentityKey {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct SetIdentityEndpoint {
+    network: Option<String>,
     endpoint: std::net::SocketAddr,
 }
 
@@ -585,7 +587,7 @@ async fn set_identity_endpoint(
     s.identity
         .as_ref()
         .expect("identity routes require an identity store")
-        .set_endpoint(&identity, body.endpoint)?;
+        .set_membership_endpoint(body.network.as_deref(), &identity, body.endpoint)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -597,7 +599,12 @@ async fn rotate_identity_key(
     s.identity
         .as_ref()
         .expect("identity routes require an identity store")
-        .rotate_key(&identity, &body.expected_current_key, &body.new_key)?;
+        .rotate_membership_key(
+            body.network.as_deref(),
+            &identity,
+            &body.expected_current_key,
+            &body.new_key,
+        )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -711,7 +718,8 @@ impl axum::response::IntoResponse for ApiError {
 
 fn identity_error(error: IdentityError) -> Response {
     let (status, code) = match &error {
-        IdentityError::InvalidValue
+        IdentityError::NetworkRequired
+        | IdentityError::InvalidValue
         | IdentityError::InvalidEndpoint
         | IdentityError::EmptyPrefixes => (StatusCode::BAD_REQUEST, "invalid_identity_request"),
         IdentityError::InvalidToken => (StatusCode::UNAUTHORIZED, "invalid_enrollment_token"),
@@ -1109,7 +1117,7 @@ mod tests {
             .oneshot(
                 authorized(Request::post("/v1/identity/enroll"))
                     .body(Body::from(
-                        serde_json::json!({"token":green["token"],"tunnelPublicKey":KEY_B})
+                        serde_json::json!({"token":green["token"],"tunnelPublicKey":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="})
                             .to_string(),
                     ))
                     .unwrap(),

@@ -57,24 +57,26 @@ sudo cargo run -p vnet-agent -- --db "$HOME/.local/share/vnet/vnet.db"
 
 On each Linux host, apply the network to create its private router namespace. In each host's identity database, enroll the local node and its peers under the same network name used by `vnet apply`. The CLI derives the identity database from `--db`. For example, `/var/lib/vnet/vnet.db` uses `/var/lib/vnet/vnet.identity.db`.
 
-Record each peer's reachable underlay UDP endpoint with `vnet identity endpoint <node-id> <host:port>` or the authenticated `PUT /v1/identity/nodes/{identity}/endpoint` API route. For example, on `node-a` in network `blue`, record `node-b`'s endpoint and apply the overlay with networking privileges.
+Keep all memberships managed on a host in its authoritative identity database. Enroll a distinct WireGuard key for each node and network membership. Give each router on a host a separate UDP listen port. Record the reachable endpoint for each membership. The authenticated endpoint and key-rotation APIs accept a `network` field. Specify the network whenever a node has multiple memberships.
 
 ```sh
-sudo vnet --db /var/lib/vnet/vnet.db identity endpoint node-b 192.0.2.20:51820
+sudo vnet --db /var/lib/vnet/vnet.db identity endpoint --network blue node-b 192.0.2.20:51821
 sudo vnet --db /var/lib/vnet/vnet.db overlay reconcile \
-  --network blue --identity node-a --private-key-file /etc/vnet/node-a.key \
+  --network blue --identity node-a --private-key-file /etc/vnet/blue/node-a.key \
   --address 10.254.0.1/32 --listen-port 51820
 ```
 
-Use a regular private-key file with mode `0600` or stricter. The key must match the local node's enrolled WireGuard public key. Supply one or more local tunnel addresses with `--address` and a nonzero UDP listen port. Authorized peer prefixes control which addresses WireGuard routes to and accepts from each peer. The WireGuard interface and routes live in the private router namespace, while the UDP socket stays in the root network namespace.
+Run the command from the host PID and network namespaces. Supply a regular key file with permissions `0600` or stricter. The key must match the local membership. Assign one or more tunnel addresses whose host IPs and connected subnets are clear of workload routes. Give peers their authorized workload prefixes and configure permitted flows on both routers. Different tunnel hosts can share a dedicated connected WireGuard subnet.
 
-The interface defaults to `vnet-wg0`. Use `--interface` to choose a dedicated name, and use the same name on subsequent runs. If reconciliation reports that the name exists in the root namespace, choose another dedicated name or remove the existing interface only after verifying that an interrupted run created it.
+vNET creates the WireGuard interface and UDP socket in the root network namespace, then moves the interface into the tenant router. Each manual overlay uses a single dedicated interface, initially `vnet-wg0`. Reconciliation verifies its root-owned creation receipt, namespace, sysfs object, and interface alias before using it. An existing tunnel without a matching receipt requires operator inspection.
 
-Workload traffic follows the subnet policies installed by `vnet apply`. Give each peer the prefixes for its remote workloads and define the permitted flows on both routers. Before changing the interface, reconciliation checks whether any peer prefix contains a configured local tunnel IP or overlaps a protected route in the target namespace and table. Two tunnel hosts can share a connected WireGuard subnet. An ordinary unicast default permits more-specific peer routes. A blackhole or prohibit default protects the entire address family.
+**Upgrading existing deployments.** Quiesce legacy tunnels on every host before upgrading. Verify their ownership and remove the old interfaces before enabling the new reconciler. Identity schema version 3 preserves keys and endpoints belonging to a single membership. It quarantines keys that were shared across networks and clears their endpoints. Use scoped key rotation with the prior key and a distinct new key per membership, then set each endpoint. Retired keys stay bound to their original membership. Node revocation applies to all of its memberships.
 
-New direct routes on the dedicated WireGuard interface use routing protocol 242 and metric 4242. Cleanup uses the inspected route attributes, including the device, table, protocol and metric. Older protocol-242 routes with another metric are preserved. Reconciliation stops before changing the network if a deletion could also match another route, including a gateway route. For a legacy IPv4 boot-protocol route with zero or no displayed metric, even a competing route with a different metric can make deletion ambiguous. The final inspection and deletion are separate Linux operations. Coordinate external route changes with reconciliation to avoid a race between them.
+**Route ownership.** Reconciliation checks peer prefixes and local addresses for overlaps and rechecks route and address additions immediately before installation. An ordinary unicast default allows more-specific destinations. A terminal default protects the whole address family. New direct routes use protocol 242 and metric 4242. Cleanup requires an inspected managed route and an unambiguous family-specific delete. A matching IPv6 multipath group with undisclosed sibling protocols remains protected. A legacy IPv4 boot route with zero or omitted metric may match competing metrics.
 
-Run the command on each participating host and rerun it to apply endpoint, key, or membership changes. The command reads the current active authorization and removes peers whose enrollment has been revoked. Automatic controller-to-agent propagation remains unimplemented.
+**Writer coordination.** Use one coordinated writer for each tenant's routing tables and interfaces. Local vNET writers hold an exclusive lock at `/run/vnet-writers/<router-namespace>`. Integrations that modify the same state must hold that lock for their full operation. Keep the lock files in place. Linux route inspection and the following add or delete use separate netlink operations. An independent writer can change an overlapping prefix in that interval, including during an exclusive exact-prefix add.
+
+Rerun reconciliation on each participating host after a membership, endpoint, or key change. It withdraws revoked peers before reporting unrelated route conflicts and removes an owned tunnel when its local membership is revoked. Automatic controller-to-agent propagation remains a separate milestone.
 
 See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage and current verification evidence.
 

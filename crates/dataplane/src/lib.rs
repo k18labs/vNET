@@ -21,6 +21,8 @@ pub struct Diagnostic {
 pub enum DataplaneError {
     #[error("vNET's local dataplane is supported on Linux only")]
     Unsupported,
+    #[error("network writer lock failed: {0}")]
+    WriterLock(#[from] std::io::Error),
     #[error("required Linux command `{0}` was not found")]
     MissingCommand(String),
     #[error("network operation `{program} {arguments}` failed (exit {code:?}): {stderr}")]
@@ -154,6 +156,35 @@ mod linux {
     /// Returns the stable name of the Linux router namespace for a network.
     pub fn router_namespace_name(network: &str) -> String {
         format!("vnet-r-{:016x}", hash(&[network]))
+    }
+
+    /// All local writers use the same persistent inode, including namespace creation and removal.
+    pub fn network_writer_lock(network: &str) -> io::Result<fs::File> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir = std::path::Path::new("/run/vnet-writers");
+        fs::create_dir_all(dir)?;
+        let st = fs::symlink_metadata(dir)?;
+        if !st.is_dir() || st.uid() != 0 || st.mode() & 0o022 != 0 {
+            return Err(io::Error::other("untrusted vNET writer lock directory"));
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(dir.join(router_namespace_name(network)))?;
+        loop {
+            // The file descriptor stays open until the caller drops the guard.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+                return Ok(file);
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
 
     fn resolver_path(endpoint: &Endpoint) -> std::path::PathBuf {
@@ -795,6 +826,7 @@ mod linux {
     pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
         vnet_core::validate_config(config)
             .map_err(|e| DataplaneError::InvalidEndpoint(e.to_string()))?;
+        let _lock = network_writer_lock(&config.network.name)?;
         let router = router_namespace_name(&config.network.name);
         ensure_namespace(&router)?;
         checked(
@@ -851,6 +883,11 @@ mod linux {
     }
 
     pub fn remove_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError> {
+        let _lock = network_writer_lock(&endpoint.network)?;
+        remove_endpoint_locked(endpoint)
+    }
+
+    fn remove_endpoint_locked(endpoint: &Endpoint) -> Result<(), DataplaneError> {
         remove_resolver(endpoint)?;
         let ns = endpoint_name(endpoint);
         if ns_exists(&ns) {
@@ -865,9 +902,13 @@ mod linux {
     }
 
     pub fn remove_network(network: &str, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
+        let _lock = network_writer_lock(network)?;
+        if let Some(foreign) = endpoints.iter().find(|e| e.network != network) {
+            return Err(DataplaneError::InvalidEndpoint(foreign.name.clone()));
+        }
         stop_dns(network);
         for endpoint in endpoints {
-            remove_endpoint(endpoint)?;
+            remove_endpoint_locked(endpoint)?;
         }
         let router = router_namespace_name(network);
         if ns_exists(&router) {
@@ -1017,7 +1058,8 @@ mod linux {
 pub use linux::remove_network;
 #[cfg(target_os = "linux")]
 pub use linux::{
-    doctor, endpoint_namespace, reconcile, remove_endpoint, router_namespace_name, run_in_endpoint,
+    doctor, endpoint_namespace, network_writer_lock, reconcile, remove_endpoint,
+    router_namespace_name, run_in_endpoint,
 };
 
 #[cfg(not(target_os = "linux"))]

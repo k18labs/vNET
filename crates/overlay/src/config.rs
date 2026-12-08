@@ -8,6 +8,8 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 pub enum ConfigError {
     #[error("WireGuard keys must be canonical base64 encodings of exactly 32 bytes")]
     InvalidKey,
+    #[error("WireGuard all-zero private key clears the interface identity")]
+    ZeroPrivateKey,
     #[error("invalid Linux interface name")]
     InvalidInterface,
     #[error("invalid Linux network namespace name")]
@@ -38,7 +40,11 @@ pub enum ConfigError {
 pub struct PrivateKey(String);
 impl PrivateKey {
     pub fn parse(value: impl Into<String>) -> Result<Self, ConfigError> {
-        validate_key(value.into()).map(Self)
+        let value = validate_key(value.into())?;
+        if value == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" {
+            return Err(ConfigError::ZeroPrivateKey);
+        }
+        Ok(Self(value))
     }
     pub fn expose_secret(&self) -> &str {
         &self.0
@@ -149,6 +155,7 @@ pub struct OverlayContext {
     namespace: Option<NamespaceName>,
     socket_namespace: SocketNamespace,
     route_table: u32,
+    owner: Option<NodeIdentity>,
 }
 
 /// Namespace that owns the WireGuard UDP socket used for underlay traffic.
@@ -175,11 +182,22 @@ impl OverlayContext {
             namespace,
             socket_namespace: SocketNamespace::Interface,
             route_table,
+            owner: None,
         }
     }
     pub fn with_socket_namespace(mut self, namespace: SocketNamespace) -> Self {
         self.socket_namespace = namespace;
         self
+    }
+    pub fn with_owner(mut self, owner: NodeIdentity) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+    pub fn owner(&self) -> Option<&NodeIdentity> {
+        self.owner.as_ref()
+    }
+    pub(crate) fn set_interface(&mut self, interface: InterfaceName) {
+        self.interface = interface;
     }
     pub fn interface(&self) -> &InterfaceName {
         &self.interface

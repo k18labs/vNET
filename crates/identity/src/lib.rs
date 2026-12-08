@@ -47,6 +47,8 @@ pub enum IdentityError {
     RotationMismatch,
     #[error("WireGuard endpoint must use a nonzero port and a unicast address")]
     InvalidEndpoint,
+    #[error("specify a network for an identity with multiple memberships")]
+    NetworkRequired,
     #[error("existing node identity has a different tunnel public key")]
     IdentityKeyMismatch,
     #[error("invalid stored identity data: {0}")]
@@ -183,24 +185,26 @@ impl IdentityStore {
         let prefixes = token_prefixes(&tx, &hash)?;
         let existing_key: Option<String> = tx
             .query_row(
-                "SELECT tunnel_key FROM nodes WHERE identity=?1",
-                [&identity],
+                "SELECT tunnel_key FROM memberships WHERE network=?1 AND identity=?2",
+                params![network, identity],
                 |row| row.get(0),
             )
             .optional()?;
-        match existing_key {
-            Some(current) if current != tunnel_public_key => {
-                return Err(IdentityError::IdentityKeyMismatch);
-            }
-            Some(_) => {}
-            None => {
-                ensure_key_available(&tx, tunnel_public_key, None)?;
-                tx.execute(
-                    "INSERT INTO nodes(identity,tunnel_key,active) VALUES(?1,?2,1)",
-                    params![identity, tunnel_public_key],
-                )?;
-            }
+        if existing_key
+            .as_deref()
+            .is_some_and(|k| k != tunnel_public_key)
+        {
+            return Err(IdentityError::IdentityKeyMismatch);
         }
+        bind_key(&tx, tunnel_public_key, &network, &identity)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO nodes(identity,active) VALUES(?1,1)",
+            [&identity],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO memberships(network,identity,tunnel_key) VALUES(?1,?2,?3)",
+            params![network, identity, tunnel_public_key],
+        )?;
         ensure_prefixes_available(&tx, &network, &prefixes)?;
         for prefix in &prefixes {
             tx.execute(
@@ -228,6 +232,16 @@ impl IdentityStore {
         expected_current_key: &str,
         new_key: &str,
     ) -> Result<(), IdentityError> {
+        self.rotate_membership_key(None, identity, expected_current_key, new_key)
+    }
+
+    pub fn rotate_membership_key(
+        &self,
+        network: Option<&str>,
+        identity: &str,
+        expected_current_key: &str,
+        new_key: &str,
+    ) -> Result<(), IdentityError> {
         validate_value(identity)?;
         validate_value(expected_current_key)?;
         validate_value(new_key)?;
@@ -235,21 +249,19 @@ impl IdentityStore {
         validate_tunnel_key(new_key)?;
         let mut guard = self.0.lock().expect("identity database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT tunnel_key FROM nodes WHERE identity=?1",
-                [identity],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let current = current.ok_or_else(|| IdentityError::NodeNotFound(identity.into()))?;
+        let network = membership_network(&tx, identity, network)?;
+        let current: String = tx.query_row(
+            "SELECT tunnel_key FROM memberships WHERE network=?1 AND identity=?2",
+            params![network, identity],
+            |row| row.get(0),
+        )?;
         if current != expected_current_key {
             return Err(IdentityError::RotationMismatch);
         }
-        ensure_key_available(&tx, new_key, Some(identity))?;
+        bind_key(&tx, new_key, &network, identity)?;
         tx.execute(
-            "UPDATE nodes SET tunnel_key=?2 WHERE identity=?1",
-            params![identity, new_key],
+            "UPDATE memberships SET tunnel_key=?1 WHERE network=?2 AND identity=?3",
+            params![new_key, network, identity],
         )?;
         tx.commit()?;
         Ok(())
@@ -267,19 +279,28 @@ impl IdentityStore {
     /// Sets the public or private underlay address used to reach a node's WireGuard listener.
     /// The endpoint is control-plane metadata and does not by itself authorize a peer.
     pub fn set_endpoint(&self, identity: &str, endpoint: SocketAddr) -> Result<(), IdentityError> {
+        self.set_membership_endpoint(None, identity, endpoint)
+    }
+
+    pub fn set_membership_endpoint(
+        &self,
+        network: Option<&str>,
+        identity: &str,
+        endpoint: SocketAddr,
+    ) -> Result<(), IdentityError> {
         validate_value(identity)?;
         let ip = endpoint.ip();
         if endpoint.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
             return Err(IdentityError::InvalidEndpoint);
         }
-        let guard = self.0.lock().expect("identity database mutex poisoned");
-        if guard.execute(
-            "UPDATE nodes SET endpoint=?2 WHERE identity=?1",
-            params![identity, endpoint.to_string()],
-        )? == 0
-        {
-            return Err(IdentityError::NodeNotFound(identity.into()));
-        }
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let network = membership_network(&tx, identity, network)?;
+        tx.execute(
+            "UPDATE memberships SET endpoint=?1 WHERE network=?2 AND identity=?3",
+            params![endpoint.to_string(), network, identity],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -287,35 +308,52 @@ impl IdentityStore {
     pub fn authorized_peers(&self, network: &str) -> Result<Vec<AuthorizedPeer>, IdentityError> {
         validate_value(network)?;
         let guard = self.0.lock().expect("identity database mutex poisoned");
-        let mut stmt = guard.prepare("SELECT DISTINCT nodes.identity,nodes.tunnel_key,nodes.endpoint FROM nodes JOIN node_prefixes ON node_prefixes.identity=nodes.identity WHERE nodes.active=1 AND node_prefixes.network=?1 ORDER BY nodes.identity")?;
-        let nodes = stmt
-            .query_map([network], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        nodes
-            .into_iter()
-            .map(|(identity, tunnel_public_key, endpoint)| {
-                let mut stmt = guard.prepare(
-                    "SELECT prefix FROM node_prefixes WHERE identity=?1 AND network=?2 ORDER BY prefix",
-                )?;
-                let allowed_prefixes = stmt
-                    .query_map(params![&identity, network], |row| row.get::<_, String>(0))?
-                    .map(|row| parse_prefix(&row?))
-                    .collect::<Result<Vec<_>, IdentityError>>()?;
-                Ok(AuthorizedPeer {
+        let mut stmt = guard.prepare(
+            "SELECT m.identity,m.tunnel_key,m.endpoint,p.prefix
+             FROM memberships m JOIN nodes n USING(identity)
+             JOIN key_bindings k ON k.tunnel_key=m.tunnel_key AND k.network=m.network AND k.identity=m.identity
+             JOIN node_prefixes p ON p.network=m.network AND p.identity=m.identity
+             WHERE m.network=?1 AND n.active=1 ORDER BY m.identity,p.prefix")?;
+        let mut rows = stmt.query([network])?;
+        let mut peers = Vec::<AuthorizedPeer>::new();
+        while let Some(row) = rows.next()? {
+            let identity: String = row.get(0)?;
+            if peers.last().is_none_or(|p| p.identity != identity) {
+                let endpoint: Option<String> = row.get(2)?;
+                peers.push(AuthorizedPeer {
                     identity,
-                    tunnel_public_key,
-                    endpoint: endpoint.map(|value| value.parse().map_err(|_| IdentityError::Stored("invalid stored node endpoint".into()))).transpose()?,
-                    allowed_prefixes,
-                })
-            })
-            .collect()
+                    tunnel_public_key: row.get(1)?,
+                    endpoint: endpoint
+                        .map(|s| {
+                            s.parse().map_err(|_| {
+                                IdentityError::Stored("invalid stored endpoint".into())
+                            })
+                        })
+                        .transpose()?,
+                    allowed_prefixes: Vec::new(),
+                });
+            }
+            peers
+                .last_mut()
+                .expect("current peer exists")
+                .allowed_prefixes
+                .push(parse_prefix(&row.get::<_, String>(3)?)?);
+        }
+        Ok(peers)
+    }
+
+    /// Verify the submitted credential before shutting down an inactive membership.
+    pub fn inactive_membership_key(
+        &self,
+        network: &str,
+        identity: &str,
+        key: &PublicKey,
+    ) -> Result<bool, IdentityError> {
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        Ok(guard.query_row("SELECT EXISTS(SELECT 1 FROM memberships m JOIN nodes n USING(identity)
+             LEFT JOIN key_bindings k ON k.tunnel_key=m.tunnel_key AND k.network=m.network AND k.identity=m.identity
+             WHERE m.network=?1 AND m.identity=?2 AND m.tunnel_key=?3 AND (n.active=0 OR k.network IS NULL))",
+             params![network,identity,key.as_str()],|row|row.get(0))?)
     }
 
     /// Builds desired overlay state from the active authorization view.
@@ -359,11 +397,12 @@ impl IdentityStore {
     }
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 pub const LEGACY_NETWORK_SCOPE: &str = "__legacy__";
 
 fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(IdentityError::Stored(format!(
             "identity database schema version {version} is newer than supported version {SCHEMA_VERSION}"
@@ -373,25 +412,21 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
         return Ok(());
     }
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if version == 1 {
         tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        tx.commit()?;
-        return Ok(());
-    }
-    let has_legacy_schema: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_legacy_schema {
-        tx.execute(
+    } else if version == 0 {
+        let has_legacy_schema: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_legacy_schema {
+            tx.execute(
             "ALTER TABLE enrollment_tokens ADD COLUMN network TEXT NOT NULL DEFAULT '__legacy__'",
             [],
         )?;
-        tx.execute_batch(
-            "ALTER TABLE node_prefixes RENAME TO node_prefixes_legacy;
+            tx.execute_batch(
+                "ALTER TABLE node_prefixes RENAME TO node_prefixes_legacy;
              CREATE TABLE node_prefixes(
                 identity TEXT NOT NULL REFERENCES nodes(identity) ON DELETE CASCADE,
                 network TEXT NOT NULL,
@@ -402,10 +437,10 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
              INSERT INTO node_prefixes(identity,network,prefix)
                 SELECT identity,'__legacy__',prefix FROM node_prefixes_legacy;
              DROP TABLE node_prefixes_legacy;",
-        )?;
-    } else {
-        tx.execute_batch(
-            "CREATE TABLE enrollment_tokens(
+            )?;
+        } else {
+            tx.execute_batch(
+                "CREATE TABLE enrollment_tokens(
                 token_hash BLOB PRIMARY KEY,
                 network TEXT NOT NULL,
                 identity TEXT NOT NULL,
@@ -429,11 +464,33 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
                 PRIMARY KEY(identity,network,prefix),
                 UNIQUE(network,prefix)
              );",
-        )?;
+            )?;
+        }
+        if has_legacy_schema {
+            tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
+        }
     }
-    if has_legacy_schema {
-        tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
-    }
+    tx.execute_batch(
+        "ALTER TABLE node_prefixes RENAME TO prefixes_v2;
+         ALTER TABLE nodes RENAME TO nodes_v2;
+         CREATE TABLE nodes(identity TEXT PRIMARY KEY,active INTEGER NOT NULL CHECK(active IN(0,1)));
+         INSERT INTO nodes SELECT identity,active FROM nodes_v2;
+         CREATE TABLE memberships(network TEXT NOT NULL,identity TEXT NOT NULL REFERENCES nodes(identity),
+            tunnel_key TEXT NOT NULL,endpoint TEXT,PRIMARY KEY(network,identity));
+         CREATE TABLE key_bindings(tunnel_key TEXT PRIMARY KEY, network TEXT, identity TEXT NOT NULL);
+         INSERT INTO key_bindings
+            SELECT n.tunnel_key,CASE WHEN COUNT(DISTINCT p.network)=1 THEN MIN(p.network) END,n.identity
+            FROM nodes_v2 n LEFT JOIN prefixes_v2 p USING(identity) GROUP BY n.identity;
+         INSERT INTO memberships SELECT DISTINCT p.network,n.identity,n.tunnel_key,
+            CASE WHEN k.network=p.network THEN n.endpoint END
+            FROM nodes_v2 n JOIN prefixes_v2 p USING(identity) JOIN key_bindings k USING(tunnel_key);
+         CREATE TABLE node_prefixes(identity TEXT NOT NULL, network TEXT NOT NULL,prefix TEXT NOT NULL,
+            PRIMARY KEY(identity,network,prefix), UNIQUE(network,prefix),
+            FOREIGN KEY(network,identity) REFERENCES memberships(network,identity) ON DELETE CASCADE);
+         INSERT INTO node_prefixes SELECT identity,network,prefix FROM prefixes_v2;
+         DROP TABLE prefixes_v2;
+         DROP TABLE nodes_v2;"
+    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -449,26 +506,43 @@ fn token_prefixes(tx: &Transaction<'_>, hash: &[u8; 32]) -> Result<Vec<IpNet>, I
     Ok(prefixes)
 }
 
-fn ensure_key_available(
+fn membership_network(
+    tx: &Transaction<'_>,
+    identity: &str,
+    network: Option<&str>,
+) -> Result<String, IdentityError> {
+    let mut stmt = tx.prepare(
+        "SELECT network FROM memberships WHERE identity=?1 AND (?2 IS NULL OR network=?2) LIMIT 2",
+    )?;
+    let mut rows = stmt.query(params![identity, network])?;
+    let first: String = rows
+        .next()?
+        .ok_or_else(|| IdentityError::NodeNotFound(identity.into()))?
+        .get(0)?;
+    if rows.next()?.is_some() {
+        return Err(IdentityError::NetworkRequired);
+    }
+    Ok(first)
+}
+
+// Keep bindings after rotation so a stale router cannot authenticate a retired
+// credential from a different membership. NULL scope quarantines shared v2 keys.
+fn bind_key(
     tx: &Transaction<'_>,
     key: &str,
-    except_identity: Option<&str>,
+    network: &str,
+    identity: &str,
 ) -> Result<(), IdentityError> {
-    let owner: Option<String> = tx
-        .query_row(
-            "SELECT identity FROM nodes WHERE tunnel_key=?1",
-            [key],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if owner
-        .as_deref()
-        .is_some_and(|owner| Some(owner) != except_identity)
-    {
-        Err(IdentityError::DuplicateKey)
-    } else {
-        Ok(())
+    tx.execute(
+        "INSERT OR IGNORE INTO key_bindings(tunnel_key,network,identity) VALUES(?1,?2,?3)",
+        params![key, network, identity],
+    )?;
+    let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM key_bindings WHERE tunnel_key=?1 AND network=?2 AND identity=?3)",
+        params![key,network,identity], |row|row.get(0))?;
+    if !matches {
+        return Err(IdentityError::DuplicateKey);
     }
+    Ok(())
 }
 
 fn ensure_prefixes_available(
@@ -605,7 +679,7 @@ mod tests {
     use super::*;
     use rand::RngCore;
 
-    const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
     const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
     const KEY_C: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
     fn prefix(value: &str) -> IpNet {
@@ -665,7 +739,7 @@ mod tests {
         let store = IdentityStore::in_memory().unwrap();
         enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
         let duplicate_identity = store
-            .issue_enrollment("green", "node-a", &[prefix("10.2.0.0/24")], 200)
+            .issue_enrollment("blue", "node-a", &[prefix("10.2.0.0/24")], 200)
             .unwrap();
         assert!(matches!(
             store.enroll(&duplicate_identity.secret, KEY_C, 100),
@@ -947,26 +1021,40 @@ mod tests {
     }
 
     #[test]
-    fn identity_can_join_multiple_networks_only_with_its_existing_key() {
+    fn final_memberships_isolate_keys_for_overlapping_tenants() {
         let store = IdentityStore::in_memory().unwrap();
-        let blue = store
-            .issue_enrollment("blue", "node-a", &[prefix("10.0.0.0/24")], 200)
-            .unwrap();
-        store.enroll(&blue.secret, KEY_A, 100).unwrap();
-        let green = store
-            .issue_enrollment("green", "node-a", &[prefix("10.1.0.0/24")], 200)
-            .unwrap();
-        store.enroll(&green.secret, KEY_A, 100).unwrap();
-        assert_eq!(store.authorized_peers("blue").unwrap().len(), 1);
-        assert_eq!(store.authorized_peers("green").unwrap().len(), 1);
-
-        let red = store
-            .issue_enrollment("red", "node-a", &[prefix("10.2.0.0/24")], 200)
-            .unwrap();
-        assert!(matches!(
-            store.enroll(&red.secret, KEY_B, 100),
-            Err(IdentityError::IdentityKeyMismatch)
-        ));
+        for (node, address, blue, green) in [
+            ("left", "10.0.0.1/32", KEY_A, KEY_B),
+            (
+                "right",
+                "10.0.0.2/32",
+                KEY_C,
+                "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+            ),
+        ] {
+            enroll(&store, node, blue, address);
+            let token = store
+                .issue_enrollment("green", node, &[prefix(address)], 200)
+                .unwrap();
+            assert!(matches!(
+                store.enroll(&token.secret, blue, 100),
+                Err(IdentityError::DuplicateKey)
+            ));
+            store.enroll(&token.secret, green, 100).unwrap();
+        }
+        let blue = store.authorized_peers("blue").unwrap();
+        let green = store.authorized_peers("green").unwrap();
+        assert_eq!(blue.len(), 2);
+        assert_eq!(green.len(), 2);
+        for (a, b) in blue.iter().zip(green) {
+            assert_eq!(a.allowed_prefixes, b.allowed_prefixes);
+            assert_ne!(a.tunnel_public_key, b.tunnel_public_key);
+        }
+        assert!(
+            store
+                .set_endpoint("left", "192.0.2.1:10".parse().unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -1010,6 +1098,38 @@ mod tests {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn final_v2_migration_quarantines_shared_keys_and_preserves_unambiguous_members() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA user_version=2;
+          CREATE TABLE nodes(identity TEXT PRIMARY KEY,tunnel_key TEXT UNIQUE NOT NULL,active INTEGER,endpoint TEXT);
+          CREATE TABLE node_prefixes(identity TEXT REFERENCES nodes(identity),network TEXT,prefix TEXT);").unwrap();
+        for (id, key) in [("shared", KEY_A), ("single", KEY_B)] {
+            conn.execute(
+                "INSERT INTO nodes VALUES(?1,?2,1,'192.0.2.1:33')",
+                params![id, key],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("INSERT INTO node_prefixes VALUES('shared','blue','10.0.0.1/32'),('shared','green','10.0.0.1/32'),('single','blue','10.0.0.2/32');").unwrap();
+        let store = IdentityStore::from_connection(conn).unwrap();
+        let blue = store.authorized_peers("blue").unwrap();
+        assert_eq!(blue.len(), 1);
+        assert_eq!(blue[0].identity, "single");
+        assert_eq!(blue[0].endpoint, Some("192.0.2.1:33".parse().unwrap()));
+        assert!(store.authorized_peers("green").unwrap().is_empty());
+        store
+            .rotate_membership_key(Some("blue"), "shared", KEY_A, KEY_C)
+            .unwrap();
+        assert_eq!(store.authorized_peers("blue").unwrap().len(), 2);
+        assert!(store.authorized_peers("green").unwrap().is_empty());
+        assert!(
+            store
+                .rotate_membership_key(Some("green"), "shared", KEY_A, KEY_C)
+                .is_err()
+        );
     }
 
     #[cfg(unix)]

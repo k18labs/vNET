@@ -58,10 +58,12 @@ Authenticated mutations use process-local fixed-window limits shared by all clie
 | `DELETE` | `/v1/networks/{name}/endpoints/{endpoint}` | Mark an endpoint for removal; requires `If-Match`; returns `202` |
 | `POST` | `/v1/identity/enrollments` | Issue a one-time enrollment token bound to a network, identity, and approved prefixes; body: `{"network":"production","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}`; the response repeats `network` with the token and expiry |
 | `POST` | `/v1/identity/enroll` | Consume an enrollment token and register or extend an identity's membership; body: `{"token":"...","tunnelPublicKey":"..."}`; the response includes the token-bound `network` |
-| `PUT` | `/v1/identity/nodes/{identity}/key` | Rotate a node key with `expectedCurrentKey` and `newKey`; returns `204` |
-| `PUT` | `/v1/identity/nodes/{identity}/endpoint` | Set the node's WireGuard underlay endpoint; JSON body: `{"endpoint":"203.0.113.10:51820"}`; returns `204` |
+| `PUT` | `/v1/identity/nodes/{identity}/key` | Rotate a membership key with `network`, `expectedCurrentKey` and `newKey`; returns `204` |
+| `PUT` | `/v1/identity/nodes/{identity}/endpoint` | Set a membership endpoint with `{"network":"blue","endpoint":"203.0.113.10:51820"}`; returns `204` |
 | `DELETE` | `/v1/identity/nodes/{identity}` | Revoke a node; returns `204` |
 | `GET` | `/v1/identity/networks/{network}/peers` | Active authorized identities, tunnel public keys, optional underlay endpoints, and allowed prefixes for only the requested network |
+
+Key and endpoint updates require the network when a node has multiple memberships. Each membership has a distinct tunnel credential. Revocation applies to every membership of the node.
 
 Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence. A remote SDK/client is not implemented yet.
 

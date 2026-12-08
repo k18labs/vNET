@@ -138,6 +138,8 @@ enum NetworkCommand {
 enum IdentityCommand {
     /// Manage node underlay metadata used by WireGuard peer configuration.
     Endpoint {
+        #[arg(long)]
+        network: Option<String>,
         identity: String,
         address: std::net::SocketAddr,
     },
@@ -228,14 +230,38 @@ fn reconcile_overlay(db: &Path, args: OverlayReconcileArgs) -> Result<()> {
     let namespace = NamespaceName::new(vnet_dataplane::router_namespace_name(&args.network))?;
     let context = OverlayContext::new(InterfaceName::new(args.interface)?, Some(namespace), 254)
         .with_socket_namespace(SocketNamespace::Root);
+    let context = context.with_owner(vnet_overlay::NodeIdentity::new(&args.identity)?);
+    let namespace_path =
+        Path::new("/run/netns").join(context.namespace().expect("router namespace"));
+    // Without a namespace only input diagnostics are possible. Never apply a
+    // configuration read without holding the writer lock.
+    let lock = if namespace_path.try_exists()? {
+        Some(vnet_dataplane::network_writer_lock(&args.network)?)
+    } else {
+        None
+    };
+    if lock.is_some() {
+        store.get_network(&args.network)?;
+    }
+    let public_key = key.public_key();
     let desired = identities.overlay_config(
         &args.network,
         &args.identity,
         key,
-        context,
+        context.clone(),
         args.address.into_iter().collect(),
         Some(args.listen_port),
-    )?;
+    );
+    if matches!(
+        desired,
+        Err(vnet_identity::OverlayBridgeError::LocalIdentityNotActive(_))
+    ) && lock.is_some()
+        && identities.inactive_membership_key(&args.network, &args.identity, &public_key)?
+    {
+        LinuxBackend::new().retire_member(&context)?;
+    }
+    let desired = desired?;
+    anyhow::ensure!(lock.is_some(), "router namespace does not exist");
     vnet_overlay::reconcile(&mut LinuxBackend::new(), &desired)?;
     println!("reconciled WireGuard overlay for {}", args.network);
     Ok(())
@@ -434,11 +460,15 @@ fn main() -> Result<ExitCode> {
             command: OverlayCommand::Reconcile(args),
         } => reconcile_overlay(&cli.db, args)?,
         Command::Identity { command } => match command {
-            IdentityCommand::Endpoint { identity, address } => {
+            IdentityCommand::Endpoint {
+                network,
+                identity,
+                address,
+            } => {
                 let path = cli.db.with_extension("identity.db");
                 let store = IdentityStore::open(&path)
                     .with_context(|| format!("open identity database `{}`", path.display()))?;
-                store.set_endpoint(&identity, address)?;
+                store.set_membership_endpoint(network.as_deref(), &identity, address)?;
                 println!("updated WireGuard endpoint for {identity} to {address}");
             }
         },

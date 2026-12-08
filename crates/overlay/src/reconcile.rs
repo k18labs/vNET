@@ -1,4 +1,4 @@
-use crate::{Backend, OverlayConfig, PeerState, RouteState};
+use crate::{Backend, BackendState, OverlayConfig, PeerState, RouteState};
 use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -40,10 +40,120 @@ pub fn reconcile<B: Backend>(
         })
         .collect();
 
-    // Validate the entire plan before touching either the interface or its peers.
+    // Quarantine withdrawn credentials before route conflicts can veto additions.
+    let desired_by_key: BTreeMap<_, _> = peers.iter().map(|p| (&p.public_key, p)).collect();
+    for peer in &current.peers {
+        if !desired_by_key.contains_key(&peer.public_key) {
+            backend
+                .remove_peer(&desired.context, &peer.public_key)
+                .map_err(ReconcileError::Backend)?;
+        }
+    }
     let desired_prefixes: BTreeSet<_> = routes.iter().map(|route| route.prefix).collect();
+    check_destinations(&current, desired, &desired_prefixes)?;
+    let stale: Vec<_> = current
+        .routes
+        .iter()
+        .filter(|r| !desired_prefixes.contains(&r.prefix))
+        .collect();
+    if let Some(route) = stale.iter().find(|r| current.ambiguous_routes.contains(*r)) {
+        return Err(ReconcileError::AmbiguousRoute(route.prefix));
+    }
+    for route in stale {
+        backend
+            .remove_route(&desired.context, route)
+            .map_err(ReconcileError::Backend)?;
+    }
+    for peer in current.peers.difference(&peers) {
+        // WireGuard supports setting a new endpoint and disabling keepalive in place.
+        // Clearing an endpoint is the one metadata change that requires recreating a peer.
+        if desired_by_key
+            .get(&peer.public_key)
+            .is_none_or(|p| p.endpoint.is_some() || peer.endpoint.is_none())
+        {
+            continue;
+        }
+        backend
+            .remove_peer(&desired.context, &peer.public_key)
+            .map_err(ReconcileError::Backend)?;
+    }
+    let mut observed_addresses = current.local_addresses.clone();
+    for address in current.local_addresses.difference(&desired.local_addresses) {
+        if !observed_addresses.contains(address) {
+            continue;
+        }
+        backend
+            .remove_address(&desired.context, *address)
+            .map_err(ReconcileError::Backend)?;
+        observed_addresses = backend
+            .inspect(&desired.context)
+            .map_err(ReconcileError::Backend)?
+            .local_addresses;
+    }
+    if !current.interface_configured
+        || current.local_public_key.as_ref() != Some(&desired.private_key.public_key())
+        || current.listen_port != desired.listen_port
+    {
+        backend
+            .configure_interface(&desired.context, &desired.private_key, desired.listen_port)
+            .map_err(ReconcileError::Backend)?;
+    }
+    for address in desired.local_addresses.difference(&observed_addresses) {
+        let fresh = backend
+            .inspect(&desired.context)
+            .map_err(ReconcileError::Backend)?;
+        check_destinations(&fresh, desired, &desired_prefixes)?;
+        backend
+            .upsert_address(&desired.context, *address)
+            .map_err(ReconcileError::Backend)?;
+    }
+    for peer in peers.difference(&current.peers) {
+        backend
+            .upsert_peer(&desired.context, peer)
+            .map_err(ReconcileError::Backend)?;
+    }
+    let installed: BTreeSet<_> = current.routes.iter().map(|route| route.prefix).collect();
+    for route in &routes {
+        if installed.contains(&route.prefix)
+            || current.unclaimed_legacy_prefixes.contains(&route.prefix)
+        {
+            continue;
+        }
+        let fresh = backend
+            .inspect(&desired.context)
+            .map_err(ReconcileError::Backend)?;
+        check_destinations(&fresh, desired, &desired_prefixes)?;
+        backend
+            .upsert_route(&desired.context, route)
+            .map_err(ReconcileError::Backend)?;
+    }
+    Ok(())
+}
+
+fn check_destinations<E: std::error::Error + 'static>(
+    current: &BackendState,
+    desired: &OverlayConfig,
+    desired_prefixes: &BTreeSet<IpNet>,
+) -> Result<(), ReconcileError<E>> {
     let connected: BTreeSet<_> = desired.local_addresses.iter().map(IpNet::trunc).collect();
-    for prefix in &desired_prefixes {
+    for address in &desired.local_addresses {
+        let subnet = address.trunc();
+        if current
+            .reserved_prefixes
+            .iter()
+            .chain(&current.address_reservations)
+            .chain(
+                current
+                    .unclaimed_legacy_prefixes
+                    .iter()
+                    .filter(|p| p.prefix_len() != 0),
+            )
+            .any(|p| subnet.contains(p) || p.contains(&subnet))
+        {
+            return Err(ReconcileError::RouteConflict(*address));
+        }
+    }
+    for prefix in desired_prefixes {
         let overlaps = |other: &IpNet| prefix.contains(other) || other.contains(prefix);
         if desired
             .local_addresses
@@ -62,67 +172,6 @@ pub fn reconcile<B: Backend>(
         {
             return Err(ReconcileError::RouteConflict(*prefix));
         }
-    }
-    let stale: Vec<_> = current
-        .routes
-        .iter()
-        .filter(|r| !desired_prefixes.contains(&r.prefix))
-        .collect();
-    if let Some(route) = stale.iter().find(|r| current.ambiguous_routes.contains(*r)) {
-        return Err(ReconcileError::AmbiguousRoute(route.prefix));
-    }
-    for route in stale {
-        backend
-            .remove_route(&desired.context, route)
-            .map_err(ReconcileError::Backend)?;
-    }
-    let desired_by_key: BTreeMap<_, _> = peers.iter().map(|p| (&p.public_key, p)).collect();
-    for peer in current.peers.difference(&peers) {
-        // WireGuard supports setting a new endpoint and disabling keepalive in place.
-        // Clearing an endpoint is the one metadata change that requires recreating a peer.
-        if desired_by_key
-            .get(&peer.public_key)
-            .is_some_and(|p| p.endpoint.is_some() || peer.endpoint.is_none())
-        {
-            continue;
-        }
-        backend
-            .remove_peer(&desired.context, &peer.public_key)
-            .map_err(ReconcileError::Backend)?;
-    }
-    for address in current.local_addresses.difference(&desired.local_addresses) {
-        backend
-            .remove_address(&desired.context, *address)
-            .map_err(ReconcileError::Backend)?;
-    }
-    if !current.interface_configured
-        || current.local_public_key.as_ref() != Some(&desired.private_key.public_key())
-        || current.listen_port != desired.listen_port
-    {
-        backend
-            .configure_interface(&desired.context, &desired.private_key, desired.listen_port)
-            .map_err(ReconcileError::Backend)?;
-    }
-    for address in desired.local_addresses.difference(&current.local_addresses) {
-        backend
-            .upsert_address(&desired.context, *address)
-            .map_err(ReconcileError::Backend)?;
-    }
-    for peer in peers.difference(&current.peers) {
-        backend
-            .upsert_peer(&desired.context, peer)
-            .map_err(ReconcileError::Backend)?;
-    }
-    let installed: BTreeSet<_> = current.routes.iter().map(|route| route.prefix).collect();
-    for route in &routes {
-        if installed.contains(&route.prefix)
-            || current.unclaimed_legacy_prefixes.contains(&route.prefix)
-        {
-            continue;
-        }
-        backend
-            .upsert_route(&desired.context, route)
-            .map_err(ReconcileError::Backend)?;
     }
     Ok(())
 }
