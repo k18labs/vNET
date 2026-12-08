@@ -255,7 +255,7 @@ fn build_router(
                 axum::routing::post(issue_enrollment),
             )
             .route("/v1/identity/enroll", axum::routing::post(enroll_node))
-            .route("/v1/identity/peers", get(identity_peers))
+            .route("/v1/identity/networks/{network}/peers", get(identity_peers))
             .route(
                 "/v1/identity/nodes/{identity}/key",
                 axum::routing::put(rotate_identity_key),
@@ -495,6 +495,7 @@ const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 24 * 60 * 60;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct IssueEnrollment {
+    network: String,
     identity: String,
     prefixes: Vec<ipnet::IpNet>,
     expires_in_seconds: u64,
@@ -523,11 +524,11 @@ async fn issue_enrollment(
         .identity
         .as_ref()
         .expect("identity routes require an identity store")
-        .issue_enrollment(&body.identity, &body.prefixes, expires_at)?;
+        .issue_enrollment(&body.network, &body.identity, &body.prefixes, expires_at)?;
     Ok((
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
-        Json(serde_json::json!({"token":token.secret,"expiresAt":token.expires_at})),
+        Json(serde_json::json!({"token":token.secret,"network":token.network,"expiresAt":token.expires_at})),
     )
         .into_response())
 }
@@ -552,6 +553,7 @@ async fn enroll_node(
         StatusCode::CREATED,
         Json(serde_json::json!({
             "identity":node.identity,
+            "network":node.network,
             "tunnelPublicKey":node.tunnel_public_key,
             "authorizedPrefixes":node.authorized_prefixes,
         })),
@@ -588,12 +590,15 @@ async fn revoke_identity(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn identity_peers(State(s): State<ApiState>) -> Result<Json<serde_json::Value>, ApiError> {
+async fn identity_peers(
+    State(s): State<ApiState>,
+    Path(network): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let items = s
         .identity
         .as_ref()
         .expect("identity routes require an identity store")
-        .authorized_peers()?
+        .authorized_peers(&network)?
         .into_iter()
         .map(|peer| {
             serde_json::json!({
@@ -603,7 +608,7 @@ async fn identity_peers(State(s): State<ApiState>) -> Result<Json<serde_json::Va
             })
         })
         .collect::<Vec<_>>();
-    Ok(Json(serde_json::json!({"items":items})))
+    Ok(Json(serde_json::json!({"network":network,"items":items})))
 }
 
 fn unix_time_seconds() -> Result<i64, ProtocolError> {
@@ -692,7 +697,9 @@ fn identity_error(error: IdentityError) -> Response {
         | IdentityError::DuplicateKey
         | IdentityError::PrefixConflict { .. } => (StatusCode::CONFLICT, "identity_conflict"),
         IdentityError::NodeNotFound(_) => (StatusCode::NOT_FOUND, "node_not_found"),
-        IdentityError::RotationMismatch => (PRECONDITION_FAILED, "key_mismatch"),
+        IdentityError::RotationMismatch | IdentityError::IdentityKeyMismatch => {
+            (PRECONDITION_FAILED, "key_mismatch")
+        }
         IdentityError::Io(_)
         | IdentityError::Sql(_)
         | IdentityError::Random(_)
@@ -1010,11 +1017,12 @@ mod tests {
         let app = identity_router();
         let issued = app.clone().oneshot(
             authorized(Request::post("/v1/identity/enrollments"))
-                .body(Body::from(r#"{"identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
+                .body(Body::from(r#"{"network":"blue","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
         ).await.unwrap();
         assert_eq!(issued.status(), StatusCode::CREATED);
         let issued: serde_json::Value =
             serde_json::from_slice(&to_bytes(issued.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(issued["network"], "blue");
         let secret = issued["token"].as_str().unwrap();
 
         let enrolled = app
@@ -1056,10 +1064,30 @@ mod tests {
             .unwrap();
         assert_eq!(rotated.status(), StatusCode::NO_CONTENT);
 
+        let green = app.clone().oneshot(
+            authorized(Request::post("/v1/identity/enrollments"))
+                .body(Body::from(r#"{"network":"green","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
+        ).await.unwrap();
+        let green: serde_json::Value =
+            serde_json::from_slice(&to_bytes(green.into_body(), 4096).await.unwrap()).unwrap();
+        let green_enrollment = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/identity/enroll"))
+                    .body(Body::from(
+                        serde_json::json!({"token":green["token"],"tunnelPublicKey":KEY_B})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(green_enrollment.status(), StatusCode::CREATED);
+
         let peers = app
             .clone()
             .oneshot(
-                authorized(Request::get("/v1/identity/peers"))
+                authorized(Request::get("/v1/identity/networks/blue/peers"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1067,8 +1095,27 @@ mod tests {
             .unwrap();
         let peers: serde_json::Value =
             serde_json::from_slice(&to_bytes(peers.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(peers["network"], "blue");
         assert_eq!(peers["items"][0]["identity"], "node-a");
         assert_eq!(peers["items"][0]["tunnelPublicKey"], KEY_B);
+
+        let green_peers = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/identity/networks/green/peers"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let green_peers: serde_json::Value =
+            serde_json::from_slice(&to_bytes(green_peers.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(green_peers["items"][0]["identity"], "node-a");
+        assert_eq!(
+            green_peers["items"][0]["allowedPrefixes"][0],
+            "10.20.0.0/24"
+        );
 
         let revoked = app
             .clone()
@@ -1082,7 +1129,7 @@ mod tests {
         assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
         let peers = app
             .oneshot(
-                authorized(Request::get("/v1/identity/peers"))
+                authorized(Request::get("/v1/identity/networks/blue/peers"))
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1100,7 +1147,7 @@ mod tests {
         let unauthorized = app
             .clone()
             .oneshot(
-                Request::get("/v1/identity/peers")
+                Request::get("/v1/identity/networks/blue/peers")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1109,7 +1156,7 @@ mod tests {
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
         let issued = app.clone().oneshot(
             authorized(Request::post("/v1/identity/enrollments"))
-                .body(Body::from(r#"{"identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
+                .body(Body::from(r#"{"network":"blue","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
         ).await.unwrap();
         let issued: serde_json::Value =
             serde_json::from_slice(&to_bytes(issued.into_body(), 4096).await.unwrap()).unwrap();
@@ -1209,7 +1256,7 @@ mod tests {
         );
         let issued = app.clone().oneshot(
             authorized(Request::post("/v1/identity/enrollments"))
-                .body(Body::from(r#"{"identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap(),
+                .body(Body::from(r#"{"network":"blue","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap(),
         ).await.unwrap();
         assert_eq!(issued.status(), StatusCode::CREATED);
         let issued: serde_json::Value =
@@ -1229,7 +1276,7 @@ mod tests {
         assert_eq!(enrolled.status(), StatusCode::CREATED);
         let limited = app.oneshot(
             authorized(Request::post("/v1/identity/enrollments"))
-                .body(Body::from(r#"{"identity":"node-b","prefixes":["10.21.0.0/24"],"expiresInSeconds":300}"#)).unwrap(),
+                .body(Body::from(r#"{"network":"blue","identity":"node-b","prefixes":["10.21.0.0/24"],"expiresInSeconds":300}"#)).unwrap(),
         ).await.unwrap();
         assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }

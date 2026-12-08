@@ -43,11 +43,11 @@ Authenticated mutations use process-local fixed-window limits shared by all clie
 | `GET` | `/v1/networks/{name}/endpoints` | Stored endpoints for a network |
 | `POST` | `/v1/networks/{name}/endpoints` | Allocate an endpoint address from a named subnet; requires `If-Match`; JSON body: `{"subnet":"frontend","name":"web"}` |
 | `DELETE` | `/v1/networks/{name}/endpoints/{endpoint}` | Mark an endpoint for removal; requires `If-Match`; returns `202` |
-| `POST` | `/v1/identity/enrollments` | Issue a one-time enrollment token bound to an identity and approved prefixes; body: `{"identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}` |
-| `POST` | `/v1/identity/enroll` | Consume an enrollment token and register a WireGuard public key; body: `{"token":"...","tunnelPublicKey":"..."}` |
+| `POST` | `/v1/identity/enrollments` | Issue a one-time enrollment token bound to a network, identity, and approved prefixes; body: `{"network":"production","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}`; the response repeats `network` with the token and expiry |
+| `POST` | `/v1/identity/enroll` | Consume an enrollment token and register or extend an identity's membership; body: `{"token":"...","tunnelPublicKey":"..."}`; the response includes the token-bound `network` |
 | `PUT` | `/v1/identity/nodes/{identity}/key` | Rotate a node key with `expectedCurrentKey` and `newKey`; returns `204` |
 | `DELETE` | `/v1/identity/nodes/{identity}` | Revoke a node; returns `204` |
-| `GET` | `/v1/identity/peers` | Active authorized identities, tunnel public keys, and allowed prefixes |
+| `GET` | `/v1/identity/networks/{network}/peers` | Active authorized identities, global tunnel public keys, and allowed prefixes for only the requested network |
 
 Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence. A remote SDK/client is not implemented yet.
 
@@ -63,3 +63,5 @@ curl --fail --silent --show-error \
 Keep the token out of shell history, logs, and shared files. Do not bind this API to a non-loopback address or expose it through a tunnel.
 
 Identity state is stored separately from desired network state (by default, `vnet.identity.db` beside `vnet.db`). Enrollment tokens are returned only at creation, expire after at most 24 hours, and are consumed once. All identity routes currently require the same local administrator bearer token as other `/v1` routes. This is not a remote enrollment protocol: authenticated TLS, a remote control channel, finer-grained credentials, and distributed rate limiting remain future work.
+
+Node identity and its tunnel public key are global, while prefix membership is scoped by network. The same identity may join more than one network only by presenting its already-enrolled public key. Prefixes must not overlap within one network, but isolated networks may safely reuse the same CIDRs. Revoking an identity removes it from every network's active peer view. Databases created before network scoping are migrated transactionally and their memberships are retained under the explicit `__legacy__` network scope for an administrator to review.
