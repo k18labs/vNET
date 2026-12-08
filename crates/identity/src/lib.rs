@@ -10,12 +10,13 @@ use rand::{RngCore, rngs::OsRng};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     path::Path,
     str::FromStr,
     sync::{Arc, Mutex},
 };
 use thiserror::Error;
-use vnet_overlay::PublicKey;
+use vnet_overlay::{OverlayConfig, OverlayContext, PeerConfig, PrivateKey, PublicKey};
 
 #[derive(Debug, Error)]
 pub enum IdentityError {
@@ -45,6 +46,18 @@ pub enum IdentityError {
     RotationMismatch,
     #[error("invalid stored identity data: {0}")]
     Stored(String),
+}
+
+#[derive(Debug, Error)]
+pub enum OverlayBridgeError {
+    #[error(transparent)]
+    Identity(#[from] IdentityError),
+    #[error("local identity `{0}` is not an active member")]
+    LocalIdentityNotActive(String),
+    #[error("local private key does not match the enrolled tunnel key")]
+    LocalKeyMismatch,
+    #[error(transparent)]
+    Overlay(#[from] vnet_overlay::ConfigError),
 }
 
 #[derive(Clone)]
@@ -253,6 +266,45 @@ impl IdentityStore {
                 })
             })
             .collect()
+    }
+
+    /// Builds desired overlay state from the active authorization view.
+    ///
+    /// This is only a configuration bridge. It does not start an agent or an
+    /// authenticated control transport.
+    pub fn overlay_config(
+        &self,
+        local_identity: &str,
+        private_key: PrivateKey,
+        context: OverlayContext,
+        listen_port: Option<u16>,
+    ) -> Result<OverlayConfig, OverlayBridgeError> {
+        let authorized = self.authorized_peers()?;
+        let local = authorized
+            .iter()
+            .find(|peer| peer.identity == local_identity)
+            .ok_or_else(|| OverlayBridgeError::LocalIdentityNotActive(local_identity.into()))?;
+        if local.tunnel_public_key != private_key.public_key().as_str() {
+            return Err(OverlayBridgeError::LocalKeyMismatch);
+        }
+        let local_addresses: BTreeSet<_> = local.allowed_prefixes.iter().copied().collect();
+        let peers = authorized
+            .into_iter()
+            .filter(|peer| peer.identity != local_identity)
+            .map(|peer| {
+                PeerConfig::new(
+                    vnet_overlay::NodeIdentity::new(peer.identity)?,
+                    PublicKey::parse(peer.tunnel_public_key)?,
+                    None,
+                    peer.allowed_prefixes.into_iter().collect(),
+                    None,
+                )
+            })
+            .collect::<Result<Vec<_>, vnet_overlay::ConfigError>>()?;
+        Ok(
+            OverlayConfig::new(context, private_key, listen_port, peers)?
+                .with_local_addresses(local_addresses)?,
+        )
     }
 }
 
@@ -583,6 +635,92 @@ mod tests {
             .unwrap();
         assert_eq!(stored, token_hash(&token.secret));
         assert_ne!(stored.as_slice(), token.secret.as_bytes());
+    }
+
+    fn enroll_overlay_node(
+        store: &IdentityStore,
+        identity: &str,
+        private: &str,
+        prefix_value: &str,
+    ) -> PrivateKey {
+        let key = PrivateKey::parse(private).unwrap();
+        enroll(store, identity, key.public_key().as_str(), prefix_value);
+        key
+    }
+
+    fn overlay_context() -> OverlayContext {
+        OverlayContext::new(
+            vnet_overlay::InterfaceName::new("wgtest").unwrap(),
+            None,
+            700,
+        )
+    }
+
+    #[test]
+    fn active_authorization_builds_local_addresses_and_dynamic_remote_peers() {
+        let store = IdentityStore::in_memory().unwrap();
+        let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
+        let remote_key = enroll_overlay_node(&store, "node-b", KEY_B, "10.21.0.0/24");
+
+        let config = store
+            .overlay_config("node-a", local_key, overlay_context(), Some(51820))
+            .unwrap();
+
+        let expected_addresses: BTreeSet<IpNet> = ["10.20.0.1/24".parse().unwrap()].into();
+        assert_eq!(config.local_addresses(), &expected_addresses);
+        assert_eq!(config.peers().len(), 1);
+        assert_eq!(config.peers()[0].identity().to_string(), "node-b");
+        assert_eq!(config.peers()[0].public_key(), &remote_key.public_key());
+        assert_eq!(config.peers()[0].endpoint(), None);
+    }
+
+    #[test]
+    fn missing_or_revoked_local_membership_is_rejected() {
+        let store = IdentityStore::in_memory().unwrap();
+        let key = PrivateKey::parse(KEY_A).unwrap();
+        assert!(
+            matches!(store.overlay_config("missing", key.clone(), overlay_context(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "missing")
+        );
+        enroll(&store, "node-a", key.public_key().as_str(), "10.20.0.1/24");
+        store.revoke("node-a").unwrap();
+        assert!(
+            matches!(store.overlay_config("node-a", key, overlay_context(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "node-a")
+        );
+    }
+
+    #[test]
+    fn local_private_key_must_match_enrolled_public_key() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
+        let wrong = PrivateKey::parse(KEY_B).unwrap();
+        assert!(matches!(
+            store.overlay_config("node-a", wrong, overlay_context(), None),
+            Err(OverlayBridgeError::LocalKeyMismatch)
+        ));
+    }
+
+    #[test]
+    fn malformed_stored_peer_prefix_conflicts_are_rejected_by_overlay_validation() {
+        let store = IdentityStore::in_memory().unwrap();
+        let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
+        enroll_overlay_node(&store, "node-b", KEY_B, "10.21.0.0/24");
+        enroll_overlay_node(&store, "node-c", KEY_C, "10.22.0.0/24");
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE node_prefixes SET prefix='10.21.0.128/25' WHERE identity='node-c'",
+                [],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.overlay_config("node-a", local_key, overlay_context(), None),
+            Err(OverlayBridgeError::Overlay(
+                vnet_overlay::ConfigError::PrefixConflict { .. }
+            ))
+        ));
     }
 
     #[cfg(unix)]

@@ -11,10 +11,12 @@ tmp="$(mktemp -d)"
 db="$tmp/vnet.db"
 red="dnsred$$"
 blue="dnsblue$$"
+ipv6="dnsv6$$"
 
 cleanup() {
   "$bin" --db "$db" network delete "$red" >/dev/null 2>&1 || true
   "$bin" --db "$db" network delete "$blue" >/dev/null 2>&1 || true
+  "$bin" --db "$db" network delete "$ipv6" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -53,10 +55,33 @@ if [[ "$red_answer" != "10.252.1.2" || "$blue_answer" != "10.252.1.3" ]]; then
   exit 1
 fi
 
+cat >"$tmp/$ipv6.toml" <<EOF
+[network]
+name = "$ipv6"
+cidr = "fd00:252::/32"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "workloads"
+cidr = "fd00:252:1::/64"
+
+[dns]
+enabled = true
+domain = "test.vnet.internal"
+EOF
+"$bin" --db "$db" apply "$tmp/$ipv6.toml" >/dev/null
+"$bin" --db "$db" endpoint create "$ipv6" workloads service >/dev/null
+ipv6_answer="$("$bin" --db "$db" run --network "$ipv6" --subnet workloads --name client -- getent ahostsv6 service.test.vnet.internal | awk 'NR == 1 { print $1 }')"
+if [[ "$ipv6_answer" != "fd00:252:1::1" ]]; then
+  echo "private DNS did not return the IPv6 endpoint address: $ipv6_answer" >&2
+  exit 1
+fi
+
 "$bin" --db "$db" endpoint delete "$red" service >/dev/null
 if "$bin" --db "$db" run --network "$red" --subnet workloads --name stale-check -- getent ahostsv4 service.test.vnet.internal >/dev/null 2>&1; then
   echo "deleted endpoint still resolved through private DNS" >&2
   exit 1
 fi
 
-echo "private DNS integration passed (namespace resolver, lifecycle, overlapping-network scope)"
+echo "private DNS integration passed (IPv4/IPv6 namespace resolvers, lifecycle, overlapping-network scope)"
