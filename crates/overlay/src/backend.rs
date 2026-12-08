@@ -1,4 +1,4 @@
-use crate::{OverlayContext, PrivateKey, PublicKey, SocketNamespace};
+use crate::{InterfaceName, OverlayContext, PrivateKey, PublicKey, SocketNamespace};
 use ipnet::IpNet;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -15,11 +15,16 @@ pub struct BackendState {
     pub listen_port: Option<u16>,
     pub local_addresses: BTreeSet<IpNet>,
     pub peers: BTreeSet<PeerState>,
-    pub routes: BTreeSet<RouteState>,
+    /// Managed direct routes, including tagged routes whose peer has disappeared.
+    pub routes: BTreeSet<ObservedRoute>,
     /// Destinations occupied by foreign or protected routes in this table.
     pub reserved_prefixes: BTreeSet<IpNet>,
-    /// Tagged overlay routes left behind by an interrupted peer update.
-    pub orphaned_prefixes: BTreeSet<IpNet>,
+    /// Connected kernel routes on this device, matched to an inspected interface address.
+    pub connected_prefixes: BTreeSet<IpNet>,
+    /// A foreign unicast default occupies only the exact default destination.
+    pub unicast_defaults: BTreeSet<IpNet>,
+    /// Multiple IPv4 rows match the selectors for a legacy metric-zero deletion.
+    pub ambiguous_legacy_prefixes: BTreeSet<IpNet>,
     /// Untagged direct routes on the dedicated device without a current peer.
     /// They may serve an exact active authorization, but are never deleted on sight.
     pub unclaimed_legacy_prefixes: BTreeSet<IpNet>,
@@ -35,6 +40,45 @@ pub struct PeerState {
 pub struct RouteState {
     pub prefix: IpNet,
     pub peer: PublicKey,
+}
+
+/// The kernel attributes used to identify a route in the inspected namespace.
+/// The Linux backend normalizes boot and kernel protocol names to their numbers.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ObservedRoute {
+    pub prefix: IpNet,
+    pub table: u32,
+    pub device: InterfaceName,
+    pub protocol: String,
+    pub metric: Option<u32>,
+    pub route_type: String,
+    pub scope: Option<String>,
+}
+
+impl ObservedRoute {
+    fn tagged(&self) -> bool {
+        self.protocol == OVERLAY_ROUTE_PROTOCOL && self.metric == Some(OVERLAY_ROUTE_METRIC)
+    }
+
+    fn legacy(&self) -> bool {
+        self.protocol == "3"
+            && match self.prefix {
+                IpNet::V4(_) => self.metric.unwrap_or(0) == 0,
+                IpNet::V6(_) => self.metric == Some(1024),
+            }
+    }
+
+    fn direct_unicast(&self) -> bool {
+        self.route_type == "unicast"
+            && match self.prefix {
+                IpNet::V4(_) => self.scope.as_deref() == Some("link"),
+                IpNet::V6(_) => matches!(self.scope.as_deref(), None | Some("global")),
+            }
+    }
+
+    pub(crate) fn needs_legacy_check(&self) -> bool {
+        matches!(self.prefix, IpNet::V4(_)) && self.legacy()
+    }
 }
 
 pub trait Backend {
@@ -68,7 +112,11 @@ pub trait Backend {
         context: &OverlayContext,
         route: &RouteState,
     ) -> Result<(), Self::Error>;
-    fn remove_route(&mut self, context: &OverlayContext, prefix: IpNet) -> Result<(), Self::Error>;
+    fn remove_route(
+        &mut self,
+        context: &OverlayContext,
+        route: &ObservedRoute,
+    ) -> Result<(), Self::Error>;
 }
 
 /// Production Linux backend using only direct argv-based process execution.
@@ -184,19 +232,11 @@ impl Backend for LinuxBackend {
         let owners = state
             .peers
             .iter()
-            .flat_map(|peer| {
-                peer.allowed_prefixes
-                    .iter()
-                    .map(|prefix| (*prefix, peer.public_key.clone()))
-            })
+            .flat_map(|peer| peer.allowed_prefixes.iter().copied())
             .collect();
         for (family, default) in [("-4", "0.0.0.0/0"), ("-6", "::/0")] {
-            let mut command = Self::command(context, "ip");
-            // A fresh namespace may have no routes in the selected family/table.
-            // Dumping existing tables also works before the WireGuard device exists.
-            command.args(["-N", "-d", "-j", family, "route", "show", "table", "all"]);
             inspect_routes(
-                &Self::checked_text(command)?,
+                &route_dump(context, family)?,
                 context,
                 default,
                 &owners,
@@ -334,6 +374,8 @@ impl Backend for LinuxBackend {
             &route.prefix.to_string(),
             "proto",
             OVERLAY_ROUTE_PROTOCOL,
+            "metric",
+            &OVERLAY_ROUTE_METRIC.to_string(),
             "dev",
             context.interface().as_str(),
             "table",
@@ -341,17 +383,52 @@ impl Backend for LinuxBackend {
         ]);
         Self::checked(c)
     }
-    fn remove_route(&mut self, context: &OverlayContext, prefix: IpNet) -> io::Result<()> {
+    fn remove_route(&mut self, context: &OverlayContext, route: &ObservedRoute) -> io::Result<()> {
+        if &route.device != context.interface()
+            || route.table != context.route_table()
+            || !route.direct_unicast()
+            || !(route.tagged() || route.legacy())
+        {
+            return Err(invalid(
+                "route does not match managed attributes in this context",
+            ));
+        }
+        if route.needs_legacy_check() {
+            let mut fresh = BackendState::default();
+            inspect_routes(
+                &route_dump(context, "-4")?,
+                context,
+                "0.0.0.0/0",
+                &[route.prefix].into(),
+                &mut fresh,
+            )?;
+            if fresh.ambiguous_legacy_prefixes.contains(&route.prefix)
+                || !fresh.routes.contains(route)
+            {
+                return Err(io::Error::other(format!(
+                    "ambiguous or changed legacy route {}",
+                    route.prefix
+                )));
+            }
+        }
         let mut c = Self::command(context, "ip");
         c.args([
             "route",
             "del",
-            &prefix.to_string(),
+            &route.route_type,
+            &route.prefix.to_string(),
             "dev",
-            context.interface().as_str(),
+            route.device.as_str(),
             "table",
-            &context.route_table().to_string(),
+            &route.table.to_string(),
+            "proto",
+            &route.protocol,
         ]);
+        if let Some(metric) = route.metric {
+            c.args(["metric", &metric.to_string()]);
+        }
+        // iproute2 omits universe scope in its compact JSON output.
+        c.args(["scope", route.scope.as_deref().unwrap_or("global")]);
         Self::checked(c)
     }
 }
@@ -428,21 +505,82 @@ fn parse_addresses(text: &str) -> io::Result<BTreeSet<IpNet>> {
 }
 // Private routing-protocol number for routes created on vNET's dedicated device.
 const OVERLAY_ROUTE_PROTOCOL: &str = "242";
+const OVERLAY_ROUTE_METRIC: u32 = 4242;
 
-fn inspect_routes(
+fn route_dump(context: &OverlayContext, family: &str) -> io::Result<String> {
+    let mut command = LinuxBackend::command(context, "ip");
+    // A fresh namespace may not yet have a table in the selected family.
+    command.args(["-N", "-d", "-j", family, "route", "show", "table", "all"]);
+    LinuxBackend::checked_text(command)
+}
+
+// iproute2 versions render identifiers as names, numeric strings or numbers.
+fn route_label(row: &serde_json::Value, field: &str) -> io::Result<Option<String>> {
+    match row.get(field) {
+        None => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(value) if value.is_u64() => Ok(Some(value.to_string())),
+        _ => Err(invalid("invalid route attribute")),
+    }
+}
+
+fn plain_attributes(row: &serde_json::Value, kernel: bool) -> bool {
+    const DIRECT_FIELDS: &[&str] = &[
+        "type", "dst", "dev", "table", "protocol", "scope", "metric", "flags", "pref",
+    ];
+    row.as_object().is_some_and(|fields| {
+        fields
+            .keys()
+            .all(|key| DIRECT_FIELDS.contains(&key.as_str()) || (kernel && key == "prefsrc"))
+    }) && row.get("flags").is_none_or(|flags| {
+        flags
+            .as_array()
+            .is_some_and(|flags| flags.iter().all(|flag| flag == "linkdown"))
+    }) && row.get("pref").is_none_or(|pref| pref == "medium")
+}
+
+fn connected_route(
+    route: &ObservedRoute,
+    row: &serde_json::Value,
+    addresses: &BTreeSet<IpNet>,
+) -> bool {
+    let kernel_metric = match route.prefix {
+        IpNet::V4(_) => route.metric.unwrap_or(0) == 0,
+        IpNet::V6(_) => route.metric == Some(256),
+    };
+    route.protocol == "2"
+        && kernel_metric
+        && addresses.iter().any(|address| {
+            address.trunc() == route.prefix
+                && match row.get("prefsrc") {
+                    None => matches!(route.prefix, IpNet::V6(_)),
+                    Some(src) => {
+                        src.as_str()
+                            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                            == Some(address.addr())
+                    }
+                }
+        })
+}
+
+pub(super) fn inspect_routes(
     text: &str,
     context: &OverlayContext,
     default: &str,
-    owners: &BTreeMap<IpNet, PublicKey>,
+    owners: &BTreeSet<IpNet>,
     state: &mut BackendState,
 ) -> io::Result<()> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(text).map_err(io::Error::other)?;
+    let mut legacy_destinations = BTreeSet::new();
     for row in rows {
-        let table = row["table"]
-            .as_str()
-            .and_then(|s| s.parse::<u32>().ok())
-            .or_else(|| row["table"].as_u64().and_then(|n| u32::try_from(n).ok()))
-            .ok_or_else(|| invalid("invalid route table identifier"))?;
+        let table = match route_label(&row, "table")?.as_deref() {
+            None | Some("main") => 254,
+            Some("local") => 255,
+            Some("default") => 253,
+            Some(value) => value
+                .parse()
+                .map_err(|_| invalid("invalid route table identifier"))?,
+        };
         if table != context.route_table() {
             continue;
         }
@@ -454,37 +592,68 @@ fn inspect_routes(
             .parse::<IpNet>()
             .or_else(|_| dst.parse::<std::net::IpAddr>().map(IpNet::from))
             .map_err(|_| invalid("invalid route destination"))?;
-        let protocol = row["protocol"].as_str();
-        let on_device = row["dev"].as_str() == Some(context.interface().as_str());
-        if on_device
-            && protocol == Some("2")
-            && state.local_addresses.iter().any(|a| a.trunc() == prefix)
-        {
-            continue;
+        let protocol = match route_label(&row, "protocol")?.as_deref() {
+            None | Some("boot") => "3",
+            Some("kernel") => "2",
+            Some(value) => value,
         }
-        // Both the legacy and tagged commands install plain unicast routes with
-        // the kernel default metric. Preserve routes with other attributes.
-        let default_metric = match prefix {
-            IpNet::V4(_) => row.get("metric").is_none() || row["metric"].as_u64() == Some(0),
-            IpNet::V6(_) => row["metric"].as_u64() == Some(1024),
-        };
-        let direct = on_device
-            && default_metric
-            && row["type"].as_str() == Some("1")
-            && ["gateway", "via", "nexthops", "nhid", "encap", "from"]
-                .iter()
-                .all(|key| row.get(*key).is_none());
-        if direct && (protocol == Some(OVERLAY_ROUTE_PROTOCOL) || protocol == Some("3")) {
-            if let Some(peer) = owners.get(&prefix) {
-                state.routes.insert(RouteState {
-                    prefix,
-                    peer: peer.clone(),
-                });
-            } else if protocol == Some(OVERLAY_ROUTE_PROTOCOL) {
-                state.orphaned_prefixes.insert(prefix);
-            } else {
-                state.unclaimed_legacy_prefixes.insert(prefix);
+        .to_owned();
+        let route_type = match route_label(&row, "type")?.as_deref() {
+            None | Some("1") => "unicast",
+            Some(value) => value,
+        }
+        .to_owned();
+        let scope = route_label(&row, "scope")?.map(|s| match s.as_str() {
+            "253" => "link".into(),
+            "0" | "universe" => "global".into(),
+            _ => s,
+        });
+        let metric = route_label(&row, "metric")?
+            .map(|s| {
+                s.parse::<u32>()
+                    .map_err(|_| invalid("invalid route metric"))
+            })
+            .transpose()?;
+        let on_device = row["dev"].as_str() == Some(context.interface().as_str());
+        let ipv4 = matches!(prefix, IpNet::V4(_));
+        // Count every row sharing the potentially wildcarded deletion selectors,
+        // including foreign routes with a different metric or unsupported attributes.
+        let uses_device = on_device
+            || row["nexthops"].as_array().is_some_and(|hops| {
+                hops.iter()
+                    .any(|hop| hop["dev"].as_str() == Some(context.interface().as_str()))
+            })
+            || (row.get("nhid").is_some() && row.get("dev").is_none());
+        if uses_device && ipv4 && protocol == "3" && !legacy_destinations.insert(prefix) {
+            state.ambiguous_legacy_prefixes.insert(prefix);
+        }
+        if on_device {
+            let route = ObservedRoute {
+                prefix,
+                table,
+                device: context.interface().clone(),
+                protocol,
+                metric,
+                route_type: route_type.clone(),
+                scope,
+            };
+            if route.direct_unicast() && plain_attributes(&row, route.protocol == "2") {
+                if connected_route(&route, &row, &state.local_addresses) {
+                    state.connected_prefixes.insert(prefix);
+                    continue;
+                }
+                if route.tagged() || (route.legacy() && owners.contains(&prefix)) {
+                    state.routes.insert(route);
+                    continue;
+                }
+                if route.legacy() {
+                    state.unclaimed_legacy_prefixes.insert(prefix);
+                    continue;
+                }
             }
+        }
+        if prefix.prefix_len() == 0 && route_type == "unicast" {
+            state.unicast_defaults.insert(prefix);
         } else {
             state.reserved_prefixes.insert(prefix);
         }

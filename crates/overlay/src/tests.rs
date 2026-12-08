@@ -54,15 +54,41 @@ impl Backend for MockBackend {
         self.state.peers.retain(|p| &p.public_key != key);
         Ok(())
     }
-    fn upsert_route(&mut self, _: &OverlayContext, route: &RouteState) -> Result<(), Self::Error> {
+    fn upsert_route(
+        &mut self,
+        context: &OverlayContext,
+        route: &RouteState,
+    ) -> Result<(), Self::Error> {
         self.operations.push(format!("route+{}", route.prefix));
-        self.state.routes.replace(route.clone());
+        self.state.routes.insert(mock_route(context, route.prefix));
         Ok(())
     }
-    fn remove_route(&mut self, _: &OverlayContext, prefix: IpNet) -> Result<(), Self::Error> {
-        self.operations.push(format!("route-{prefix}"));
-        self.state.routes.retain(|route| route.prefix != prefix);
+    fn remove_route(
+        &mut self,
+        _: &OverlayContext,
+        route: &ObservedRoute,
+    ) -> Result<(), Self::Error> {
+        self.operations.push(format!("route-{}", route.prefix));
+        assert!(self.state.routes.remove(route));
         Ok(())
+    }
+}
+fn mock_route(context: &OverlayContext, prefix: IpNet) -> ObservedRoute {
+    ObservedRoute {
+        prefix,
+        table: context.route_table(),
+        device: context.interface().clone(),
+        protocol: "242".into(),
+        metric: Some(4242),
+        route_type: "unicast".into(),
+        scope: Some(
+            if matches!(prefix, IpNet::V4(_)) {
+                "link"
+            } else {
+                "global"
+            }
+            .into(),
+        ),
     }
 }
 fn peer(node: &str, key: &str, prefixes: &[&str]) -> PeerConfig {
@@ -197,10 +223,7 @@ fn reconcile_removes_stale_state_before_installing_authorized_route() {
         allowed_prefixes: ["10.2.0.0/24".parse().unwrap()].into(),
         persistent_keepalive: None,
     };
-    let stale_route = RouteState {
-        prefix: "10.2.0.0/24".parse().unwrap(),
-        peer: stale_peer.public_key.clone(),
-    };
+    let stale_route = mock_route(&desired.context, "10.2.0.0/24".parse().unwrap());
     let mut backend = MockBackend {
         state: BackendState {
             interface_configured: false,
@@ -218,8 +241,8 @@ fn reconcile_removes_stale_state_before_installing_authorized_route() {
     assert!(backend.operations[0].starts_with("route-"));
     assert!(backend.operations[1].starts_with("peer-"));
     assert_eq!(
-        backend.state.routes.iter().next().unwrap().peer,
-        PublicKey::parse(KEY_A).unwrap()
+        backend.state.routes,
+        [mock_route(&desired.context, "10.1.0.0/24".parse().unwrap())].into()
     );
 }
 
@@ -257,6 +280,158 @@ fn conflicting_workload_destination_stops_before_any_backend_mutation() {
     assert!(reconcile(&mut backend, &desired).is_err());
     assert_eq!(backend.state, before);
     assert!(backend.operations.is_empty());
+}
+
+#[test]
+fn route_ownership_rejects_either_direction_of_protected_overlap() {
+    for (protected, remote) in [
+        ("10.1.0.2/32", "10.1.0.0/24"),
+        ("10.1.0.0/24", "10.1.0.2/32"),
+    ] {
+        let desired = config(vec![peer("remote", KEY_A, &[remote])]);
+        let mut backend = MockBackend::default();
+        backend
+            .state
+            .reserved_prefixes
+            .insert(protected.parse().unwrap());
+        assert!(
+            matches!(
+                reconcile(&mut backend, &desired),
+                Err(ReconcileError::RouteConflict(_))
+            ),
+            "{protected} vs {remote}"
+        );
+        assert!(backend.operations.is_empty());
+    }
+}
+
+fn check_tunnel_host(table: u32, local: &str, remote: &str, allowed: bool) {
+    let mut desired = config(vec![peer("remote", KEY_A, &[remote])])
+        .with_local_addresses([local.parse().unwrap()].into())
+        .unwrap();
+    desired.context = OverlayContext::new(InterfaceName::new("vnet42").unwrap(), None, table);
+    let mut backend = MockBackend::default();
+    backend.state.local_addresses = desired.local_addresses.clone();
+    let result = reconcile(&mut backend, &desired);
+    if allowed {
+        result.unwrap();
+        assert!(backend.operations.contains(&format!("route+{remote}")));
+    } else {
+        assert!(
+            matches!(result, Err(ReconcileError::RouteConflict(_))),
+            "{local} vs {remote} in {table}"
+        );
+        assert!(backend.operations.is_empty());
+    }
+}
+
+#[test]
+fn route_ownership_protects_ipv4_tunnel_host_on_shared_subnet() {
+    check_tunnel_host(254, "10.0.0.1/24", "10.0.0.2/32", true);
+    check_tunnel_host(254, "10.0.0.1/24", "10.0.0.1/32", false);
+    check_tunnel_host(254, "10.0.0.1/24", "10.0.0.0/16", false);
+}
+
+#[test]
+fn route_ownership_protects_ipv6_tunnel_host_on_shared_subnet() {
+    check_tunnel_host(254, "fd00::1/64", "fd00::2/128", true);
+    check_tunnel_host(254, "fd00::1/64", "fd00::1/128", false);
+    check_tunnel_host(254, "fd00::1/64", "fd00::/48", false);
+}
+
+#[test]
+fn route_ownership_protects_hosts_in_independent_tables() {
+    check_tunnel_host(42, "10.0.0.1/24", "10.0.0.1/32", false);
+    check_tunnel_host(43, "10.0.1.1/24", "10.0.0.1/32", true);
+}
+
+#[test]
+fn route_inspection_accepts_named_and_numeric_connected_and_managed_rows() {
+    let mut desired = config(vec![peer("remote", KEY_A, &["10.0.0.2/32", "fd00::2/128"])])
+        .with_local_addresses(
+            [
+                "10.0.0.1/24".parse().unwrap(),
+                "fd00::1/64".parse().unwrap(),
+            ]
+            .into(),
+        )
+        .unwrap();
+    desired.context = OverlayContext::new(InterfaceName::new("vnet42").unwrap(), None, 254);
+    let mut backend = MockBackend::default();
+    backend.state.local_addresses = desired.local_addresses.clone();
+    for (default, rows) in [
+        (
+            "0.0.0.0/0",
+            r#"[
+            {"dst":"10.0.0.0/24","dev":"vnet42","protocol":"kernel","scope":"link","prefsrc":"10.0.0.1","flags":[]},
+            {"dst":"10.0.0.2","dev":"vnet42","table":"main","protocol":"242","scope":"link","metric":4242,"flags":[]},
+            {"dst":"default","gateway":"192.0.2.1","dev":"eth0","flags":[]},
+            {"dst":"10.0.0.2","dev":"foreign","table":42,"protocol":"static"}
+        ]"#,
+        ),
+        (
+            "::/0",
+            r#"[
+            {"dst":"fd00::/64","dev":"vnet42","protocol":"kernel","metric":256,"flags":[],"pref":"medium"},
+            {"dst":"fd00::2","dev":"vnet42","type":1,"protocol":242,"scope":0,"metric":4242,"table":"254","flags":[]}
+        ]"#,
+        ),
+    ] {
+        crate::backend::inspect_routes(
+            rows,
+            &desired.context,
+            default,
+            &BTreeSet::new(),
+            &mut backend.state,
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        backend.state.connected_prefixes,
+        ["10.0.0.0/24".parse().unwrap(), "fd00::/64".parse().unwrap()].into()
+    );
+    assert_eq!(backend.state.routes.len(), 2);
+    reconcile(&mut backend, &desired).unwrap();
+    assert!(!backend.operations.iter().any(|op| op.starts_with("route")));
+}
+
+#[test]
+fn route_inspection_preserves_terminal_defaults_and_foreign_route_attributes() {
+    let desired = config(vec![peer("remote", KEY_A, &["10.0.0.2/32"])]);
+    for row in [
+        r#"{"dst":"default","type":"blackhole"}"#,
+        r#"{"dst":"default","type":"8"}"#, // prohibit
+        r#"{"dst":"10.0.0.0/24","dev":"vnet42","protocol":"242","scope":"link"}"#,
+        r#"{"dst":"10.0.0.0/24","dev":"vnet42","protocol":"242","scope":"link","metric":17}"#,
+        r#"{"dst":"10.0.0.0/24","dev":"vnet42","protocol":"242","scope":"host","metric":4242}"#,
+        r#"{"dst":"10.0.0.0/24","dev":"vnet42","protocol":"242","scope":"link","metric":4242,"gateway":"192.0.2.1"}"#,
+        r#"{"dst":"10.0.0.0/24","dev":"vnet42","protocol":"kernel","scope":"link","prefsrc":"10.0.0.1","gateway":"192.0.2.1"}"#,
+        r#"{"dst":"10.0.0.0/24","dev":"eth0","protocol":"kernel","scope":"link","prefsrc":"10.0.0.1"}"#,
+    ] {
+        let mut row: serde_json::Value = serde_json::from_str(row).unwrap();
+        row["table"] = 42.into();
+        let mut backend = MockBackend::default();
+        backend
+            .state
+            .local_addresses
+            .insert("10.0.0.1/24".parse().unwrap());
+        crate::backend::inspect_routes(
+            &format!("[{row}]"),
+            &desired.context,
+            "0.0.0.0/0",
+            &BTreeSet::new(),
+            &mut backend.state,
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                reconcile(&mut backend, &desired),
+                Err(ReconcileError::RouteConflict(_))
+            ),
+            "{row}"
+        );
+        assert!(backend.operations.is_empty());
+    }
 }
 
 #[test]
@@ -444,7 +619,7 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
         ],
     )
     .unwrap()
-    .with_local_addresses(["10.254.0.1/32".parse().unwrap()].into())
+    .with_local_addresses(["10.254.0.1/24".parse().unwrap()].into())
     .unwrap();
     let right = OverlayConfig::new(
         OverlayContext::new(
@@ -467,7 +642,7 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
         ],
     )
     .unwrap()
-    .with_local_addresses(["10.254.0.2/32".parse().unwrap()].into())
+    .with_local_addresses(["10.254.0.2/24".parse().unwrap()].into())
     .unwrap();
 
     let mut backend = LinuxBackend::new();

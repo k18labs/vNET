@@ -10,7 +10,7 @@ mod backend;
 mod config;
 mod reconcile;
 
-pub use backend::{Backend, BackendState, LinuxBackend, PeerState, RouteState};
+pub use backend::{Backend, BackendState, LinuxBackend, ObservedRoute, PeerState, RouteState};
 pub use config::{
     ConfigError, InterfaceName, NamespaceName, NodeIdentity, OverlayConfig, OverlayContext,
     PeerConfig, PrivateKey, PublicKey, SocketNamespace,

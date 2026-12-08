@@ -9,6 +9,8 @@ pub enum ReconcileError<E: std::error::Error + 'static> {
     Backend(#[source] E),
     #[error("destination {0} already belongs to another route in the tenant table")]
     RouteConflict(IpNet),
+    #[error("ambiguous IPv4 legacy route deletion for {0}")]
+    AmbiguousLegacyRoute(IpNet),
 }
 
 pub fn reconcile<B: Backend>(
@@ -40,21 +42,41 @@ pub fn reconcile<B: Backend>(
 
     // Validate the entire plan before touching either the interface or its peers.
     let desired_prefixes: BTreeSet<_> = routes.iter().map(|route| route.prefix).collect();
-    let mut reserved = current.reserved_prefixes.clone();
-    if desired.context.route_table() == 254 {
-        reserved.extend(desired.local_addresses.iter().map(IpNet::trunc));
+    let connected: BTreeSet<_> = desired.local_addresses.iter().map(IpNet::trunc).collect();
+    for prefix in &desired_prefixes {
+        let overlaps = |other: &IpNet| prefix.contains(other) || other.contains(prefix);
+        if desired
+            .local_addresses
+            .iter()
+            .any(|address| prefix.contains(&address.addr()))
+            || current.reserved_prefixes.iter().any(overlaps)
+            || current
+                .connected_prefixes
+                .difference(&connected)
+                .any(overlaps)
+            || current.unicast_defaults.contains(prefix)
+            || current
+                .unclaimed_legacy_prefixes
+                .iter()
+                .any(|other| other.prefix_len() != 0 && other != prefix && overlaps(other))
+        {
+            return Err(ReconcileError::RouteConflict(*prefix));
+        }
     }
-    if let Some(conflict) = desired_prefixes.intersection(&reserved).next() {
-        return Err(ReconcileError::RouteConflict(*conflict));
+    let stale: Vec<_> = current
+        .routes
+        .iter()
+        .filter(|r| !desired_prefixes.contains(&r.prefix))
+        .collect();
+    if let Some(route) = stale
+        .iter()
+        .find(|r| r.needs_legacy_check() && current.ambiguous_legacy_prefixes.contains(&r.prefix))
+    {
+        return Err(ReconcileError::AmbiguousLegacyRoute(route.prefix));
     }
-    for prefix in current.orphaned_prefixes.difference(&desired_prefixes) {
+    for route in stale {
         backend
-            .remove_route(&desired.context, *prefix)
-            .map_err(ReconcileError::Backend)?;
-    }
-    for route in current.routes.difference(&routes) {
-        backend
-            .remove_route(&desired.context, route.prefix)
+            .remove_route(&desired.context, route)
             .map_err(ReconcileError::Backend)?;
     }
     let desired_by_key: BTreeMap<_, _> = peers.iter().map(|p| (&p.public_key, p)).collect();
@@ -94,8 +116,9 @@ pub fn reconcile<B: Backend>(
             .upsert_peer(&desired.context, peer)
             .map_err(ReconcileError::Backend)?;
     }
-    for route in routes.difference(&current.routes) {
-        if current.orphaned_prefixes.contains(&route.prefix)
+    let installed: BTreeSet<_> = current.routes.iter().map(|route| route.prefix).collect();
+    for route in &routes {
+        if installed.contains(&route.prefix)
             || current.unclaimed_legacy_prefixes.contains(&route.prefix)
         {
             continue;

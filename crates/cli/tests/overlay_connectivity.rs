@@ -12,7 +12,9 @@ use std::{
 use vnet_controller::Store;
 use vnet_core::{NetworkConfig, NetworkSpec};
 use vnet_identity::IdentityStore;
-use vnet_overlay::PrivateKey;
+use vnet_overlay::{
+    Backend, InterfaceName, LinuxBackend, NamespaceName, OverlayContext, PrivateKey,
+};
 
 // Public test fixtures for the unprivileged key-loading tests.
 const KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
@@ -578,7 +580,21 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
         "ip",
         &[
             "route",
-            "replace",
+            "del",
+            "10.254.1.0/24",
+            "dev",
+            left_if,
+            "proto",
+            "242",
+            "metric",
+            "4242",
+        ],
+    );
+    left_router.exec(
+        "ip",
+        &[
+            "route",
+            "add",
             "10.254.1.0/24",
             "dev",
             left_if,
@@ -667,6 +683,136 @@ fn cli_preserves_workload_route_when_remote_authorization_conflicts() {
             .trim()
             .is_empty()
     );
+}
+
+// Reconcile an enrolled local node with no authorized remote peers.
+fn with_orphan_routes(label: &str, check: impl FnOnce(&RouterNamespace, &str, Command)) {
+    let dir = TestDirectory::new();
+    let db = dir.0.join("orphan.db");
+    let network = format!("overlay-{label}-{}", std::process::id());
+    let router = RouterNamespace::new(&network);
+    apply_network(&db, &network);
+    let key = generate_key();
+    let store = IdentityStore::open(db.with_extension("identity.db")).unwrap();
+    enroll(&store, &network, "local", &key, "10.254.9.0/24");
+    let key_file = dir.0.join("local.key");
+    write_key_file(&key_file, key.expose_secret(), 0o600);
+    let interface = "vnet-wg0";
+    router.exec(
+        "ip",
+        &["link", "add", "dev", interface, "type", "wireguard"],
+    );
+    router.exec("ip", &["link", "set", interface, "up"]);
+    check(
+        &router,
+        interface,
+        overlay_command(&db, &network, "local", &key_file, &["10.254.9.1/32"], 51820),
+    );
+}
+
+#[test]
+#[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
+fn route_ownership_removes_only_tagged_ipv6_orphan() {
+    with_orphan_routes("v6", |router, interface, mut command| {
+        let prefix = "fd42:1::/64";
+        for (protocol, metric) in [("static", "17"), ("242", "4242")] {
+            router.exec(
+                "ip",
+                &[
+                    "-6", "route", "add", prefix, "dev", interface, "proto", protocol, "metric",
+                    metric,
+                ],
+            );
+        }
+        let show = |protocol| {
+            router.exec(
+                "ip",
+                &[
+                    "-6", "route", "show", "dev", interface, "proto", protocol, "exact", prefix,
+                ],
+            )
+        };
+        let foreign = show("static");
+        assert!(foreign.contains("metric 17"));
+        assert!(show("242").contains("metric 4242"));
+        run(&mut command);
+        assert!(show("242").is_empty());
+        assert_eq!(show("static"), foreign);
+    });
+}
+
+#[test]
+#[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
+fn route_ownership_ambiguous_legacy_ipv4_preserves_all_candidates() {
+    with_orphan_routes("v4", |router, interface, mut command| {
+        let prefix = "10.254.3.0/24";
+        let key = generate_key().public_key();
+        router.exec(
+            "wg",
+            &[
+                "set",
+                interface,
+                "peer",
+                key.as_str(),
+                "allowed-ips",
+                prefix,
+            ],
+        );
+        let add_legacy = |metric| {
+            router.exec(
+                "ip",
+                &[
+                    "route", "add", prefix, "dev", interface, "proto", "boot", "metric", metric,
+                ],
+            )
+        };
+        add_legacy("0");
+        let context = OverlayContext::new(
+            InterfaceName::new(interface).unwrap(),
+            Some(NamespaceName::new(&router.0).unwrap()),
+            254,
+        );
+        let mut backend = LinuxBackend::new();
+        let legacy = backend
+            .inspect(&context)
+            .unwrap()
+            .routes
+            .pop_first()
+            .unwrap();
+        add_legacy("17");
+        router.exec(
+            "ip",
+            &[
+                "route",
+                "add",
+                "10.254.2.0/24",
+                "dev",
+                interface,
+                "proto",
+                "242",
+                "metric",
+                "4242",
+            ],
+        );
+        let snapshot = || router.exec("ip", &["-4", "route", "show", "dev", interface]);
+        let before = snapshot();
+        assert_eq!(before.lines().count(), 3);
+        // A candidate inspected before the competing route arrived is also protected.
+        assert!(
+            backend
+                .remove_route(&context, &legacy)
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        assert_eq!(snapshot(), before);
+        assert_overlay_error(command.output().unwrap(), "ambiguous");
+        assert_eq!(snapshot(), before);
+        assert_eq!(
+            router.exec("wg", &["show", interface, "peers"]).trim(),
+            key.as_str()
+        );
+    });
 }
 
 struct RootInterface(String);
