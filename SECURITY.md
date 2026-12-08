@@ -1,5 +1,7 @@
 # Security policy
 
+This repository follows the [K18Labs organization security policy](https://github.com/k18labs/.github/blob/main/SECURITY.md). The project-specific notes below supplement that shared reporting and disclosure policy.
+
 ## Current limits
 
 This project is under active development and has not been independently audited. The current API is loopback-only, but it does not authenticate callers on the local machine; do not expose or tunnel it. The local CLI backend writes directly to Linux networking through validated `ip` and `nft` arguments. It is not yet a narrow privileged helper, and a compromised host administrator can change every local network namespace. Do not rely on vNET for production security yet.
