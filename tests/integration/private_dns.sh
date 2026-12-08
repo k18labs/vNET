@@ -57,7 +57,21 @@ fi
 
 # Exercise DNS-over-TCP from inside an endpoint namespace, including the
 # two-byte DNS-over-TCP length prefix and the router's scoped DNS firewall rule.
-tcp_answer="$("$bin" --db "$db" run --network "$red" --subnet workloads --name tcp-check -- python3 "$(pwd)/tests/integration/dns_tcp_query.py" service.test.vnet.internal)"
+tcp_answer="$("$bin" --db "$db" run --network "$red" --subnet workloads --name tcp-check -- python3 -c '
+import ipaddress, socket, struct, sys
+name = sys.argv[1].rstrip(".")
+qname = b"".join(bytes((len(label),)) + label for label in name.encode("ascii").split(b".")) + b"\0"
+query = struct.pack("!HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0) + qname + struct.pack("!HH", 1, 1)
+resolver = next(line.split()[1] for line in open("/etc/resolv.conf") if line.startswith("nameserver "))
+sock = socket.create_connection((resolver, 53), timeout=2)
+sock.sendall(struct.pack("!H", len(query)) + query)
+stream = sock.makefile("rb")
+response = stream.read(struct.unpack("!H", stream.read(2))[0])
+assert len(response) >= 12 and struct.unpack_from("!HHH", response, 2)[1:] == (1, 1)
+assert struct.unpack_from("!H", response, 2)[0] & 15 == 0
+print(ipaddress.ip_address(response[-4:]))
+sock.close()
+' service.test.vnet.internal)"
 if [[ "$tcp_answer" != "10.252.1.2" ]]; then
   echo "private DNS TCP query returned an unexpected answer: $tcp_answer" >&2
   exit 1
