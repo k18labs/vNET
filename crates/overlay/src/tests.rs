@@ -435,6 +435,31 @@ fn route_inspection_preserves_terminal_defaults_and_foreign_route_attributes() {
 }
 
 #[test]
+fn ambiguous_deletion_selectors_stop_the_entire_batch() {
+    let desired = config(vec![]);
+    let rows = r#"[
+        {"dst":"fd42:1::/64","dev":"vnet42","table":42,"protocol":242,"metric":4242},
+        {"dst":"fd42:2::/64","dev":"vnet42","table":42,"protocol":242,"metric":4242},
+        {"dst":"fd42:2::/64","dev":"vnet42","table":42,"protocol":242,"metric":4242,"gateway":"fd42::1"}
+    ]"#;
+    let mut backend = MockBackend::default();
+    crate::backend::inspect_routes(
+        rows,
+        &desired.context,
+        "::/0",
+        &BTreeSet::new(),
+        &mut backend.state,
+    )
+    .unwrap();
+    assert_eq!(backend.state.routes.len(), 2);
+    let initial = backend.state.clone();
+    let result = reconcile(&mut backend, &desired);
+    assert!(result.is_err(), "ambiguous route deletion was accepted");
+    assert!(backend.operations.is_empty());
+    assert_eq!(backend.state, initial);
+}
+
+#[test]
 fn reconcile_is_idempotent_after_restart_inspection() {
     let desired = config(vec![peer("node", KEY_A, &["10.1.0.0/24"])]);
     let mut first = MockBackend::default();

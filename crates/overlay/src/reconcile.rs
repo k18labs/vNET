@@ -9,8 +9,8 @@ pub enum ReconcileError<E: std::error::Error + 'static> {
     Backend(#[source] E),
     #[error("destination {0} already belongs to another route in the tenant table")]
     RouteConflict(IpNet),
-    #[error("ambiguous IPv4 legacy route deletion for {0}")]
-    AmbiguousLegacyRoute(IpNet),
+    #[error("ambiguous route deletion for {0}")]
+    AmbiguousRoute(IpNet),
 }
 
 pub fn reconcile<B: Backend>(
@@ -68,11 +68,8 @@ pub fn reconcile<B: Backend>(
         .iter()
         .filter(|r| !desired_prefixes.contains(&r.prefix))
         .collect();
-    if let Some(route) = stale
-        .iter()
-        .find(|r| r.needs_legacy_check() && current.ambiguous_legacy_prefixes.contains(&r.prefix))
-    {
-        return Err(ReconcileError::AmbiguousLegacyRoute(route.prefix));
+    if let Some(route) = stale.iter().find(|r| current.ambiguous_routes.contains(*r)) {
+        return Err(ReconcileError::AmbiguousRoute(route.prefix));
     }
     for route in stale {
         backend

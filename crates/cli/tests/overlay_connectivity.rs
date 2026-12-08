@@ -743,6 +743,74 @@ fn route_ownership_removes_only_tagged_ipv6_orphan() {
 
 #[test]
 #[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
+fn route_ownership_ambiguous_ipv6_gateway_preserves_all_candidates() {
+    with_orphan_routes("v6-gateway", |router, interface, mut command| {
+        let prefix = "fd42:2::/64";
+        router.exec(
+            "ip",
+            &["-6", "addr", "add", "fd42::1/64", "dev", interface, "nodad"],
+        );
+        for destination in ["fd42:1::/64", prefix] {
+            router.exec(
+                "ip",
+                &[
+                    "-6",
+                    "route",
+                    "add",
+                    destination,
+                    "dev",
+                    interface,
+                    "proto",
+                    "242",
+                    "metric",
+                    "4242",
+                ],
+            );
+        }
+        router.exec(
+            "ip",
+            &[
+                "-6", "route", "append", prefix, "via", "fd42::2", "dev", interface, "proto",
+                "242", "metric", "4242",
+            ],
+        );
+        let snapshot = || {
+            router.exec(
+                "ip",
+                &["-6", "route", "show", "dev", interface, "proto", "242"],
+            )
+        };
+        let before = snapshot();
+        assert_eq!(before.lines().count(), 3);
+        assert!(before.contains("via fd42::2"));
+        let context = OverlayContext::new(
+            InterfaceName::new(interface).unwrap(),
+            Some(NamespaceName::new(&router.0).unwrap()),
+            254,
+        );
+        let mut backend = LinuxBackend::new();
+        let inspection = backend.inspect(&context).unwrap();
+        let route = inspection
+            .routes
+            .iter()
+            .find(|route| route.prefix.to_string() == prefix)
+            .unwrap();
+        assert!(inspection.ambiguous_routes.contains(route));
+        assert!(
+            backend
+                .remove_route(&context, route)
+                .unwrap_err()
+                .to_string()
+                .contains("ambiguous")
+        );
+        assert_eq!(snapshot(), before);
+        assert_overlay_error(command.output().unwrap(), "ambiguous");
+        assert_eq!(snapshot(), before);
+    });
+}
+
+#[test]
+#[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
 fn route_ownership_ambiguous_legacy_ipv4_preserves_all_candidates() {
     with_orphan_routes("v4", |router, interface, mut command| {
         let prefix = "10.254.3.0/24";

@@ -23,8 +23,8 @@ pub struct BackendState {
     pub connected_prefixes: BTreeSet<IpNet>,
     /// A foreign unicast default occupies only the exact default destination.
     pub unicast_defaults: BTreeSet<IpNet>,
-    /// Multiple IPv4 rows match the selectors for a legacy metric-zero deletion.
-    pub ambiguous_legacy_prefixes: BTreeSet<IpNet>,
+    /// Managed routes whose deletion selectors also match another inspected row.
+    pub ambiguous_routes: BTreeSet<ObservedRoute>,
     /// Untagged direct routes on the dedicated device without a current peer.
     /// They may serve an exact active authorization, but are never deleted on sight.
     pub unclaimed_legacy_prefixes: BTreeSet<IpNet>,
@@ -76,7 +76,7 @@ impl ObservedRoute {
             }
     }
 
-    pub(crate) fn needs_legacy_check(&self) -> bool {
+    fn wildcard_metric(&self) -> bool {
         matches!(self.prefix, IpNet::V4(_)) && self.legacy()
     }
 }
@@ -236,7 +236,7 @@ impl Backend for LinuxBackend {
             .collect();
         for (family, default) in [("-4", "0.0.0.0/0"), ("-6", "::/0")] {
             inspect_routes(
-                &route_dump(context, family)?,
+                &route_dump(context, family, None)?,
                 context,
                 default,
                 &owners,
@@ -393,23 +393,23 @@ impl Backend for LinuxBackend {
                 "route does not match managed attributes in this context",
             ));
         }
-        if route.needs_legacy_check() {
-            let mut fresh = BackendState::default();
-            inspect_routes(
-                &route_dump(context, "-4")?,
-                context,
-                "0.0.0.0/0",
-                &[route.prefix].into(),
-                &mut fresh,
-            )?;
-            if fresh.ambiguous_legacy_prefixes.contains(&route.prefix)
-                || !fresh.routes.contains(route)
-            {
-                return Err(io::Error::other(format!(
-                    "ambiguous or changed legacy route {}",
-                    route.prefix
-                )));
-            }
+        let (family, default) = match route.prefix {
+            IpNet::V4(_) => ("-4", "0.0.0.0/0"),
+            IpNet::V6(_) => ("-6", "::/0"),
+        };
+        let mut fresh = BackendState::default();
+        inspect_routes(
+            &route_dump(context, family, Some(route.prefix))?,
+            context,
+            default,
+            &[route.prefix].into(),
+            &mut fresh,
+        )?;
+        if fresh.ambiguous_routes.contains(route) || !fresh.routes.contains(route) {
+            return Err(io::Error::other(format!(
+                "ambiguous or changed route {}",
+                route.prefix
+            )));
         }
         let mut c = Self::command(context, "ip");
         c.args([
@@ -507,10 +507,13 @@ fn parse_addresses(text: &str) -> io::Result<BTreeSet<IpNet>> {
 const OVERLAY_ROUTE_PROTOCOL: &str = "242";
 const OVERLAY_ROUTE_METRIC: u32 = 4242;
 
-fn route_dump(context: &OverlayContext, family: &str) -> io::Result<String> {
+fn route_dump(context: &OverlayContext, family: &str, prefix: Option<IpNet>) -> io::Result<String> {
     let mut command = LinuxBackend::command(context, "ip");
     // A fresh namespace may not yet have a table in the selected family.
     command.args(["-N", "-d", "-j", family, "route", "show", "table", "all"]);
+    if let Some(prefix) = prefix {
+        command.args(["exact", &prefix.to_string()]);
+    }
     LinuxBackend::checked_text(command)
 }
 
@@ -571,7 +574,9 @@ pub(super) fn inspect_routes(
     state: &mut BackendState,
 ) -> io::Result<()> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(text).map_err(io::Error::other)?;
-    let mut legacy_destinations = BTreeSet::new();
+    // Table and device are scoped below. Keep duplicate rows, including routes
+    // with forwarding attributes absent from the deletion command.
+    let mut metrics_by_destination = BTreeMap::<(IpNet, String), Vec<u32>>::new();
     for row in rows {
         let table = match route_label(&row, "table")?.as_deref() {
             None | Some("main") => 254,
@@ -615,17 +620,17 @@ pub(super) fn inspect_routes(
             })
             .transpose()?;
         let on_device = row["dev"].as_str() == Some(context.interface().as_str());
-        let ipv4 = matches!(prefix, IpNet::V4(_));
-        // Count every row sharing the potentially wildcarded deletion selectors,
-        // including foreign routes with a different metric or unsupported attributes.
         let uses_device = on_device
             || row["nexthops"].as_array().is_some_and(|hops| {
                 hops.iter()
                     .any(|hop| hop["dev"].as_str() == Some(context.interface().as_str()))
             })
             || (row.get("nhid").is_some() && row.get("dev").is_none());
-        if uses_device && ipv4 && protocol == "3" && !legacy_destinations.insert(prefix) {
-            state.ambiguous_legacy_prefixes.insert(prefix);
+        if uses_device {
+            metrics_by_destination
+                .entry((prefix, protocol.clone()))
+                .or_default()
+                .push(metric.unwrap_or(0));
         }
         if on_device {
             let route = ObservedRoute {
@@ -656,6 +661,16 @@ pub(super) fn inspect_routes(
             state.unicast_defaults.insert(prefix);
         } else {
             state.reserved_prefixes.insert(prefix);
+        }
+    }
+    for route in &state.routes {
+        if let Some(metrics) = metrics_by_destination.get(&(route.prefix, route.protocol.clone())) {
+            let matches = metrics
+                .iter()
+                .filter(|metric| route.wildcard_metric() || Some(**metric) == route.metric);
+            if matches.take(2).count() == 2 {
+                state.ambiguous_routes.insert(route.clone());
+            }
         }
     }
     Ok(())
