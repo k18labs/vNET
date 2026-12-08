@@ -15,3 +15,5 @@ vnet-core = { path = "../core" }
 libc = "0.2"
 sha2 = "0.10"
 signal-hook = "0.3"
+tokio.workspace = true
+vnet-dns = { path = "../dns" }

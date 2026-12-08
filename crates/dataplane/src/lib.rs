@@ -36,6 +36,8 @@ pub enum DataplaneError {
     NoGateway(String),
     #[error("network `{0}` has too many endpoints for the local point-to-point address pool")]
     AddressPoolExhausted(String),
+    #[error("private DNS operation failed: {0}")]
+    Dns(String),
 }
 
 #[cfg(target_os = "linux")]
@@ -44,12 +46,30 @@ mod linux {
     use sha2::{Digest, Sha256};
     use std::{
         env, fs,
-        io::Write,
-        net::IpAddr,
+        io::{self, Write},
+        net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+        os::fd::AsRawFd,
         process::{Output, Stdio},
         str::FromStr,
+        sync::{Arc, Mutex, OnceLock, RwLock, mpsc},
+        thread,
+        time::Duration,
     };
     use vnet_core::{PolicyAction, Protocol, address_in_subnet};
+    use vnet_dns::{AuthoritativeServer, EndpointRecord, ForwardingPolicy, Fqdn, Registry};
+
+    struct DnsInstance {
+        registry: Arc<RwLock<Registry>>,
+        stop: mpsc::Sender<()>,
+        thread: thread::JoinHandle<()>,
+    }
+
+    static DNS_INSTANCES: OnceLock<Mutex<std::collections::HashMap<String, DnsInstance>>> =
+        OnceLock::new();
+
+    fn dns_instances() -> &'static Mutex<std::collections::HashMap<String, DnsInstance>> {
+        DNS_INSTANCES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
 
     fn capability_mask(status: &str) -> Option<u64> {
         status
@@ -133,6 +153,178 @@ mod linux {
 
     fn router_name(network: &str) -> String {
         format!("vnet-r-{:016x}", hash(&[network]))
+    }
+
+    fn resolver_path(endpoint: &Endpoint) -> std::path::PathBuf {
+        std::path::Path::new("/etc/netns")
+            .join(endpoint_name(endpoint))
+            .join("resolv.conf")
+    }
+
+    fn remove_resolver(endpoint: &Endpoint) -> Result<(), DataplaneError> {
+        let directory = resolver_path(endpoint)
+            .parent()
+            .expect("resolver path always has a parent")
+            .to_path_buf();
+        if directory.exists() {
+            fs::remove_dir_all(&directory)
+                .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    fn stop_dns(network: &str) {
+        let instance = dns_instances()
+            .lock()
+            .expect("DNS instance mutex poisoned")
+            .remove(network);
+        if let Some(instance) = instance {
+            let _ = instance.stop.send(());
+            let _ = instance.thread.join();
+        }
+    }
+
+    fn dns_registry(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<Registry, DataplaneError> {
+        let dns = config
+            .dns
+            .as_ref()
+            .ok_or_else(|| DataplaneError::Dns("DNS is disabled".into()))?;
+        let domain = dns.domain.trim_end_matches('.');
+        let zone = Fqdn::parse(format!("{domain}."))
+            .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+        let mut registry = Registry::new();
+        registry
+            .add_network(&config.network.name, zone, ForwardingPolicy::Disabled)
+            .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+        for endpoint in endpoints {
+            let name = Fqdn::parse(format!("{}.{domain}.", endpoint.name))
+                .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+            let record = EndpointRecord::new(&endpoint.id, name, [endpoint.address])
+                .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+            registry
+                .add_endpoint(&config.network.name, record)
+                .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+        }
+        Ok(registry)
+    }
+
+    fn start_dns_thread(
+        router: String,
+        network: String,
+        bind: SocketAddr,
+        registry: Arc<RwLock<Registry>>,
+    ) -> Result<DnsInstance, DataplaneError> {
+        let (stop_tx, stop_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let thread_registry = Arc::clone(&registry);
+        let thread = thread::Builder::new()
+            .name(format!("vnet-dns-{network}"))
+            .spawn(move || {
+                let result = (|| -> Result<(), String> {
+                    let namespace = fs::File::open(format!("/var/run/netns/{router}"))
+                        .map_err(|error| error.to_string())?;
+                    // SAFETY: this is a dedicated OS thread created solely for this
+                    // network's DNS server; it never returns to a shared Tokio pool.
+                    if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
+                        return Err(io::Error::last_os_error().to_string());
+                    }
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|error| error.to_string())?;
+                    let started = ready_tx.clone();
+                    runtime.block_on(async move {
+                        let server = AuthoritativeServer::bind(bind, thread_registry, network)
+                            .await
+                            .map_err(|error| error.to_string())?;
+                        let _ = started.send(Ok(()));
+                        loop {
+                            match stop_rx.try_recv() {
+                                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
+                                Err(mpsc::TryRecvError::Empty) => {
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            }
+                        }
+                        server.shutdown().await;
+                        Ok(())
+                    })
+                })();
+                if let Err(error) = result {
+                    let _ = ready_tx.send(Err(error));
+                }
+            })
+            .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(())) => Ok(DnsInstance {
+                registry,
+                stop: stop_tx,
+                thread,
+            }),
+            Ok(Err(error)) => {
+                let _ = thread.join();
+                Err(DataplaneError::Dns(error))
+            }
+            Err(error) => {
+                let _ = stop_tx.send(());
+                let _ = thread.join();
+                Err(DataplaneError::Dns(format!(
+                    "DNS startup timed out: {error}"
+                )))
+            }
+        }
+    }
+
+    fn reconcile_dns(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        router: &str,
+    ) -> Result<(), DataplaneError> {
+        let enabled = config.dns.as_ref().is_some_and(|dns| dns.enabled);
+        if !enabled {
+            stop_dns(&config.network.name);
+            for endpoint in endpoints {
+                remove_resolver(endpoint)?;
+            }
+            return Ok(());
+        }
+        let registry = dns_registry(config, endpoints)?;
+        let mut instances = dns_instances().lock().expect("DNS instance mutex poisoned");
+        if let Some(instance) = instances.get(&config.network.name) {
+            *instance
+                .registry
+                .write()
+                .map_err(|_| DataplaneError::Dns("registry lock poisoned".into()))? = registry;
+        } else {
+            let registry = Arc::new(RwLock::new(registry));
+            let bind = match config.network.cidr.addr() {
+                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53),
+                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 53),
+            };
+            let instance = start_dns_thread(
+                router.into(),
+                config.network.name.clone(),
+                bind,
+                Arc::clone(&registry),
+            )?;
+            instances.insert(config.network.name.clone(), instance);
+        }
+        drop(instances);
+        for endpoint in endpoints {
+            let (resolver, _, _) = transit_pair(endpoint)?;
+            let path = resolver_path(endpoint);
+            fs::create_dir_all(path.parent().expect("resolver path has parent"))
+                .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+            fs::write(
+                path,
+                format!("nameserver {resolver}\noptions attempts:1 timeout:1\n"),
+            )
+            .map_err(|error| DataplaneError::Dns(error.to_string()))?;
+        }
+        Ok(())
     }
 
     fn endpoint_name(endpoint: &Endpoint) -> String {
@@ -564,10 +756,19 @@ mod linux {
             script.push_str("flush chain inet vnet ingress\nflush chain inet vnet forward\nflush chain inet vnet input\n");
         }
         script.push_str("add rule inet vnet input icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept comment \"vnet IPv6 neighbor discovery\"\n");
+        if config.dns.as_ref().is_some_and(|dns| dns.enabled) {
+            for endpoint in endpoints {
+                let rif = nft_quote(&router_if(endpoint));
+                script.push_str(&format!(
+                    "add rule inet vnet input iifname {rif} udp dport 53 accept comment \"vnet private DNS\"\n"
+                ));
+            }
+        }
         for endpoint in endpoints {
             let rif = nft_quote(&router_if(endpoint));
             if endpoint.address.is_ipv4() {
-                script.push_str(&format!("add rule inet vnet ingress iifname {rif} ip saddr != {} drop comment \"vnet anti-spoof\"\n", endpoint.address));
+                let (_, transit, _) = transit_pair(endpoint)?;
+                script.push_str(&format!("add rule inet vnet ingress iifname {rif} ip saddr != {} ip saddr != {transit} drop comment \"vnet anti-spoof\"\n", endpoint.address));
             } else {
                 let (_, transit, _) = transit_pair(endpoint)?;
                 script.push_str(&format!("add rule inet vnet ingress iifname {rif} ip6 saddr != {} ip6 saddr != {transit} ip6 saddr != fe80::/10 ip6 saddr != :: drop comment \"vnet anti-spoof\"\n", endpoint.address));
@@ -641,10 +842,12 @@ mod linux {
             ensure_namespace(&ens)?;
             ensure_link(endpoint, &router, subnet.cidr, config.network.cidr)?;
         }
+        reconcile_dns(config, endpoints, &router)?;
         firewall(config, endpoints, &router)
     }
 
     pub fn remove_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError> {
+        remove_resolver(endpoint)?;
         let ns = endpoint_name(endpoint);
         if ns_exists(&ns) {
             checked("ip", &["netns", "del", &ns])?;
@@ -658,6 +861,7 @@ mod linux {
     }
 
     pub fn remove_network(network: &str, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
+        stop_dns(network);
         for endpoint in endpoints {
             remove_endpoint(endpoint)?;
         }

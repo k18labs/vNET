@@ -1422,7 +1422,9 @@ dependencies = [
  "sha2",
  "signal-hook",
  "thiserror 2.0.21",
+ "tokio",
  "vnet-core",
+ "vnet-dns",
 ]
 
 [[package]]

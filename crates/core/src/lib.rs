@@ -25,6 +25,8 @@ pub enum ValidationError {
     DuplicateSubnet(String),
     #[error("duplicate policy name `{0}`")]
     DuplicatePolicy(String),
+    #[error("invalid DNS domain `{0}`: use lowercase DNS labels separated by dots")]
+    InvalidDnsDomain(String),
     #[error("policy `{0}` references an unknown subnet")]
     UnknownSubnet(String),
     #[error("policy `{0}` must specify at least one port")]
@@ -195,6 +197,9 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
             }
         }
     }
+    if let Some(dns) = &config.dns {
+        validate_dns_domain(&dns.domain)?;
+    }
     let mut policy_names = HashSet::new();
     for policy in &config.policies {
         validate_name(&policy.name)?;
@@ -218,6 +223,25 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
         if policy.ports.contains(&0) {
             return Err(ValidationError::InvalidPort(policy.name.clone()));
         }
+    }
+    Ok(())
+}
+
+fn validate_dns_domain(domain: &str) -> Result<(), ValidationError> {
+    let value = domain.strip_suffix('.').unwrap_or(domain);
+    if value.is_empty()
+        || value.len() > 253
+        || !value.split('.').all(|label| {
+            let bytes = label.as_bytes();
+            bytes.len() <= 63
+                && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+                && bytes
+                    .iter()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+        })
+    {
+        return Err(ValidationError::InvalidDnsDomain(domain.into()));
     }
     Ok(())
 }
@@ -278,6 +302,35 @@ mod tests {
     #[test]
     fn accepts_nested_non_overlapping_subnets() {
         assert!(validate_config(&config()).is_ok());
+    }
+
+    #[test]
+    fn validates_dns_domain_labels() {
+        let mut c = config();
+        c.dns = Some(DnsSpec {
+            enabled: true,
+            domain: "production.vnet.internal".into(),
+        });
+        assert!(validate_config(&c).is_ok());
+        c.dns.as_mut().unwrap().domain.push('.');
+        assert!(validate_config(&c).is_ok());
+
+        for domain in [
+            "",
+            ".",
+            "production..internal",
+            "Production.internal",
+            "bad_label.internal",
+            "-bad.internal",
+            "bad-.internal",
+            "café.internal",
+        ] {
+            c.dns.as_mut().unwrap().domain = domain.into();
+            assert!(matches!(
+                validate_config(&c),
+                Err(ValidationError::InvalidDnsDomain(_))
+            ));
+        }
     }
 
     #[test]

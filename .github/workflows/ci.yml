@@ -30,6 +30,8 @@ jobs:
       - run: cargo build -p vnet-cli
       - name: Exercise local namespaces and firewall
         run: sudo bash tests/integration/local_network.sh target/debug/vnet
+      - name: Exercise namespace-scoped private DNS
+        run: sudo bash tests/integration/private_dns.sh target/debug/vnet
       - name: Exercise WireGuard overlay between namespaces
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test -p vnet-overlay --lib linux_backend_establishes_encrypted_connectivity_between_namespaces -- --ignored
       - name: Exercise endpoint crash recovery
