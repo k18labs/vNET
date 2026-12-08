@@ -627,8 +627,12 @@ mod linux {
         }
         let router = router_name(&endpoint.network);
         let rif = router_if(endpoint);
-        if ns_exists(&router) && link_exists(Some(&router), &rif) {
-            checked("ip", &["-n", &router, "link", "del", &rif])?;
+        if ns_exists(&router)
+            && link_exists(Some(&router), &rif)
+            && let Err(error) = checked("ip", &["-n", &router, "link", "del", &rif])
+            && link_exists(Some(&router), &rif)
+        {
+            return Err(error);
         }
         Ok(())
     }
