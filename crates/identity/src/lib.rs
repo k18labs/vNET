@@ -1,0 +1,614 @@
+//! Durable node enrollment, tunnel-key rotation, and revocation primitives.
+//!
+//! Membership is established by consuming a control-plane enrollment token;
+//! possession of a WireGuard key alone never establishes membership. This crate
+//! is transport-neutral: authenticated TLS/API integration and rate limiting
+//! remain requirements for the management service that exposes these methods.
+
+use ipnet::IpNet;
+use rand::{RngCore, rngs::OsRng};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
+use std::{
+    path::Path,
+    str::FromStr,
+    sync::{Arc, Mutex},
+};
+use thiserror::Error;
+use vnet_overlay::PublicKey;
+
+#[derive(Debug, Error)]
+pub enum IdentityError {
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Sql(#[from] rusqlite::Error),
+    #[error("cryptographic randomness is unavailable")]
+    Random(#[from] rand::Error),
+    #[error("identity, key, and token values must be non-empty safe ASCII")]
+    InvalidValue,
+    #[error("at least one authorized prefix is required")]
+    EmptyPrefixes,
+    #[error("enrollment token is invalid")]
+    InvalidToken,
+    #[error("enrollment token has expired")]
+    ExpiredToken,
+    #[error("node identity `{0}` already exists")]
+    DuplicateIdentity(String),
+    #[error("tunnel public key is already assigned")]
+    DuplicateKey,
+    #[error("authorized prefix `{prefix}` conflicts with node `{owner}")]
+    PrefixConflict { prefix: IpNet, owner: String },
+    #[error("node identity `{0}` was not found")]
+    NodeNotFound(String),
+    #[error("current tunnel public key did not match")]
+    RotationMismatch,
+    #[error("invalid stored identity data: {0}")]
+    Stored(String),
+}
+
+#[derive(Clone)]
+pub struct IdentityStore(Arc<Mutex<Connection>>);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnrollmentToken {
+    /// Secret bearer value. It is returned once and is never stored directly.
+    pub secret: String,
+    pub expires_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnrolledNode {
+    pub identity: String,
+    pub tunnel_public_key: String,
+    pub authorized_prefixes: Vec<IpNet>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizedPeer {
+    pub identity: String,
+    pub tunnel_public_key: String,
+    pub allowed_prefixes: Vec<IpNet>,
+}
+
+impl IdentityStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, IdentityError> {
+        let path = path.as_ref();
+        secure_database_file(path)?;
+        secure_sidecars(path)?;
+        let store = Self::from_connection(Connection::open(path)?)?;
+        secure_sidecars(path)?;
+        Ok(store)
+    }
+
+    pub fn in_memory() -> Result<Self, IdentityError> {
+        Self::from_connection(Connection::open_in_memory()?)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, IdentityError> {
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS enrollment_tokens(token_hash BLOB PRIMARY KEY,identity TEXT NOT NULL,expires_at INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS enrollment_prefixes(token_hash BLOB NOT NULL REFERENCES enrollment_tokens(token_hash) ON DELETE CASCADE,prefix TEXT NOT NULL,PRIMARY KEY(token_hash,prefix));
+            CREATE TABLE IF NOT EXISTS nodes(identity TEXT PRIMARY KEY,tunnel_key TEXT NOT NULL UNIQUE,active INTEGER NOT NULL CHECK(active IN (0,1)));
+            CREATE TABLE IF NOT EXISTS node_prefixes(identity TEXT NOT NULL REFERENCES nodes(identity) ON DELETE CASCADE,prefix TEXT NOT NULL UNIQUE,PRIMARY KEY(identity,prefix));")?;
+        Ok(Self(Arc::new(Mutex::new(conn))))
+    }
+
+    /// Issues a one-time bearer token bound to one identity and its approved prefixes.
+    /// `expires_at` is a Unix timestamp interpreted by [`Self::enroll`].
+    pub fn issue_enrollment(
+        &self,
+        identity: &str,
+        prefixes: &[IpNet],
+        expires_at: i64,
+    ) -> Result<EnrollmentToken, IdentityError> {
+        validate_value(identity)?;
+        validate_prefixes(prefixes)?;
+        let mut bytes = [0_u8; 32];
+        OsRng.try_fill_bytes(&mut bytes)?;
+        let secret = hex(&bytes);
+        let hash = token_hash(&secret);
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO enrollment_tokens(token_hash,identity,expires_at) VALUES(?1,?2,?3)",
+            params![hash.as_slice(), identity, expires_at],
+        )?;
+        for prefix in prefixes {
+            tx.execute(
+                "INSERT INTO enrollment_prefixes(token_hash,prefix) VALUES(?1,?2)",
+                params![hash.as_slice(), prefix.to_string()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(EnrollmentToken { secret, expires_at })
+    }
+
+    /// Atomically consumes a token and creates its bound membership.
+    pub fn enroll(
+        &self,
+        secret: &str,
+        tunnel_public_key: &str,
+        now: i64,
+    ) -> Result<EnrolledNode, IdentityError> {
+        validate_value(secret)?;
+        validate_value(tunnel_public_key)?;
+        validate_tunnel_key(tunnel_public_key)?;
+        let hash = token_hash(secret);
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let token: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT identity,expires_at FROM enrollment_tokens WHERE token_hash=?1",
+                [hash.as_slice()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((identity, expires_at)) = token else {
+            return Err(IdentityError::InvalidToken);
+        };
+        if now >= expires_at {
+            tx.execute(
+                "DELETE FROM enrollment_tokens WHERE token_hash=?1",
+                [hash.as_slice()],
+            )?;
+            tx.commit()?;
+            return Err(IdentityError::ExpiredToken);
+        }
+        let prefixes = token_prefixes(&tx, &hash)?;
+        ensure_identity_available(&tx, &identity)?;
+        ensure_key_available(&tx, tunnel_public_key, None)?;
+        ensure_prefixes_available(&tx, &prefixes, None)?;
+        tx.execute(
+            "INSERT INTO nodes(identity,tunnel_key,active) VALUES(?1,?2,1)",
+            params![identity, tunnel_public_key],
+        )?;
+        for prefix in &prefixes {
+            tx.execute(
+                "INSERT INTO node_prefixes(identity,prefix) VALUES(?1,?2)",
+                params![identity, prefix.to_string()],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM enrollment_tokens WHERE token_hash=?1",
+            [hash.as_slice()],
+        )?;
+        tx.commit()?;
+        Ok(EnrolledNode {
+            identity,
+            tunnel_public_key: tunnel_public_key.into(),
+            authorized_prefixes: prefixes,
+        })
+    }
+
+    /// Replaces a tunnel credential only when the caller proves the expected current key.
+    pub fn rotate_key(
+        &self,
+        identity: &str,
+        expected_current_key: &str,
+        new_key: &str,
+    ) -> Result<(), IdentityError> {
+        validate_value(identity)?;
+        validate_value(expected_current_key)?;
+        validate_value(new_key)?;
+        validate_tunnel_key(expected_current_key)?;
+        validate_tunnel_key(new_key)?;
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT tunnel_key FROM nodes WHERE identity=?1",
+                [identity],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let current = current.ok_or_else(|| IdentityError::NodeNotFound(identity.into()))?;
+        if current != expected_current_key {
+            return Err(IdentityError::RotationMismatch);
+        }
+        ensure_key_available(&tx, new_key, Some(identity))?;
+        tx.execute(
+            "UPDATE nodes SET tunnel_key=?2 WHERE identity=?1",
+            params![identity, new_key],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn revoke(&self, identity: &str) -> Result<(), IdentityError> {
+        validate_value(identity)?;
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        if guard.execute("UPDATE nodes SET active=0 WHERE identity=?1", [identity])? == 0 {
+            return Err(IdentityError::NodeNotFound(identity.into()));
+        }
+        Ok(())
+    }
+
+    /// Returns the complete, active-only authorization view consumed by the overlay.
+    pub fn authorized_peers(&self) -> Result<Vec<AuthorizedPeer>, IdentityError> {
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        let mut stmt = guard
+            .prepare("SELECT identity,tunnel_key FROM nodes WHERE active=1 ORDER BY identity")?;
+        let nodes = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        nodes
+            .into_iter()
+            .map(|(identity, tunnel_public_key)| {
+                let mut stmt = guard.prepare(
+                    "SELECT prefix FROM node_prefixes WHERE identity=?1 ORDER BY prefix",
+                )?;
+                let allowed_prefixes = stmt
+                    .query_map([&identity], |row| row.get::<_, String>(0))?
+                    .map(|row| parse_prefix(&row?))
+                    .collect::<Result<Vec<_>, IdentityError>>()?;
+                Ok(AuthorizedPeer {
+                    identity,
+                    tunnel_public_key,
+                    allowed_prefixes,
+                })
+            })
+            .collect()
+    }
+}
+
+fn token_prefixes(tx: &Transaction<'_>, hash: &[u8; 32]) -> Result<Vec<IpNet>, IdentityError> {
+    let mut stmt =
+        tx.prepare("SELECT prefix FROM enrollment_prefixes WHERE token_hash=?1 ORDER BY prefix")?;
+    let prefixes: Vec<IpNet> = stmt
+        .query_map([hash.as_slice()], |row| row.get::<_, String>(0))?
+        .map(|row| parse_prefix(&row?))
+        .collect::<Result<Vec<_>, IdentityError>>()?;
+    Ok(prefixes)
+}
+
+fn ensure_identity_available(tx: &Transaction<'_>, identity: &str) -> Result<(), IdentityError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nodes WHERE identity=?1)",
+        [identity],
+        |row| row.get(0),
+    )?;
+    if exists {
+        Err(IdentityError::DuplicateIdentity(identity.into()))
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_key_available(
+    tx: &Transaction<'_>,
+    key: &str,
+    except_identity: Option<&str>,
+) -> Result<(), IdentityError> {
+    let owner: Option<String> = tx
+        .query_row(
+            "SELECT identity FROM nodes WHERE tunnel_key=?1",
+            [key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if owner
+        .as_deref()
+        .is_some_and(|owner| Some(owner) != except_identity)
+    {
+        Err(IdentityError::DuplicateKey)
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_prefixes_available(
+    tx: &Transaction<'_>,
+    requested: &[IpNet],
+    except_identity: Option<&str>,
+) -> Result<(), IdentityError> {
+    let mut stmt = tx.prepare("SELECT identity,prefix FROM node_prefixes")?;
+    let existing = stmt
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (owner, raw) in existing {
+        if except_identity == Some(owner.as_str()) {
+            continue;
+        }
+        let assigned = parse_prefix(&raw)?;
+        for prefix in requested {
+            if prefix.contains(&assigned.network()) || assigned.contains(&prefix.network()) {
+                return Err(IdentityError::PrefixConflict {
+                    prefix: *prefix,
+                    owner,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_prefixes(prefixes: &[IpNet]) -> Result<(), IdentityError> {
+    if prefixes.is_empty() {
+        return Err(IdentityError::EmptyPrefixes);
+    }
+    for (index, prefix) in prefixes.iter().enumerate() {
+        if prefixes[index + 1..]
+            .iter()
+            .any(|other| prefix.contains(&other.network()) || other.contains(&prefix.network()))
+        {
+            return Err(IdentityError::PrefixConflict {
+                prefix: *prefix,
+                owner: "the same enrollment".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_value(value: &str) -> Result<(), IdentityError> {
+    if value.is_empty()
+        || value.len() > 512
+        || !value.as_bytes().iter().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(IdentityError::InvalidValue);
+    }
+    Ok(())
+}
+
+fn validate_tunnel_key(value: &str) -> Result<(), IdentityError> {
+    PublicKey::parse(value)
+        .map(|_| ())
+        .map_err(|_| IdentityError::InvalidValue)
+}
+
+fn parse_prefix(raw: &str) -> Result<IpNet, IdentityError> {
+    IpNet::from_str(raw).map_err(|error| IdentityError::Stored(error.to_string()))
+}
+fn token_hash(secret: &str) -> [u8; 32] {
+    Sha256::digest(secret.as_bytes()).into()
+}
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(DIGITS[(byte >> 4) as usize] as char);
+        out.push(DIGITS[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(unix)]
+fn secure_database_file(path: &Path) -> Result<(), std::io::Error> {
+    use std::fs::{self, OpenOptions, Permissions};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "identity database path must not be a symbolic link",
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)?;
+        }
+        Err(error) => return Err(error),
+    }
+    fs::set_permissions(path, Permissions::from_mode(0o600))
+}
+#[cfg(not(unix))]
+fn secure_database_file(_: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn secure_sidecars(path: &Path) -> Result<(), std::io::Error> {
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::PermissionsExt;
+    for extension in ["sqlite-wal", "sqlite-shm"] {
+        let sidecar = path.with_extension(extension);
+        match fs::symlink_metadata(&sidecar) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "identity database sidecar must not be a symbolic link",
+                ));
+            }
+            Ok(_) => fs::set_permissions(sidecar, Permissions::from_mode(0o600))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+#[cfg(not(unix))]
+fn secure_sidecars(_: &Path) -> Result<(), std::io::Error> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::RngCore;
+
+    const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    const KEY_C: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    fn prefix(value: &str) -> IpNet {
+        value.parse().unwrap()
+    }
+    fn enroll(
+        store: &IdentityStore,
+        identity: &str,
+        key: &str,
+        prefix_value: &str,
+    ) -> EnrolledNode {
+        let token = store
+            .issue_enrollment(identity, &[prefix(prefix_value)], 200)
+            .unwrap();
+        store.enroll(&token.secret, key, 100).unwrap()
+    }
+
+    #[test]
+    fn enrollment_token_is_one_use_and_expired_tokens_stay_invalid() {
+        let store = IdentityStore::in_memory().unwrap();
+        let token = store
+            .issue_enrollment("node-a", &[prefix("10.0.0.0/24")], 101)
+            .unwrap();
+        store.enroll(&token.secret, KEY_A, 100).unwrap();
+        assert!(matches!(
+            store.enroll(&token.secret, KEY_B, 100),
+            Err(IdentityError::InvalidToken)
+        ));
+        let expired = store
+            .issue_enrollment("node-b", &[prefix("10.0.1.0/24")], 100)
+            .unwrap();
+        assert!(matches!(
+            store.enroll(&expired.secret, KEY_B, 100),
+            Err(IdentityError::ExpiredToken)
+        ));
+        assert!(matches!(
+            store.enroll(&expired.secret, KEY_B, 99),
+            Err(IdentityError::InvalidToken)
+        ));
+    }
+
+    #[test]
+    fn wrong_token_does_not_enroll_a_node() {
+        let store = IdentityStore::in_memory().unwrap();
+        store
+            .issue_enrollment("node-a", &[prefix("10.0.0.0/24")], 200)
+            .unwrap();
+        assert!(matches!(
+            store.enroll("wrong-token", KEY_A, 100),
+            Err(IdentityError::InvalidToken)
+        ));
+        assert!(store.authorized_peers().unwrap().is_empty());
+    }
+
+    #[test]
+    fn duplicate_keys_and_overlapping_prefix_ownership_are_rejected() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        let duplicate_identity = store
+            .issue_enrollment("node-a", &[prefix("10.2.0.0/24")], 200)
+            .unwrap();
+        assert!(
+            matches!(store.enroll(&duplicate_identity.secret, KEY_C, 100), Err(IdentityError::DuplicateIdentity(name)) if name == "node-a")
+        );
+        let duplicate_key = store
+            .issue_enrollment("node-b", &[prefix("10.1.0.0/24")], 200)
+            .unwrap();
+        assert!(matches!(
+            store.enroll(&duplicate_key.secret, KEY_A, 100),
+            Err(IdentityError::DuplicateKey)
+        ));
+        let conflict = store
+            .issue_enrollment("node-c", &[prefix("10.0.0.128/25")], 200)
+            .unwrap();
+        assert!(matches!(
+            store.enroll(&conflict.secret, KEY_C, 100),
+            Err(IdentityError::PrefixConflict { .. })
+        ));
+    }
+
+    #[test]
+    fn rotation_requires_the_expected_current_key() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        assert!(matches!(
+            store.rotate_key("node-a", KEY_B, KEY_C),
+            Err(IdentityError::RotationMismatch)
+        ));
+        assert_eq!(
+            store.authorized_peers().unwrap()[0].tunnel_public_key,
+            KEY_A
+        );
+        store.rotate_key("node-a", KEY_A, KEY_B).unwrap();
+        assert_eq!(
+            store.authorized_peers().unwrap()[0].tunnel_public_key,
+            KEY_B
+        );
+    }
+
+    #[test]
+    fn revoked_nodes_are_absent_from_overlay_authorization() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        enroll(&store, "node-b", KEY_B, "10.1.0.0/24");
+        store.revoke("node-a").unwrap();
+        let peers = store.authorized_peers().unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].identity, "node-b");
+        assert_eq!(peers[0].allowed_prefixes, vec![prefix("10.1.0.0/24")]);
+    }
+
+    #[test]
+    fn membership_persists_when_database_is_reopened() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-identity-{}-{}.sqlite",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        {
+            let store = IdentityStore::open(&path).unwrap();
+            enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        }
+        let reopened = IdentityStore::open(&path).unwrap();
+        assert_eq!(reopened.authorized_peers().unwrap()[0].identity, "node-a");
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn enrollment_secret_is_not_stored() {
+        let store = IdentityStore::in_memory().unwrap();
+        let token = store
+            .issue_enrollment("node-a", &[prefix("10.0.0.0/24")], 200)
+            .unwrap();
+        let guard = store.0.lock().unwrap();
+        let stored: Vec<u8> = guard
+            .query_row("SELECT token_hash FROM enrollment_tokens", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, token_hash(&token.secret));
+        assert_ne!(stored.as_slice(), token.secret.as_bytes());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_and_sidecars_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!(
+            "vnet-identity-permissions-{}-{}.sqlite",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let store = IdentityStore::open(&path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        for extension in ["sqlite-wal", "sqlite-shm"] {
+            let sidecar = path.with_extension(extension);
+            assert_eq!(
+                std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+}

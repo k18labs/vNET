@@ -11,7 +11,12 @@ The local v0.1 path is implemented and exercised on Linux:
 - IPv4 and IPv6 routing stays inside the network. The host forwarding sysctls are not changed; only the private router namespace forwards.
 - `nftables` default-deny forwarding, explicit TCP/UDP/ICMP rules, deny-before-allow precedence, anti-spoof checks, and connection replies tied to their original allowed flow.
 - `vnet run` drops Linux capabilities for the workload, preserves its exit status, and removes the endpoint on ordinary exit.
-- The CLI supports network apply, endpoint creation and deletion, listing, run, and network deletion.
+- `vnet run` forwards shutdown signals to the workload, waits for it, preserves signal-based status, then removes the endpoint.
+- The CLI supports network apply, endpoint creation and deletion, listing, run, network deletion, and prerequisite diagnostics through `vnet doctor`.
+- The HTTP API enforces revision preconditions for mutations, returns ETags, and attaches validated request IDs.
+- A WireGuard overlay crate now validates peer identity separately from tunnel keys, enforces prefix ownership per isolated context, and has a namespace-scoped Linux reconciler. Node enrollment and a cross-host control loop are not connected yet.
+- A network-scoped DNS registry and Hickory-based authoritative UDP adapter now answer A/AAAA records without forwarding. Controller persistence, endpoint lifecycle wiring, and routing DNS traffic from workloads are not connected yet.
+- A separate identity store provides expiring one-time enrollment tokens, authorized prefixes, key rotation, and revocation. Remote enrollment transport and authenticated control-channel TLS are not connected yet.
 
 The daemon API stores desired state. It is loopback-only, requires a protected bearer-token file, and caps request bodies. The `vnet-agent` process periodically reconciles persisted desired state into the local dataplane and records applied revisions and failures. Do not expose or tunnel the API; remote TLS and remote access are not supported.
 
@@ -19,11 +24,11 @@ The daemon API stores desired state. It is loopback-only, requires a protected b
 
 | Design area | State | Remaining work |
 |---|---|---|
-| v0.1 local namespaces, addressing, routing, CLI, default deny | Partial | Crash recovery, deeper lifecycle/isolation coverage, and supported kernel matrix |
+| v0.1 local namespaces, addressing, routing, CLI, default deny | Partial | Crash recovery, overlapping-network integration coverage, and supported kernel matrix |
 | v0.2 declarative policy, anti-spoofing, privilege separation | Partial | Policy and source validation are enforced; replace direct privileged CLI operations with a narrow helper and document revocation/audit behavior |
-| v0.3 WireGuard, node enrollment, remote agents | Not implemented | Node identity/enrollment, key rotation/revocation, authenticated control transport, WireGuard peer and route reconciliation |
-| v0.4 private DNS, NAT, ingress, integrations | Not implemented | Scoped DNS service/records and forwarding policy; explicitly authorized gateways, NAT and ingress; workload adapters |
-| v0.5 metrics and diagnostics | Not implemented | Counters, stats, `doctor`, observability and optional acceleration |
+| v0.3 WireGuard, node enrollment, remote agents | In progress | Connect identity records to peer authorization, authenticated control transport, rotation/revocation propagation, overlay reconciler wiring, and cross-host tests |
+| v0.4 private DNS, NAT, ingress, integrations | In progress | DNS registry and UDP adapter exist; add persistence, agent lifecycle wiring, DNS routes/resolver config, gateway/NAT enforcement and workload adapters |
+| v0.5 metrics and diagnostics | Partial | `doctor` prerequisite diagnostics exist; counters, stats, observability and optional acceleration remain |
 | v1.0 HA, stable API, packaging, security review | Not implemented | Single-controller correctness and migrations first; HA, signed/reproducible packages, API stability and independent security review |
 
 ## Verification evidence
@@ -34,8 +39,9 @@ The CI workflow runs formatting, Clippy with warnings denied, Rust tests, and a 
 - Configured IPv4 and IPv6 ICMP flows can pass.
 - An explicit deny overrides an allow.
 - A forged IPv4 source is blocked.
+- Two networks with overlapping IPv4 prefixes and addresses reach only their own same-address service.
 - Endpoints have no default route.
-- `vnet run` preserves a nonzero workload exit status and cleans up after ordinary exit.
+- `vnet run` preserves a nonzero workload exit status, forwards termination signals, and cleans up after exit.
 
 Local WSL2 runs also confirmed those paths using Linux 6.18, `iproute2`, and `nftables`. This is not a substitute for the design's multi-distribution test matrix, stress tests, performance measurements, failure injection, or independent security review.
 

@@ -26,7 +26,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux networking tools
-        run: sudo apt-get update && sudo apt-get install -y iproute2 nftables curl python3 iputils-ping
+        run: sudo apt-get update && sudo apt-get install -y iproute2 nftables curl python3 iputils-ping wireguard-tools
       - run: cargo build -p vnet-cli
       - name: Exercise local namespaces and firewall
         run: sudo bash tests/integration/local_network.sh target/debug/vnet
+      - name: Exercise WireGuard overlay between namespaces
+        run: sudo --preserve-env=PATH,CARGO_HOME,RUSTUP_HOME,CARGO_TARGET_DIR cargo test -p vnet-overlay --lib linux_backend_establishes_encrypted_connectivity_between_namespaces -- --ignored

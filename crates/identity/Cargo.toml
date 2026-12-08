@@ -1,0 +1,15 @@
+[package]
+name = "vnet-identity"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ipnet.workspace = true
+rand = "0.8"
+rusqlite.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+vnet-overlay = { path = "../overlay" }

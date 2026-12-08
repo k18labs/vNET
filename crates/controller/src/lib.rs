@@ -33,6 +33,14 @@ pub enum StoreError {
     EndpointExists(String),
     #[error("endpoint `{name}` was not found in network `{network}`")]
     EndpointNotFound { network: String, name: String },
+    #[error("a revision precondition is required for network `{0}`")]
+    PreconditionRequired(String),
+    #[error("network `{network}` is at revision {current}, not requested revision {expected}")]
+    RevisionMismatch {
+        network: String,
+        expected: i64,
+        current: i64,
+    },
     #[error("invalid stored data: {0}")]
     Stored(String),
 }
@@ -112,6 +120,25 @@ impl Store {
     }
 
     pub fn apply(&self, config: &NetworkConfig) -> Result<ApplyResult, StoreError> {
+        self.apply_inner(config, None, false)
+    }
+
+    /// Atomically creates a network when absent, or updates it only when `expected_revision`
+    /// matches. Updating without a precondition returns `PreconditionRequired`.
+    pub fn apply_if_revision(
+        &self,
+        config: &NetworkConfig,
+        expected_revision: Option<i64>,
+    ) -> Result<ApplyResult, StoreError> {
+        self.apply_inner(config, expected_revision, true)
+    }
+
+    fn apply_inner(
+        &self,
+        config: &NetworkConfig,
+        expected_revision: Option<i64>,
+        require_for_update: bool,
+    ) -> Result<ApplyResult, StoreError> {
         validate_config(config)?;
         let encoded =
             serde_json::to_string(config).map_err(|e| StoreError::Stored(e.to_string()))?;
@@ -132,6 +159,29 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        if let Some(current) = old {
+            match expected_revision {
+                Some(expected) if expected != current => {
+                    return Err(StoreError::RevisionMismatch {
+                        network: config.network.name.clone(),
+                        expected,
+                        current,
+                    });
+                }
+                None if require_for_update => {
+                    return Err(StoreError::PreconditionRequired(
+                        config.network.name.clone(),
+                    ));
+                }
+                _ => {}
+            }
+        } else if let Some(expected) = expected_revision {
+            return Err(StoreError::RevisionMismatch {
+                network: config.network.name.clone(),
+                expected,
+                current: 0,
+            });
+        }
         if old.is_some() {
             let mut stmt = tx.prepare("SELECT subnet,address FROM endpoints WHERE network=?1")?;
             let rows = stmt.query_map([&config.network.name], |r| {
@@ -207,19 +257,41 @@ impl Store {
         subnet_name: &str,
         name: &str,
     ) -> Result<Endpoint, StoreError> {
+        self.create_endpoint_inner(network, subnet_name, name, None)
+    }
+
+    /// Creates an endpoint only if the owning network still has `expected_revision`.
+    pub fn create_endpoint_if_revision(
+        &self,
+        network: &str,
+        subnet_name: &str,
+        name: &str,
+        expected_revision: i64,
+    ) -> Result<Endpoint, StoreError> {
+        self.create_endpoint_inner(network, subnet_name, name, Some(expected_revision))
+    }
+
+    fn create_endpoint_inner(
+        &self,
+        network: &str,
+        subnet_name: &str,
+        name: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<Endpoint, StoreError> {
         vnet_core::validate_name(name)?;
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let cfg_raw: Option<String> = tx
+        let row: Option<(i64, String)> = tx
             .query_row(
-                "SELECT config FROM networks WHERE name=?1",
+                "SELECT revision,config FROM networks WHERE name=?1",
                 [network],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?;
+        let (current, cfg_raw) = row.ok_or_else(|| StoreError::NotFound(network.into()))?;
+        check_revision(network, current, expected_revision)?;
         let cfg: NetworkConfig =
-            serde_json::from_str(&cfg_raw.ok_or_else(|| StoreError::NotFound(network.into()))?)
-                .map_err(|e| StoreError::Stored(e.to_string()))?;
+            serde_json::from_str(&cfg_raw).map_err(|e| StoreError::Stored(e.to_string()))?;
         let subnet: IpNet = cfg
             .subnets
             .iter()
@@ -291,8 +363,35 @@ impl Store {
     }
 
     pub fn remove_endpoint(&self, network: &str, name: &str) -> Result<Endpoint, StoreError> {
+        self.remove_endpoint_inner(network, name, None)
+    }
+
+    pub fn remove_endpoint_if_revision(
+        &self,
+        network: &str,
+        name: &str,
+        expected_revision: i64,
+    ) -> Result<Endpoint, StoreError> {
+        self.remove_endpoint_inner(network, name, Some(expected_revision))
+    }
+
+    fn remove_endpoint_inner(
+        &self,
+        network: &str,
+        name: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<Endpoint, StoreError> {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM networks WHERE name=?1",
+                [network],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let current = current.ok_or_else(|| StoreError::NotFound(network.into()))?;
+        check_revision(network, current, expected_revision)?;
         let raw: Option<(String, String, String, String)> = tx
             .query_row(
                 "SELECT id,subnet,name,address FROM endpoints WHERE network=?1 AND name=?2",
@@ -333,6 +432,22 @@ impl Store {
     }
 
     pub fn remove_network(&self, network: &str) -> Result<(), StoreError> {
+        self.remove_network_inner(network, None)
+    }
+
+    pub fn remove_network_if_revision(
+        &self,
+        network: &str,
+        expected_revision: i64,
+    ) -> Result<(), StoreError> {
+        self.remove_network_inner(network, Some(expected_revision))
+    }
+
+    fn remove_network_inner(
+        &self,
+        network: &str,
+        expected_revision: Option<i64>,
+    ) -> Result<(), StoreError> {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision: Option<i64> = tx
@@ -343,6 +458,7 @@ impl Store {
             )
             .optional()?;
         let revision = revision.ok_or_else(|| StoreError::NotFound(network.into()))?;
+        check_revision(network, revision - 1, expected_revision)?;
         let mut endpoints = Vec::new();
         {
             let mut stmt = tx.prepare("SELECT id,network,subnet,name,address FROM endpoints WHERE network=?1 ORDER BY name")?;
@@ -525,6 +641,19 @@ fn map_endpoint(r: &rusqlite::Row<'_>) -> rusqlite::Result<Endpoint> {
     })
 }
 
+fn check_revision(network: &str, current: i64, expected: Option<i64>) -> Result<(), StoreError> {
+    if let Some(expected) = expected {
+        if expected != current {
+            return Err(StoreError::RevisionMismatch {
+                network: network.into(),
+                expected,
+                current,
+            });
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +683,53 @@ mod tests {
         let store = Store::in_memory().unwrap();
         assert_eq!(store.apply(&config()).unwrap().revision, 1);
         assert_eq!(store.apply(&config()).unwrap().revision, 2);
+    }
+
+    #[test]
+    fn checked_apply_rejects_missing_and_stale_revisions_without_mutating() {
+        let store = Store::in_memory().unwrap();
+        store.apply_if_revision(&config(), None).unwrap();
+
+        assert!(matches!(
+            store.apply_if_revision(&config(), None),
+            Err(StoreError::PreconditionRequired(name)) if name == "production"
+        ));
+        assert!(matches!(
+            store.apply_if_revision(&config(), Some(0)),
+            Err(StoreError::RevisionMismatch {
+                current: 1,
+                expected: 0,
+                ..
+            })
+        ));
+        assert_eq!(store.get_network("production").unwrap().0, 1);
+        assert_eq!(
+            store
+                .apply_if_revision(&config(), Some(1))
+                .unwrap()
+                .revision,
+            2
+        );
+    }
+
+    #[test]
+    fn endpoint_revision_check_and_write_are_one_atomic_operation() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .create_endpoint_if_revision("production", "frontend", "first", 1)
+            .unwrap();
+
+        assert!(matches!(
+            store.create_endpoint_if_revision("production", "frontend", "stale", 1),
+            Err(StoreError::RevisionMismatch {
+                current: 2,
+                expected: 1,
+                ..
+            })
+        ));
+        assert_eq!(store.endpoints(Some("production")).unwrap().len(), 1);
+        assert_eq!(store.get_network("production").unwrap().0, 2);
     }
 
     #[test]

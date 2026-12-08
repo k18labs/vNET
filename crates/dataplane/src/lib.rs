@@ -10,6 +10,13 @@ use std::process::Command;
 use thiserror::Error;
 use vnet_core::{Endpoint, NetworkConfig};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub component: &'static str,
+    pub available: bool,
+    pub detail: String,
+}
+
 #[derive(Debug, Error)]
 pub enum DataplaneError {
     #[error("vNET's local dataplane is supported on Linux only")]
@@ -36,12 +43,84 @@ mod linux {
     use super::*;
     use sha2::{Digest, Sha256};
     use std::{
+        env, fs,
         io::Write,
         net::IpAddr,
         process::{Output, Stdio},
         str::FromStr,
     };
     use vnet_core::{PolicyAction, Protocol, address_in_subnet};
+
+    fn capability_mask(status: &str) -> Option<u64> {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix("CapEff:\t"))
+            .and_then(|mask| u64::from_str_radix(mask.trim(), 16).ok())
+    }
+
+    fn has_capability(mask: Option<u64>, capability: u32) -> bool {
+        mask.is_some_and(|mask| mask & (1u64 << capability) != 0)
+    }
+
+    fn command_path(name: &str) -> Option<String> {
+        env::split_paths(&env::var_os("PATH")?).find_map(|directory| {
+            let path = directory.join(name);
+            path.is_file().then(|| path.display().to_string())
+        })
+    }
+
+    pub fn doctor() -> Vec<Diagnostic> {
+        let mut checks = Vec::new();
+        for command in ["ip", "sysctl", "nft", "setpriv"] {
+            match command_path(command) {
+                Some(path) => checks.push(Diagnostic {
+                    component: command,
+                    available: true,
+                    detail: path,
+                }),
+                None => checks.push(Diagnostic {
+                    component: command,
+                    available: false,
+                    detail: "not found on PATH; install the required Linux networking tools".into(),
+                }),
+            }
+        }
+        let wireguard = command_path("wg");
+        checks.push(Diagnostic {
+            component: "wg",
+            available: wireguard.is_some(),
+            detail: wireguard.unwrap_or_else(|| {
+                "not found; WireGuard remote overlays are not enabled in this build".into()
+            }),
+        });
+
+        let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
+        let mask = capability_mask(&status);
+        for (name, capability, purpose) in [
+            ("CAP_NET_ADMIN", 12, "veth, routes, and firewall rules"),
+            ("CAP_SYS_ADMIN", 21, "network namespace management"),
+        ] {
+            let available = has_capability(mask, capability);
+            checks.push(Diagnostic {
+                component: name,
+                available,
+                detail: if available {
+                    format!("available for {purpose}")
+                } else {
+                    format!("missing; required for {purpose}")
+                },
+            });
+        }
+        checks.push(Diagnostic {
+            component: "kernel",
+            available: true,
+            detail: fs::read_to_string("/proc/sys/kernel/osrelease")
+                .unwrap_or_else(|_| "Linux kernel version unavailable".into())
+                .trim()
+                .to_owned(),
+        });
+        checks
+    }
 
     fn hash(parts: &[&str]) -> u64 {
         let mut h = Sha256::new();
@@ -570,51 +649,97 @@ mod linux {
     }
 
     pub fn run_in_endpoint(endpoint: &Endpoint, command: &[String]) -> Result<i32, DataplaneError> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
+        use signal_hook::iterator::Signals;
+        use std::{
+            io::IsTerminal,
+            os::unix::process::{CommandExt, ExitStatusExt},
+        };
+
         if command.is_empty() {
             return Err(DataplaneError::InvalidEndpoint(
                 "missing workload command".into(),
             ));
         }
         let ns = endpoint_name(endpoint);
-        let mut child = Command::new("ip")
-            .args([
-                "netns",
-                "exec",
-                &ns,
-                "setpriv",
-                "--bounding-set=-all",
-                "--inh-caps=-all",
-                "--ambient-caps=-all",
-                "--no-new-privs",
-            ])
-            .args(command)
-            .spawn()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    DataplaneError::MissingCommand("ip or setpriv".into())
-                } else {
-                    DataplaneError::Command {
-                        program: "ip netns exec".into(),
-                        arguments: command.join(" "),
-                        code: None,
-                        stderr: e.to_string(),
-                    }
+        let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT]).map_err(|e| {
+            DataplaneError::Command {
+                program: "signal handler".into(),
+                arguments: "register workload shutdown signals".into(),
+                code: None,
+                stderr: e.to_string(),
+            }
+        })?;
+        let signal_handle = signals.handle();
+        let mut process = Command::new("ip");
+        process.args([
+            "netns",
+            "exec",
+            &ns,
+            "setpriv",
+            "--bounding-set=-all",
+            "--inh-caps=-all",
+            "--ambient-caps=-all",
+            "--no-new-privs",
+        ]);
+        process.args(command);
+        // Keep interactive workloads in the caller's foreground group so they
+        // retain normal terminal behavior. Noninteractive workloads get their
+        // own process group so shutdown signals also reach child processes.
+        if !std::io::stdin().is_terminal() {
+            process.process_group(0);
+        }
+        let mut child = process.spawn().map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                DataplaneError::MissingCommand("ip or setpriv".into())
+            } else {
+                DataplaneError::Command {
+                    program: "ip netns exec".into(),
+                    arguments: command.join(" "),
+                    code: None,
+                    stderr: e.to_string(),
                 }
-            })?;
+            }
+        })?;
+        let child_pid = child.id() as libc::pid_t;
+        let group_signals = !std::io::stdin().is_terminal();
+        let signal_thread = std::thread::spawn(move || {
+            for signal in signals.forever() {
+                let target = if group_signals { -child_pid } else { child_pid };
+                // SAFETY: the PID is the child process created immediately above;
+                // a failed kill simply means it exited before the signal arrived.
+                unsafe {
+                    libc::kill(target, signal);
+                }
+            }
+        });
         let status = child.wait().map_err(|e| DataplaneError::Command {
             program: "ip netns exec".into(),
             arguments: command.join(" "),
             code: None,
             stderr: e.to_string(),
         })?;
-        Ok(status.code().unwrap_or(128))
+        signal_handle.close();
+        let _ = signal_thread.join();
+        Ok(status
+            .code()
+            .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
     }
 }
 
 #[cfg(target_os = "linux")]
 pub use linux::remove_network;
 #[cfg(target_os = "linux")]
-pub use linux::{endpoint_namespace, reconcile, remove_endpoint, run_in_endpoint};
+pub use linux::{doctor, endpoint_namespace, reconcile, remove_endpoint, run_in_endpoint};
+
+#[cfg(not(target_os = "linux"))]
+pub fn doctor() -> Vec<Diagnostic> {
+    vec![Diagnostic {
+        component: "Linux dataplane",
+        available: false,
+        detail: "local network operations require Linux or WSL2".into(),
+    }]
+}
 
 #[cfg(not(target_os = "linux"))]
 pub fn reconcile(_: &NetworkConfig, _: &[Endpoint]) -> Result<(), DataplaneError> {

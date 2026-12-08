@@ -10,6 +10,9 @@ vNET is a self-hosted virtual networking platform for Linux, written in Rust. It
 - `vnet-controller`: SQLite desired state and IP address management.
 - `vnet-agent`: periodic dataplane reconciliation with persisted status and retry handling.
 - `vnet-dataplane`: Linux network namespace, routing, anti-spoofing, and nftables policy backend.
+- `vnet-overlay`: WireGuard key, peer-prefix, and tunnel-state reconciliation primitives.
+- `vnet-dns`: network-scoped authoritative DNS registry and UDP server adapter.
+- `vnet-identity`: one-time node enrollment, key rotation, and revocation primitives.
 - `vnet-api`: versioned HTTP API.
 - `vnet-cli`: `vnet` command and `vnetd` local API daemon.
 
@@ -30,6 +33,7 @@ Linux development needs Rust, `iproute2`, `nftables`, and `wireguard-tools`. Net
 cargo run -p vnet-cli --bin vnet -- validate examples/production.toml
 cargo run -p vnet-cli --bin vnet -- apply examples/production.toml
 cargo run -p vnet-cli --bin vnet -- status
+cargo run -p vnet-cli --bin vnet -- doctor
 install -d -m 700 "$HOME/.config/vnet"
 openssl rand -hex 32 > "$HOME/.config/vnet/api.token"
 chmod 600 "$HOME/.config/vnet/api.token"
@@ -37,6 +41,12 @@ cargo run -p vnet-cli --bin vnetd -- --api-token-file "$HOME/.config/vnet/api.to
 ```
 
 `apply` validates and persists configuration, then reconciles local Linux namespaces and the firewall. It requires root or equivalent `CAP_NET_ADMIN` access. IPv4 reserves its first usable subnet address; IPv6 reserves the subnet-router anycast address. Cross-host encryption, DNS, and gateway configuration remain desired-state fields until those services are implemented. See [DESIGN.md](DESIGN.md) for the target architecture and release acceptance criteria.
+
+The overlay, identity, and DNS crates are implementation foundations; they are not yet connected to the controller and agent for cross-host routing, enrollment, or workload DNS. `vnet-agent` uses the same database as `vnetd` and must run with the Linux networking privileges needed to apply desired state:
+
+```sh
+sudo cargo run -p vnet-agent -- --db "$HOME/.local/share/vnet/vnet.db"
+```
 
 See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage and current verification evidence.
 

@@ -20,6 +20,7 @@ enum Command {
     Apply {
         file: PathBuf,
     },
+    Doctor,
     Status,
     Run {
         #[arg(long)]
@@ -98,6 +99,24 @@ fn main() -> Result<ExitCode> {
             let result = store.apply(&c)?;
             reconcile(&store, &result.network)?;
             println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Doctor => {
+            let diagnostics = vnet_dataplane::doctor();
+            for diagnostic in &diagnostics {
+                let state = if diagnostic.available {
+                    "ok"
+                } else {
+                    "missing"
+                };
+                println!("[{state}] {}: {}", diagnostic.component, diagnostic.detail);
+            }
+            let required_available = diagnostics
+                .iter()
+                .filter(|diagnostic| diagnostic.component != "wg")
+                .all(|diagnostic| diagnostic.available);
+            if !required_available {
+                return Ok(ExitCode::FAILURE);
+            }
         }
         Command::Status => {
             let store = Store::open(&cli.db)?;

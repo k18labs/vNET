@@ -26,21 +26,22 @@ Authorization: Bearer <token>
 ```
 
 The unauthenticated `GET /healthz` endpoint returns `{"status":"ok","api":"v1"}`. Management request bodies are limited to 64 KiB.
+Every response carries an `X-Request-ID`. Clients may supply a 1–128 character safe ASCII ID; invalid IDs receive `400`. Mutations use `If-Match` revisions and responses expose numeric revisions as quoted ETags.
 
 ## Routes
 
 | Method | Path | Result |
 |---|---|---|
 | `GET` | `/v1/networks` | Desired network definitions and revisions |
-| `POST` | `/v1/networks` | Validate and store a TOML-equivalent JSON network document; returns `202` |
-| `GET` | `/v1/networks/{name}` | One desired network and its revision |
-| `DELETE` | `/v1/networks/{name}` | Mark a network for deletion; returns `202` |
+| `POST` | `/v1/networks` | Create or update a JSON network document; updates require `If-Match`; returns `202` and an ETag |
+| `GET` | `/v1/networks/{name}` | One desired network and its revision, with an ETag |
+| `DELETE` | `/v1/networks/{name}` | Mark a network for deletion; requires `If-Match`; returns `202` |
 | `GET` | `/v1/networks/{name}/status` | Desired, observed, and applied revision information |
 | `GET` | `/v1/networks/{name}/endpoints` | Stored endpoints for a network |
-| `POST` | `/v1/networks/{name}/endpoints` | Allocate an endpoint address from a named subnet; JSON body: `{"subnet":"frontend","name":"web"}` |
-| `DELETE` | `/v1/networks/{name}/endpoints/{endpoint}` | Mark an endpoint for removal; returns `202` |
+| `POST` | `/v1/networks/{name}/endpoints` | Allocate an endpoint address from a named subnet; requires `If-Match`; JSON body: `{"subnet":"frontend","name":"web"}` |
+| `DELETE` | `/v1/networks/{name}/endpoints/{endpoint}` | Mark an endpoint for removal; requires `If-Match`; returns `202` |
 
-Errors use a JSON object with an `error` message. Writes use transactional SQLite state and are validated before persistence. Optimistic concurrency and a remote SDK/client are not implemented yet.
+Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence. A remote SDK/client is not implemented yet.
 
 ## Example
 
