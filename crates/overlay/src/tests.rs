@@ -379,14 +379,15 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
             InterfaceName::new("wg-left").unwrap(),
             Some(NamespaceName::new(&left_ns).unwrap()),
             254,
-        ),
+        )
+        .with_socket_namespace(SocketNamespace::Root),
         left_key,
         Some(51821),
         vec![
             PeerConfig::new(
                 NodeIdentity::new("right").unwrap(),
                 right_public_key,
-                Some("192.0.2.2:51822".parse().unwrap()),
+                Some("127.0.0.1:51822".parse().unwrap()),
                 ["10.254.0.2/32".parse().unwrap()].into(),
                 Some(1),
             )
@@ -401,14 +402,15 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
             InterfaceName::new("wg-right").unwrap(),
             Some(NamespaceName::new(&right_ns).unwrap()),
             254,
-        ),
+        )
+        .with_socket_namespace(SocketNamespace::Root),
         right_key,
         Some(51822),
         vec![
             PeerConfig::new(
                 NodeIdentity::new("left").unwrap(),
                 left_public_key,
-                Some("192.0.2.1:51821".parse().unwrap()),
+                Some("127.0.0.1:51821".parse().unwrap()),
                 ["10.254.0.1/32".parse().unwrap()].into(),
                 Some(1),
             )

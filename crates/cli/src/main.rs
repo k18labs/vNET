@@ -1,6 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 use vnet_controller::Store;
 use vnet_core::{NetworkConfig, validate_config};
 
@@ -22,6 +26,8 @@ enum Command {
     },
     Doctor,
     Status,
+    /// Show a read-only snapshot of stored network and reconciliation counts.
+    Stats,
     Run {
         #[arg(long)]
         network: String,
@@ -40,6 +46,55 @@ enum Command {
         #[command(subcommand)]
         command: EndpointCommand,
     },
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Stats {
+    networks: usize,
+    endpoints: usize,
+    applied: usize,
+    pending: usize,
+    failed: usize,
+}
+
+fn collect_stats(store: &Store) -> Result<Stats> {
+    use vnet_controller::DesiredState;
+
+    let desired = store.desired_states()?;
+    let mut stats = Stats::default();
+    for state in desired {
+        let (revision, is_present) = match &state {
+            DesiredState::Present(present) => {
+                stats.networks += 1;
+                stats.endpoints += present.endpoints.len();
+                (present.revision, true)
+            }
+            DesiredState::Removed(removed) => (removed.revision, false),
+        };
+        let status = store.reconciliation_status(state.name())?;
+        match status {
+            Some(status) if status.status == "error" => stats.failed += 1,
+            Some(status)
+                if is_present
+                    && status.status == "applied"
+                    && status.applied_revision == Some(revision) =>
+            {
+                stats.applied += 1;
+            }
+            _ => stats.pending += 1,
+        }
+    }
+    Ok(stats)
+}
+
+fn require_state_database(path: &Path) -> Result<()> {
+    if !path.is_file() {
+        anyhow::bail!(
+            "state database `{}` is unavailable; apply a network first or pass its path with --db",
+            path.display()
+        );
+    }
+    Ok(())
 }
 #[derive(Subcommand)]
 enum EndpointCommand {
@@ -137,6 +192,18 @@ fn main() -> Result<ExitCode> {
                 }
             }
         }
+        Command::Stats => {
+            require_state_database(&cli.db)?;
+            let store = Store::open(&cli.db)
+                .with_context(|| format!("open state database `{}`", cli.db.display()))?;
+            let stats = collect_stats(&store)?;
+            println!("Networks: {}", stats.networks);
+            println!("Endpoints: {}", stats.endpoints);
+            println!("Reconciliation:");
+            println!("  applied: {}", stats.applied);
+            println!("  pending: {}", stats.pending);
+            println!("  failed:  {}", stats.failed);
+        }
         Command::Run {
             network,
             subnet,
@@ -225,4 +292,112 @@ fn main() -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ipnet::IpNet;
+    use std::str::FromStr;
+    use vnet_core::{GatewaySpec, NetworkSpec, SubnetSpec};
+
+    fn config(name: &str) -> NetworkConfig {
+        NetworkConfig {
+            network: NetworkSpec {
+                name: name.into(),
+                cidr: IpNet::from_str("10.0.0.0/16").unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![SubnetSpec {
+                name: "app".into(),
+                cidr: IpNet::from_str("10.0.1.0/24").unwrap(),
+            }],
+            policies: vec![],
+            dns: None,
+            gateway: Some(GatewaySpec {
+                enabled: false,
+                nat: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn stats_count_present_networks_endpoints_and_reconciliation_state() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config("applied")).unwrap();
+        store.apply(&config("pending")).unwrap();
+        store.apply(&config("failed")).unwrap();
+        store.create_endpoint("applied", "app", "web").unwrap();
+        store.create_endpoint("applied", "app", "api").unwrap();
+        store.create_endpoint("pending", "app", "worker").unwrap();
+        let revisions: std::collections::HashMap<_, _> = store
+            .networks()
+            .unwrap()
+            .into_iter()
+            .map(|(name, revision, _)| (name, revision))
+            .collect();
+        let applied_revision = revisions["applied"];
+        store
+            .record_reconciliation(
+                "applied",
+                applied_revision,
+                applied_revision,
+                Some(applied_revision),
+                "applied",
+                None,
+            )
+            .unwrap();
+        let failed_revision = revisions["failed"];
+        store
+            .record_reconciliation(
+                "failed",
+                failed_revision,
+                failed_revision,
+                None,
+                "error",
+                Some("apply failed"),
+            )
+            .unwrap();
+        let stats = collect_stats(&store).unwrap();
+        assert_eq!(
+            stats,
+            Stats {
+                networks: 3,
+                endpoints: 3,
+                applied: 1,
+                pending: 1,
+                failed: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn failed_present_reconciliation_is_counted_as_failed() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config("broken")).unwrap();
+        store
+            .record_reconciliation("broken", 1, 1, None, "error", Some("nft failed"))
+            .unwrap();
+
+        let stats = collect_stats(&store).unwrap();
+        assert_eq!(stats.networks, 1);
+        assert_eq!(stats.failed, 1);
+        assert_eq!(stats.pending, 0);
+    }
+
+    #[test]
+    fn stats_refuses_to_create_or_report_an_unavailable_database_as_empty() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-stats-missing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let error = require_state_database(&path).unwrap_err();
+        assert!(error.to_string().contains("state database"));
+        assert!(!path.exists());
+    }
 }

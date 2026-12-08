@@ -1,4 +1,4 @@
-use crate::{OverlayContext, PrivateKey, PublicKey};
+use crate::{OverlayContext, PrivateKey, PublicKey, SocketNamespace};
 use ipnet::IpNet;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -75,13 +75,23 @@ impl LinuxBackend {
     pub fn new() -> Self {
         Self
     }
-    fn command(context: &OverlayContext, program: &str) -> Command {
-        if let Some(namespace) = context.namespace() {
+    fn command_in(namespace: Option<&str>, program: &str) -> Command {
+        if let Some(namespace) = namespace {
             let mut command = Command::new("ip");
             command.args(["netns", "exec", namespace, program]);
             command
         } else {
             Command::new(program)
+        }
+    }
+    fn command(context: &OverlayContext, program: &str) -> Command {
+        Self::command_in(context.namespace(), program)
+    }
+    fn socket_namespace(context: &OverlayContext) -> Option<&str> {
+        match context.socket_namespace() {
+            SocketNamespace::Interface => context.namespace(),
+            SocketNamespace::Root => None,
+            SocketNamespace::Named(namespace) => Some(namespace.as_str()),
         }
     }
     fn output(mut command: Command) -> io::Result<Output> {
@@ -104,8 +114,11 @@ impl LinuxBackend {
         }
     }
     fn interface_exists(context: &OverlayContext) -> io::Result<bool> {
-        let mut command = Self::command(context, "ip");
-        command.args(["link", "show", "dev", context.interface().as_str()]);
+        Self::interface_exists_in(context.namespace(), context.interface().as_str())
+    }
+    fn interface_exists_in(namespace: Option<&str>, interface: &str) -> io::Result<bool> {
+        let mut command = Self::command_in(namespace, "ip");
+        command.args(["link", "show", "dev", interface]);
         let output = Self::output(command)?;
         if output.status.success() {
             Ok(true)
@@ -171,8 +184,16 @@ impl Backend for LinuxBackend {
         key: &PrivateKey,
         port: Option<u16>,
     ) -> io::Result<()> {
-        if !Self::interface_exists(context)? {
-            let mut add = Self::command(context, "ip");
+        let socket_namespace = Self::socket_namespace(context);
+        let target_namespace = context.namespace();
+        let target_exists = Self::interface_exists(context)?;
+        let socket_exists = if target_exists {
+            false
+        } else {
+            Self::interface_exists_in(socket_namespace, context.interface().as_str())?
+        };
+        if !target_exists && !socket_exists {
+            let mut add = Self::command_in(socket_namespace, "ip");
             add.args([
                 "link",
                 "add",
@@ -183,7 +204,12 @@ impl Backend for LinuxBackend {
             ]);
             Self::checked(add)?;
         }
-        let mut command = Self::command(context, "wg");
+        let configure_namespace = if target_exists {
+            target_namespace
+        } else {
+            socket_namespace
+        };
+        let mut command = Self::command_in(configure_namespace, "wg");
         command.args([
             "set",
             context.interface().as_str(),
@@ -205,6 +231,19 @@ impl Backend for LinuxBackend {
         let output = child.wait_with_output()?;
         if !output.status.success() {
             return Err(command_error(output));
+        }
+        if !target_exists && socket_namespace != target_namespace {
+            let mut move_interface = Self::command_in(socket_namespace, "ip");
+            let target = target_namespace.unwrap_or("1");
+            move_interface.args([
+                "link",
+                "set",
+                "dev",
+                context.interface().as_str(),
+                "netns",
+                target,
+            ]);
+            Self::checked(move_interface)?;
         }
         let mut up = Self::command(context, "ip");
         up.args(["link", "set", "dev", context.interface().as_str(), "up"]);

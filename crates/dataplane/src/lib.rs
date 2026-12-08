@@ -760,7 +760,10 @@ mod linux {
             for endpoint in endpoints {
                 let rif = nft_quote(&router_if(endpoint));
                 script.push_str(&format!(
-                    "add rule inet vnet input iifname {rif} udp dport 53 accept comment \"vnet private DNS\"\n"
+                    "add rule inet vnet input iifname {rif} udp dport 53 accept comment \"vnet private DNS UDP\"\n"
+                ));
+                script.push_str(&format!(
+                    "add rule inet vnet input iifname {rif} tcp dport 53 accept comment \"vnet private DNS TCP\"\n"
                 ));
             }
         }

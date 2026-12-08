@@ -55,6 +55,14 @@ if [[ "$red_answer" != "10.252.1.2" || "$blue_answer" != "10.252.1.3" ]]; then
   exit 1
 fi
 
+# Exercise DNS-over-TCP from inside an endpoint namespace, including the
+# two-byte DNS-over-TCP length prefix and the router's scoped DNS firewall rule.
+tcp_answer="$("$bin" --db "$db" run --network "$red" --subnet workloads --name tcp-check -- python3 "$(pwd)/tests/integration/dns_tcp_query.py" service.test.vnet.internal)"
+if [[ "$tcp_answer" != "10.252.1.2" ]]; then
+  echo "private DNS TCP query returned an unexpected answer: $tcp_answer" >&2
+  exit 1
+fi
+
 cat >"$tmp/$ipv6.toml" <<EOF
 [network]
 name = "$ipv6"
@@ -84,4 +92,4 @@ if "$bin" --db "$db" run --network "$red" --subnet workloads --name stale-check 
   exit 1
 fi
 
-echo "private DNS integration passed (IPv4/IPv6 namespace resolvers, lifecycle, overlapping-network scope)"
+echo "private DNS integration passed (UDP/TCP, IPv4/IPv6 namespace resolvers, lifecycle, overlapping-network scope)"

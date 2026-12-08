@@ -8,6 +8,9 @@ rust-version.workspace = true
 
 [dependencies]
 hickory-proto = { version = "=0.24.4", default-features = false }
+# Keep Hickory's IDNA graph within the workspace's declared Rust 1.85 MSRV.
+idna = "=1.0.3"
+idna_adapter = "=1.1.0"
 ipnet.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }

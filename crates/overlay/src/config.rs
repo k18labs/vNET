@@ -147,8 +147,23 @@ impl NamespaceName {
 pub struct OverlayContext {
     interface: InterfaceName,
     namespace: Option<NamespaceName>,
+    socket_namespace: SocketNamespace,
     route_table: u32,
 }
+
+/// Namespace that owns the WireGuard UDP socket used for underlay traffic.
+///
+/// Linux keeps this socket in the namespace where the WireGuard interface was
+/// created, even when the interface is later moved into an isolated network
+/// namespace. `Interface` preserves the original behavior; `Root` or `Named`
+/// lets an operator keep underlay reachability outside the tenant namespace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SocketNamespace {
+    Interface,
+    Root,
+    Named(NamespaceName),
+}
+
 impl OverlayContext {
     pub fn new(
         interface: InterfaceName,
@@ -158,8 +173,13 @@ impl OverlayContext {
         Self {
             interface,
             namespace,
+            socket_namespace: SocketNamespace::Interface,
             route_table,
         }
+    }
+    pub fn with_socket_namespace(mut self, namespace: SocketNamespace) -> Self {
+        self.socket_namespace = namespace;
+        self
     }
     pub fn interface(&self) -> &InterfaceName {
         &self.interface
@@ -169,6 +189,9 @@ impl OverlayContext {
     }
     pub fn route_table(&self) -> u32 {
         self.route_table
+    }
+    pub fn socket_namespace(&self) -> &SocketNamespace {
+        &self.socket_namespace
     }
 }
 

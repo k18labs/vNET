@@ -1,4 +1,4 @@
-# Local management API
+# Management API
 
 `vnetd` exposes the versioned `/v1` API on loopback. It stores desired state; the separate `vnet-agent` process reconciles it into the local Linux dataplane and records observed revisions. A successful HTTP write means the desired change was stored, not necessarily applied yet. Check the network status route to see reconciliation state.
 
@@ -16,7 +16,20 @@ cargo run -p vnet-cli --bin vnetd -- \
   --api-token-file "$HOME/.config/vnet/api.token"
 ```
 
-`vnetd` rejects a non-loopback listen address. The token is never printed. Unix token files accessible by group or other users are rejected. On Windows, apply an ACL that grants access only to the daemon and its API clients.
+`vnetd` rejects a non-loopback listen address unless mutual TLS is configured. The token is never printed. Unix token files accessible by group or other users are rejected. On Windows, apply an ACL that grants access only to the daemon and its API clients.
+
+For a remote listener, provide all three TLS options. The server certificate chain must match its private key; `--client-ca` is the operator-managed CA that signs client certificates. Partial TLS configuration is rejected, and Unix server-key files must be regular files with no group or world permissions.
+
+```sh
+cargo run -p vnet-cli --bin vnetd -- \
+  --listen 0.0.0.0:8787 \
+  --tls-cert /etc/vnet/server-chain.pem \
+  --tls-key /etc/vnet/server-key.pem \
+  --client-ca /etc/vnet/client-ca.pem \
+  --api-token-file /etc/vnet/api.token
+```
+
+Remote clients must validate the server certificate, present a client certificate signed by `client-ca.pem`, and send the bearer token. For example, `curl` can use `--cacert`, `--cert`, and `--key` with the `Authorization: Bearer ...` header. This secures remote API transport; it does not yet provide remote agent enrollment, configuration delivery, or WireGuard peer propagation.
 
 ## Request authentication
 
@@ -60,8 +73,10 @@ curl --fail --silent --show-error \
   http://127.0.0.1:8787/v1/networks
 ```
 
-Keep the token out of shell history, logs, and shared files. Do not bind this API to a non-loopback address or expose it through a tunnel.
+For the TLS listener, replace the HTTP URL with its HTTPS address and include `--cacert <server-ca.pem> --cert <client.pem> --key <client-key.pem>` in the `curl` command.
 
-Identity state is stored separately from desired network state (by default, `vnet.identity.db` beside `vnet.db`). Enrollment tokens are returned only at creation, expire after at most 24 hours, and are consumed once. All identity routes currently require the same local administrator bearer token as other `/v1` routes. This is not a remote enrollment protocol: authenticated TLS, a remote control channel, finer-grained credentials, and distributed rate limiting remain future work.
+Keep the token out of shell history, logs, and shared files. Protect all private keys. A non-loopback listener should be reachable only through the operator's intended network controls.
+
+Identity state is stored separately from desired network state (by default, `vnet.identity.db` beside `vnet.db`). Enrollment tokens are returned only at creation, expire after at most 24 hours, and are consumed once. All identity routes currently require the same administrator bearer token as other `/v1` routes. There is no remote agent control channel, finer-grained credential system, or distributed rate limiting yet.
 
 Node identity and its tunnel public key are global, while prefix membership is scoped by network. The same identity may join more than one network only by presenting its already-enrolled public key. Prefixes must not overlap within one network, but isolated networks may safely reuse the same CIDRs. Revoking an identity removes it from every network's active peer view. Databases created before network scoping are migrated transactionally and their memberships are retained under the explicit `__legacy__` network scope for an administrator to review.

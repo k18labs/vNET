@@ -13,7 +13,7 @@ mod reconcile;
 pub use backend::{Backend, BackendState, LinuxBackend, PeerState, RouteState};
 pub use config::{
     ConfigError, InterfaceName, NamespaceName, NodeIdentity, OverlayConfig, OverlayContext,
-    PeerConfig, PrivateKey, PublicKey,
+    PeerConfig, PrivateKey, PublicKey, SocketNamespace,
 };
 pub use reconcile::{ReconcileError, reconcile};
 

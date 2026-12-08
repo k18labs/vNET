@@ -1,10 +1,16 @@
 use anyhow::{Context, Result};
 use clap::Parser;
+use rustls::{
+    RootCertStore, ServerConfig,
+    pki_types::{CertificateDer, PrivateKeyDer},
+    server::WebPkiClientVerifier,
+};
 use std::{
     fs::File,
     io::Read,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use vnet_controller::Store;
 
@@ -21,6 +27,15 @@ struct Args {
     identity_db: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
+    /// PEM server certificate chain. Required with --tls-key and --client-ca.
+    #[arg(long, env = "VNET_TLS_CERT")]
+    tls_cert: Option<PathBuf>,
+    /// PEM private key for --tls-cert. Protect this file from other users.
+    #[arg(long, env = "VNET_TLS_KEY")]
+    tls_key: Option<PathBuf>,
+    /// PEM CA certificates allowed to authenticate remote clients (mTLS).
+    #[arg(long, env = "VNET_CLIENT_CA")]
+    client_ca: Option<PathBuf>,
     /// File containing the management API bearer token.
     #[arg(long, env = "VNET_API_TOKEN_FILE")]
     api_token_file: PathBuf,
@@ -29,11 +44,12 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    if !args.listen.ip().is_loopback() {
-        anyhow::bail!(
-            "v0.1 API may only bind to loopback; remote access requires authenticated TLS"
-        );
-    }
+    let tls_paths = TlsPaths::from_options(
+        args.listen,
+        args.tls_cert.clone(),
+        args.tls_key.clone(),
+        args.client_ca.clone(),
+    )?;
     let token = load_api_token(&args.api_token_file).with_context(|| {
         format!(
             "failed to load API token file `{}`",
@@ -50,17 +66,147 @@ async fn main() -> Result<()> {
             identity_db.display()
         )
     })?;
+    let tls = if let Some(paths) = tls_paths.as_ref() {
+        Some(build_tls_config(paths)?)
+    } else {
+        None
+    };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    eprintln!(
-        "vnetd API listening on http://{} (loopback only)",
-        args.listen
-    );
-    axum::serve(
-        listener,
-        vnet_api::router_with_identity(store, identity, token),
-    )
-    .await?;
+    let app = vnet_api::router_with_identity(store, identity, token);
+    if let Some(tls) = tls {
+        eprintln!(
+            "vnetd API listening on https://{} (mutual TLS)",
+            args.listen
+        );
+        axum_server::from_tcp(listener.into_std()?)?
+            .acceptor(axum_server::tls_rustls::RustlsAcceptor::new(tls))
+            .serve(app.into_make_service())
+            .await?;
+    } else {
+        eprintln!(
+            "vnetd API listening on http://{} (loopback only)",
+            args.listen
+        );
+        axum::serve(listener, app).await?;
+    }
     Ok(())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TlsPaths {
+    certificate: PathBuf,
+    private_key: PathBuf,
+    client_ca: PathBuf,
+}
+
+impl TlsPaths {
+    fn from_options(
+        listen: SocketAddr,
+        certificate: Option<PathBuf>,
+        private_key: Option<PathBuf>,
+        client_ca: Option<PathBuf>,
+    ) -> Result<Option<Self>> {
+        match (certificate, private_key, client_ca) {
+            (None, None, None) if listen.ip().is_loopback() => Ok(None),
+            (Some(certificate), Some(private_key), Some(client_ca)) => Ok(Some(Self {
+                certificate,
+                private_key,
+                client_ca,
+            })),
+            (None, None, None) => anyhow::bail!(
+                "non-loopback vnetd requires --tls-cert, --tls-key, and --client-ca for mutual TLS"
+            ),
+            _ => anyhow::bail!(
+                "TLS requires all of --tls-cert, --tls-key, and --client-ca; partial TLS configuration is rejected"
+            ),
+        }
+    }
+}
+
+fn build_tls_config(paths: &TlsPaths) -> Result<axum_server::tls_rustls::RustlsConfig> {
+    let certificate_file = File::open(&paths.certificate).with_context(|| {
+        format!(
+            "failed to open TLS certificate `{}`",
+            paths.certificate.display()
+        )
+    })?;
+    let certificates = rustls_pemfile::certs(&mut std::io::BufReader::new(certificate_file))
+        .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()?;
+    anyhow::ensure!(
+        !certificates.is_empty(),
+        "TLS certificate file contains no certificates"
+    );
+
+    let key_file = File::open(&paths.private_key).with_context(|| {
+        format!(
+            "failed to open TLS private key `{}`",
+            paths.private_key.display()
+        )
+    })?;
+    let key_metadata = key_file.metadata()?;
+    anyhow::ensure!(
+        key_metadata.is_file(),
+        "TLS private key path is not a regular file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        anyhow::ensure!(
+            key_metadata.permissions().mode() & 0o077 == 0,
+            "TLS private key file must not be accessible by group or other users"
+        );
+    }
+    let private_key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut std::io::BufReader::new(key_file))?
+            .context("TLS private key file contains no supported private key")?;
+
+    let ca_file = File::open(&paths.client_ca).with_context(|| {
+        format!(
+            "failed to open client CA file `{}`",
+            paths.client_ca.display()
+        )
+    })?;
+    let ca_certificates = rustls_pemfile::certs(&mut std::io::BufReader::new(ca_file))
+        .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()?;
+    anyhow::ensure!(
+        !ca_certificates.is_empty(),
+        "client CA file contains no certificates"
+    );
+    let config = build_server_config(certificates, private_key, ca_certificates)?;
+    Ok(axum_server::tls_rustls::RustlsConfig::from_config(config))
+}
+
+fn build_server_config(
+    certificates: Vec<CertificateDer<'static>>,
+    private_key: PrivateKeyDer<'static>,
+    ca_certificates: Vec<CertificateDer<'static>>,
+) -> Result<Arc<ServerConfig>> {
+    anyhow::ensure!(
+        !certificates.is_empty(),
+        "TLS certificate file contains no certificates"
+    );
+    anyhow::ensure!(
+        !ca_certificates.is_empty(),
+        "client CA file contains no certificates"
+    );
+    let mut roots = RootCertStore::empty();
+    for certificate in ca_certificates {
+        roots
+            .add(certificate)
+            .context("client CA contains an invalid certificate")?;
+    }
+
+    // `build` requires a client certificate chaining to this operator-supplied CA.
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .context("failed to configure required client certificate verification")?;
+    let mut config = ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(certificates, private_key)
+        .context("TLS certificate and private key do not form a valid server identity")?;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
 }
 
 fn load_api_token(path: &Path) -> Result<vnet_api::ApiToken> {
@@ -162,5 +308,163 @@ mod tests {
         fs::remove_file(path).unwrap();
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn loopback_keeps_http_as_the_default() {
+        let paths =
+            TlsPaths::from_options("127.0.0.1:8787".parse().unwrap(), None, None, None).unwrap();
+        assert_eq!(paths, None);
+    }
+
+    #[test]
+    fn remote_bind_requires_mutual_tls_configuration() {
+        let result = TlsPaths::from_options("0.0.0.0:8787".parse().unwrap(), None, None, None);
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("mutual TLS"));
+    }
+
+    #[test]
+    fn partial_tls_configuration_is_rejected_even_on_loopback() {
+        let result = TlsPaths::from_options(
+            "127.0.0.1:8787".parse().unwrap(),
+            Some("server.pem".into()),
+            Some("key.pem".into()),
+            None,
+        );
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("partial TLS"));
+    }
+
+    #[test]
+    fn complete_tls_configuration_is_accepted_for_remote_bind() {
+        let paths = TlsPaths::from_options(
+            "0.0.0.0:8787".parse().unwrap(),
+            Some("server.pem".into()),
+            Some("key.pem".into()),
+            Some("clients-ca.pem".into()),
+        )
+        .unwrap();
+        assert_eq!(paths.unwrap().client_ca, PathBuf::from("clients-ca.pem"));
+    }
+
+    struct TestCertificates {
+        server_config: Arc<ServerConfig>,
+        roots: RootCertStore,
+        client_certificate: CertificateDer<'static>,
+        client_key: PrivateKeyDer<'static>,
+        untrusted_certificate: CertificateDer<'static>,
+        untrusted_key: PrivateKeyDer<'static>,
+    }
+
+    fn test_certificates() -> TestCertificates {
+        use rcgen::{
+            BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+            KeyUsagePurpose,
+        };
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca_params = CertificateParams::default();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let ca_certificate = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::new(ca_params, ca_key);
+
+        let server_key = KeyPair::generate().unwrap();
+        let mut server_params = CertificateParams::new(vec!["localhost".into()]).unwrap();
+        server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let server_certificate = server_params.signed_by(&server_key, &ca_issuer).unwrap();
+
+        let client_key_pair = KeyPair::generate().unwrap();
+        let mut client_params = CertificateParams::default();
+        client_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let client_certificate = client_params
+            .signed_by(&client_key_pair, &ca_issuer)
+            .unwrap();
+
+        let untrusted_key_pair = KeyPair::generate().unwrap();
+        let mut untrusted_params = CertificateParams::default();
+        untrusted_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let untrusted_certificate = untrusted_params.self_signed(&untrusted_key_pair).unwrap();
+
+        let ca_der = ca_certificate.der().clone();
+        let server_config = build_server_config(
+            vec![server_certificate.der().clone()],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server_key.serialize_der())),
+            vec![ca_der.clone()],
+        )
+        .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(ca_der).unwrap();
+        TestCertificates {
+            server_config,
+            roots,
+            client_certificate: client_certificate.der().clone(),
+            client_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                client_key_pair.serialize_der(),
+            )),
+            untrusted_certificate: untrusted_certificate.der().clone(),
+            untrusted_key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                untrusted_key_pair.serialize_der(),
+            )),
+        }
+    }
+
+    async fn tls_handshake(certificates: &TestCertificates, include_client_cert: bool) -> bool {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let client_config = if include_client_cert {
+            rustls::ClientConfig::builder()
+                .with_root_certificates(certificates.roots.clone())
+                .with_client_auth_cert(
+                    vec![certificates.client_certificate.clone()],
+                    certificates.client_key.clone_key(),
+                )
+                .unwrap()
+        } else {
+            rustls::ClientConfig::builder()
+                .with_root_certificates(certificates.roots.clone())
+                .with_no_client_auth()
+        };
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let acceptor = TlsAcceptor::from(Arc::clone(&certificates.server_config));
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server = acceptor.accept(server_io);
+        let client = connector.connect(ServerName::try_from("localhost").unwrap(), client_io);
+        let (server_result, client_result) = tokio::join!(server, client);
+        server_result.is_ok() && client_result.is_ok()
+    }
+
+    async fn tls_handshake_with_untrusted_client(certificates: &TestCertificates) -> bool {
+        use rustls::pki_types::ServerName;
+        use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(certificates.roots.clone())
+            .with_client_auth_cert(
+                vec![certificates.untrusted_certificate.clone()],
+                certificates.untrusted_key.clone_key(),
+            )
+            .unwrap();
+        let connector = TlsConnector::from(Arc::new(client_config));
+        let acceptor = TlsAcceptor::from(Arc::clone(&certificates.server_config));
+        let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+        let server = acceptor.accept(server_io);
+        let client = connector.connect(ServerName::try_from("localhost").unwrap(), client_io);
+        let (server_result, client_result) = tokio::join!(server, client);
+        server_result.is_ok() && client_result.is_ok()
+    }
+
+    #[tokio::test]
+    async fn mutual_tls_rejects_clients_without_or_outside_the_configured_trust_chain() {
+        let certificates = test_certificates();
+        assert!(!tls_handshake(&certificates, false).await);
+        assert!(!tls_handshake_with_untrusted_client(&certificates).await);
+        assert!(tls_handshake(&certificates, true).await);
     }
 }
