@@ -12,11 +12,12 @@ The local v0.1 path is implemented and exercised on Linux:
 - `nftables` default-deny forwarding, explicit TCP/UDP/ICMP rules, deny-before-allow precedence, anti-spoof checks, and connection replies tied to their original allowed flow.
 - `vnet run` drops Linux capabilities for the workload, preserves its exit status, and removes the endpoint on ordinary exit.
 - `vnet run` forwards shutdown signals to the workload, waits for it, preserves signal-based status, then removes the endpoint.
+- Dataplane reconciliation repairs a crash-interrupted endpoint veth when only one peer remains.
 - The CLI supports network apply, endpoint creation and deletion, listing, run, network deletion, and prerequisite diagnostics through `vnet doctor`.
 - The HTTP API enforces revision preconditions for mutations, returns ETags, and attaches validated request IDs.
 - A WireGuard overlay crate now validates peer identity separately from tunnel keys, enforces prefix ownership per isolated context, and has a namespace-scoped Linux reconciler. Node enrollment and a cross-host control loop are not connected yet.
 - A network-scoped DNS registry and Hickory-based authoritative UDP adapter now answer A/AAAA records without forwarding. Controller persistence, endpoint lifecycle wiring, and routing DNS traffic from workloads are not connected yet.
-- A separate identity store provides expiring one-time enrollment tokens, authorized prefixes, key rotation, and revocation. Remote enrollment transport and authenticated control-channel TLS are not connected yet.
+- A separate identity store provides expiring one-time enrollment tokens, authorized prefixes, key rotation, and revocation. The loopback admin API exposes token issuance, one-time enrollment, peer listing, key rotation, and revocation. Identity changes are not yet propagated to overlay peers; remote enrollment transport and authenticated control-channel TLS are not connected yet.
 
 The daemon API stores desired state. It is loopback-only, requires a protected bearer-token file, and caps request bodies. The `vnet-agent` process periodically reconciles persisted desired state into the local dataplane and records applied revisions and failures. Do not expose or tunnel the API; remote TLS and remote access are not supported.
 
@@ -24,7 +25,7 @@ The daemon API stores desired state. It is loopback-only, requires a protected b
 
 | Design area | State | Remaining work |
 |---|---|---|
-| v0.1 local namespaces, addressing, routing, CLI, default deny | Partial | Crash recovery, overlapping-network integration coverage, and supported kernel matrix |
+| v0.1 local namespaces, addressing, routing, CLI, default deny | Partial | Broader crash recovery for stale namespaces and partial firewall state, overlapping-network integration coverage, and supported kernel matrix |
 | v0.2 declarative policy, anti-spoofing, privilege separation | Partial | Policy and source validation are enforced; replace direct privileged CLI operations with a narrow helper and document revocation/audit behavior |
 | v0.3 WireGuard, node enrollment, remote agents | In progress | Connect identity records to peer authorization, authenticated control transport, rotation/revocation propagation, overlay reconciler wiring, and cross-host tests |
 | v0.4 private DNS, NAT, ingress, integrations | In progress | DNS registry and UDP adapter exist; add persistence, agent lifecycle wiring, DNS routes/resolver config, gateway/NAT enforcement and workload adapters |
@@ -42,13 +43,15 @@ The CI workflow runs formatting, Clippy with warnings denied, Rust tests, and a 
 - Two networks with overlapping IPv4 prefixes and addresses reach only their own same-address service.
 - Endpoints have no default route.
 - `vnet run` preserves a nonzero workload exit status, forwards termination signals, and cleans up after exit.
+- A privileged dataplane test moves one endpoint veth peer out of its namespace, then verifies reconciliation restores the pair.
+- Identity API tests cover one-time token enrollment, active peer listing, expected-key rotation, revocation, and authentication.
 
 Local WSL2 runs also confirmed those paths using Linux 6.18, `iproute2`, and `nftables`. This is not a substitute for the design's multi-distribution test matrix, stress tests, performance measurements, failure injection, or independent security review.
 
 ## Deliberate current limits
 
-- No remote node can join or exchange packets with another host. WireGuard is not configured by this implementation, even when `encryption = "wireguard"` appears in desired config.
+- The local identity API can register authorized node keys, but no remote node can join or exchange packets with another host. WireGuard is not wired to controller or agent desired state, even when `encryption = "wireguard"` appears in desired config.
 - `dns.enabled`, gateway/NAT fields, and workload integration sections are schema only and are not active services.
-- The HTTP API has no remote TLS and binds only to loopback; it requires a local bearer token and limits request size.
+- The HTTP API has no remote TLS and binds only to loopback; it requires a local bearer token and limits request size. Identity management uses the same administrator token and is not a remote enrollment protocol.
 - The Rust dataplane invokes Linux `ip`, `sysctl`, and `nft` commands. It is not netlink based and has not had independent security review.
 - vNET network namespaces do not provide filesystem or process isolation. Workloads share the host filesystem view unless the operator supplies another isolation layer.

@@ -16,6 +16,9 @@ const MAX_TOKEN_FILE_BYTES: u64 = 4098;
 struct Args {
     #[arg(long, env = "VNET_DB", default_value = "vnet.db")]
     db: PathBuf,
+    /// Separate node identity and enrollment database (defaults beside --db).
+    #[arg(long, env = "VNET_IDENTITY_DB")]
+    identity_db: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8787")]
     listen: SocketAddr,
     /// File containing the management API bearer token.
@@ -37,13 +40,26 @@ async fn main() -> Result<()> {
             args.api_token_file.display()
         )
     })?;
-    let store = Store::open(args.db)?;
+    let identity_db = args
+        .identity_db
+        .unwrap_or_else(|| args.db.with_extension("identity.db"));
+    let store = Store::open(&args.db)?;
+    let identity = vnet_identity::IdentityStore::open(&identity_db).with_context(|| {
+        format!(
+            "failed to open identity database `{}`",
+            identity_db.display()
+        )
+    })?;
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     eprintln!(
         "vnetd API listening on http://{} (loopback only)",
         args.listen
     );
-    axum::serve(listener, vnet_api::router(store, token)).await?;
+    axum::serve(
+        listener,
+        vnet_api::router_with_identity(store, identity, token),
+    )
+    .await?;
     Ok(())
 }
 

@@ -257,6 +257,22 @@ mod linux {
         output.is_ok_and(|o| o.status.success())
     }
 
+    fn remove_link(namespace: Option<&str>, name: &str) -> Result<(), DataplaneError> {
+        if !link_exists(namespace, name) {
+            return Ok(());
+        }
+        let result = match namespace {
+            Some(ns) => checked("ip", &["-n", ns, "link", "del", "dev", name]),
+            None => checked("ip", &["link", "del", "dev", name]),
+        };
+        if let Err(error) = result
+            && link_exists(namespace, name)
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn ensure_namespace(name: &str) -> Result<(), DataplaneError> {
         if !ns_exists(name) {
             checked("ip", &["netns", "add", name])?;
@@ -322,10 +338,18 @@ mod linux {
         let peer = peer_if(endpoint);
         let rif = router_if(endpoint);
         let ens = endpoint_name(endpoint);
-        if !link_exists(Some(router), &rif)
-            && !link_exists(Some(&ens), "eth0")
-            && !link_exists(None, &host)
-        {
+        let router_link = link_exists(Some(router), &rif);
+        let endpoint_link = link_exists(Some(&ens), "eth0");
+        let host_link = link_exists(None, &host);
+        if router_link != endpoint_link || host_link {
+            // A process may stop between veth creation and moving both ends to
+            // their namespaces. Discard the partial pair so a later revision
+            // can recreate it from the persisted desired state.
+            remove_link(Some(&ens), "eth0")?;
+            remove_link(Some(router), &rif)?;
+            remove_link(None, &host)?;
+        }
+        if !link_exists(Some(router), &rif) && !link_exists(Some(&ens), "eth0") {
             checked(
                 "ip",
                 &["link", "add", &host, "type", "veth", "peer", "name", &peer],
@@ -627,12 +651,8 @@ mod linux {
         }
         let router = router_name(&endpoint.network);
         let rif = router_if(endpoint);
-        if ns_exists(&router)
-            && link_exists(Some(&router), &rif)
-            && let Err(error) = checked("ip", &["-n", &router, "link", "del", &rif])
-            && link_exists(Some(&router), &rif)
-        {
-            return Err(error);
+        if ns_exists(&router) {
+            remove_link(Some(&router), &rif)?;
         }
         Ok(())
     }
@@ -728,6 +748,60 @@ mod linux {
         Ok(status
             .code()
             .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use ipnet::IpNet;
+        use std::{net::IpAddr, str::FromStr};
+        use vnet_core::{NetworkSpec, SubnetSpec};
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn linux_backend_repairs_a_partial_endpoint_link_after_restart() {
+            let network = format!("recovery-{}", std::process::id());
+            let config = NetworkConfig {
+                network: NetworkSpec {
+                    name: network.clone(),
+                    cidr: IpNet::from_str("10.211.0.0/16").unwrap(),
+                    default_policy: "deny".into(),
+                    encryption: "wireguard".into(),
+                },
+                subnets: vec![SubnetSpec {
+                    name: "workload".into(),
+                    cidr: IpNet::from_str("10.211.1.0/24").unwrap(),
+                }],
+                policies: vec![],
+                dns: None,
+                gateway: None,
+            };
+            let endpoint = Endpoint {
+                id: "recovery-endpoint".into(),
+                network: network.clone(),
+                subnet: "workload".into(),
+                name: "worker".into(),
+                address: IpAddr::from_str("10.211.1.2").unwrap(),
+            };
+            let router = router_name(&network);
+            let rif = router_if(&endpoint);
+            let ens = endpoint_name(&endpoint);
+
+            reconcile(&config, std::slice::from_ref(&endpoint)).unwrap();
+            checked("ip", &["-n", &router, "link", "set", &rif, "netns", "1"]).unwrap();
+            assert!(!link_exists(Some(&router), &rif));
+            assert!(link_exists(Some(&ens), "eth0"));
+
+            let recovery = reconcile(&config, std::slice::from_ref(&endpoint));
+            let repaired = link_exists(Some(&router), &rif)
+                && link_exists(Some(&ens), "eth0")
+                && recovery.is_ok();
+            remove_network(&network, std::slice::from_ref(&endpoint)).unwrap();
+            assert!(
+                repaired,
+                "partial veth state was not repaired: {recovery:?}"
+            );
+        }
     }
 }
 

@@ -12,6 +12,7 @@ openssl rand -hex 32 > "$HOME/.config/vnet/api.token"
 chmod 600 "$HOME/.config/vnet/api.token"
 cargo run -p vnet-cli --bin vnetd -- \
   --db "$HOME/.local/share/vnet/vnet.db" \
+  --identity-db "$HOME/.local/share/vnet/vnet.identity.db" \
   --api-token-file "$HOME/.config/vnet/api.token"
 ```
 
@@ -40,6 +41,11 @@ Every response carries an `X-Request-ID`. Clients may supply a 1–128 character
 | `GET` | `/v1/networks/{name}/endpoints` | Stored endpoints for a network |
 | `POST` | `/v1/networks/{name}/endpoints` | Allocate an endpoint address from a named subnet; requires `If-Match`; JSON body: `{"subnet":"frontend","name":"web"}` |
 | `DELETE` | `/v1/networks/{name}/endpoints/{endpoint}` | Mark an endpoint for removal; requires `If-Match`; returns `202` |
+| `POST` | `/v1/identity/enrollments` | Issue a one-time enrollment token bound to an identity and approved prefixes; body: `{"identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}` |
+| `POST` | `/v1/identity/enroll` | Consume an enrollment token and register a WireGuard public key; body: `{"token":"...","tunnelPublicKey":"..."}` |
+| `PUT` | `/v1/identity/nodes/{identity}/key` | Rotate a node key with `expectedCurrentKey` and `newKey`; returns `204` |
+| `DELETE` | `/v1/identity/nodes/{identity}` | Revoke a node; returns `204` |
+| `GET` | `/v1/identity/peers` | Active authorized identities, tunnel public keys, and allowed prefixes |
 
 Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence. A remote SDK/client is not implemented yet.
 
@@ -53,3 +59,5 @@ curl --fail --silent --show-error \
 ```
 
 Keep the token out of shell history, logs, and shared files. Do not bind this API to a non-loopback address or expose it through a tunnel.
+
+Identity state is stored separately from desired network state (by default, `vnet.identity.db` beside `vnet.db`). Enrollment tokens are returned only at creation, expire after at most 24 hours, and are consumed once. All identity routes currently require the same local administrator bearer token as other `/v1` routes. This is not a remote enrollment protocol: authenticated TLS, a remote control channel, finer-grained credentials, and request rate limiting remain future work.

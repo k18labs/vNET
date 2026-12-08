@@ -20,6 +20,7 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 use vnet_controller::{Store, StoreError};
+use vnet_identity::{IdentityError, IdentityStore};
 
 /// Maximum accepted request body for management API routes.
 pub const MAX_REQUEST_BODY_BYTES: usize = 64 * 1024;
@@ -87,10 +88,20 @@ impl std::error::Error for TokenError {}
 #[derive(Clone)]
 struct ApiState {
     store: Store,
+    identity: Option<IdentityStore>,
 }
 
 pub fn router(store: Store, token: ApiToken) -> Router {
-    let api = Router::new()
+    build_router(store, None, token)
+}
+
+/// Builds the local management API with node enrollment and peer authorization routes.
+pub fn router_with_identity(store: Store, identity: IdentityStore, token: ApiToken) -> Router {
+    build_router(store, Some(identity), token)
+}
+
+fn build_router(store: Store, identity: Option<IdentityStore>, token: ApiToken) -> Router {
+    let mut api = Router::new()
         .route("/v1/networks", get(networks).post(apply_network))
         .route("/v1/networks/{name}", get(network).delete(delete_network))
         .route("/v1/networks/{name}/status", get(network_status))
@@ -101,10 +112,28 @@ pub fn router(store: Store, token: ApiToken) -> Router {
         .route(
             "/v1/networks/{name}/endpoints/{endpoint}",
             axum::routing::delete(delete_endpoint),
-        )
+        );
+    if identity.is_some() {
+        api = api
+            .route(
+                "/v1/identity/enrollments",
+                axum::routing::post(issue_enrollment),
+            )
+            .route("/v1/identity/enroll", axum::routing::post(enroll_node))
+            .route("/v1/identity/peers", get(identity_peers))
+            .route(
+                "/v1/identity/nodes/{identity}/key",
+                axum::routing::put(rotate_identity_key),
+            )
+            .route(
+                "/v1/identity/nodes/{identity}",
+                axum::routing::delete(revoke_identity),
+            );
+    }
+    let api = api
         .route_layer(middleware::from_fn_with_state(token, authorize))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(ApiState { store });
+        .with_state(ApiState { store, identity });
 
     Router::new()
         .route(
@@ -291,9 +320,142 @@ async fn endpoints(
     ))
 }
 
+const MAX_ENROLLMENT_LIFETIME_SECONDS: u64 = 24 * 60 * 60;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct IssueEnrollment {
+    identity: String,
+    prefixes: Vec<ipnet::IpNet>,
+    expires_in_seconds: u64,
+}
+
+async fn issue_enrollment(
+    State(s): State<ApiState>,
+    Json(body): Json<IssueEnrollment>,
+) -> Result<Response, ApiError> {
+    if !(1..=MAX_ENROLLMENT_LIFETIME_SECONDS).contains(&body.expires_in_seconds) {
+        return Err(ProtocolError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_enrollment_lifetime",
+            message: "expiresInSeconds must be between 1 and 86400",
+        }
+        .into());
+    }
+    let expires_at = unix_time_seconds()?
+        .checked_add(body.expires_in_seconds as i64)
+        .ok_or(ProtocolError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_enrollment_lifetime",
+            message: "enrollment expiry is out of range",
+        })?;
+    let token = s
+        .identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .issue_enrollment(&body.identity, &body.prefixes, expires_at)?;
+    Ok((
+        StatusCode::CREATED,
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(serde_json::json!({"token":token.secret,"expiresAt":token.expires_at})),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EnrollNode {
+    token: String,
+    tunnel_public_key: String,
+}
+
+async fn enroll_node(
+    State(s): State<ApiState>,
+    Json(body): Json<EnrollNode>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let node = s
+        .identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .enroll(&body.token, &body.tunnel_public_key, unix_time_seconds()?)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "identity":node.identity,
+            "tunnelPublicKey":node.tunnel_public_key,
+            "authorizedPrefixes":node.authorized_prefixes,
+        })),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RotateIdentityKey {
+    expected_current_key: String,
+    new_key: String,
+}
+
+async fn rotate_identity_key(
+    State(s): State<ApiState>,
+    Path(identity): Path<String>,
+    Json(body): Json<RotateIdentityKey>,
+) -> Result<StatusCode, ApiError> {
+    s.identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .rotate_key(&identity, &body.expected_current_key, &body.new_key)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn revoke_identity(
+    State(s): State<ApiState>,
+    Path(identity): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    s.identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .revoke(&identity)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn identity_peers(State(s): State<ApiState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let items = s
+        .identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .authorized_peers()?
+        .into_iter()
+        .map(|peer| {
+            serde_json::json!({
+                "identity":peer.identity,
+                "tunnelPublicKey":peer.tunnel_public_key,
+                "allowedPrefixes":peer.allowed_prefixes,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(Json(serde_json::json!({"items":items})))
+}
+
+fn unix_time_seconds() -> Result<i64, ProtocolError> {
+    let seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ProtocolError {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "clock_error",
+            message: "system clock is before the Unix epoch",
+        })?
+        .as_secs();
+    i64::try_from(seconds).map_err(|_| ProtocolError {
+        status: StatusCode::INTERNAL_SERVER_ERROR,
+        code: "clock_error",
+        message: "system clock is out of range",
+    })
+}
+
 #[derive(Debug)]
 enum ApiError {
     Store(StoreError),
+    Identity(IdentityError),
     Protocol(ProtocolError),
 }
 impl From<StoreError> for ApiError {
@@ -306,11 +468,17 @@ impl From<ProtocolError> for ApiError {
         Self::Protocol(value)
     }
 }
+impl From<IdentityError> for ApiError {
+    fn from(value: IdentityError) -> Self {
+        Self::Identity(value)
+    }
+}
 impl axum::response::IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         let error = match self {
             ApiError::Store(error) => error,
             ApiError::Protocol(error) => return error.into_response(),
+            ApiError::Identity(error) => return identity_error(error),
         };
         if let StoreError::RevisionMismatch {
             expected, current, ..
@@ -341,6 +509,30 @@ impl axum::response::IntoResponse for ApiError {
         )
             .into_response()
     }
+}
+
+fn identity_error(error: IdentityError) -> Response {
+    let (status, code) = match &error {
+        IdentityError::InvalidValue | IdentityError::EmptyPrefixes => {
+            (StatusCode::BAD_REQUEST, "invalid_identity_request")
+        }
+        IdentityError::InvalidToken => (StatusCode::UNAUTHORIZED, "invalid_enrollment_token"),
+        IdentityError::ExpiredToken => (StatusCode::GONE, "expired_enrollment_token"),
+        IdentityError::DuplicateIdentity(_)
+        | IdentityError::DuplicateKey
+        | IdentityError::PrefixConflict { .. } => (StatusCode::CONFLICT, "identity_conflict"),
+        IdentityError::NodeNotFound(_) => (StatusCode::NOT_FOUND, "node_not_found"),
+        IdentityError::RotationMismatch => (PRECONDITION_FAILED, "key_mismatch"),
+        IdentityError::Io(_)
+        | IdentityError::Sql(_)
+        | IdentityError::Random(_)
+        | IdentityError::Stored(_) => (StatusCode::INTERNAL_SERVER_ERROR, "identity_store_error"),
+    };
+    (
+        status,
+        Json(serde_json::json!({"error":{"code":code,"message":error.to_string()}})),
+    )
+        .into_response()
 }
 
 #[derive(Debug)]
@@ -410,6 +602,14 @@ mod tests {
 
     fn test_router() -> Router {
         router(Store::in_memory().unwrap(), ApiToken::new(TOKEN).unwrap())
+    }
+
+    fn identity_router() -> Router {
+        router_with_identity(
+            Store::in_memory().unwrap(),
+            vnet_identity::IdentityStore::in_memory().unwrap(),
+            ApiToken::new(TOKEN).unwrap(),
+        )
     }
 
     fn network_body() -> &'static str {
@@ -631,5 +831,137 @@ mod tests {
             .unwrap();
         assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
         assert!(invalid.headers().get(&X_REQUEST_ID).is_some());
+    }
+
+    #[tokio::test]
+    async fn identity_enrollment_lifecycle_is_exposed_to_authenticated_admins() {
+        const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let app = identity_router();
+        let issued = app.clone().oneshot(
+            authorized(Request::post("/v1/identity/enrollments"))
+                .body(Body::from(r#"{"identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
+        ).await.unwrap();
+        assert_eq!(issued.status(), StatusCode::CREATED);
+        let issued: serde_json::Value =
+            serde_json::from_slice(&to_bytes(issued.into_body(), 4096).await.unwrap()).unwrap();
+        let secret = issued["token"].as_str().unwrap();
+
+        let enrolled = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/identity/enroll"))
+                    .body(Body::from(
+                        serde_json::json!({"token":secret,"tunnelPublicKey":KEY_A}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enrolled.status(), StatusCode::CREATED);
+
+        let stale_rotation = app
+            .clone()
+            .oneshot(
+                authorized(Request::put("/v1/identity/nodes/node-a/key"))
+                    .body(Body::from(
+                        serde_json::json!({"expectedCurrentKey":KEY_B,"newKey":KEY_B}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale_rotation.status(), PRECONDITION_FAILED);
+
+        let rotated = app
+            .clone()
+            .oneshot(
+                authorized(Request::put("/v1/identity/nodes/node-a/key"))
+                    .body(Body::from(
+                        serde_json::json!({"expectedCurrentKey":KEY_A,"newKey":KEY_B}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rotated.status(), StatusCode::NO_CONTENT);
+
+        let peers = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/identity/peers"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let peers: serde_json::Value =
+            serde_json::from_slice(&to_bytes(peers.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(peers["items"][0]["identity"], "node-a");
+        assert_eq!(peers["items"][0]["tunnelPublicKey"], KEY_B);
+
+        let revoked = app
+            .clone()
+            .oneshot(
+                authorized(Request::delete("/v1/identity/nodes/node-a"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        let peers = app
+            .oneshot(
+                authorized(Request::get("/v1/identity/peers"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let peers: serde_json::Value =
+            serde_json::from_slice(&to_bytes(peers.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(peers["items"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn identity_routes_require_admin_auth_and_reject_reused_tokens() {
+        const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let app = identity_router();
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/identity/peers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let issued = app.clone().oneshot(
+            authorized(Request::post("/v1/identity/enrollments"))
+                .body(Body::from(r#"{"identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
+        ).await.unwrap();
+        let issued: serde_json::Value =
+            serde_json::from_slice(&to_bytes(issued.into_body(), 4096).await.unwrap()).unwrap();
+        let body = serde_json::json!({"token":issued["token"],"tunnelPublicKey":KEY_A}).to_string();
+        let first = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/identity/enroll"))
+                    .body(Body::from(body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::CREATED);
+        let reused = app
+            .oneshot(
+                authorized(Request::post("/v1/identity/enroll"))
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reused.status(), StatusCode::UNAUTHORIZED);
     }
 }

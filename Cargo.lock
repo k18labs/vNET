@@ -1364,6 +1364,7 @@ name = "vnet-api"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "ipnet",
  "serde",
  "serde_json",
  "subtle",
@@ -1371,6 +1372,7 @@ dependencies = [
  "tower",
  "vnet-controller",
  "vnet-core",
+ "vnet-identity",
 ]
 
 [[package]]
@@ -1388,6 +1390,7 @@ dependencies = [
  "vnet-controller",
  "vnet-core",
  "vnet-dataplane",
+ "vnet-identity",
 ]
 
 [[package]]

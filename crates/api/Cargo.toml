@@ -8,12 +8,14 @@ rust-version.workspace = true
 
 [dependencies]
 axum.workspace = true
+ipnet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle = "2"
 tokio.workspace = true
 vnet-core = { path = "../core" }
 vnet-controller = { path = "../controller" }
+vnet-identity = { path = "../identity" }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

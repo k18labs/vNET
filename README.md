@@ -2,7 +2,7 @@
 
 vNET is a self-hosted virtual networking platform for Linux, written in Rust. It is designed around isolated L3 networks, default-deny authorization, durable desired state, and encrypted WireGuard overlays.
 
-> **Development status:** early implementation. The v0.1 local dataplane is functional for Linux: each network has a private router namespace, endpoints have isolated namespaces and routed veth links, and `nftables` enforces default-deny plus configured TCP/UDP/ICMP policies. The CLI supports endpoint lifecycle and `vnet run`. Distributed enrollment, WireGuard reconciliation, private DNS, gateways, management authentication, durable agent status, and independent security review are still incomplete. Do not use this version to isolate production workloads.
+> **Development status:** early implementation. The v0.1 local dataplane is functional for Linux: each network has a private router namespace, endpoints have isolated namespaces and routed veth links, and `nftables` enforces default-deny plus configured TCP/UDP/ICMP policies. The CLI supports endpoint lifecycle and `vnet run`. A local admin API supports one-time node enrollment and key management, but remote enrollment, WireGuard peer propagation, private DNS workload integration, gateways, remote management access, and independent security review are still incomplete. Do not use this version to isolate production workloads.
 
 ## Workspace
 
@@ -42,7 +42,7 @@ cargo run -p vnet-cli --bin vnetd -- --api-token-file "$HOME/.config/vnet/api.to
 
 `apply` validates and persists configuration, then reconciles local Linux namespaces and the firewall. It requires root or equivalent `CAP_NET_ADMIN` access. IPv4 reserves its first usable subnet address; IPv6 reserves the subnet-router anycast address. Cross-host encryption, DNS, and gateway configuration remain desired-state fields until those services are implemented. See [DESIGN.md](DESIGN.md) for the target architecture and release acceptance criteria.
 
-The overlay, identity, and DNS crates are implementation foundations; they are not yet connected to the controller and agent for cross-host routing, enrollment, or workload DNS. `vnet-agent` uses the same database as `vnetd` and must run with the Linux networking privileges needed to apply desired state:
+The identity API is available only through the loopback management API and stores records separately; identity changes are not yet propagated to agents or WireGuard peers. The overlay and DNS crates are also foundations, not yet connected to the controller and agent for cross-host routing or workload DNS. `vnet-agent` uses the same desired-state database as `vnetd` and must run with the Linux networking privileges needed to apply desired state:
 
 ```sh
 sudo cargo run -p vnet-agent -- --db "$HOME/.local/share/vnet/vnet.db"

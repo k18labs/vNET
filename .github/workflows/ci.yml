@@ -32,3 +32,5 @@ jobs:
         run: sudo bash tests/integration/local_network.sh target/debug/vnet
       - name: Exercise WireGuard overlay between namespaces
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test -p vnet-overlay --lib linux_backend_establishes_encrypted_connectivity_between_namespaces -- --ignored
+      - name: Exercise endpoint crash recovery
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test -p vnet-dataplane --lib linux_backend_repairs_a_partial_endpoint_link_after_restart -- --ignored
