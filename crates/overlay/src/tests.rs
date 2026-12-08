@@ -7,6 +7,7 @@ const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
 #[derive(Default)]
 struct MockBackend {
+    fail_peer_update: bool,
     state: BackendState,
     operations: Vec<String>,
 }
@@ -39,7 +40,13 @@ impl Backend for MockBackend {
     }
     fn upsert_peer(&mut self, _: &OverlayContext, peer: &PeerState) -> Result<(), Self::Error> {
         self.operations.push(format!("peer+{}", peer.public_key));
-        self.state.peers.replace(peer.clone());
+        if std::mem::take(&mut self.fail_peer_update) {
+            return Err(std::io::Error::other("peer update interrupted"));
+        }
+        self.state
+            .peers
+            .retain(|old| old.public_key != peer.public_key);
+        self.state.peers.insert(peer.clone());
         Ok(())
     }
     fn remove_peer(&mut self, _: &OverlayContext, key: &PublicKey) -> Result<(), Self::Error> {
@@ -52,9 +59,9 @@ impl Backend for MockBackend {
         self.state.routes.replace(route.clone());
         Ok(())
     }
-    fn remove_route(&mut self, _: &OverlayContext, route: &RouteState) -> Result<(), Self::Error> {
-        self.operations.push(format!("route-{}", route.prefix));
-        self.state.routes.remove(route);
+    fn remove_route(&mut self, _: &OverlayContext, prefix: IpNet) -> Result<(), Self::Error> {
+        self.operations.push(format!("route-{prefix}"));
+        self.state.routes.retain(|route| route.prefix != prefix);
         Ok(())
     }
 }
@@ -202,8 +209,10 @@ fn reconcile_removes_stale_state_before_installing_authorized_route() {
             local_addresses: BTreeSet::new(),
             peers: [stale_peer].into(),
             routes: [stale_route].into(),
+            ..Default::default()
         },
         operations: Vec::new(),
+        ..Default::default()
     };
     reconcile(&mut backend, &desired).unwrap();
     assert!(backend.operations[0].starts_with("route-"));
@@ -215,6 +224,42 @@ fn reconcile_removes_stale_state_before_installing_authorized_route() {
 }
 
 #[test]
+fn failed_endpoint_update_retains_current_peer_and_retries_in_place() {
+    let mut desired = config(vec![peer("node", KEY_A, &["10.1.0.0/24"])]);
+    let mut backend = MockBackend::default();
+    reconcile(&mut backend, &desired).unwrap();
+    let before = backend.state.clone();
+    desired.peers[0].endpoint = Some("192.0.2.2:51820".parse().unwrap());
+    backend.operations.clear();
+    backend.fail_peer_update = true;
+    assert!(reconcile(&mut backend, &desired).is_err());
+    assert_eq!(backend.state, before);
+    reconcile(&mut backend, &desired).unwrap();
+    assert_eq!(
+        backend.operations,
+        [format!("peer+{KEY_A}"), format!("peer+{KEY_A}")]
+    );
+    assert_eq!(
+        backend.state.peers.first().unwrap().endpoint,
+        desired.peers[0].endpoint
+    );
+}
+
+#[test]
+fn conflicting_workload_destination_stops_before_any_backend_mutation() {
+    let desired = config(vec![peer("node", KEY_A, &["10.1.0.2/32"])]);
+    let mut backend = MockBackend::default();
+    backend
+        .state
+        .reserved_prefixes
+        .insert("10.1.0.2/32".parse().unwrap());
+    let before = backend.state.clone();
+    assert!(reconcile(&mut backend, &desired).is_err());
+    assert_eq!(backend.state, before);
+    assert!(backend.operations.is_empty());
+}
+
+#[test]
 fn reconcile_is_idempotent_after_restart_inspection() {
     let desired = config(vec![peer("node", KEY_A, &["10.1.0.0/24"])]);
     let mut first = MockBackend::default();
@@ -222,6 +267,7 @@ fn reconcile_is_idempotent_after_restart_inspection() {
     let mut restarted = MockBackend {
         state: first.state,
         operations: Vec::new(),
+        ..Default::default()
     };
     reconcile(&mut restarted, &desired).unwrap();
     assert!(restarted.operations.is_empty());
@@ -246,8 +292,10 @@ fn reconcile_replaces_local_addresses_and_clears_a_stale_port() {
             local_addresses: ["10.8.0.1/24".parse().unwrap()].into(),
             peers: BTreeSet::new(),
             routes: BTreeSet::new(),
+            ..Default::default()
         },
         operations: Vec::new(),
+        ..Default::default()
     };
     reconcile(&mut backend, &desired).unwrap();
     assert_eq!(backend.state.listen_port, None);
@@ -294,6 +342,7 @@ fn reconcile_rotates_the_local_key_even_when_the_port_is_unchanged() {
             ..BackendState::default()
         },
         operations: Vec::new(),
+        ..Default::default()
     };
     reconcile(&mut backend, &desired).unwrap();
     assert_eq!(backend.operations, vec!["interface"]);

@@ -70,6 +70,8 @@ Use a regular private-key file with mode `0600` or stricter. The key must match 
 
 The interface defaults to `vnet-wg0`. Use `--interface` to choose a dedicated name, and use the same name on subsequent runs. If reconciliation reports that the name exists in the root namespace, choose another dedicated name or remove the existing interface only after verifying that an interrupted run created it.
 
+Workload traffic follows the subnet policies installed by `vnet apply`. Give each peer the prefixes for its remote workloads and define the permitted flows on both routers. Reconciliation rejects a destination already routed through another interface. New overlay routes use routing protocol 242 on the dedicated WireGuard interface so a retry can recognize them after peer loss.
+
 Run the command on each participating host and rerun it to apply endpoint, key, or membership changes. The command reads the current active authorization and removes peers whose enrollment has been revoked. Automatic controller-to-agent propagation remains unimplemented.
 
 See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage and current verification evidence.

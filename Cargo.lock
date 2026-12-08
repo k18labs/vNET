@@ -1820,6 +1820,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "ipnet",
+ "serde_json",
  "thiserror",
  "x25519-dalek",
 ]

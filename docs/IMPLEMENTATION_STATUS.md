@@ -55,7 +55,7 @@ Local WSL2 runs also confirmed those paths using Linux 6.18, `iproute2`, and `nf
 
 ## Deliberate current limits
 
-- WireGuard reconciliation is manual. Operators configure each peer's reachable UDP endpoint in the identity store and run `vnet overlay reconcile` on each host after membership, endpoint, or key changes. Setting `encryption = "wireguard"` alone does not configure a tunnel or propagate changes from the controller to agents. Encrypted connectivity is verified between namespaces on one Linux host. Multi-host connectivity and cross-host workload policy remain unverified.
+- WireGuard reconciliation is manual. Operators configure each peer's reachable UDP endpoint in the identity store and run `vnet overlay reconcile` on each host after membership, endpoint, or key changes. Setting `encryption = "wireguard"` alone does not configure a tunnel or propagate changes from the controller to agents. The Linux integration test applies both networks, creates workloads through the CLI, verifies a permitted encrypted flow and a denied reverse flow, and checks dual-stack revocation. Physical multi-host connectivity and policy remain unverified.
 - `dns.enabled` serves network-scoped UDP/TCP A/AAAA records locally. Gateway/NAT fields and container/VM integration sections remain schema only.
 - The HTTP API can use mutual TLS on a non-loopback bind and still requires a bearer token. Client certificates are trusted through the configured CA; all API clients currently share administrator-level bearer permissions. Remote agent enrollment and control are not implemented.
 - The Rust dataplane invokes Linux `ip`, `sysctl`, and `nft` commands. It is not netlink based and has not had independent security review.

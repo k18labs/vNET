@@ -58,8 +58,19 @@ fn apply_network(db: &Path, network: &str) {
 }
 
 fn enroll(store: &IdentityStore, network: &str, identity: &str, key: &PrivateKey, prefix: &str) {
+    enroll_prefixes(store, network, identity, key, &[prefix]);
+}
+
+fn enroll_prefixes(
+    store: &IdentityStore,
+    network: &str,
+    identity: &str,
+    key: &PrivateKey,
+    prefixes: &[&str],
+) {
+    let prefixes: Vec<_> = prefixes.iter().map(|p| p.parse().unwrap()).collect();
     let token = store
-        .issue_enrollment(network, identity, &[prefix.parse().unwrap()], 200)
+        .issue_enrollment(network, identity, &prefixes, 200)
         .unwrap();
     store
         .enroll(&token.secret, key.public_key().as_str(), 100)
@@ -290,15 +301,98 @@ impl RouterNamespace {
     }
 
     fn exec(&self, program: &str, args: &[&str]) -> String {
-        run(Command::new("ip")
-            .args(["netns", "exec", &self.0, program])
-            .args(args))
+        namespace_exec(&self.0, program, args)
     }
 }
 
 impl Drop for RouterNamespace {
     fn drop(&mut self) {
         let _ = Command::new("ip").args(["netns", "del", &self.0]).status();
+    }
+}
+
+fn namespace_exec(namespace: &str, program: &str, args: &[&str]) -> String {
+    run(Command::new("ip")
+        .args(["netns", "exec", namespace, program])
+        .args(args))
+}
+
+struct AppliedNetwork {
+    db: PathBuf,
+    name: String,
+}
+
+impl AppliedNetwork {
+    fn new(db: &Path, name: &str, local_subnet: &str) -> Self {
+        let network = Self {
+            db: db.into(),
+            name: name.into(),
+        };
+        let config = db.with_extension("toml");
+        fs::write(
+            &config,
+            format!(
+                r#"
+[network]
+name = "{name}"
+cidr = "10.254.0.0/16"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "left"
+cidr = "10.254.0.0/24"
+
+[[subnets]]
+name = "right"
+cidr = "10.254.1.0/24"
+
+[[policies]]
+name = "left-to-right-icmp"
+source = "left"
+destination = "right"
+protocol = "icmp"
+action = "allow"
+"#
+            ),
+        )
+        .unwrap();
+        run(network.command().arg("apply").arg(config));
+        run(network
+            .command()
+            .args(["endpoint", "create", name, local_subnet, "workload"]));
+        network
+    }
+
+    fn command(&self) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_vnet"));
+        command.arg("--db").arg(&self.db);
+        command
+    }
+
+    fn exec(&self, program: &str, args: &[&str]) -> String {
+        namespace_exec(
+            &vnet_dataplane::router_namespace_name(&self.name),
+            program,
+            args,
+        )
+    }
+
+    fn workload_ns(&self) -> String {
+        run(self
+            .command()
+            .args(["endpoint", "namespace", &self.name, "workload"]))
+        .trim()
+        .into()
+    }
+}
+
+impl Drop for AppliedNetwork {
+    fn drop(&mut self) {
+        let _ = self
+            .command()
+            .args(["network", "delete", &self.name])
+            .output();
     }
 }
 
@@ -310,7 +404,7 @@ fn generate_key() -> PrivateKey {
 }
 
 #[test]
-#[ignore = "requires root, iproute2, ping, wireguard-tools, and kernel WireGuard support"]
+#[ignore = "requires root, nftables, iproute2, ping, wireguard-tools, and kernel WireGuard support"]
 fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
     assert_eq!(
         run(Command::new("id").arg("-u")).trim(),
@@ -322,12 +416,12 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
     let suffix = std::process::id();
     let left_network = format!("overlay-left-{suffix}");
     let right_network = format!("overlay-right-{suffix}");
-    let left_router = RouterNamespace::new(&left_network);
-    let right_router = RouterNamespace::new(&right_network);
     let left_db = dir.0.join("left.db");
     let right_db = dir.0.join("right.db");
-    apply_network(&left_db, &left_network);
-    apply_network(&right_db, &right_network);
+    let left_router = AppliedNetwork::new(&left_db, &left_network, "left");
+    let right_router = AppliedNetwork::new(&right_db, &right_network, "right");
+    let left_workload = left_router.workload_ns();
+    let right_workload = right_router.workload_ns();
 
     let left_key = generate_key();
     let right_key = generate_key();
@@ -348,7 +442,13 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
     let right_store = IdentityStore::open(right_db.with_extension("identity.db")).unwrap();
     for (network, store) in [(&left_network, &left_store), (&right_network, &right_store)] {
         enroll(store, network, "left", &left_key, "10.254.0.0/24");
-        enroll(store, network, "right", &right_key, "10.254.1.0/24");
+        enroll_prefixes(
+            store,
+            network,
+            "right",
+            &right_key,
+            &["10.254.1.0/24", "fd42:1::/64"],
+        );
         store.set_endpoint("left", left_endpoint).unwrap();
         store.set_endpoint("right", right_endpoint).unwrap();
     }
@@ -377,21 +477,41 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
         )
         .args(["--interface", &right_if]));
     };
-    let ping_both_ways = || {
-        left_router.exec(
-            "ping",
-            &["-c", "1", "-W", "3", "-I", "10.254.0.7", "10.254.1.8"],
+    let check_workload_policy = || {
+        let ping = |namespace: &str, destination: &str| {
+            Command::new("ip")
+                .args([
+                    "netns",
+                    "exec",
+                    namespace,
+                    "ping",
+                    "-c",
+                    "1",
+                    "-W",
+                    "1",
+                    destination,
+                ])
+                .output()
+                .unwrap()
+        };
+        let allowed = ping(&left_workload, "10.254.1.2");
+        assert!(
+            allowed.status.success(),
+            "allowed workload ping failed: {}",
+            String::from_utf8_lossy(&allowed.stdout)
         );
-        right_router.exec(
-            "ping",
-            &["-c", "1", "-W", "3", "-I", "10.254.1.8", "10.254.0.7"],
+        let denied = ping(&right_workload, "10.254.0.2");
+        assert_eq!(
+            denied.status.code(),
+            Some(1),
+            "unexpected ping status for reverse flow"
         );
     };
     reconcile_left();
     reconcile_right();
-    ping_both_ways();
+    check_workload_policy();
 
-    let snapshot = |router: &RouterNamespace, interface: &str| {
+    let snapshot = |router: &AppliedNetwork, interface: &str| {
         [
             router.exec("ip", &["-o", "address", "show", "dev", interface]),
             router.exec("ip", &["route", "show", "table", "254", "dev", interface]),
@@ -399,13 +519,33 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
             router.exec("wg", &["show", interface, "latest-handshakes"]),
         ]
     };
+    let v6_route = || {
+        left_router.exec(
+            "ip",
+            &[
+                "-6",
+                "route",
+                "show",
+                "dev",
+                left_if,
+                "exact",
+                "fd42:1::/64",
+            ],
+        )
+    };
+    assert!(v6_route().contains("fd42:1::/64"));
     let left_before = snapshot(&left_router, left_if);
     let right_before = snapshot(&right_router, &right_if);
     assert!(left_before[0].contains("10.254.0.7/24"));
     assert!(right_before[0].contains("10.254.1.8/24"));
+    let left_allowed: Vec<_> = left_before[2].split_whitespace().collect();
+    assert_eq!(left_allowed[0], right_key.public_key().as_str());
     assert_eq!(
-        left_before[2].trim(),
-        format!("{}\t10.254.1.0/24", right_key.public_key())
+        left_allowed[1..]
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>(),
+        ["10.254.1.0/24", "fd42:1::/64"].into()
     );
     assert_eq!(
         right_before[2].trim(),
@@ -427,12 +567,61 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
     reconcile_right();
     assert_eq!(left_before, snapshot(&left_router, left_if));
     assert_eq!(right_before, snapshot(&right_router, &right_if));
-    ping_both_ways();
+    check_workload_policy();
 
     left_router.exec("ip", &["link", "set", "dev", left_if, "down"]);
     reconcile_left();
-    ping_both_ways();
+    check_workload_policy();
 
+    // Recover a legacy direct route and a tagged route after peer loss.
+    left_router.exec(
+        "ip",
+        &[
+            "route",
+            "replace",
+            "10.254.1.0/24",
+            "dev",
+            left_if,
+            "proto",
+            "boot",
+        ],
+    );
+    left_router.exec(
+        "wg",
+        &[
+            "set",
+            left_if,
+            "peer",
+            right_key.public_key().as_str(),
+            "remove",
+        ],
+    );
+    reconcile_left();
+    check_workload_policy();
+    assert!(v6_route().contains("fd42:1::/64"));
+
+    // Revoke a live dual-stack peer on the left. On the right, revoke after
+    // the kernel lost its peer and verify the tagged orphan is removed.
+    right_router.exec(
+        "wg",
+        &[
+            "set",
+            &right_if,
+            "peer",
+            left_key.public_key().as_str(),
+            "remove",
+        ],
+    );
+    right_store.revoke("left").unwrap();
+    reconcile_right();
+    assert!(
+        right_router
+            .exec(
+                "ip",
+                &["route", "show", "dev", &right_if, "exact", "10.254.0.0/24"]
+            )
+            .is_empty()
+    );
     left_store.revoke("right").unwrap();
     reconcile_left();
     assert!(
@@ -447,6 +636,37 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
         .filter_map(|line| line.split_whitespace().next())
         .collect();
     assert_eq!(remaining_prefixes, ["10.254.0.0/24"]);
+    assert!(v6_route().is_empty());
+}
+
+#[test]
+#[ignore = "requires root, nftables, iproute2, wireguard-tools, and kernel WireGuard support"]
+fn cli_preserves_workload_route_when_remote_authorization_conflicts() {
+    let dir = TestDirectory::new();
+    let db = dir.0.join("conflict.db");
+    let network = format!("overlay-conflict-{}", std::process::id());
+    let _applied = AppliedNetwork::new(&db, &network, "left");
+    let router = vnet_dataplane::router_namespace_name(&network);
+    let workload_route =
+        || run(Command::new("ip").args(["-n", &router, "route", "show", "exact", "10.254.0.2/32"]));
+    let before = workload_route();
+    assert!(before.contains("dev "), "missing local endpoint route");
+    let store = IdentityStore::open(db.with_extension("identity.db")).unwrap();
+    let key = generate_key();
+    enroll(&store, &network, "local", &key, "10.254.9.0/24");
+    enroll(&store, &network, "remote", &generate_key(), "10.254.0.2/32");
+    let key_file = dir.0.join("local.key");
+    write_key_file(&key_file, key.expose_secret(), 0o600);
+    let output = overlay_command(&db, &network, "local", &key_file, &["10.254.9.7/32"], 51820)
+        .output()
+        .unwrap();
+    assert_overlay_error(output, "10.254.0.2/32");
+    assert_eq!(workload_route(), before);
+    assert!(
+        run(Command::new("ip").args(["netns", "exec", &router, "wg", "show", "interfaces"]))
+            .trim()
+            .is_empty()
+    );
 }
 
 struct RootInterface(String);

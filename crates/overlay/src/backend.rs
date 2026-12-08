@@ -16,6 +16,13 @@ pub struct BackendState {
     pub local_addresses: BTreeSet<IpNet>,
     pub peers: BTreeSet<PeerState>,
     pub routes: BTreeSet<RouteState>,
+    /// Destinations occupied by foreign or protected routes in this table.
+    pub reserved_prefixes: BTreeSet<IpNet>,
+    /// Tagged overlay routes left behind by an interrupted peer update.
+    pub orphaned_prefixes: BTreeSet<IpNet>,
+    /// Untagged direct routes on the dedicated device without a current peer.
+    /// They may serve an exact active authorization, but are never deleted on sight.
+    pub unclaimed_legacy_prefixes: BTreeSet<IpNet>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PeerState {
@@ -61,11 +68,7 @@ pub trait Backend {
         context: &OverlayContext,
         route: &RouteState,
     ) -> Result<(), Self::Error>;
-    fn remove_route(
-        &mut self,
-        context: &OverlayContext,
-        route: &RouteState,
-    ) -> Result<(), Self::Error>;
+    fn remove_route(&mut self, context: &OverlayContext, prefix: IpNet) -> Result<(), Self::Error>;
 }
 
 /// Production Linux backend using only direct argv-based process execution.
@@ -169,51 +172,38 @@ impl LinuxBackend {
 impl Backend for LinuxBackend {
     type Error = io::Error;
     fn inspect(&mut self, context: &OverlayContext) -> io::Result<BackendState> {
-        let Some(interface_up) =
-            Self::interface_is_up(context.namespace(), context.interface().as_str())?
-        else {
-            return Ok(BackendState::default());
-        };
-        let mut addresses = Self::command(context, "ip");
-        addresses.args(["-o", "address", "show", "dev", context.interface().as_str()]);
-        let local_addresses = parse_addresses(&Self::checked_text(addresses)?)?;
-        let (local_public_key, listen_port, peers) = inspect_wg(context)?;
-        let owners: BTreeMap<IpNet, PublicKey> = peers
+        let mut state = BackendState::default();
+        if let Some(up) = Self::interface_is_up(context.namespace(), context.interface().as_str())?
+        {
+            let mut addresses = Self::command(context, "ip");
+            addresses.args(["-o", "address", "show", "dev", context.interface().as_str()]);
+            state.interface_configured = up;
+            state.local_addresses = parse_addresses(&Self::checked_text(addresses)?)?;
+            (state.local_public_key, state.listen_port, state.peers) = inspect_wg(context)?;
+        }
+        let owners = state
+            .peers
             .iter()
-            .flat_map(|p| {
-                p.allowed_prefixes
+            .flat_map(|peer| {
+                peer.allowed_prefixes
                     .iter()
-                    .map(|n| (*n, p.public_key.clone()))
+                    .map(|prefix| (*prefix, peer.public_key.clone()))
             })
             .collect();
-        let mut routes = BTreeSet::new();
         for (family, default) in [("-4", "0.0.0.0/0"), ("-6", "::/0")] {
             let mut command = Self::command(context, "ip");
-            command.args([
-                "-o",
-                family,
-                "route",
-                "show",
-                "table",
-                &context.route_table().to_string(),
-                "dev",
-                context.interface().as_str(),
-            ]);
-            routes.extend(parse_routes(
+            // A fresh namespace may have no routes in the selected family/table.
+            // Dumping existing tables also works before the WireGuard device exists.
+            command.args(["-N", "-d", "-j", family, "route", "show", "table", "all"]);
+            inspect_routes(
                 &Self::checked_text(command)?,
-                &owners,
+                context,
                 default,
-                &local_addresses,
-            )?);
+                &owners,
+                &mut state,
+            )?;
         }
-        Ok(BackendState {
-            interface_configured: interface_up,
-            local_public_key,
-            listen_port,
-            local_addresses,
-            peers,
-            routes,
-        })
+        Ok(state)
     }
     fn configure_interface(
         &mut self,
@@ -319,9 +309,10 @@ impl Backend for LinuxBackend {
         if let Some(v) = peer.endpoint {
             c.args(["endpoint", &v.to_string()]);
         }
-        if let Some(v) = peer.persistent_keepalive {
-            c.args(["persistent-keepalive", &v.to_string()]);
-        }
+        c.args([
+            "persistent-keepalive",
+            &peer.persistent_keepalive.unwrap_or(0).to_string(),
+        ]);
         Self::checked(c)
     }
     fn remove_peer(&mut self, context: &OverlayContext, key: &PublicKey) -> io::Result<()> {
@@ -339,8 +330,10 @@ impl Backend for LinuxBackend {
         let mut c = Self::command(context, "ip");
         c.args([
             "route",
-            "replace",
+            "add",
             &route.prefix.to_string(),
+            "proto",
+            OVERLAY_ROUTE_PROTOCOL,
             "dev",
             context.interface().as_str(),
             "table",
@@ -348,12 +341,12 @@ impl Backend for LinuxBackend {
         ]);
         Self::checked(c)
     }
-    fn remove_route(&mut self, context: &OverlayContext, route: &RouteState) -> io::Result<()> {
+    fn remove_route(&mut self, context: &OverlayContext, prefix: IpNet) -> io::Result<()> {
         let mut c = Self::command(context, "ip");
         c.args([
             "route",
             "del",
-            &route.prefix.to_string(),
+            &prefix.to_string(),
             "dev",
             context.interface().as_str(),
             "table",
@@ -397,9 +390,8 @@ fn inspect_wg(
             .transpose()?;
         let prefixes = allowed.get(line).map(String::as_str).unwrap_or("(none)");
         let allowed_prefixes = prefixes
-            .split(',')
-            .map(str::trim)
-            .filter(|v| !v.is_empty() && *v != "(none)")
+            .split_whitespace()
+            .filter(|v| *v != "(none)")
             .map(|v| v.parse().map_err(|_| invalid("invalid wg allowed-ip")))
             .collect::<Result<_, _>>()?;
         let keepalive = keepalives
@@ -434,52 +426,70 @@ fn parse_addresses(text: &str) -> io::Result<BTreeSet<IpNet>> {
         .map(|s| s.parse().map_err(|_| invalid("invalid interface address")))
         .collect()
 }
-fn parse_routes(
+// Private routing-protocol number for routes created on vNET's dedicated device.
+const OVERLAY_ROUTE_PROTOCOL: &str = "242";
+
+fn inspect_routes(
     text: &str,
-    owners: &BTreeMap<IpNet, PublicKey>,
+    context: &OverlayContext,
     default: &str,
-    local_addresses: &BTreeSet<IpNet>,
-) -> io::Result<BTreeSet<RouteState>> {
-    let mut routes = BTreeSet::new();
-    for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let mut fields = line.split_whitespace();
-        let first = fields.next().ok_or_else(|| invalid("invalid route"))?;
-        let prefix: IpNet = if first == "default" {
-            default
-                .parse()
-                .map_err(|_| invalid("invalid default route"))?
-        } else {
-            first.parse::<IpNet>().or_else(|_| {
-                let address = first
-                    .parse::<std::net::IpAddr>()
-                    .map_err(|_| invalid("invalid route prefix"))?;
-                IpNet::new(address, if address.is_ipv4() { 32 } else { 128 })
-                    .map_err(|_| invalid("invalid host route"))
-            })?
-        };
-        if local_addresses
-            .iter()
-            .any(|address| address.trunc() == prefix)
-            && fields
-                .collect::<Vec<_>>()
-                .windows(2)
-                .any(|pair| pair == ["proto", "kernel"])
+    owners: &BTreeMap<IpNet, PublicKey>,
+    state: &mut BackendState,
+) -> io::Result<()> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(text).map_err(io::Error::other)?;
+    for row in rows {
+        let table = row["table"]
+            .as_str()
+            .and_then(|s| s.parse::<u32>().ok())
+            .or_else(|| row["table"].as_u64().and_then(|n| u32::try_from(n).ok()))
+            .ok_or_else(|| invalid("invalid route table identifier"))?;
+        if table != context.route_table() {
+            continue;
+        }
+        let dst = row["dst"]
+            .as_str()
+            .ok_or_else(|| invalid("missing route destination"))?;
+        let dst = if dst == "default" { default } else { dst };
+        let prefix = dst
+            .parse::<IpNet>()
+            .or_else(|_| dst.parse::<std::net::IpAddr>().map(IpNet::from))
+            .map_err(|_| invalid("invalid route destination"))?;
+        let protocol = row["protocol"].as_str();
+        let on_device = row["dev"].as_str() == Some(context.interface().as_str());
+        if on_device
+            && protocol == Some("2")
+            && state.local_addresses.iter().any(|a| a.trunc() == prefix)
         {
             continue;
         }
-        let peer = owners.get(&prefix).cloned().ok_or_else(|| {
-            let authorized = owners
-                .keys()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            invalid(&format!(
-                "route `{line}` (prefix {prefix}) has no authorized peer owner; known prefixes: {authorized}"
-            ))
-        })?;
-        routes.insert(RouteState { prefix, peer });
+        // Both the legacy and tagged commands install plain unicast routes with
+        // the kernel default metric. Preserve routes with other attributes.
+        let default_metric = match prefix {
+            IpNet::V4(_) => row.get("metric").is_none() || row["metric"].as_u64() == Some(0),
+            IpNet::V6(_) => row["metric"].as_u64() == Some(1024),
+        };
+        let direct = on_device
+            && default_metric
+            && row["type"].as_str() == Some("1")
+            && ["gateway", "via", "nexthops", "nhid", "encap", "from"]
+                .iter()
+                .all(|key| row.get(*key).is_none());
+        if direct && (protocol == Some(OVERLAY_ROUTE_PROTOCOL) || protocol == Some("3")) {
+            if let Some(peer) = owners.get(&prefix) {
+                state.routes.insert(RouteState {
+                    prefix,
+                    peer: peer.clone(),
+                });
+            } else if protocol == Some(OVERLAY_ROUTE_PROTOCOL) {
+                state.orphaned_prefixes.insert(prefix);
+            } else {
+                state.unclaimed_legacy_prefixes.insert(prefix);
+            }
+        } else {
+            state.reserved_prefixes.insert(prefix);
+        }
     }
-    Ok(routes)
+    Ok(())
 }
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)

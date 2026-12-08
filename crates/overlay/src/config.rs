@@ -218,7 +218,7 @@ impl PeerConfig {
             identity,
             public_key,
             endpoint,
-            allowed_prefixes,
+            allowed_prefixes: allowed_prefixes.iter().map(IpNet::trunc).collect(),
             persistent_keepalive,
         })
     }

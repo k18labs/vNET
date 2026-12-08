@@ -800,9 +800,9 @@ mod tests {
     }
 
     #[test]
-    fn explicit_overlay_addresses_are_separate_from_peer_routing_prefixes() {
+    fn stored_authorizations_are_normalized_and_explicit_addresses_retain_host_bits() {
         let store = IdentityStore::in_memory().unwrap();
-        let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.0/24");
+        let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
         let remote_key = enroll_overlay_node(&store, "node-b", KEY_B, "10.21.0.0/24");
 
         let local = store
@@ -811,13 +811,13 @@ mod tests {
                 "node-a",
                 local_key.clone(),
                 overlay_context(),
-                [prefix("10.20.0.7/32"), prefix("fd42::7/128")].into(),
+                [prefix("10.20.0.7/24"), prefix("fd42::7/64")].into(),
                 Some(51820),
             )
             .unwrap();
         assert_eq!(
             local.local_addresses(),
-            &[prefix("10.20.0.7/32"), prefix("fd42::7/128")].into()
+            &[prefix("10.20.0.7/24"), prefix("fd42::7/64")].into()
         );
         assert_eq!(local.peers().len(), 1);
         assert_eq!(

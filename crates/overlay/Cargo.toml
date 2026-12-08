@@ -9,5 +9,6 @@ rust-version.workspace = true
 [dependencies]
 base64 = "0.22"
 ipnet.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 x25519-dalek = { version = "2", features = ["static_secrets"] }
