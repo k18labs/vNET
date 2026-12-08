@@ -1,0 +1,27 @@
+[package]
+name = "vnet-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vnet"
+path = "src/main.rs"
+
+[[bin]]
+name = "vnetd"
+path = "src/daemon.rs"
+
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+clap.workspace = true
+ipnet.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+vnet-api = { path = "../api" }
+vnet-controller = { path = "../controller" }
+vnet-core = { path = "../core" }

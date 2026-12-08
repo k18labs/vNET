@@ -1,0 +1,279 @@
+//! Shared vNET domain types and security-sensitive validation.
+
+use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
+use std::{collections::HashSet, net::IpAddr};
+use thiserror::Error;
+
+pub const API_VERSION: &str = "v1";
+
+#[derive(Debug, Error)]
+pub enum ValidationError {
+    #[error(
+        "invalid name `{0}`: use 1-63 lowercase letters, digits, or hyphens; start and end with a letter or digit"
+    )]
+    InvalidName(String),
+    #[error("network CIDR {0} must be an IPv4 or IPv6 network address (host bits clear)")]
+    HostBits(IpNet),
+    #[error("subnet {subnet} is outside network {network}")]
+    SubnetOutside { subnet: IpNet, network: IpNet },
+    #[error("subnets {first} and {second} overlap")]
+    Overlap { first: IpNet, second: IpNet },
+    #[error("duplicate subnet name `{0}`")]
+    DuplicateSubnet(String),
+    #[error("policy `{0}` references an unknown subnet")]
+    UnknownSubnet(String),
+    #[error("policy `{0}` must specify at least one port")]
+    EmptyPorts(String),
+    #[error("policy `{0}` contains an invalid port (valid ports are 1-65535)")]
+    InvalidPort(String),
+    #[error("address {address} is outside subnet {subnet}")]
+    AddressOutside { address: IpAddr, subnet: IpNet },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkConfig {
+    pub network: NetworkSpec,
+    #[serde(default)]
+    pub subnets: Vec<SubnetSpec>,
+    #[serde(default)]
+    pub policies: Vec<PolicySpec>,
+    #[serde(default)]
+    pub dns: Option<DnsSpec>,
+    #[serde(default)]
+    pub gateway: Option<GatewaySpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkSpec {
+    pub name: String,
+    pub cidr: IpNet,
+    #[serde(default = "default_policy")]
+    pub default_policy: String,
+    #[serde(default = "default_encryption")]
+    pub encryption: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubnetSpec {
+    pub name: String,
+    pub cidr: IpNet,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+    Any,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyAction {
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySpec {
+    pub name: String,
+    pub source: String,
+    pub destination: String,
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    pub action: PolicyAction,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsSpec {
+    pub enabled: bool,
+    pub domain: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GatewaySpec {
+    pub enabled: bool,
+    #[serde(default)]
+    pub nat: bool,
+}
+
+fn default_policy() -> String {
+    "deny".into()
+}
+fn default_encryption() -> String {
+    "wireguard".into()
+}
+
+pub fn validate_name(name: &str) -> Result<(), ValidationError> {
+    let bytes = name.as_bytes();
+    let starts_ok = bytes
+        .first()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let allowed = bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-');
+    let ends_ok = bytes
+        .last()
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if !bytes.is_empty() && bytes.len() <= 63 && starts_ok && allowed && ends_ok {
+        Ok(())
+    } else {
+        Err(ValidationError::InvalidName(name.into()))
+    }
+}
+
+pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
+    validate_name(&config.network.name)?;
+    if config.network.default_policy != "deny" {
+        return Err(ValidationError::InvalidName(
+            "default_policy must be deny".into(),
+        ));
+    }
+    if config.network.encryption != "wireguard" && config.network.encryption != "none" {
+        return Err(ValidationError::InvalidName(
+            "encryption must be wireguard or none".into(),
+        ));
+    }
+    let net = config.network.cidr;
+    if net.trunc() != net {
+        return Err(ValidationError::HostBits(net));
+    }
+    let mut names = HashSet::new();
+    for subnet in &config.subnets {
+        validate_name(&subnet.name)?;
+        if !names.insert(subnet.name.as_str()) {
+            return Err(ValidationError::DuplicateSubnet(subnet.name.clone()));
+        }
+        if subnet.cidr.trunc() != subnet.cidr {
+            return Err(ValidationError::HostBits(subnet.cidr));
+        }
+        if !net.contains(&subnet.cidr.network()) || !net.contains(&subnet.cidr.broadcast()) {
+            return Err(ValidationError::SubnetOutside {
+                subnet: subnet.cidr,
+                network: net,
+            });
+        }
+    }
+    for (i, left) in config.subnets.iter().enumerate() {
+        for right in config.subnets.iter().skip(i + 1) {
+            if left.cidr.contains(&right.cidr.network())
+                || right.cidr.contains(&left.cidr.network())
+            {
+                return Err(ValidationError::Overlap {
+                    first: left.cidr,
+                    second: right.cidr,
+                });
+            }
+        }
+    }
+    for policy in &config.policies {
+        validate_name(&policy.name)?;
+        for endpoint in [&policy.source, &policy.destination] {
+            if !names.contains(endpoint.as_str()) {
+                return Err(ValidationError::UnknownSubnet(endpoint.clone()));
+            }
+        }
+        if policy.ports.is_empty() && !matches!(policy.protocol, Protocol::Icmp | Protocol::Any) {
+            return Err(ValidationError::EmptyPorts(policy.name.clone()));
+        }
+        if policy.ports.contains(&0) {
+            return Err(ValidationError::InvalidPort(policy.name.clone()));
+        }
+    }
+    Ok(())
+}
+
+pub fn address_in_subnet(address: IpAddr, subnet: IpNet) -> Result<(), ValidationError> {
+    if subnet.contains(&address) {
+        Ok(())
+    } else {
+        Err(ValidationError::AddressOutside { address, subnet })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplyResult {
+    pub network: String,
+    pub revision: i64,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Endpoint {
+    pub id: String,
+    pub network: String,
+    pub subnet: String,
+    pub name: String,
+    pub address: IpAddr,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn config() -> NetworkConfig {
+        NetworkConfig {
+            network: NetworkSpec {
+                name: "production".into(),
+                cidr: IpNet::from_str("10.100.0.0/16").unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![
+                SubnetSpec {
+                    name: "frontend".into(),
+                    cidr: IpNet::from_str("10.100.1.0/24").unwrap(),
+                },
+                SubnetSpec {
+                    name: "backend".into(),
+                    cidr: IpNet::from_str("10.100.2.0/24").unwrap(),
+                },
+            ],
+            policies: vec![],
+            dns: None,
+            gateway: None,
+        }
+    }
+
+    #[test]
+    fn accepts_nested_non_overlapping_subnets() {
+        assert!(validate_config(&config()).is_ok());
+    }
+
+    #[test]
+    fn rejects_overlapping_subnets() {
+        let mut c = config();
+        c.subnets[1].cidr = IpNet::from_str("10.100.1.128/25").unwrap();
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::Overlap { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_subnet_outside_network() {
+        let mut c = config();
+        c.subnets[1].cidr = IpNet::from_str("10.101.0.0/24").unwrap();
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::SubnetOutside { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_uppercase_or_unsafe_names() {
+        assert!(validate_name("Bad_Name").is_err());
+        assert!(validate_name("-bad").is_err());
+        assert!(validate_name("ok-1").is_ok());
+    }
+}

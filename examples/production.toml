@@ -1,0 +1,41 @@
+[network]
+name = "production"
+cidr = "10.100.0.0/16"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "frontend"
+cidr = "10.100.1.0/24"
+
+[[subnets]]
+name = "backend"
+cidr = "10.100.2.0/24"
+
+[[subnets]]
+name = "database"
+cidr = "10.100.3.0/24"
+
+[[policies]]
+name = "frontend-to-backend"
+source = "frontend"
+destination = "backend"
+protocol = "tcp"
+ports = [8080]
+action = "allow"
+
+[[policies]]
+name = "backend-to-database"
+source = "backend"
+destination = "database"
+protocol = "tcp"
+ports = [5432]
+action = "allow"
+
+[dns]
+enabled = true
+domain = "production.vnet.internal"
+
+[gateway]
+enabled = true
+nat = true
