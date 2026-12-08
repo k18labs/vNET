@@ -287,14 +287,14 @@ fn validate_record(
         });
     }
     for address in &record.addresses {
-        if let Some(owner) = state.owners.get(address) {
-            if Some(owner.as_str()) != replacing {
-                return Err(DnsError::AddressConflict {
-                    network: network.into(),
-                    address: *address,
-                    owner: owner.clone(),
-                });
-            }
+        if let Some(owner) = state.owners.get(address)
+            && Some(owner.as_str()) != replacing
+        {
+            return Err(DnsError::AddressConflict {
+                network: network.into(),
+                address: *address,
+                owner: owner.clone(),
+            });
         }
     }
     Ok(())

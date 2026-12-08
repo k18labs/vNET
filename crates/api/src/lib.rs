@@ -332,15 +332,15 @@ async fn authorize(
         .get(header::AUTHORIZATION)
         .is_some_and(|value| access.token.authorizes(value.as_bytes()));
     if authorized {
-        if let Some(class) = limit_class(request.method(), request.uri().path()) {
-            if let Err(retry_after) = access.limiter.check(class) {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    [(header::RETRY_AFTER, retry_after.to_string())],
-                    Json(serde_json::json!({"error":{"code":"rate_limit_exceeded","message":"authenticated mutation rate limit exceeded"}})),
-                )
-                    .into_response();
-            }
+        if let Some(class) = limit_class(request.method(), request.uri().path())
+            && let Err(retry_after) = access.limiter.check(class)
+        {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                Json(serde_json::json!({"error":{"code":"rate_limit_exceeded","message":"authenticated mutation rate limit exceeded"}})),
+            )
+                .into_response();
         }
         return next.run(request).await;
     }

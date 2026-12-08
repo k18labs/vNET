@@ -33,7 +33,7 @@ vnet-identity = { path = "../identity" }
 
 [dev-dependencies]
 rcgen = { version = "=0.14.7", features = ["ring"] }
-# Keep rcgen's certificate-test dependency graph compatible with the workspace MSRV.
-time = "=0.3.44"
+# Keep rcgen's certificate-test dependency graph at the patched release.
+time = "=0.3.47"
 tokio = { workspace = true, features = ["io-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

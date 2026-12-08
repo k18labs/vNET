@@ -642,14 +642,14 @@ fn map_endpoint(r: &rusqlite::Row<'_>) -> rusqlite::Result<Endpoint> {
 }
 
 fn check_revision(network: &str, current: i64, expected: Option<i64>) -> Result<(), StoreError> {
-    if let Some(expected) = expected {
-        if expected != current {
-            return Err(StoreError::RevisionMismatch {
-                network: network.into(),
-                expected,
-                current,
-            });
-        }
+    if let Some(expected) = expected
+        && expected != current
+    {
+        return Err(StoreError::RevisionMismatch {
+            network: network.into(),
+            expected,
+            current,
+        });
     }
     Ok(())
 }

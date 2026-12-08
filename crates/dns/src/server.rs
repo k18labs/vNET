@@ -169,62 +169,57 @@ async fn serve_tcp_connection(
     }
 }
 
-fn encode_bounded_response(mut response: Message) -> Option<Vec<u8>> {
-    loop {
-        let bytes = response.to_vec().ok()?;
-        if bytes.len() <= MAX_TCP_MESSAGE {
-            return Some(bytes);
-        }
-        // This should not occur for a query accepted by the same size bound.
-        response.answers_mut().pop()?;
-        response.set_truncated(true);
+fn encode_bounded_response(response: Message) -> Option<Vec<u8>> {
+    let bytes = response.to_vec().ok()?;
+    if bytes.len() <= MAX_TCP_MESSAGE {
+        return Some(bytes);
     }
+    // Preserve the question and OPT record, drop response records, and set TC.
+    let truncated = response.truncate();
+    let bytes = truncated.to_vec().ok()?;
+    (bytes.len() <= MAX_TCP_MESSAGE).then_some(bytes)
 }
 
 fn build_response(request: &Message, registry: &RwLock<Registry>, network: &str) -> Message {
-    let mut response = Message::new();
-    response
-        .set_id(request.id())
-        .set_message_type(MessageType::Response)
-        .set_op_code(request.op_code())
-        .set_authoritative(true)
-        .set_recursion_desired(request.recursion_desired())
-        .set_recursion_available(false);
+    let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+    response.metadata.authoritative = true;
+    response.metadata.recursion_desired = request.metadata.recursion_desired;
+    response.metadata.recursion_available = false;
 
-    if request.message_type() != MessageType::Query
-        || request.op_code() != OpCode::Query
-        || request.queries().len() != 1
+    if request.metadata.message_type != MessageType::Query
+        || request.metadata.op_code != OpCode::Query
+        || request.queries.len() != 1
     {
-        response.set_response_code(ResponseCode::FormErr);
+        response.metadata.response_code = ResponseCode::FormErr;
         return response;
     }
 
-    let query = request.queries()[0].clone();
+    let query = request.queries[0].clone();
     response.add_query(query.clone());
     let Ok(name) = Fqdn::parse(query.name().to_ascii()) else {
-        response.set_response_code(ResponseCode::FormErr);
+        response.metadata.response_code = ResponseCode::FormErr;
         return response;
     };
     let Ok(guard) = registry.read() else {
-        response.set_response_code(ResponseCode::ServFail);
+        response.metadata.response_code = ResponseCode::ServFail;
         return response;
     };
     let Ok(authoritative) = guard.is_authoritative(network, &name) else {
-        response.set_response_code(ResponseCode::ServFail);
+        response.metadata.response_code = ResponseCode::ServFail;
         return response;
     };
     if !authoritative {
         // The adapter never forwards and does not claim authority outside its private zone.
-        response.set_authoritative(false);
-        response.set_response_code(ResponseCode::Refused);
+        response.metadata.authoritative = false;
+        response.metadata.response_code = ResponseCode::Refused;
         return response;
     }
     let Ok(answers) = guard.resolve(network, &name) else {
-        response.set_response_code(ResponseCode::ServFail);
+        response.metadata.response_code = ResponseCode::ServFail;
         return response;
     };
     if answers.is_empty() {
-        response.set_response_code(ResponseCode::NXDomain);
+        response.metadata.response_code = ResponseCode::NXDomain;
         return response;
     }
 
@@ -250,7 +245,7 @@ fn build_response(request: &Message, registry: &RwLock<Registry>, network: &str)
         _ => {}
     }
     // An existing name with no records of the requested type is authoritative NODATA.
-    response.set_response_code(ResponseCode::NoError);
+    response.metadata.response_code = ResponseCode::NoError;
     response
 }
 
@@ -297,13 +292,9 @@ mod tests {
     }
 
     fn query(name: &str, kind: RecordType) -> Vec<u8> {
-        let mut message = Message::new();
-        message
-            .set_id(42)
-            .set_message_type(MessageType::Query)
-            .set_op_code(OpCode::Query)
-            .set_recursion_desired(true)
-            .add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+        let mut message = Message::new(42, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
         message.to_vec().unwrap()
     }
 
@@ -345,17 +336,17 @@ mod tests {
             .await
             .unwrap();
         let a = exchange(&server, &query("api.svc.internal.", RecordType::A)).await;
-        assert!(a.authoritative());
-        assert_eq!(a.response_code(), ResponseCode::NoError);
-        assert_eq!(a.answers().len(), 1);
+        assert!(a.metadata.authoritative);
+        assert_eq!(a.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(a.answers.len(), 1);
         let aaaa = exchange(&server, &query("api.svc.internal.", RecordType::AAAA)).await;
-        assert_eq!(aaaa.response_code(), ResponseCode::NoError);
-        assert!(aaaa.answers().is_empty());
+        assert_eq!(aaaa.metadata.response_code, ResponseCode::NoError);
+        assert!(aaaa.answers.is_empty());
         let missing = exchange(&server, &query("missing.svc.internal.", RecordType::A)).await;
-        assert_eq!(missing.response_code(), ResponseCode::NXDomain);
+        assert_eq!(missing.metadata.response_code, ResponseCode::NXDomain);
         let outside = exchange(&server, &query("example.com.", RecordType::A)).await;
-        assert_eq!(outside.response_code(), ResponseCode::Refused);
-        assert!(!outside.authoritative());
+        assert_eq!(outside.metadata.response_code, ResponseCode::Refused);
+        assert!(!outside.metadata.authoritative);
         server.shutdown().await;
     }
 
@@ -370,8 +361,8 @@ mod tests {
             .await
             .unwrap();
         let answer = exchange(&server, &query("api.svc.internal.", RecordType::AAAA)).await;
-        assert_eq!(answer.response_code(), ResponseCode::NoError);
-        assert_eq!(answer.answers().len(), 1);
+        assert_eq!(answer.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(answer.answers.len(), 1);
     }
 
     #[tokio::test]
@@ -382,14 +373,14 @@ mod tests {
         let request = query("api.svc.internal.", RecordType::AAAA);
         let udp = exchange(&server, &request).await;
         let tcp = exchange_tcp(&server, &request).await;
-        assert_eq!(tcp.id(), udp.id());
-        assert_eq!(tcp.response_code(), udp.response_code());
-        assert_eq!(tcp.answers(), udp.answers());
-        assert_eq!(tcp.answers().len(), 1);
+        assert_eq!(tcp.metadata.id, udp.metadata.id);
+        assert_eq!(tcp.metadata.response_code, udp.metadata.response_code);
+        assert_eq!(tcp.answers, udp.answers);
+        assert_eq!(tcp.answers.len(), 1);
 
         let outside = exchange_tcp(&server, &query("example.com.", RecordType::A)).await;
-        assert_eq!(outside.response_code(), ResponseCode::Refused);
-        assert!(!outside.authoritative());
+        assert_eq!(outside.metadata.response_code, ResponseCode::Refused);
+        assert!(!outside.metadata.authoritative);
         server.shutdown().await;
     }
 
@@ -427,7 +418,34 @@ mod tests {
         assert_eq!(result.unwrap(), 0, "invalid frame connection should close");
 
         let answer = exchange(&server, &query("api.svc.internal.", RecordType::A)).await;
-        assert_eq!(answer.answers().len(), 1);
+        assert_eq!(answer.answers.len(), 1);
         server.shutdown().await;
+    }
+
+    #[test]
+    fn oversized_answer_is_truncated_and_keeps_the_original_question() {
+        let name = Name::from_ascii("large.svc.internal.").unwrap();
+        let mut response = Message::response(7, OpCode::Query);
+        response.metadata.authoritative = true;
+        response.add_query(Query::query(name.clone(), RecordType::A));
+        for index in 0..400 {
+            response.add_answer(Record::from_rdata(
+                name.clone(),
+                DEFAULT_TTL,
+                RData::A(A(std::net::Ipv4Addr::new(
+                    10,
+                    ((index >> 16) & 0xff) as u8,
+                    ((index >> 8) & 0xff) as u8,
+                    (index & 0xff) as u8,
+                ))),
+            ));
+        }
+
+        let bytes = encode_bounded_response(response).unwrap();
+        let bounded = Message::from_vec(&bytes).unwrap();
+        assert!(bytes.len() <= MAX_TCP_MESSAGE);
+        assert!(bounded.metadata.truncation);
+        assert_eq!(bounded.queries.len(), 1);
+        assert!(bounded.answers.is_empty());
     }
 }

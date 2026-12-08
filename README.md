@@ -11,7 +11,7 @@ vNET is a self-hosted virtual networking platform for Linux, written in Rust. It
 - `vnet-agent`: periodic dataplane reconciliation with persisted status and retry handling.
 - `vnet-dataplane`: Linux network namespace, routing, anti-spoofing, and nftables policy backend.
 - `vnet-overlay`: WireGuard key, peer-prefix, and tunnel-state reconciliation primitives.
-- `vnet-dns`: network-scoped authoritative DNS registry and UDP server adapter.
+- `vnet-dns`: network-scoped authoritative DNS registry and UDP/TCP server adapter.
 - `vnet-identity`: one-time node enrollment, key rotation, and revocation primitives.
 - `vnet-api`: versioned HTTP API.
 - `vnet-cli`: `vnet` command and `vnetd` local API daemon.
@@ -25,7 +25,7 @@ cargo build --workspace --release
 cargo test --workspace
 ```
 
-Linux development needs Rust, `iproute2`, `nftables`, and `wireguard-tools`. Network namespace and firewall operations require root or the relevant Linux capabilities. Windows can compile the control-plane workspace but cannot run the Linux dataplane.
+Development requires Rust 1.88 or newer. Linux also needs `iproute2`, `nftables`, and `wireguard-tools`. Network namespace and firewall operations require root or the relevant Linux capabilities. Windows can compile the control-plane workspace but cannot run the Linux dataplane.
 
 ## Quick start (control-plane preview)
 
