@@ -29,6 +29,8 @@ Authorization: Bearer <token>
 The unauthenticated `GET /healthz` endpoint returns `{"status":"ok","api":"v1"}`. Management request bodies are limited to 64 KiB.
 Every response carries an `X-Request-ID`. Clients may supply a 1–128 character safe ASCII ID; invalid IDs receive `400`. Mutations use `If-Match` revisions and responses expose numeric revisions as quoted ETags.
 
+Authenticated mutations use process-local fixed-window limits shared by all clients of this loopback daemon. Ordinary `POST`, `PUT`, `PATCH`, and `DELETE` requests are limited to 120 requests per 60 seconds. Enrollment-token issuance and consumption (`POST /v1/identity/enrollments` and `POST /v1/identity/enroll`) share a stricter bucket of 10 requests per 60 seconds and do not consume the ordinary bucket. Limits reset when `vnetd` restarts and are not coordinated across processes. `GET` and health requests are not limited. A rejected request returns `429`, the stable error code `rate_limit_exceeded`, and a `Retry-After` header containing whole seconds.
+
 ## Routes
 
 | Method | Path | Result |
@@ -60,4 +62,4 @@ curl --fail --silent --show-error \
 
 Keep the token out of shell history, logs, and shared files. Do not bind this API to a non-loopback address or expose it through a tunnel.
 
-Identity state is stored separately from desired network state (by default, `vnet.identity.db` beside `vnet.db`). Enrollment tokens are returned only at creation, expire after at most 24 hours, and are consumed once. All identity routes currently require the same local administrator bearer token as other `/v1` routes. This is not a remote enrollment protocol: authenticated TLS, a remote control channel, finer-grained credentials, and request rate limiting remain future work.
+Identity state is stored separately from desired network state (by default, `vnet.identity.db` beside `vnet.db`). Enrollment tokens are returned only at creation, expire after at most 24 hours, and are consumed once. All identity routes currently require the same local administrator bearer token as other `/v1` routes. This is not a remote enrollment protocol: authenticated TLS, a remote control channel, finer-grained credentials, and distributed rate limiting remain future work.

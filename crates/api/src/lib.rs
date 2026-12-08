@@ -4,7 +4,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{DefaultBodyLimit, Path, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
@@ -13,10 +13,10 @@ use serde::Deserialize;
 use std::{
     fmt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
 use vnet_controller::{Store, StoreError};
@@ -34,6 +34,123 @@ static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 const MIN_TOKEN_BYTES: usize = 32;
 const MAX_TOKEN_BYTES: usize = 4096;
+pub const MUTATION_LIMIT_PER_MINUTE: u32 = 120;
+pub const ENROLLMENT_LIMIT_PER_MINUTE: u32 = 10;
+
+#[derive(Clone, Copy, Debug)]
+pub struct RateLimitConfig {
+    mutation_limit: u32,
+    enrollment_limit: u32,
+    window: Duration,
+}
+
+impl RateLimitConfig {
+    pub fn new(
+        mutation_limit: u32,
+        enrollment_limit: u32,
+        window: Duration,
+    ) -> Result<Self, RateLimitConfigError> {
+        if mutation_limit == 0 || enrollment_limit == 0 || window.is_zero() {
+            return Err(RateLimitConfigError);
+        }
+        Ok(Self {
+            mutation_limit,
+            enrollment_limit,
+            window,
+        })
+    }
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            mutation_limit: MUTATION_LIMIT_PER_MINUTE,
+            enrollment_limit: ENROLLMENT_LIMIT_PER_MINUTE,
+            window: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RateLimitConfigError;
+
+impl fmt::Display for RateLimitConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("rate limits and window must be non-zero")
+    }
+}
+
+impl std::error::Error for RateLimitConfigError {}
+
+#[derive(Clone)]
+struct RateLimiter(Arc<Mutex<RateLimitState>>);
+
+struct RateLimitState {
+    config: RateLimitConfig,
+    mutations: Bucket,
+    enrollments: Bucket,
+}
+
+struct Bucket {
+    started: Instant,
+    used: u32,
+}
+
+#[derive(Clone, Copy)]
+enum LimitClass {
+    Mutation,
+    Enrollment,
+}
+
+impl RateLimiter {
+    fn new(config: RateLimitConfig) -> Self {
+        let now = Instant::now();
+        Self(Arc::new(Mutex::new(RateLimitState {
+            config,
+            mutations: Bucket {
+                started: now,
+                used: 0,
+            },
+            enrollments: Bucket {
+                started: now,
+                used: 0,
+            },
+        })))
+    }
+
+    fn check(&self, class: LimitClass) -> Result<(), u64> {
+        let mut state = self.0.lock().expect("rate limiter mutex poisoned");
+        let now = Instant::now();
+        let config = state.config;
+        let (bucket, limit) = match class {
+            LimitClass::Mutation => (&mut state.mutations, config.mutation_limit),
+            LimitClass::Enrollment => (&mut state.enrollments, config.enrollment_limit),
+        };
+        let elapsed = now.saturating_duration_since(bucket.started);
+        if elapsed >= config.window {
+            bucket.started = now;
+            bucket.used = 0;
+        }
+        if bucket.used >= limit {
+            let remaining = config
+                .window
+                .saturating_sub(now.saturating_duration_since(bucket.started));
+            let retry_after = remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() != 0))
+                .max(1);
+            return Err(retry_after);
+        }
+        bucket.used += 1;
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct AccessState {
+    token: ApiToken,
+    limiter: RateLimiter,
+}
 
 #[derive(Clone)]
 pub struct ApiToken {
@@ -92,15 +209,33 @@ struct ApiState {
 }
 
 pub fn router(store: Store, token: ApiToken) -> Router {
-    build_router(store, None, token)
+    build_router(store, None, token, RateLimitConfig::default())
 }
 
 /// Builds the local management API with node enrollment and peer authorization routes.
 pub fn router_with_identity(store: Store, identity: IdentityStore, token: ApiToken) -> Router {
-    build_router(store, Some(identity), token)
+    build_router(store, Some(identity), token, RateLimitConfig::default())
 }
 
-fn build_router(store: Store, identity: Option<IdentityStore>, token: ApiToken) -> Router {
+pub fn router_with_rate_limits(store: Store, token: ApiToken, limits: RateLimitConfig) -> Router {
+    build_router(store, None, token, limits)
+}
+
+pub fn router_with_identity_and_rate_limits(
+    store: Store,
+    identity: IdentityStore,
+    token: ApiToken,
+    limits: RateLimitConfig,
+) -> Router {
+    build_router(store, Some(identity), token, limits)
+}
+
+fn build_router(
+    store: Store,
+    identity: Option<IdentityStore>,
+    token: ApiToken,
+    limits: RateLimitConfig,
+) -> Router {
     let mut api = Router::new()
         .route("/v1/networks", get(networks).post(apply_network))
         .route("/v1/networks/{name}", get(network).delete(delete_network))
@@ -131,7 +266,13 @@ fn build_router(store: Store, identity: Option<IdentityStore>, token: ApiToken) 
             );
     }
     let api = api
-        .route_layer(middleware::from_fn_with_state(token, authorize))
+        .route_layer(middleware::from_fn_with_state(
+            AccessState {
+                token,
+                limiter: RateLimiter::new(limits),
+            },
+            authorize,
+        ))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(ApiState { store, identity });
 
@@ -181,12 +322,26 @@ fn generated_request_id() -> HeaderValue {
         .expect("generated request ID is valid ASCII")
 }
 
-async fn authorize(State(token): State<ApiToken>, request: Request<Body>, next: Next) -> Response {
+async fn authorize(
+    State(access): State<AccessState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
     let authorized = request
         .headers()
         .get(header::AUTHORIZATION)
-        .is_some_and(|value| token.authorizes(value.as_bytes()));
+        .is_some_and(|value| access.token.authorizes(value.as_bytes()));
     if authorized {
+        if let Some(class) = limit_class(request.method(), request.uri().path()) {
+            if let Err(retry_after) = access.limiter.check(class) {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [(header::RETRY_AFTER, retry_after.to_string())],
+                    Json(serde_json::json!({"error":{"code":"rate_limit_exceeded","message":"authenticated mutation rate limit exceeded"}})),
+                )
+                    .into_response();
+            }
+        }
         return next.run(request).await;
     }
 
@@ -196,6 +351,21 @@ async fn authorize(State(token): State<ApiToken>, request: Request<Body>, next: 
         Json(serde_json::json!({"error":"authentication required"})),
     )
         .into_response()
+}
+
+fn limit_class(method: &Method, path: &str) -> Option<LimitClass> {
+    if method != Method::POST
+        && method != Method::PUT
+        && method != Method::PATCH
+        && method != Method::DELETE
+    {
+        return None;
+    }
+    if matches!(path, "/v1/identity/enrollments" | "/v1/identity/enroll") {
+        Some(LimitClass::Enrollment)
+    } else {
+        Some(LimitClass::Mutation)
+    }
 }
 
 async fn networks(State(s): State<ApiState>) -> Result<Json<serde_json::Value>, ApiError> {
@@ -963,5 +1133,104 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reused.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn ordinary_mutations_are_limited_but_reads_remain_available() {
+        let app = router_with_rate_limits(
+            Store::in_memory().unwrap(),
+            ApiToken::new(TOKEN).unwrap(),
+            RateLimitConfig::new(2, 2, std::time::Duration::from_secs(60)).unwrap(),
+        );
+        let first = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        let second = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .header(header::IF_MATCH, "1")
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        let limited = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .header(header::IF_MATCH, "2")
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after: u64 = limited
+            .headers()
+            .get(header::RETRY_AFTER)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((1..=60).contains(&retry_after));
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(limited.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "rate_limit_exceeded");
+
+        let read = app
+            .oneshot(
+                authorized(Request::get("/v1/networks"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn enrollment_issuance_and_consumption_share_the_stricter_bucket() {
+        const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let app = router_with_identity_and_rate_limits(
+            Store::in_memory().unwrap(),
+            IdentityStore::in_memory().unwrap(),
+            ApiToken::new(TOKEN).unwrap(),
+            RateLimitConfig::new(10, 2, std::time::Duration::from_secs(60)).unwrap(),
+        );
+        let issued = app.clone().oneshot(
+            authorized(Request::post("/v1/identity/enrollments"))
+                .body(Body::from(r#"{"identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(issued.status(), StatusCode::CREATED);
+        let issued: serde_json::Value =
+            serde_json::from_slice(&to_bytes(issued.into_body(), 4096).await.unwrap()).unwrap();
+        let enrolled = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/identity/enroll"))
+                    .body(Body::from(
+                        serde_json::json!({"token":issued["token"],"tunnelPublicKey":KEY_A})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(enrolled.status(), StatusCode::CREATED);
+        let limited = app.oneshot(
+            authorized(Request::post("/v1/identity/enrollments"))
+                .body(Body::from(r#"{"identity":"node-b","prefixes":["10.21.0.0/24"],"expiresInSeconds":300}"#)).unwrap(),
+        ).await.unwrap();
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 }
