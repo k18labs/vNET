@@ -53,16 +53,16 @@
 - Compare desired peer prefixes symmetrically with protected routes in the target table. Exempt only the connected kernel route on the current WireGuard device that corresponds to a configured local interface address. Ordinary unicast default routes do not reserve the whole address family; terminal `blackhole` and `prohibit` defaults remain protected. Routes in separate contexts remain independent.
 - For IPv4 metric-zero or omitted-metric legacy route deletion, inspect immediately before removal and fail closed if another route has the same destination, table, device, and protocol. Do not fall back to broader prefix-only deletion. Document that Linux `ip` inspection followed by deletion cannot prevent a concurrent external route change.
 
-- [ ] Add mock tests for a foreign workload `/32` overlapping an authorized remote `/24` and a protected `/24` overlapping an authorized remote `/32`; both reject before any backend mutation.
-- [ ] Add mock tests proving local `10.0.0.1/24` permits remote `10.0.0.2/32`, rejects remote `10.0.0.1/32` and remote `10.0.0.0/16`, with equivalent IPv6 `/64` and `/128` cases.
-- [ ] Add a mock test proving local-host protection applies outside route table 254 and that disjoint routes in separate contexts remain allowed.
-- [ ] Add integration coverage with a tagged IPv6 orphan and a foreign route sharing its prefix but using a different protocol and metric; cleanup removes only the tagged route.
-- [ ] Add integration coverage proving an ambiguous IPv4 metric-zero legacy route is preserved and reconciliation returns an error before deleting any candidate.
-- [ ] Run the targeted tests first and confirm the new regression cases fail against the old behavior.
-- [ ] Implement observed route identity, explicit metric 4242 for new managed routes, overlap preflight, exact deletion selectors, and ambiguity checks.
-- [ ] Run targeted overlay and privileged CLI integration tests, `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, and `git diff --check`.
-- [ ] Update README and implementation status with route-conflict behavior and the legacy deletion race limitation.
-- [ ] Commit the route ownership fix and tests.
+- [x] Add mock tests for a foreign workload `/32` overlapping an authorized remote `/24` and a protected `/24` overlapping an authorized remote `/32`; both reject before any backend mutation.
+- [x] Add mock tests proving local `10.0.0.1/24` permits remote `10.0.0.2/32`, rejects remote `10.0.0.1/32` and remote `10.0.0.0/16`, with equivalent IPv6 `/64` and `/128` cases.
+- [x] Add a mock test proving local-host protection applies outside route table 254 and that disjoint routes in separate contexts remain allowed.
+- [x] Add integration coverage with a tagged IPv6 orphan and a foreign route sharing its prefix but using a different protocol and metric; cleanup removes only the tagged route.
+- [x] Add integration coverage proving an ambiguous IPv4 metric-zero legacy route is preserved and reconciliation returns an error before deleting any candidate.
+- [x] Run the targeted tests first and confirm the new regression cases fail against the old behavior.
+- [x] Implement observed route identity, explicit metric 4242 for new managed routes, overlap preflight, exact deletion selectors, and ambiguity checks.
+- [x] Run targeted overlay and privileged CLI integration tests, `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, `cargo test --locked --workspace`, and `git diff --check`.
+- [x] Update README and implementation status with route-conflict behavior and the legacy deletion race limitation.
+- [x] Commit the route ownership fix and tests.
 
 ## Completion Criteria
 
