@@ -261,6 +261,10 @@ fn build_router(
                 axum::routing::put(rotate_identity_key),
             )
             .route(
+                "/v1/identity/nodes/{identity}/endpoint",
+                axum::routing::put(set_identity_endpoint),
+            )
+            .route(
                 "/v1/identity/nodes/{identity}",
                 axum::routing::delete(revoke_identity),
             );
@@ -567,6 +571,24 @@ struct RotateIdentityKey {
     new_key: String,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetIdentityEndpoint {
+    endpoint: std::net::SocketAddr,
+}
+
+async fn set_identity_endpoint(
+    State(s): State<ApiState>,
+    Path(identity): Path<String>,
+    Json(body): Json<SetIdentityEndpoint>,
+) -> Result<StatusCode, ApiError> {
+    s.identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .set_endpoint(&identity, body.endpoint)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn rotate_identity_key(
     State(s): State<ApiState>,
     Path(identity): Path<String>,
@@ -604,6 +626,7 @@ async fn identity_peers(
             serde_json::json!({
                 "identity":peer.identity,
                 "tunnelPublicKey":peer.tunnel_public_key,
+                "endpoint":peer.endpoint,
                 "allowedPrefixes":peer.allowed_prefixes,
             })
         })
@@ -688,9 +711,9 @@ impl axum::response::IntoResponse for ApiError {
 
 fn identity_error(error: IdentityError) -> Response {
     let (status, code) = match &error {
-        IdentityError::InvalidValue | IdentityError::EmptyPrefixes => {
-            (StatusCode::BAD_REQUEST, "invalid_identity_request")
-        }
+        IdentityError::InvalidValue
+        | IdentityError::InvalidEndpoint
+        | IdentityError::EmptyPrefixes => (StatusCode::BAD_REQUEST, "invalid_identity_request"),
         IdentityError::InvalidToken => (StatusCode::UNAUTHORIZED, "invalid_enrollment_token"),
         IdentityError::ExpiredToken => (StatusCode::GONE, "expired_enrollment_token"),
         IdentityError::DuplicateIdentity(_)
@@ -1064,6 +1087,17 @@ mod tests {
             .unwrap();
         assert_eq!(rotated.status(), StatusCode::NO_CONTENT);
 
+        let endpoint = app
+            .clone()
+            .oneshot(
+                authorized(Request::put("/v1/identity/nodes/node-a/endpoint"))
+                    .body(Body::from(r#"{"endpoint":"192.0.2.10:51820"}"#.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endpoint.status(), StatusCode::NO_CONTENT);
+
         let green = app.clone().oneshot(
             authorized(Request::post("/v1/identity/enrollments"))
                 .body(Body::from(r#"{"network":"green","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
@@ -1098,6 +1132,7 @@ mod tests {
         assert_eq!(peers["network"], "blue");
         assert_eq!(peers["items"][0]["identity"], "node-a");
         assert_eq!(peers["items"][0]["tunnelPublicKey"], KEY_B);
+        assert_eq!(peers["items"][0]["endpoint"], "192.0.2.10:51820");
 
         let green_peers = app
             .clone()

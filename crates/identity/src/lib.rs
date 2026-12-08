@@ -11,6 +11,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
+    net::SocketAddr,
     path::Path,
     str::FromStr,
     sync::{Arc, Mutex},
@@ -44,6 +45,8 @@ pub enum IdentityError {
     NodeNotFound(String),
     #[error("current tunnel public key did not match")]
     RotationMismatch,
+    #[error("WireGuard endpoint must use a nonzero port and a unicast address")]
+    InvalidEndpoint,
     #[error("existing node identity has a different tunnel public key")]
     IdentityKeyMismatch,
     #[error("invalid stored identity data: {0}")]
@@ -85,6 +88,7 @@ pub struct EnrolledNode {
 pub struct AuthorizedPeer {
     pub identity: String,
     pub tunnel_public_key: String,
+    pub endpoint: Option<SocketAddr>,
     pub allowed_prefixes: Vec<IpNet>,
 }
 
@@ -260,20 +264,43 @@ impl IdentityStore {
         Ok(())
     }
 
+    /// Sets the public or private underlay address used to reach a node's WireGuard listener.
+    /// The endpoint is control-plane metadata and does not by itself authorize a peer.
+    pub fn set_endpoint(&self, identity: &str, endpoint: SocketAddr) -> Result<(), IdentityError> {
+        validate_value(identity)?;
+        let ip = endpoint.ip();
+        if endpoint.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
+            return Err(IdentityError::InvalidEndpoint);
+        }
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        if guard.execute(
+            "UPDATE nodes SET endpoint=?2 WHERE identity=?1",
+            params![identity, endpoint.to_string()],
+        )? == 0
+        {
+            return Err(IdentityError::NodeNotFound(identity.into()));
+        }
+        Ok(())
+    }
+
     /// Returns the complete, active-only authorization view consumed by the overlay.
     pub fn authorized_peers(&self, network: &str) -> Result<Vec<AuthorizedPeer>, IdentityError> {
         validate_value(network)?;
         let guard = self.0.lock().expect("identity database mutex poisoned");
-        let mut stmt = guard.prepare("SELECT DISTINCT nodes.identity,nodes.tunnel_key FROM nodes JOIN node_prefixes ON node_prefixes.identity=nodes.identity WHERE nodes.active=1 AND node_prefixes.network=?1 ORDER BY nodes.identity")?;
+        let mut stmt = guard.prepare("SELECT DISTINCT nodes.identity,nodes.tunnel_key,nodes.endpoint FROM nodes JOIN node_prefixes ON node_prefixes.identity=nodes.identity WHERE nodes.active=1 AND node_prefixes.network=?1 ORDER BY nodes.identity")?;
         let nodes = stmt
             .query_map([network], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
         nodes
             .into_iter()
-            .map(|(identity, tunnel_public_key)| {
+            .map(|(identity, tunnel_public_key, endpoint)| {
                 let mut stmt = guard.prepare(
                     "SELECT prefix FROM node_prefixes WHERE identity=?1 AND network=?2 ORDER BY prefix",
                 )?;
@@ -284,6 +311,7 @@ impl IdentityStore {
                 Ok(AuthorizedPeer {
                     identity,
                     tunnel_public_key,
+                    endpoint: endpoint.map(|value| value.parse().map_err(|_| IdentityError::Stored("invalid stored node endpoint".into()))).transpose()?,
                     allowed_prefixes,
                 })
             })
@@ -318,7 +346,7 @@ impl IdentityStore {
                 PeerConfig::new(
                     vnet_overlay::NodeIdentity::new(peer.identity)?,
                     PublicKey::parse(peer.tunnel_public_key)?,
-                    None,
+                    peer.endpoint,
                     peer.allowed_prefixes.into_iter().collect(),
                     None,
                 )
@@ -331,7 +359,7 @@ impl IdentityStore {
     }
 }
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 pub const LEGACY_NETWORK_SCOPE: &str = "__legacy__";
 
 fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
@@ -346,6 +374,12 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
     }
 
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if version == 1 {
+        tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
+        return Ok(());
+    }
     let has_legacy_schema: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes')",
         [],
@@ -385,7 +419,8 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
              CREATE TABLE nodes(
                 identity TEXT PRIMARY KEY,
                 tunnel_key TEXT NOT NULL UNIQUE,
-                active INTEGER NOT NULL CHECK(active IN (0,1))
+                active INTEGER NOT NULL CHECK(active IN (0,1)),
+                endpoint TEXT
              );
              CREATE TABLE node_prefixes(
                 identity TEXT NOT NULL REFERENCES nodes(identity) ON DELETE CASCADE,
@@ -395,6 +430,9 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
                 UNIQUE(network,prefix)
              );",
         )?;
+    }
+    if has_legacy_schema {
+        tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -667,7 +705,6 @@ mod tests {
             KEY_B
         );
     }
-
     #[test]
     fn revoked_nodes_are_absent_from_overlay_authorization() {
         let store = IdentityStore::in_memory().unwrap();
@@ -742,6 +779,8 @@ mod tests {
         let store = IdentityStore::in_memory().unwrap();
         let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
         let remote_key = enroll_overlay_node(&store, "node-b", KEY_B, "10.21.0.0/24");
+        let endpoint = "192.0.2.10:51820".parse().unwrap();
+        store.set_endpoint("node-b", endpoint).unwrap();
 
         let config = store
             .overlay_config("blue", "node-a", local_key, overlay_context(), Some(51820))
@@ -752,7 +791,25 @@ mod tests {
         assert_eq!(config.peers().len(), 1);
         assert_eq!(config.peers()[0].identity().to_string(), "node-b");
         assert_eq!(config.peers()[0].public_key(), &remote_key.public_key());
-        assert_eq!(config.peers()[0].endpoint(), None);
+        assert_eq!(config.peers()[0].endpoint(), Some(endpoint));
+    }
+
+    #[test]
+    fn underlay_endpoint_rejects_unusable_addresses_and_unknown_nodes() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
+        assert!(matches!(
+            store.set_endpoint("node-a", "0.0.0.0:51820".parse().unwrap()),
+            Err(IdentityError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            store.set_endpoint("node-a", "192.0.2.1:0".parse().unwrap()),
+            Err(IdentityError::InvalidEndpoint)
+        ));
+        assert!(matches!(
+            store.set_endpoint("missing", "192.0.2.1:51820".parse().unwrap()),
+            Err(IdentityError::NodeNotFound(_))
+        ));
     }
 
     #[test]

@@ -43,6 +43,8 @@ cargo run -p vnet-cli --bin vnetd -- --api-token-file "$HOME/.config/vnet/api.to
 
 `apply` validates and persists configuration, then reconciles local Linux namespaces and the firewall. It requires root or equivalent `CAP_NET_ADMIN` access. IPv4 reserves its first usable subnet address; IPv6 reserves the subnet-router anycast address. Cross-host peer propagation and gateway configuration remain inactive; local DNS supports UDP/TCP A/AAAA records without forwarding. `stats` reports stored network, endpoint, and reconciliation counts; it does not collect live traffic metrics. See [DESIGN.md](DESIGN.md) for the target architecture and release acceptance criteria.
 
+Use `vnet validate network.toml` to check configuration, or `vnet apply --dry-run network.toml` to validate it and print a JSON summary without changing state. A normal `apply` persists the desired state and reconciles the local Linux dataplane.
+
 The identity API is available only through the loopback management API and stores records separately; identity changes are not yet propagated to agents or WireGuard peers. The overlay crate is not connected to the controller for cross-host routing. For DNS to stay available to endpoints created with `vnet endpoint create`, keep `vnet-agent` running; its DNS service lifetime matches the agent process. A `vnet run` workload gets DNS for the lifetime of that command. The agent uses the same desired-state database as `vnetd` and needs Linux networking privileges:
 
 ```sh

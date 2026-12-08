@@ -23,6 +23,9 @@ enum Command {
     },
     Apply {
         file: PathBuf,
+        /// Validate and summarize the desired configuration without saving or applying it.
+        #[arg(long)]
+        dry_run: bool,
     },
     Doctor,
     Status,
@@ -147,8 +150,23 @@ fn main() -> Result<ExitCode> {
             validate_config(&c)?;
             println!("valid: {}", c.network.name);
         }
-        Command::Apply { file } => {
+        Command::Apply { file, dry_run } => {
             let c = read_config(&file)?;
+            validate_config(&c)?;
+            if dry_run {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "dry_run": true,
+                        "network": c.network.name,
+                        "cidr": c.network.cidr,
+                        "subnets": c.subnets.len(),
+                        "policies": c.policies.len(),
+                        "dns_enabled": c.dns.as_ref().is_some_and(|dns| dns.enabled),
+                    })
+                );
+                return Ok(ExitCode::SUCCESS);
+            }
             require_linux()?;
             let store = Store::open(&cli.db)?;
             let result = store.apply(&c)?;

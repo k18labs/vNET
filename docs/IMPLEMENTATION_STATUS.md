@@ -55,7 +55,7 @@ Local WSL2 runs also confirmed those paths using Linux 6.18, `iproute2`, and `nf
 
 ## Deliberate current limits
 
-- The local identity API can register authorized node keys, but no remote node can join or exchange packets with another host. WireGuard is not wired to controller or agent desired state, even when `encryption = "wireguard"` appears in desired config. Underlay socket namespace support is a low-level foundation only.
+- The local identity API can register authorized node keys and an administrator-managed WireGuard underlay endpoint. Peer snapshots and the identity-to-overlay config bridge include the endpoint, but no remote node can join or exchange packets with another host. WireGuard is not wired to controller or agent desired state, even when `encryption = "wireguard"` appears in desired config. Underlay socket namespace support is a low-level foundation only.
 - `dns.enabled` serves network-scoped UDP/TCP A/AAAA records locally. Gateway/NAT fields and container/VM integration sections remain schema only.
 - The HTTP API can use mutual TLS on a non-loopback bind and still requires a bearer token. Client certificates are trusted through the configured CA; all API clients currently share administrator-level bearer permissions. Remote agent enrollment and control are not implemented.
 - The Rust dataplane invokes Linux `ip`, `sysctl`, and `nft` commands. It is not netlink based and has not had independent security review.

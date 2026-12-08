@@ -405,6 +405,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tcp_closes_connections_after_the_query_limit() {
+        let server = AuthoritativeServer::bind("127.0.0.1:0".parse().unwrap(), registry(), "red")
+            .await
+            .unwrap();
+        let request = query("api.svc.internal.", RecordType::A);
+        let framed_request = [
+            u16::try_from(request.len())
+                .unwrap()
+                .to_be_bytes()
+                .as_slice(),
+            request.as_slice(),
+        ]
+        .concat();
+        let mut stream = TcpStream::connect(server.local_addr()).await.unwrap();
+
+        for _ in 0..MAX_TCP_QUERIES_PER_CONNECTION {
+            stream.write_all(&framed_request).await.unwrap();
+            let mut length = [0_u8; 2];
+            timeout(Duration::from_secs(1), stream.read_exact(&mut length))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut response = vec![0; usize::from(u16::from_be_bytes(length))];
+            timeout(Duration::from_secs(1), stream.read_exact(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(Message::from_vec(&response).unwrap().answers.len(), 1);
+        }
+
+        let mut byte = [0_u8; 1];
+        let result = timeout(Duration::from_secs(1), stream.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result, 0, "connection should close at the query limit");
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn tcp_rejects_incomplete_and_invalid_frames_without_stopping_udp() {
         let server = AuthoritativeServer::bind("127.0.0.1:0".parse().unwrap(), registry(), "red")
             .await
