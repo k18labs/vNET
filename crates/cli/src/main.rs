@@ -7,6 +7,7 @@ use std::{
 };
 use vnet_controller::Store;
 use vnet_core::{NetworkConfig, validate_config};
+use vnet_identity::IdentityStore;
 
 #[derive(Parser)]
 #[command(name = "vnet", version, about = "Manage self-hosted vNET networks")]
@@ -48,6 +49,10 @@ enum Command {
     Endpoint {
         #[command(subcommand)]
         command: EndpointCommand,
+    },
+    Identity {
+        #[command(subcommand)]
+        command: IdentityCommand,
     },
 }
 
@@ -122,6 +127,15 @@ enum EndpointCommand {
 #[derive(Subcommand)]
 enum NetworkCommand {
     Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum IdentityCommand {
+    /// Manage node underlay metadata used by WireGuard peer configuration.
+    Endpoint {
+        identity: String,
+        address: std::net::SocketAddr,
+    },
 }
 
 fn require_linux() -> Result<()> {
@@ -308,6 +322,15 @@ fn main() -> Result<ExitCode> {
                 ),
             }
         }
+        Command::Identity { command } => match command {
+            IdentityCommand::Endpoint { identity, address } => {
+                let path = cli.db.with_extension("identity.db");
+                let store = IdentityStore::open(&path)
+                    .with_context(|| format!("open identity database `{}`", path.display()))?;
+                store.set_endpoint(&identity, address)?;
+                println!("updated WireGuard endpoint for {identity} to {address}");
+            }
+        },
     }
     Ok(ExitCode::SUCCESS)
 }

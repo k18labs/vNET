@@ -45,7 +45,9 @@ cargo run -p vnet-cli --bin vnetd -- --api-token-file "$HOME/.config/vnet/api.to
 
 Use `vnet validate network.toml` to check configuration, or `vnet apply --dry-run network.toml` to validate it and print a JSON summary without changing state. A normal `apply` persists the desired state and reconciles the local Linux dataplane.
 
-The identity API is available only through the loopback management API and stores records separately; identity changes are not yet propagated to agents or WireGuard peers. The overlay crate is not connected to the controller for cross-host routing. For DNS to stay available to endpoints created with `vnet endpoint create`, keep `vnet-agent` running; its DNS service lifetime matches the agent process. A `vnet run` workload gets DNS for the lifetime of that command. The agent uses the same desired-state database as `vnetd` and needs Linux networking privileges:
+Identity operations use a separate identity database. The management API binds to loopback by default; remote access requires the configured mutual TLS and bearer-token controls. Identity changes are not yet propagated to agents or WireGuard peers, and the overlay crate is not connected to the controller for cross-host routing. For DNS to stay available to endpoints created with `vnet endpoint create`, keep `vnet-agent` running; its DNS service lifetime matches the agent process. A `vnet run` workload gets DNS for the lifetime of that command. The agent uses the same desired-state database as `vnetd` and needs Linux networking privileges:
+
+After enrolling a node, record its reachable WireGuard UDP address with `vnet identity endpoint <node-id> <host:port>` or the authenticated `PUT /v1/identity/nodes/{identity}/endpoint` API route. This supplies peer configuration metadata; cross-host peer reconciliation is still in progress.
 
 ```sh
 sudo cargo run -p vnet-agent -- --db "$HOME/.local/share/vnet/vnet.db"
