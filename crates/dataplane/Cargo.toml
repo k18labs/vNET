@@ -1,0 +1,15 @@
+[package]
+name = "vnet-dataplane"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+ipnet.workspace = true
+thiserror.workspace = true
+vnet-core = { path = "../core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sha2 = "0.10"

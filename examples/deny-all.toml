@@ -1,0 +1,17 @@
+[network]
+name = "production"
+cidr = "10.100.0.0/16"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "frontend"
+cidr = "10.100.1.0/24"
+
+[[subnets]]
+name = "backend"
+cidr = "10.100.2.0/24"
+
+[[subnets]]
+name = "database"
+cidr = "10.100.3.0/24"

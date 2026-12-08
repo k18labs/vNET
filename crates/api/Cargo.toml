@@ -10,6 +10,10 @@ rust-version.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle = "2"
 tokio.workspace = true
 vnet-core = { path = "../core" }
 vnet-controller = { path = "../controller" }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -2,7 +2,7 @@
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, net::IpAddr};
+use std::{collections::HashSet, net::IpAddr, str::FromStr};
 use thiserror::Error;
 
 pub const API_VERSION: &str = "v1";
@@ -15,12 +15,16 @@ pub enum ValidationError {
     InvalidName(String),
     #[error("network CIDR {0} must be an IPv4 or IPv6 network address (host bits clear)")]
     HostBits(IpNet),
+    #[error("network CIDR {network} overlaps vNET's reserved local link prefix {reserved}")]
+    ReservedPrefix { network: IpNet, reserved: IpNet },
     #[error("subnet {subnet} is outside network {network}")]
     SubnetOutside { subnet: IpNet, network: IpNet },
     #[error("subnets {first} and {second} overlap")]
     Overlap { first: IpNet, second: IpNet },
     #[error("duplicate subnet name `{0}`")]
     DuplicateSubnet(String),
+    #[error("duplicate policy name `{0}`")]
+    DuplicatePolicy(String),
     #[error("policy `{0}` references an unknown subnet")]
     UnknownSubnet(String),
     #[error("policy `{0}` must specify at least one port")]
@@ -138,14 +142,30 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
             "default_policy must be deny".into(),
         ));
     }
-    if config.network.encryption != "wireguard" && config.network.encryption != "none" {
+    if config.network.encryption != "wireguard" {
         return Err(ValidationError::InvalidName(
-            "encryption must be wireguard or none".into(),
+            "encryption must be wireguard".into(),
         ));
     }
     let net = config.network.cidr;
     if net.trunc() != net {
         return Err(ValidationError::HostBits(net));
+    }
+    for reserved in [
+        IpNet::from_str("169.254.0.0/16").expect("static IPv4 link prefix"),
+        IpNet::from_str("fd42:6b18:0:ffff::/64").expect("static IPv6 link prefix"),
+    ] {
+        let overlaps = match (net, reserved) {
+            (IpNet::V4(a), IpNet::V4(b)) => a.contains(&b.network()) || b.contains(&a.network()),
+            (IpNet::V6(a), IpNet::V6(b)) => a.contains(&b.network()) || b.contains(&a.network()),
+            _ => false,
+        };
+        if overlaps {
+            return Err(ValidationError::ReservedPrefix {
+                network: net,
+                reserved,
+            });
+        }
     }
     let mut names = HashSet::new();
     for subnet in &config.subnets {
@@ -175,15 +195,25 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
             }
         }
     }
+    let mut policy_names = HashSet::new();
     for policy in &config.policies {
         validate_name(&policy.name)?;
+        if !policy_names.insert(policy.name.as_str()) {
+            return Err(ValidationError::DuplicatePolicy(policy.name.clone()));
+        }
         for endpoint in [&policy.source, &policy.destination] {
             if !names.contains(endpoint.as_str()) {
                 return Err(ValidationError::UnknownSubnet(endpoint.clone()));
             }
         }
-        if policy.ports.is_empty() && !matches!(policy.protocol, Protocol::Icmp | Protocol::Any) {
-            return Err(ValidationError::EmptyPorts(policy.name.clone()));
+        match policy.protocol {
+            Protocol::Tcp | Protocol::Udp if policy.ports.is_empty() => {
+                return Err(ValidationError::EmptyPorts(policy.name.clone()));
+            }
+            Protocol::Icmp | Protocol::Any if !policy.ports.is_empty() => {
+                return Err(ValidationError::InvalidPort(policy.name.clone()));
+            }
+            _ => {}
         }
         if policy.ports.contains(&0) {
             return Err(ValidationError::InvalidPort(policy.name.clone()));
@@ -267,6 +297,39 @@ mod tests {
         assert!(matches!(
             validate_config(&c),
             Err(ValidationError::SubnetOutside { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_reserved_local_link_ranges() {
+        let mut c = config();
+        c.network.cidr = IpNet::from_str("169.254.0.0/16").unwrap();
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::ReservedPrefix { .. })
+        ));
+        c.network.cidr = IpNet::from_str("fd42:6b18:0:ffff::/64").unwrap();
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::ReservedPrefix { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_policy_names() {
+        let mut c = config();
+        let policy = PolicySpec {
+            name: "https".into(),
+            source: "frontend".into(),
+            destination: "backend".into(),
+            protocol: Protocol::Tcp,
+            ports: vec![443],
+            action: PolicyAction::Allow,
+        };
+        c.policies = vec![policy.clone(), policy];
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::DuplicatePolicy(_))
         ));
     }
 

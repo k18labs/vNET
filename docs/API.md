@@ -1,0 +1,54 @@
+# Local management API
+
+`vnetd` exposes the versioned `/v1` API on loopback. It stores desired state; the separate `vnet-agent` process reconciles it into the local Linux dataplane and records observed revisions. A successful HTTP write means the desired change was stored, not necessarily applied yet. Check the network status route to see reconciliation state.
+
+## Start the daemon
+
+Create a token file readable only by the account running `vnetd`:
+
+```sh
+install -d -m 700 "$HOME/.config/vnet"
+openssl rand -hex 32 > "$HOME/.config/vnet/api.token"
+chmod 600 "$HOME/.config/vnet/api.token"
+cargo run -p vnet-cli --bin vnetd -- \
+  --db "$HOME/.local/share/vnet/vnet.db" \
+  --api-token-file "$HOME/.config/vnet/api.token"
+```
+
+`vnetd` rejects a non-loopback listen address. The token is never printed. Unix token files accessible by group or other users are rejected. On Windows, apply an ACL that grants access only to the daemon and its API clients.
+
+## Request authentication
+
+All `/v1` routes require:
+
+```http
+Authorization: Bearer <token>
+```
+
+The unauthenticated `GET /healthz` endpoint returns `{"status":"ok","api":"v1"}`. Management request bodies are limited to 64 KiB.
+
+## Routes
+
+| Method | Path | Result |
+|---|---|---|
+| `GET` | `/v1/networks` | Desired network definitions and revisions |
+| `POST` | `/v1/networks` | Validate and store a TOML-equivalent JSON network document; returns `202` |
+| `GET` | `/v1/networks/{name}` | One desired network and its revision |
+| `DELETE` | `/v1/networks/{name}` | Mark a network for deletion; returns `202` |
+| `GET` | `/v1/networks/{name}/status` | Desired, observed, and applied revision information |
+| `GET` | `/v1/networks/{name}/endpoints` | Stored endpoints for a network |
+| `POST` | `/v1/networks/{name}/endpoints` | Allocate an endpoint address from a named subnet; JSON body: `{"subnet":"frontend","name":"web"}` |
+| `DELETE` | `/v1/networks/{name}/endpoints/{endpoint}` | Mark an endpoint for removal; returns `202` |
+
+Errors use a JSON object with an `error` message. Writes use transactional SQLite state and are validated before persistence. Optimistic concurrency and a remote SDK/client are not implemented yet.
+
+## Example
+
+```sh
+TOKEN="$(cat "$HOME/.config/vnet/api.token")"
+curl --fail --silent --show-error \
+  -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8787/v1/networks
+```
+
+Keep the token out of shell history, logs, and shared files. Do not bind this API to a non-loopback address or expose it through a tunnel.
