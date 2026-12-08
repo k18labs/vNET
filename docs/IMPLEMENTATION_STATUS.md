@@ -40,6 +40,7 @@ The CI workflow runs formatting, Clippy with warnings denied, Rust tests, and a 
 - Configured IPv4 and IPv6 ICMP flows can pass.
 - An explicit deny overrides an allow.
 - A forged IPv4 source is blocked.
+- Forged IPv4 and IPv6 source addresses are blocked even when the legitimate subnet policy allows the flow.
 - Two networks with overlapping IPv4 prefixes and addresses reach only their own same-address service.
 - Endpoints have no default route.
 - `vnet run` preserves a nonzero workload exit status, forwards termination signals, and cleans up after exit.

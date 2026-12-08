@@ -272,6 +272,14 @@ EOF
 "$bin" --db "$db" apply "$tmp/ipv6.toml" >/dev/null
 ip netns exec "$client6_ns" ping -6 -c 1 -W 2 -I fd00:250:1::1 fd00:250:2::1 >/dev/null
 
+# A configured IPv6 allow must not permit a workload to spoof another source.
+ip -n "$client6_ns" addr add fd00:250:1::200/128 dev eth0
+if ip netns exec "$client6_ns" curl -g --interface fd00:250:1::200 -fsS --max-time 2 'http://[fd00:250:2::1]:18081/' >/dev/null 2>&1; then
+  echo "spoofed IPv6 source address was accepted" >&2
+  exit 1
+fi
+ip -n "$client6_ns" addr del fd00:250:1::200/128 dev eth0
+
 cat >>"$tmp/ipv6.toml" <<EOF
 
 [[policies]]
@@ -293,4 +301,4 @@ wait "$server_pid" 2>/dev/null || true
 server_pid=""
 "$bin" --db "$db" network delete "$network6" >/dev/null
 
-echo "local namespace integration passed (IPv4/IPv6 TCP and ICMP allow, overlapping-network isolation, deny precedence, anti-spoofing, no default egress, process and signal cleanup)"
+echo "local namespace integration passed (IPv4/IPv6 TCP and ICMP allow, overlapping-network isolation, IPv4/IPv6 anti-spoofing, deny precedence, no default egress, process and signal cleanup)"
