@@ -9,6 +9,7 @@ use std::{
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BackendState {
+    /// The interface exists and is administratively up.
     pub interface_configured: bool,
     pub local_public_key: Option<PublicKey>,
     pub listen_port: Option<u16>,
@@ -113,19 +114,53 @@ impl LinuxBackend {
             Err(command_error(output))
         }
     }
-    fn interface_exists(context: &OverlayContext) -> io::Result<bool> {
-        Self::interface_exists_in(context.namespace(), context.interface().as_str())
+    fn set_key_and_port(
+        namespace: Option<&str>,
+        interface: &str,
+        key: &PrivateKey,
+        port: Option<u16>,
+    ) -> io::Result<()> {
+        let mut command = Self::command_in(namespace, "wg");
+        command.args([
+            "set",
+            interface,
+            "private-key",
+            "/dev/stdin",
+            "listen-port",
+            &port.unwrap_or(0).to_string(),
+        ]);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn()?;
+        let write_result = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("wg stdin unavailable"))
+            .and_then(|mut stdin| stdin.write_all(key.expose_secret().as_bytes()));
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            return Err(command_error(output));
+        }
+        write_result
     }
-    fn interface_exists_in(namespace: Option<&str>, interface: &str) -> io::Result<bool> {
+    fn interface_is_up(namespace: Option<&str>, interface: &str) -> io::Result<Option<bool>> {
         let mut command = Self::command_in(namespace, "ip");
-        command.args(["link", "show", "dev", interface]);
+        command.args(["-o", "link", "show", "dev", interface]);
         let output = Self::output(command)?;
         if output.status.success() {
-            Ok(true)
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let flags = stdout
+                .split_once('<')
+                .and_then(|(_, tail)| tail.split_once('>'))
+                .map(|(flags, _)| flags)
+                .ok_or_else(|| invalid("invalid interface flags"))?;
+            Ok(Some(flags.split(',').any(|flag| flag == "UP")))
         } else if String::from_utf8_lossy(&output.stderr).contains("does not exist")
             || String::from_utf8_lossy(&output.stderr).contains("Cannot find device")
         {
-            Ok(false)
+            Ok(None)
         } else {
             Err(command_error(output))
         }
@@ -134,9 +169,11 @@ impl LinuxBackend {
 impl Backend for LinuxBackend {
     type Error = io::Error;
     fn inspect(&mut self, context: &OverlayContext) -> io::Result<BackendState> {
-        if !Self::interface_exists(context)? {
+        let Some(interface_up) =
+            Self::interface_is_up(context.namespace(), context.interface().as_str())?
+        else {
             return Ok(BackendState::default());
-        }
+        };
         let mut addresses = Self::command(context, "ip");
         addresses.args(["-o", "address", "show", "dev", context.interface().as_str()]);
         let local_addresses = parse_addresses(&Self::checked_text(addresses)?)?;
@@ -170,7 +207,7 @@ impl Backend for LinuxBackend {
             )?);
         }
         Ok(BackendState {
-            interface_configured: true,
+            interface_configured: interface_up,
             local_public_key,
             listen_port,
             local_addresses,
@@ -186,11 +223,11 @@ impl Backend for LinuxBackend {
     ) -> io::Result<()> {
         let socket_namespace = Self::socket_namespace(context);
         let target_namespace = context.namespace();
-        let target_exists = Self::interface_exists(context)?;
+        let interface = context.interface().as_str();
+        let target_exists = Self::interface_is_up(target_namespace, interface)?.is_some();
         if !target_exists {
-            let interface = context.interface().as_str();
             if socket_namespace != target_namespace
-                && Self::interface_exists_in(socket_namespace, interface)?
+                && Self::interface_is_up(socket_namespace, interface)?.is_some()
             {
                 let namespace = socket_namespace.unwrap_or("root");
                 return Err(io::Error::new(
@@ -214,41 +251,28 @@ impl Backend for LinuxBackend {
         } else {
             socket_namespace
         };
-        let mut command = Self::command_in(configure_namespace, "wg");
-        command.args([
-            "set",
-            context.interface().as_str(),
-            "private-key",
-            "/dev/stdin",
-            "listen-port",
-            &port.unwrap_or(0).to_string(),
-        ]);
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| io::Error::other("wg stdin unavailable"))?
-            .write_all(key.expose_secret().as_bytes())?;
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            return Err(command_error(output));
-        }
-        if !target_exists && socket_namespace != target_namespace {
-            let mut move_interface = Self::command_in(socket_namespace, "ip");
-            let target = target_namespace.unwrap_or("1");
-            move_interface.args([
-                "link",
-                "set",
-                "dev",
-                context.interface().as_str(),
-                "netns",
-                target,
-            ]);
-            Self::checked(move_interface)?;
+        let setup =
+            Self::set_key_and_port(configure_namespace, interface, key, port).and_then(|()| {
+                if !target_exists && socket_namespace != target_namespace {
+                    let mut move_interface = Self::command_in(socket_namespace, "ip");
+                    let target = target_namespace.unwrap_or("1");
+                    move_interface.args(["link", "set", "dev", interface, "netns", target]);
+                    Self::checked(move_interface)?;
+                }
+                Ok(())
+            });
+        if let Err(error) = setup {
+            if !target_exists {
+                let mut delete = Self::command_in(socket_namespace, "ip");
+                delete.args(["link", "del", "dev", interface]);
+                if let Err(rollback) = Self::checked(delete) {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!("{error}; cleanup of new interface {interface} failed: {rollback}"),
+                    ));
+                }
+            }
+            return Err(error);
         }
         let mut up = Self::command(context, "ip");
         up.args(["link", "set", "dev", context.interface().as_str(), "up"]);
@@ -418,10 +442,8 @@ fn parse_routes(
 ) -> io::Result<BTreeSet<RouteState>> {
     let mut routes = BTreeSet::new();
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
-        let first = line
-            .split_whitespace()
-            .next()
-            .ok_or_else(|| invalid("invalid route"))?;
+        let mut fields = line.split_whitespace();
+        let first = fields.next().ok_or_else(|| invalid("invalid route"))?;
         let prefix: IpNet = if first == "default" {
             default
                 .parse()
@@ -435,7 +457,14 @@ fn parse_routes(
                     .map_err(|_| invalid("invalid host route"))
             })?
         };
-        if local_addresses.contains(&prefix) {
+        if local_addresses
+            .iter()
+            .any(|address| address.trunc() == prefix)
+            && fields
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair == ["proto", "kernel"])
+        {
             continue;
         }
         let peer = owners.get(&prefix).cloned().ok_or_else(|| {

@@ -362,7 +362,7 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
             &left_network,
             "left",
             &left_key_file,
-            &["10.254.0.7/32"],
+            &["10.254.0.7/24"],
             left_endpoint.port(),
         ));
     };
@@ -372,7 +372,7 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
             &right_network,
             "right",
             &right_key_file,
-            &["10.254.1.8/32"],
+            &["10.254.1.8/24"],
             right_endpoint.port(),
         )
         .args(["--interface", &right_if]));
@@ -401,8 +401,8 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
     };
     let left_before = snapshot(&left_router, left_if);
     let right_before = snapshot(&right_router, &right_if);
-    assert!(left_before[0].contains("10.254.0.7/32"));
-    assert!(right_before[0].contains("10.254.1.8/32"));
+    assert!(left_before[0].contains("10.254.0.7/24"));
+    assert!(right_before[0].contains("10.254.1.8/24"));
     assert_eq!(
         left_before[2].trim(),
         format!("{}\t10.254.1.0/24", right_key.public_key())
@@ -429,6 +429,10 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
     assert_eq!(right_before, snapshot(&right_router, &right_if));
     ping_both_ways();
 
+    left_router.exec("ip", &["link", "set", "dev", left_if, "down"]);
+    reconcile_left();
+    ping_both_ways();
+
     left_store.revoke("right").unwrap();
     reconcile_left();
     assert!(
@@ -436,11 +440,13 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
             .exec("wg", &["show", left_if, "peers"])
             .is_empty()
     );
-    assert!(
-        left_router
-            .exec("ip", &["route", "show", "table", "254", "dev", left_if])
-            .is_empty()
-    );
+    let remaining_routes =
+        left_router.exec("ip", &["route", "show", "table", "254", "dev", left_if]);
+    let remaining_prefixes: Vec<_> = remaining_routes
+        .lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    assert_eq!(remaining_prefixes, ["10.254.0.0/24"]);
 }
 
 struct RootInterface(String);
@@ -501,4 +507,76 @@ fn cli_preserves_an_existing_root_interface_with_the_requested_name() {
     assert_overlay_error(output, "already exists in the root namespace");
     assert_eq!(before, root_state());
     assert!(router.exec("wg", &["show", "interfaces"]).trim().is_empty());
+}
+
+#[test]
+#[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
+fn cli_rolls_back_new_interface_when_wireguard_setup_cannot_start() {
+    assert_eq!(
+        run(Command::new("id").arg("-u")).trim(),
+        "0",
+        "this test requires root"
+    );
+    let dir = TestDirectory::new();
+    let db = dir.0.join("vnet.db");
+    let key_file = dir.0.join("node-a.key");
+    let network = format!("overlay-retry-{}", std::process::id());
+    let router = RouterNamespace::new(&network);
+    // Even a failed rollback is isolated from the host's interfaces.
+    let underlay = RouterNamespace::new(&format!("{network}-underlay"));
+    apply_network(&db, &network);
+    write_key_file(&key_file, KEY, 0o600);
+    let store = IdentityStore::open(db.with_extension("identity.db")).unwrap();
+    enroll(
+        &store,
+        &network,
+        "node-a",
+        &PrivateKey::parse(KEY).unwrap(),
+        "10.254.0.0/24",
+    );
+
+    let path_without_wg = dir.0.join("bin");
+    fs::create_dir(&path_without_wg).unwrap();
+    let ip = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("ip"))
+        .find(|path| path.is_file())
+        .unwrap()
+        .canonicalize()
+        .unwrap();
+    symlink(&ip, path_without_wg.join("ip")).unwrap();
+
+    let vnet = overlay_command(
+        &db,
+        &network,
+        "node-a",
+        &key_file,
+        &["10.254.0.7/32"],
+        51820,
+    );
+    let reconcile_from_underlay = || {
+        let mut command = Command::new(&ip);
+        command
+            .args(["netns", "exec", &underlay.0])
+            .arg(vnet.get_program())
+            .args(vnet.get_args());
+        command
+    };
+    let output = reconcile_from_underlay()
+        .env("PATH", &path_without_wg)
+        .output()
+        .unwrap();
+    assert_overlay_error(output, "No such file or directory");
+    assert!(
+        underlay
+            .exec("wg", &["show", "interfaces"])
+            .trim()
+            .is_empty()
+    );
+    assert!(router.exec("wg", &["show", "interfaces"]).trim().is_empty());
+
+    run(&mut reconcile_from_underlay());
+    assert_eq!(
+        router.exec("wg", &["show", "interfaces"]).trim(),
+        "vnet-wg0"
+    );
 }
