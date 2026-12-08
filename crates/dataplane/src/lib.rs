@@ -151,7 +151,8 @@ mod linux {
         u64::from_be_bytes(h.finalize()[..8].try_into().expect("fixed digest length"))
     }
 
-    fn router_name(network: &str) -> String {
+    /// Returns the stable name of the Linux router namespace for a network.
+    pub fn router_namespace_name(network: &str) -> String {
         format!("vnet-r-{:016x}", hash(&[network]))
     }
 
@@ -794,7 +795,7 @@ mod linux {
     pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
         vnet_core::validate_config(config)
             .map_err(|e| DataplaneError::InvalidEndpoint(e.to_string()))?;
-        let router = router_name(&config.network.name);
+        let router = router_namespace_name(&config.network.name);
         ensure_namespace(&router)?;
         checked(
             "ip",
@@ -855,7 +856,7 @@ mod linux {
         if ns_exists(&ns) {
             checked("ip", &["netns", "del", &ns])?;
         }
-        let router = router_name(&endpoint.network);
+        let router = router_namespace_name(&endpoint.network);
         let rif = router_if(endpoint);
         if ns_exists(&router) {
             remove_link(Some(&router), &rif)?;
@@ -868,7 +869,7 @@ mod linux {
         for endpoint in endpoints {
             remove_endpoint(endpoint)?;
         }
-        let router = router_name(network);
+        let router = router_namespace_name(network);
         if ns_exists(&router) {
             checked("ip", &["netns", "del", &router])?;
         }
@@ -990,7 +991,7 @@ mod linux {
                 name: "worker".into(),
                 address: IpAddr::from_str("10.211.1.2").unwrap(),
             };
-            let router = router_name(&network);
+            let router = router_namespace_name(&network);
             let rif = router_if(&endpoint);
             let ens = endpoint_name(&endpoint);
 
@@ -1015,7 +1016,9 @@ mod linux {
 #[cfg(target_os = "linux")]
 pub use linux::remove_network;
 #[cfg(target_os = "linux")]
-pub use linux::{doctor, endpoint_namespace, reconcile, remove_endpoint, run_in_endpoint};
+pub use linux::{
+    doctor, endpoint_namespace, reconcile, remove_endpoint, router_namespace_name, run_in_endpoint,
+};
 
 #[cfg(not(target_os = "linux"))]
 pub fn doctor() -> Vec<Diagnostic> {
@@ -1045,4 +1048,20 @@ pub fn endpoint_namespace(_: &Endpoint) -> String {
 #[cfg(not(target_os = "linux"))]
 pub fn run_in_endpoint(_: &Endpoint, _: &[String]) -> Result<i32, DataplaneError> {
     Err(DataplaneError::Unsupported)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::router_namespace_name;
+
+    #[test]
+    fn router_namespace_name_preserves_existing_names() {
+        let blue = router_namespace_name("blue");
+        let green = router_namespace_name("green");
+
+        assert_eq!(blue, "vnet-r-73a92000e74f4dc8");
+        assert_eq!(green, "vnet-r-81963e2dcd4e12c5");
+        assert_eq!(blue, router_namespace_name("blue"));
+        assert_ne!(blue, green);
+    }
 }
