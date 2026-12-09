@@ -246,6 +246,23 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    /// Check that each endpoint host route still points to its managed veth.
+    pub fn endpoint_routes_ready(&self, endpoints: &[Endpoint]) -> Result<bool, DataplaneError> {
+        self.check_scope(self.network)?;
+        for endpoint in endpoints {
+            self.check_scope(&endpoint.network)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::endpoint_routes_ready(self.network, endpoints)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     pub fn remove_endpoint(&self, endpoint: &Endpoint) -> Result<(), DataplaneError> {
         self.check_scope(&endpoint.network)?;
         #[cfg(target_os = "linux")]
@@ -1614,6 +1631,73 @@ mod linux {
         Ok(true)
     }
 
+    pub(super) fn endpoint_routes_ready(
+        network: &str,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        let router = router_namespace_name(network);
+        if !namespace_names()?.contains(&router) {
+            return Ok(false);
+        }
+        let routes = |family| {
+            checked(
+                "ip",
+                &[
+                    "-j", family, "-n", &router, "route", "show", "table", "main",
+                ],
+            )
+            .map(|output| output.stdout)
+        };
+        let routes_v4 = routes("-4")?;
+        let routes_v6 = routes("-6")?;
+        endpoint_routes_match(endpoints, &routes_v4, &routes_v6)
+    }
+
+    fn endpoint_routes_match(
+        endpoints: &[Endpoint],
+        routes_v4: &[u8],
+        routes_v6: &[u8],
+    ) -> Result<bool, DataplaneError> {
+        let parsed_v4: serde_json::Value = serde_json::from_slice(routes_v4).map_err(|error| {
+            DataplaneError::Authority(format!("invalid IPv4 router route inventory: {error}"))
+        })?;
+        let parsed_v6: serde_json::Value = serde_json::from_slice(routes_v6).map_err(|error| {
+            DataplaneError::Authority(format!("invalid IPv6 router route inventory: {error}"))
+        })?;
+        for endpoint in endpoints {
+            let family = if endpoint.address.is_ipv4() {
+                &parsed_v4
+            } else {
+                &parsed_v6
+            };
+            let prefix = if endpoint.address.is_ipv4() { 32 } else { 128 };
+            let destination = format!("{}/{prefix}", endpoint.address);
+            let host_destination = endpoint.address.to_string();
+            let matches = family
+                .as_array()
+                .ok_or_else(|| DataplaneError::Authority("invalid router route inventory".into()))?
+                .iter()
+                .filter(|route| {
+                    route
+                        .get("dst")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|dst| dst == destination || dst == host_destination)
+                })
+                .collect::<Vec<_>>();
+            if matches.len() != 1
+                || matches[0].get("dev").and_then(serde_json::Value::as_str)
+                    != Some(router_if(endpoint).as_str())
+                || matches[0]
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|kind| kind != "unicast")
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn gateway_ready(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
@@ -1882,6 +1966,37 @@ exec "$@""#,
                 address: IpAddr::from_str("10.211.1.2").unwrap(),
             };
             (config, endpoint)
+        }
+
+        #[test]
+        fn endpoint_route_health_requires_exact_host_route_on_managed_veth() {
+            let (_, endpoint) = fixture("route-health".into());
+            let dev = router_if(&endpoint);
+            let correct = format!(r#"[{{"dst":"10.211.1.2/32","dev":"{dev}"}}]"#);
+            let missing = "[]";
+            let wrong_device = r#"[{"dst":"10.211.1.2/32","dev":"eth0"}]"#;
+            let wrong_route_type =
+                format!(r#"[{{"dst":"10.211.1.2/32","dev":"{dev}","type":"blackhole"}}]"#);
+
+            assert!(
+                endpoint_routes_match(std::slice::from_ref(&endpoint), correct.as_bytes(), b"[]")
+                    .unwrap()
+            );
+            assert!(
+                !endpoint_routes_match(std::slice::from_ref(&endpoint), missing.as_bytes(), b"[]")
+                    .unwrap()
+            );
+            assert!(
+                !endpoint_routes_match(
+                    std::slice::from_ref(&endpoint),
+                    wrong_device.as_bytes(),
+                    b"[]"
+                )
+                .unwrap()
+            );
+            assert!(
+                !endpoint_routes_match(&[endpoint], wrong_route_type.as_bytes(), b"[]").unwrap()
+            );
         }
 
         #[test]

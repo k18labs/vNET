@@ -220,6 +220,19 @@ nsrun "$worker_b" ip netns exec "$epns_b" python3 -u -m http.server 18080 --bind
 for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1 && break; sleep .1; done
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
 
+# Same-revision route drift must be repaired before the lease gate is renewed.
+router_b="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
+[[ -n "$router_b" ]] || { echo "remote router namespace missing before drift test" >&2; exit 1; }
+route_b="$(nsrun "$worker_b" ip -n "$router_b" -j -4 route show table main | python3 -c 'import json,sys; addr=sys.argv[1]; rows=[r for r in json.load(sys.stdin) if r.get("dst") in (addr,addr+"/32")]; print(rows[0].get("dev", ""))' "$addr_b")"
+[[ -n "$route_b" ]] || { echo "remote endpoint host route missing before drift test" >&2; exit 1; }
+nsrun "$worker_b" ip -n "$router_b" route del "$addr_b/32" dev "$route_b"
+for _ in $(seq 1 100); do
+  if nsrun "$worker_b" ip -n "$router_b" -j -4 route show table main | python3 -c 'import json,sys; addr=sys.argv[1]; sys.exit(0 if any(r.get("dst") in (addr,addr+"/32") for r in json.load(sys.stdin)) else 1)' "$addr_b"; then break; fi
+  sleep .1
+done
+nsrun "$worker_b" ip -n "$router_b" -j -4 route show table main | python3 -c 'import json,sys; addr=sys.argv[1]; sys.exit(0 if any(r.get("dst") in (addr,addr+"/32") for r in json.load(sys.stdin)) else 1)' "$addr_b" || { echo "remote agent did not repair endpoint route drift" >&2; exit 1; }
+nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
+
 # Propagate a deny then restore the allowed policy and confirm traffic follows it.
 python3 - "$tmp/network.json" <<'PY'
 import json,sys

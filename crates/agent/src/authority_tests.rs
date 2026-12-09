@@ -79,6 +79,7 @@ struct Router {
     ttl: Cell<Option<Duration>>,
     owns_dns: Cell<bool>,
     dns_state: RefCell<VecDeque<bool>>,
+    endpoint_routes: RefCell<VecDeque<bool>>,
 }
 impl Router {
     fn step(&self, event: &'static str) -> Result<(), RemoteAgentError> {
@@ -166,6 +167,14 @@ impl RouterWriter for Router {
     fn inspect_overlay(&self, _: &OverlayConfig) -> Result<bool, RemoteAgentError> {
         self.step("inspect-overlay").map(|_| true)
     }
+    fn endpoint_routes_ready(&self, _: &[Endpoint]) -> Result<bool, RemoteAgentError> {
+        self.step("endpoint-routes")?;
+        Ok(self
+            .endpoint_routes
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(true))
+    }
     fn policy_health(&self, _: &NetworkConfig) -> Result<String, RemoteAgentError> {
         self.step("policy-health")
             .map(|_| "policy-fingerprint".into())
@@ -224,7 +233,14 @@ fn changed_authority_and_same_revision_healthy_renewal() {
     );
     assert_eq!(router.ttl.get(), Some(Duration::from_secs(5)));
     let renewed = router.events.take();
-    for needed in ["gate", "inspect-overlay", "dns", "policy-health", "arm"] {
+    for needed in [
+        "gate",
+        "inspect-overlay",
+        "endpoint-routes",
+        "dns",
+        "policy-health",
+        "arm",
+    ] {
         assert!(renewed.contains(&needed));
     }
     for forbidden in ["close", "policy", "overlay"] {
@@ -233,6 +249,33 @@ fn changed_authority_and_same_revision_healthy_renewal() {
     let mut restarted = Session::default();
     router.run(&f, &mut restarted, &r).unwrap();
     assert!(router.events.take().contains(&"policy"));
+}
+
+#[test]
+fn same_revision_endpoint_route_drift_closes_gate_before_reconcile() {
+    let f = Fixture::new();
+    let router = Router::default();
+    let mut session = Session::default();
+    let response = f.response(9);
+    router.run(&f, &mut session, &response).unwrap();
+    router.events.take();
+    router.endpoint_routes.borrow_mut().extend([false, true]);
+
+    assert_eq!(
+        router.run(&f, &mut session, &response).unwrap(),
+        ReportStatus::Applied
+    );
+    let repaired = router.events.take();
+    let position = |event| repaired.iter().position(|seen| *seen == event).unwrap();
+    assert!(position("endpoint-routes") < position("close"));
+    assert!(position("close") < position("policy"));
+    let post_reconcile_check = repaired
+        .iter()
+        .rposition(|seen| *seen == "endpoint-routes")
+        .unwrap();
+    assert!(position("policy") < post_reconcile_check);
+    assert!(post_reconcile_check < position("arm"));
+    assert_eq!(router.ttl.get(), Some(Duration::from_secs(6)));
 }
 
 #[test]
@@ -296,6 +339,7 @@ fn partial_apply_errors_close_and_keep_last_applied_revision() {
         "overlay",
         "dns",
         "inspect-overlay",
+        "endpoint-routes",
         "policy-health",
         "arm",
     ] {

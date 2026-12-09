@@ -325,6 +325,7 @@ pub(super) trait RouterWriter {
     ) -> Result<(), Error>;
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error>;
     fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error>;
+    fn endpoint_routes_ready(&self, endpoints: &[Endpoint]) -> Result<bool, Error>;
     fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error>;
     fn gateway_ready(
         &self,
@@ -382,6 +383,9 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
     }
     fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error> {
         Ok(vnet_overlay::is_applied(&mut LinuxBackend::new(), desired)?)
+    }
+    fn endpoint_routes_ready(&self, endpoints: &[Endpoint]) -> Result<bool, Error> {
+        Ok(RemoteNetworkWriter::endpoint_routes_ready(self, endpoints)?)
     }
     fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error> {
         let namespace = router_namespace_name(&config.network.name);
@@ -573,6 +577,7 @@ pub(super) fn apply(
                     && gate.open_ipv4
                     && gate.open_ipv6
                     && writer.inspect_overlay(&desired)?
+                    && writer.endpoint_routes_ready(&endpoints)?
                     && dns_ready()?
                     && gateway_ready()?
                     && writer
@@ -601,6 +606,7 @@ pub(super) fn apply(
                 || !dns_ready()?
                 || !gateway_ready()?
                 || !writer.inspect_overlay(&desired)?
+                || !writer.endpoint_routes_ready(&endpoints)?
             {
                 return Err(Error::Authority(
                     "staged DNS, overlay or gate is unhealthy".into(),
