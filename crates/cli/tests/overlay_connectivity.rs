@@ -156,13 +156,20 @@ fn overlay_command_with_interface_and_path(
     )
     .unwrap();
     fs::set_permissions(&profile, Permissions::from_mode(0o644)).unwrap();
-    let helper = std::env::current_exe()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("vnet-helper");
+    let helper = std::env::var_os("VNET_HELPER_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|executable| {
+                executable
+                    .ancestors()
+                    .find(|ancestor| {
+                        ancestor.file_name().is_some_and(|name| name == "debug")
+                            && ancestor.file_name().is_some()
+                    })
+                    .map(|debug| debug.join("vnet-helper"))
+            })
+        })
+        .expect("could not locate the helper test binary");
     assert!(
         helper.is_file(),
         "missing helper test binary: {}",
