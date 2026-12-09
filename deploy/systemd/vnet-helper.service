@@ -10,10 +10,12 @@ Group=vnet-operators
 UMask=0007
 Environment=VNET_HELPER_DATABASE=/var/lib/vnet/vnet.db
 Environment=VNET_HELPER_SOCKET=/run/vnet-helper/helper.sock
+Environment=VNET_HELPER_IDENTITY_DATABASE=/var/lib/vnet/vnet.identity.db
+Environment=VNET_HELPER_OVERLAY_CONFIG=/etc/vnet/overlays.toml
 Environment=VNET_OPERATOR_GID=2001
 Environment=VNET_OPERATOR_UID=1001
 EnvironmentFile=-/etc/default/vnet-helper
-ExecStart=/usr/sbin/vnet-helper --database ${VNET_HELPER_DATABASE} --socket ${VNET_HELPER_SOCKET} --socket-gid ${VNET_OPERATOR_GID} --allow-uid ${VNET_OPERATOR_UID}
+ExecStart=/usr/sbin/vnet-helper --database ${VNET_HELPER_DATABASE} --identity-database ${VNET_HELPER_IDENTITY_DATABASE} --overlay-config ${VNET_HELPER_OVERLAY_CONFIG} --socket ${VNET_HELPER_SOCKET} --socket-gid ${VNET_OPERATOR_GID} --allow-uid ${VNET_OPERATOR_UID}
 ExecStartPre=/usr/bin/install -d -o root -g ${VNET_OPERATOR_GID} -m 0750 /run/vnet-helper
 Restart=on-failure
 RestartSec=2s

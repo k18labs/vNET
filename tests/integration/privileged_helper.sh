@@ -21,6 +21,9 @@ remote_network="vntrm${tag}"
 tmp="$(mktemp -d /var/tmp/vnet-helper-integration.XXXXXX)"
 db_dir="$tmp/state"
 db="$db_dir/vnet.db"
+identity_db="$db_dir/vnet.identity.db"
+overlay_key="$tmp/overlay.key"
+overlay_config="$tmp/overlays.toml"
 socket_dir="/run/vnet-helper-it-$tag"
 socket="$socket_dir/helper.sock"
 socket_dir_created=false
@@ -155,6 +158,20 @@ denied_created=true
 
 install -d -o root -g "$operator_gid" -m 2770 "$db_dir"
 install -o "$operator_user" -g "$operator_gid" -m 600 /dev/null "$db"
+install -o "$operator_user" -g "$operator_gid" -m 600 /dev/null "$identity_db"
+printf '%s\n' 'AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=' >"$overlay_key"
+chown root:root "$overlay_key"
+chmod 600 "$overlay_key"
+cat >"$overlay_config" <<EOF
+[[overlays]]
+network = "$network"
+identity = "not-enrolled"
+private_key_file = "$overlay_key"
+addresses = ["10.249.0.1/32"]
+listen_port = 51999
+EOF
+chown root:root "$overlay_config"
+chmod 644 "$overlay_config"
 [[ ! -e "$socket_dir" && ! -L "$socket_dir" ]] || { echo "refusing to replace preexisting helper runtime directory: $socket_dir" >&2; exit 1; }
 install -d -o root -g "$operator_gid" -m 750 "$socket_dir"
 socket_dir_created=true
@@ -183,7 +200,7 @@ fi
 
 operator_uid="$(id -u "$operator_user")"
 phase="start privileged helper"
-( umask 0002; exec "$helper_bin" --database "$db" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >"$tmp/helper.log" 2>&1 &
+( umask 0002; exec "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >"$tmp/helper.log" 2>&1 &
 helper_pid=$!
 for _ in $(seq 1 100); do
   if [[ -S "$socket" && -e "$db.publication.lock" ]]; then break; fi
@@ -215,6 +232,9 @@ run_operator() {
     VNET_HELPER_SOCKET="$socket" \
     "$cli_bin" --db "$db" "$@"
 }
+
+phase="reopen helper-initialized identity database as the operator"
+run_operator --identity-db "$identity_db" nodes list --network "$network" >/dev/null
 
 if netns_reference_exists "$router_ns"; then
   echo "refusing to use preexisting router namespace: $router_ns" >&2
@@ -255,6 +275,19 @@ if ! run_operator apply "$tmp/allowed.toml" >"$tmp/apply-output.txt" 2>&1; then
   exit 1
 fi
 ip netns exec "$router_ns" nft list table inet vnet >/dev/null
+
+# Overlay reconciliation is routed through the helper using its root-owned
+# profile, and fails closed when the configured local identity is not enrolled.
+phase="reject un-enrolled local overlay identity"
+if run_operator overlay reconcile --network "$network" >"$tmp/overlay-output.txt" 2>&1; then
+  echo "overlay reconciliation unexpectedly succeeded for an un-enrolled identity" >&2
+  exit 1
+fi
+grep -q 'InvalidDesiredState' "$tmp/overlay-output.txt" || {
+  cat "$tmp/overlay-output.txt" >&2
+  echo "overlay reconciliation did not return the expected membership error" >&2
+  exit 1
+}
 
 # Remove the router policy to simulate drift. A same-network apply must restore it.
 phase="repair intentional router firewall drift"

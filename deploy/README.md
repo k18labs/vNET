@@ -37,6 +37,17 @@ account. The helper unit also needs the operator group ID and socket settings
 from `vnet-helper.env.example`. Run the helper only after provisioning its
 database; it refuses to initialize or adopt an unowned database.
 
+For local WireGuard overlays, configure `VNET_HELPER_IDENTITY_DATABASE` to the
+operator-owned identity database in the same trusted data directory and
+`VNET_HELPER_OVERLAY_CONFIG` to a root-owned TOML file based on
+[`overlays.toml.example`](overlays.toml.example). Keep the overlay config
+non-group/world-writable and install each private key as a root-owned regular
+file with mode `0600`. The helper initializes SQLite WAL sidecars while
+preserving operator ownership so identity administration can continue as the
+unprivileged operator. The `vnet overlay reconcile --network NAME` CLI command
+then requests reconciliation through the helper; it does not accept privileged
+key or interface parameters from the caller.
+
 For a remote host, copy `vnet-agent.env.example` to `/etc/default/vnet-agent`,
 configure all remote options, and create `/var/lib/vnet-agent` as a root-owned
 mode `0700` directory for the accepted-state file. Provision the referenced CA, client

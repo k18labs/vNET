@@ -18,9 +18,11 @@ for path in lib/systemd/system/vnetd.service lib/systemd/system/vnet-agent.servi
     test -f "$root/$path" || { echo "missing unit $path" >&2; exit 1; }
 done
 test -s "$root/usr/share/doc/vnet/copyright"
+test -f "$root/etc/vnet/overlays.toml"
 grep -q '/usr/sbin/vnetd ' "$root/lib/systemd/system/vnetd.service"
 grep -q '/usr/sbin/vnet-agent ' "$root/lib/systemd/system/vnet-agent.service"
 grep -q '/usr/sbin/vnet-helper ' "$root/lib/systemd/system/vnet-helper.service"
+grep -q -- '--identity-database .*--overlay-config ' "$root/lib/systemd/system/vnet-helper.service"
 grep -q '^CapabilityBoundingSet=$' "$root/lib/systemd/system/vnetd.service"
 grep -q '^AmbientCapabilities=$' "$root/lib/systemd/system/vnetd.service"
 grep -q '^RestrictNamespaces=yes$' "$root/lib/systemd/system/vnetd.service"

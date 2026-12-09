@@ -68,6 +68,35 @@ mod linux {
             expected_revision: i64,
             expected_status: ReconcileStatus,
         ) -> Result<Receipt, HelperClientError> {
+            self.reconcile_operation(
+                Operation::ReconcileNetwork {
+                    network: network.to_owned(),
+                },
+                expected_revision,
+                expected_status,
+            )
+        }
+
+        pub fn reconcile_overlay(
+            &self,
+            network: &str,
+            expected_revision: i64,
+        ) -> Result<Receipt, HelperClientError> {
+            self.reconcile_operation(
+                Operation::ReconcileOverlay {
+                    network: network.to_owned(),
+                },
+                expected_revision,
+                ReconcileStatus::Applied,
+            )
+        }
+
+        fn reconcile_operation(
+            &self,
+            operation: Operation,
+            expected_revision: i64,
+            expected_status: ReconcileStatus,
+        ) -> Result<Receipt, HelperClientError> {
             let mut stream = UnixStream::connect(&self.socket).map_err(map_connect_error)?;
             let request = Request {
                 version: VERSION,
@@ -76,9 +105,7 @@ mod linux {
                     std::process::id(),
                     REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed)
                 ),
-                operation: Operation::ReconcileNetwork {
-                    network: network.to_owned(),
-                },
+                operation,
             };
             exchange(
                 &mut stream,

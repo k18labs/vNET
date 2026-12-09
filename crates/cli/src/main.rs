@@ -638,122 +638,25 @@ enum OverlayCommand {
 struct OverlayReconcileArgs {
     #[arg(long, value_name = "NAME")]
     network: String,
-    #[arg(long, value_name = "NODE_ID")]
-    identity: String,
-    #[arg(long, value_name = "PATH")]
-    private_key_file: PathBuf,
-    /// Local tunnel addresses to assign to the interface.
-    #[arg(long, value_name = "CIDR", required = true, num_args = 1..)]
-    address: Vec<ipnet::IpNet>,
-    #[arg(long, value_name = "PORT")]
-    listen_port: u16,
-    /// WireGuard interface MTU in bytes (minimum 1280 for IPv6).
-    #[arg(long, default_value_t = 1420)]
-    mtu: u32,
-    #[arg(long, value_name = "NAME", default_value = "vnet-wg0")]
-    interface: String,
 }
 
 #[cfg(target_os = "linux")]
-fn read_wireguard_private_key(path: &Path) -> Result<vnet_overlay::PrivateKey> {
-    use std::{
-        io::Read,
-        os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    };
-
-    // A canonical key is 44 ASCII bytes, with an optional LF or CRLF.
-    const MAX_KEY_BYTES: u64 = 46;
-    let file = fs::OpenOptions::new()
-        .read(true)
-        // O_NONBLOCK lets us check the opened file type without blocking on a FIFO.
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .with_context(|| format!("open WireGuard private key file {}", path.display()))?;
-    let metadata = file.metadata()?;
-    anyhow::ensure!(
-        metadata.is_file(),
-        "WireGuard private key file must be a regular file"
-    );
-    anyhow::ensure!(
-        metadata.permissions().mode() & (0o7777 & !0o600) == 0,
-        "WireGuard private key file must have mode 0600 or stricter"
-    );
-    anyhow::ensure!(
-        metadata.len() <= MAX_KEY_BYTES,
-        "WireGuard private key file size exceeds {MAX_KEY_BYTES} bytes"
-    );
-
-    let mut key = String::new();
-    file.take(MAX_KEY_BYTES + 1)
-        .read_to_string(&mut key)
-        .with_context(|| format!("read WireGuard private key file {}", path.display()))?;
-    anyhow::ensure!(
-        key.len() as u64 <= MAX_KEY_BYTES,
-        "WireGuard private key file size exceeds {MAX_KEY_BYTES} bytes"
-    );
-    if key.ends_with('\n') {
-        key.pop();
-        if key.ends_with('\r') {
-            key.pop();
-        }
-    }
-    Ok(vnet_overlay::PrivateKey::parse(key)?)
-}
-
-#[cfg(target_os = "linux")]
-fn reconcile_overlay(db: &Path, identity_db: &Path, args: OverlayReconcileArgs) -> Result<()> {
-    use vnet_overlay::{
-        InterfaceName, LinuxBackend, NamespaceName, OverlayContext, SocketNamespace,
-    };
-
+fn reconcile_overlay(db: &Path, helper_socket: &Path, args: OverlayReconcileArgs) -> Result<()> {
     require_state_database(db)?;
     let store = Store::open(db)?;
-    store.get_network(&args.network)?;
-    let key = read_wireguard_private_key(&args.private_key_file)?;
-    let identities = IdentityStore::open(identity_db)
-        .with_context(|| format!("open identity database {}", identity_db.display()))?;
-    let namespace = NamespaceName::new(vnet_dataplane::router_namespace_name(&args.network))?;
-    let context = OverlayContext::new(InterfaceName::new(args.interface)?, Some(namespace), 254)
-        .with_socket_namespace(SocketNamespace::Root);
-    let context = context.with_owner(vnet_overlay::NodeIdentity::new(&args.identity)?);
-    let namespace_path =
-        Path::new("/run/netns").join(context.namespace().expect("router namespace"));
-    // Without a namespace only input diagnostics are possible. Never apply a
-    // configuration read without holding the writer lock.
-    let lock = if namespace_path.try_exists()? {
-        Some(vnet_dataplane::network_writer_lock(&args.network)?)
-    } else {
-        None
-    };
-    if lock.is_some() {
-        store.get_network(&args.network)?;
-    }
-    let public_key = key.public_key();
-    let desired = identities.overlay_config(
-        &args.network,
-        &args.identity,
-        key,
-        context.clone(),
-        args.address.into_iter().collect(),
-        Some(args.listen_port),
-    );
-    if matches!(
-        desired,
-        Err(vnet_identity::OverlayBridgeError::LocalIdentityNotActive(_))
-    ) && lock.is_some()
-        && identities.inactive_membership_key(&args.network, &args.identity, &public_key)?
-    {
-        LinuxBackend::new().retire_member(&context)?;
-    }
-    let desired = desired?.with_mtu(args.mtu)?;
-    anyhow::ensure!(lock.is_some(), "router namespace does not exist");
-    vnet_overlay::reconcile(&mut LinuxBackend::new(), &desired)?;
+    let state = store
+        .desired_state(&args.network)?
+        .context("network has no desired state")?;
+    let revision = state.revision();
+    helper_client::HelperClient::new(helper_socket.to_path_buf())
+        .reconcile_overlay(&args.network, revision)
+        .map_err(anyhow::Error::msg)?;
     println!("reconciled WireGuard overlay for {}", args.network);
     Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
-fn reconcile_overlay(_db: &Path, _identity_db: &Path, _args: OverlayReconcileArgs) -> Result<()> {
+fn reconcile_overlay(_db: &Path, _helper_socket: &Path, _args: OverlayReconcileArgs) -> Result<()> {
     require_linux()
 }
 
@@ -1663,7 +1566,7 @@ fn main() -> Result<ExitCode> {
         }
         Command::Overlay {
             command: OverlayCommand::Reconcile(args),
-        } => reconcile_overlay(&cli.db, &identity_db, args)?,
+        } => reconcile_overlay(&cli.db, &cli.helper_socket, args)?,
         Command::Identity { command } => match command {
             IdentityCommand::Endpoint {
                 network,

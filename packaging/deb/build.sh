@@ -22,7 +22,7 @@ trap 'rm -rf "$stage"' EXIT
 root="$stage/root"
 mkdir -p \
   "$root/DEBIAN" "$root/usr/bin" "$root/usr/sbin" \
-  "$root/lib/systemd/system" "$root/etc/default" "$root/usr/share/doc/vnet"
+  "$root/lib/systemd/system" "$root/etc/default" "$root/etc/vnet" "$root/usr/share/doc/vnet"
 install -m 0755 "$target_dir/release/vnet" "$root/usr/bin/vnet"
 install -m 0755 "$target_dir/release/vnetd" "$root/usr/sbin/vnetd"
 install -m 0755 "$target_dir/release/vnet-agent" "$root/usr/sbin/vnet-agent"
@@ -32,6 +32,7 @@ install -m 0644 "$repo_root/LICENSE" "$root/usr/share/doc/vnet/copyright"
 install -m 0644 "$repo_root/deploy/systemd/vnetd.env.example" "$root/etc/default/vnetd"
 install -m 0644 "$repo_root/deploy/systemd/vnet-agent.env.example" "$root/etc/default/vnet-agent"
 install -m 0644 "$repo_root/deploy/systemd/vnet-helper.env.example" "$root/etc/default/vnet-helper"
+install -m 0644 "$repo_root/deploy/overlays.toml.example" "$root/etc/vnet/overlays.toml"
 
 installed_kib="$(du -sk "$root" | cut -f1)"
 cat >"$root/DEBIAN/control" <<EOF
@@ -54,6 +55,7 @@ cat >"$root/DEBIAN/conffiles" <<'EOF'
 /etc/default/vnetd
 /etc/default/vnet-agent
 /etc/default/vnet-helper
+/etc/vnet/overlays.toml
 EOF
 install -m 0755 "$repo_root/packaging/deb/postinst" "$root/DEBIAN/postinst"
 install -m 0755 "$repo_root/packaging/deb/prerm" "$root/DEBIAN/prerm"

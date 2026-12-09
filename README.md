@@ -61,20 +61,18 @@ sudo cargo run -p vnet-agent -- --db "$HOME/.local/share/vnet/vnet.db"
 
 ## Manual WireGuard overlay
 
-On each Linux host, apply the network to create its private router namespace. In each host's identity database, enroll the local node and its peers under the same network name used by `vnet apply`. The CLI derives the identity database from `--db` by default; use `--identity-db` or `VNET_IDENTITY_DB` to match a daemon configured with a custom path. For example, `/var/lib/vnet/vnet.db` uses `/var/lib/vnet/vnet.identity.db`.
+On each Linux host, apply the network to create its private router namespace. In each host's identity database, enroll the local node and its peers under the same network name used by `vnet apply`. When using `vnet-helper`, set its identity database to the same database used by identity administration, and create a root-owned overlay profile at `/etc/vnet/overlays.toml` from [`deploy/overlays.toml.example`](deploy/overlays.toml.example). Configure each host's local identity, root-owned mode `0600` private key file, local tunnel addresses, and listen port in that profile. The identity database must be operator-owned mode `0600` in the helper's trusted operator data directory.
 
 Keep all memberships managed on a host in its authoritative identity database. Enroll a distinct WireGuard key for each node and network membership. Give each router on a host a separate UDP listen port. Record the reachable endpoint for each membership. The authenticated endpoint and key-rotation APIs accept a `network` field. Specify the network whenever a node has multiple memberships.
 
 ```sh
 sudo vnet --db /var/lib/vnet/vnet.db identity endpoint --network blue node-b 192.0.2.20:51821
-sudo vnet --db /var/lib/vnet/vnet.db overlay reconcile \
-  --network blue --identity node-a --private-key-file /etc/vnet/blue/node-a.key \
-  --address 10.254.0.1/32 --listen-port 51820 --mtu 1420
+sudo vnet --db /var/lib/vnet/vnet.db overlay reconcile --network blue
 ```
 
-Run the command from the host PID and network namespaces. Supply a regular key file with permissions `0600` or stricter. The key must match the local membership. Assign one or more tunnel addresses whose host IPs and connected subnets are clear of workload routes. Give peers their authorized workload prefixes and configure permitted flows on both routers. Different tunnel hosts can share a dedicated connected WireGuard subnet.
+The helper loads all local overlay settings from the root-owned profile. The CLI sends only the network name to the helper, which checks the current membership and key before reconciling. Assign tunnel addresses whose host IPs and connected subnets are clear of workload routes. Give peers their authorized workload prefixes and configure permitted flows on both routers. Different tunnel hosts can share a dedicated connected WireGuard subnet.
 
-The WireGuard interface MTU defaults to 1420 bytes and can be set with `--mtu` (1280–65535). On Linux, reconciliation also checks the current route MTU to each peer endpoint in the UDP socket namespace and lowers the tunnel MTU to fit a smaller discovered path MTU. The kernel learns path MTUs from ICMP Packet Too Big messages; reconcile after an underlay path change. IPv6 Packet Too Big messages must be delivered.
+The WireGuard interface MTU defaults to 1420 bytes and can be set in the root-owned overlay profile (1280–9000). On Linux, reconciliation also checks the current route MTU to each peer endpoint in the UDP socket namespace and lowers the tunnel MTU to fit a smaller discovered path MTU. The kernel learns path MTUs from ICMP Packet Too Big messages; reconcile after an underlay path change. IPv6 Packet Too Big messages must be delivered.
 
 vNET creates the WireGuard interface and UDP socket in the root network namespace, then moves the interface into the tenant router. Each manual overlay uses a single dedicated interface, initially `vnet-wg0`. Reconciliation verifies its root-owned creation receipt, namespace, sysfs object, and interface alias before using it. An existing tunnel without a matching receipt requires operator inspection.
 

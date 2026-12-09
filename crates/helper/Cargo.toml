@@ -17,7 +17,12 @@ vnet-controller = { path = "../controller" }
 vnet-dataplane = { path = "../dataplane" }
 vnet-api = { path = "../api" }
 vnet-core = { path = "../core" }
+vnet-identity = { path = "../identity" }
+vnet-overlay = { path = "../overlay" }
 serde_json.workspace = true
+serde.workspace = true
+toml.workspace = true
+ipnet.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

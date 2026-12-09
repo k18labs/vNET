@@ -860,8 +860,10 @@ fn secure_database_file(_: &Path) -> Result<(), std::io::Error> {
 fn secure_sidecars(path: &Path) -> Result<(), std::io::Error> {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::PermissionsExt;
-    for extension in ["sqlite-wal", "sqlite-shm"] {
-        let sidecar = path.with_extension(extension);
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_name = path.as_os_str().to_os_string();
+        sidecar_name.push(suffix);
+        let sidecar = std::path::PathBuf::from(sidecar_name);
         match fs::symlink_metadata(&sidecar) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(std::io::Error::new(
@@ -1489,8 +1491,10 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        for extension in ["sqlite-wal", "sqlite-shm"] {
-            let sidecar = path.with_extension(extension);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar_name = path.as_os_str().to_os_string();
+            sidecar_name.push(suffix);
+            let sidecar = std::path::PathBuf::from(sidecar_name);
             assert_eq!(
                 std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
                 0o600
@@ -1498,7 +1502,10 @@ mod tests {
         }
         drop(store);
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar_name = path.as_os_str().to_os_string();
+            sidecar_name.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar_name));
+        }
     }
 }

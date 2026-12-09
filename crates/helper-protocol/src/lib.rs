@@ -19,6 +19,7 @@ pub struct Request {
 #[serde(tag = "kind", deny_unknown_fields)]
 pub enum Operation {
     ReconcileNetwork { network: String },
+    ReconcileOverlay { network: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -53,6 +54,7 @@ pub enum ProtocolError {
     InvalidDesiredState,
     RemoteOwned,
     ReconcileFailed,
+    OverlayNotConfigured,
     Internal,
 }
 
@@ -129,6 +131,30 @@ mod tests {
     fn rejects_unknown_fields() {
         let bytes = br#"{"version":1,"request_id":"x","operation":{"kind":"ReconcileNetwork","network":"blue","config":{}}}"#;
         assert!(decode_request(bytes).is_err());
+    }
+
+    #[test]
+    fn overlay_request_contains_only_the_network_selector() {
+        let request = Request {
+            version: VERSION,
+            request_id: "x".into(),
+            operation: Operation::ReconcileOverlay {
+                network: "blue".into(),
+            },
+        };
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "version": 1,
+                "request_id": "x",
+                "operation": {"kind": "ReconcileOverlay", "network": "blue"}
+            })
+        );
+        assert!(decode_request(
+            br#"{"version":1,"request_id":"x","operation":{"kind":"ReconcileOverlay","network":"blue","private_key":"secret"}}"#
+        )
+        .is_err());
     }
 
     #[test]

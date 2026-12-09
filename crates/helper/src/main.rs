@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod linux {
     use clap::Parser;
+    use ipnet::IpNet;
+    use serde::Deserialize;
     use std::{
         fs,
         io::{self, Read, Write},
@@ -18,6 +20,7 @@ mod linux {
         Operation, ProtocolError, Receipt, ReconcileStatus, Request, Response, VERSION,
         decode_request, encode_response,
     };
+    use vnet_identity::IdentityStore;
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -28,15 +31,50 @@ mod linux {
         database: PathBuf,
         #[arg(long)]
         socket: PathBuf,
+        #[arg(long, env = "VNET_HELPER_IDENTITY_DATABASE")]
+        identity_database: Option<PathBuf>,
+        #[arg(long, env = "VNET_HELPER_OVERLAY_CONFIG")]
+        overlay_config: Option<PathBuf>,
         #[arg(long)]
         socket_gid: u32,
         #[arg(long = "allow-uid", required = true)]
         allowed_uids: Vec<u32>,
     }
 
+    #[derive(Clone, Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OverlayProfile {
+        network: String,
+        identity: String,
+        private_key_file: PathBuf,
+        #[serde(default)]
+        addresses: Vec<IpNet>,
+        listen_port: u16,
+        #[serde(default = "default_mtu")]
+        mtu: u32,
+        #[serde(default = "default_interface")]
+        interface: String,
+    }
+
+    fn default_mtu() -> u32 {
+        1420
+    }
+    fn default_interface() -> String {
+        "vnet-wg0".into()
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct OverlayFile {
+        #[serde(default)]
+        overlays: Vec<OverlayProfile>,
+    }
+
     struct Service {
         store: Store,
         publication: PublicationLock,
+        identity_store: Option<IdentityStore>,
+        overlays: Vec<OverlayProfile>,
     }
 
     fn root_only() -> io::Result<()> {
@@ -409,6 +447,83 @@ mod linux {
             Ok(Receipt { revision, status })
         }
 
+        fn reconcile_overlay(&self, network: &str) -> Result<Receipt, ProtocolError> {
+            use vnet_overlay::{
+                InterfaceName, LinuxBackend, NamespaceName, OverlayContext, SocketNamespace,
+            };
+            let profile = self
+                .overlays
+                .iter()
+                .find(|p| p.network == network)
+                .ok_or(ProtocolError::OverlayNotConfigured)?;
+            let identity_store = self
+                .identity_store
+                .as_ref()
+                .ok_or(ProtocolError::OverlayNotConfigured)?;
+            let writer =
+                vnet_dataplane::NetworkWriter::acquire(network).map_err(|e| map_writer_error(e))?;
+            let _publication = self
+                .publication
+                .acquire()
+                .map_err(|_| ProtocolError::Internal)?;
+            let state = current_desired_state(&self.store, network)?;
+            validate_desired_state(network, &state)?;
+            if !matches!(state, DesiredState::Present(_)) {
+                return Err(ProtocolError::NetworkAbsent);
+            }
+            let namespace = NamespaceName::new(vnet_dataplane::router_namespace_name(network))
+                .map_err(|_| ProtocolError::InvalidDesiredState)?;
+            let context = OverlayContext::new(
+                InterfaceName::new(profile.interface.clone())
+                    .map_err(|_| ProtocolError::InvalidDesiredState)?,
+                Some(namespace),
+                254,
+            )
+            .with_socket_namespace(SocketNamespace::Root)
+            .with_owner(
+                vnet_overlay::NodeIdentity::new(&profile.identity)
+                    .map_err(|_| ProtocolError::InvalidDesiredState)?,
+            );
+            let key = read_private_key(&profile.private_key_file)
+                .map_err(|_| ProtocolError::InvalidDesiredState)?;
+            let public_key = key.public_key();
+            let desired = identity_store.overlay_config(
+                network,
+                &profile.identity,
+                key,
+                context.clone(),
+                profile.addresses.iter().copied().collect(),
+                Some(profile.listen_port),
+            );
+            if matches!(
+                desired,
+                Err(vnet_identity::OverlayBridgeError::LocalIdentityNotActive(_)
+                    | vnet_identity::OverlayBridgeError::LocalKeyMismatch)
+            ) && identity_store
+                .inactive_membership_key(network, &profile.identity, &public_key)
+                .map_err(|_| ProtocolError::Internal)?
+            {
+                LinuxBackend::new()
+                    .retire_member(&context)
+                    .map_err(|_| ProtocolError::ReconcileFailed)?;
+                return Ok(Receipt {
+                    revision: state.revision(),
+                    status: ReconcileStatus::Applied,
+                });
+            }
+            let desired = desired
+                .map_err(|_| ProtocolError::InvalidDesiredState)?
+                .with_mtu(profile.mtu)
+                .map_err(|_| ProtocolError::InvalidDesiredState)?;
+            vnet_overlay::reconcile(&mut LinuxBackend::new(), &desired)
+                .map_err(|_| ProtocolError::ReconcileFailed)?;
+            drop(writer);
+            Ok(Receipt {
+                revision: state.revision(),
+                status: ReconcileStatus::Applied,
+            })
+        }
+
         fn handle(&self, stream: &mut UnixStream, allowed: &[u32]) -> io::Result<()> {
             stream.set_nonblocking(true)?;
             let (cred, pidfd) = match authenticate(stream, allowed) {
@@ -457,6 +572,9 @@ mod linux {
                     Operation::ReconcileNetwork { network } if valid_network(&network) => {
                         self.reconcile(&network)
                     }
+                    Operation::ReconcileOverlay { network } if valid_network(&network) => {
+                        self.reconcile_overlay(&network)
+                    }
                     _ => Err(ProtocolError::InvalidRequest),
                 }
             };
@@ -466,6 +584,128 @@ mod linux {
 
     fn valid_network(network: &str) -> bool {
         vnet_core::validate_name(network).is_ok()
+    }
+
+    fn read_private_key(path: &Path) -> io::Result<vnet_overlay::PrivateKey> {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o7777 != 0o600 || meta.len() > 46 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "WireGuard private key must be a root-owned mode 0600 regular file of at most 46 bytes",
+            ));
+        }
+        let mut raw = String::new();
+        file.take(47).read_to_string(&mut raw)?;
+        if raw.ends_with('\n') {
+            raw.pop();
+            if raw.ends_with('\r') {
+                raw.pop();
+            }
+        }
+        vnet_overlay::PrivateKey::parse(raw)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+    }
+
+    fn load_overlay_config(path: Option<&Path>) -> io::Result<Vec<OverlayProfile>> {
+        let Some(path) = path else {
+            return Ok(Vec::new());
+        };
+        let meta = fs::symlink_metadata(path)?;
+        if !meta.file_type().is_file()
+            || meta.uid() != 0
+            || meta.mode() & 0o022 != 0
+            || meta.len() > 64 * 1024
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "overlay config must be a root-owned, non-group/world-writable regular file no larger than 64 KiB",
+            ));
+        }
+        let contents = fs::read_to_string(path)?;
+        let config: OverlayFile =
+            toml::from_str(&contents).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut seen = std::collections::BTreeSet::new();
+        for profile in &config.overlays {
+            if !valid_network(&profile.network)
+                || vnet_overlay::NodeIdentity::new(&profile.identity).is_err()
+                || !profile.private_key_file.is_absolute()
+                || profile.listen_port == 0
+                || profile.addresses.is_empty()
+                || profile.mtu < 1280
+                || profile.mtu > 9000
+                || vnet_overlay::InterfaceName::new(profile.interface.clone()).is_err()
+                || !seen.insert(profile.network.clone())
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid or duplicate overlay profile",
+                ));
+            }
+            // Validate the key path and metadata at startup so a broken profile is not silently accepted.
+            read_private_key(&profile.private_key_file)?;
+        }
+        Ok(config.overlays)
+    }
+
+    fn prepare_identity_database(
+        path: &Path,
+        operator_gid: u32,
+        allowed_uids: &[u32],
+    ) -> io::Result<IdentityStore> {
+        let database = canonical_database(path, operator_gid, allowed_uids)?;
+        let meta = fs::symlink_metadata(&database)?;
+        if !meta.file_type().is_file()
+            || !allowed_uids.contains(&meta.uid())
+            || meta.mode() & 0o7777 != 0o600
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "identity database must be an allowlisted operator-owned regular mode 0600 file",
+            ));
+        }
+        if meta.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "identity database must have one hard link",
+            ));
+        }
+        let store = IdentityStore::open(&database).map_err(|e| io::Error::other(e.to_string()))?;
+        // IdentityStore secures SQLite's WAL files to 0600. Preserve operator ownership so
+        // the CLI can reopen the same database after the root helper initializes WAL mode.
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar_name = database.as_os_str().to_os_string();
+            sidecar_name.push(suffix);
+            let sidecar = PathBuf::from(sidecar_name);
+            if let Ok(sidecar_meta) = fs::symlink_metadata(&sidecar) {
+                if !sidecar_meta.file_type().is_file()
+                    || sidecar_meta.nlink() != 1
+                    || (!allowed_uids.contains(&sidecar_meta.uid()) && sidecar_meta.uid() != 0)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "identity database sidecar must be a single-link operator or root-owned regular file",
+                    ));
+                }
+                let cpath = std::ffi::CString::new(sidecar.as_os_str().as_encoded_bytes())
+                    .map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid identity database path",
+                        )
+                    })?;
+                if unsafe { libc::chown(cpath.as_ptr(), meta.uid(), meta.gid()) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Ok(store)
     }
 
     fn send(stream: &mut UnixStream, response: Response) -> io::Result<()> {
@@ -588,12 +828,32 @@ mod linux {
         let args = Args::parse();
         let database = canonical_database(&args.database, args.socket_gid, &args.allowed_uids)?;
         let store = Store::open_existing(&database).map_err(|e| io::Error::other(e.to_string()))?;
+        let overlays = load_overlay_config(args.overlay_config.as_deref())?;
+        let identity_store = match (args.identity_database.as_deref(), overlays.is_empty()) {
+            (Some(path), false) => Some(prepare_identity_database(
+                path,
+                args.socket_gid,
+                &args.allowed_uids,
+            )?),
+            (None, false) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "--identity-database is required when overlays are configured",
+                ));
+            }
+            _ => None,
+        };
         let publication = PublicationLock::for_database_in_group(&database, args.socket_gid)?;
         // Create and validate the shared sidecar before unprivileged CLI writers
         // can attempt their first mutation. Keep the lock file persistent.
         drop(publication.acquire()?);
         let listener = prepare_socket(&args.socket, args.socket_gid)?;
-        let service = Service { store, publication };
+        let service = Service {
+            store,
+            publication,
+            identity_store,
+            overlays,
+        };
         for connection in listener.incoming() {
             match connection {
                 Ok(mut stream) => {

@@ -2109,13 +2109,18 @@ name = "vnet-helper"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "ipnet",
  "libc",
+ "serde",
  "serde_json",
+ "toml",
  "vnet-api",
  "vnet-controller",
  "vnet-core",
  "vnet-dataplane",
  "vnet-helper-protocol",
+ "vnet-identity",
+ "vnet-overlay",
 ]
 
 [[package]]
