@@ -18,20 +18,38 @@ struct Cleanup {
 }
 
 impl Cleanup {
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Result<(), String> {
         if self.complete {
-            return;
+            return Ok(());
         }
-        let _ = super::super::super::remove_network(&self.network, &self.endpoints);
-        let _ = super::super::super::checked("ip", &["netns", "del", &self.provider]);
-        let _ = fs::remove_dir_all(&self.temp);
-        self.complete = true;
+        let mut errors = Vec::new();
+        if let Err(error) = super::super::super::remove_network(&self.network, &self.endpoints) {
+            errors.push(format!("remove network {}: {error}", self.network));
+        }
+        if let Err(error) = super::super::super::checked("ip", &["netns", "del", &self.provider]) {
+            errors.push(format!(
+                "remove provider namespace {}: {error:?}",
+                self.provider
+            ));
+        }
+        if let Err(error) = fs::remove_dir_all(&self.temp) {
+            errors.push(format!(
+                "remove temp directory {}: {error}",
+                self.temp.display()
+            ));
+        }
+        if errors.is_empty() {
+            self.complete = true;
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
     }
 }
 
 impl Drop for Cleanup {
     fn drop(&mut self) {
-        self.finish();
+        let _ = self.finish();
     }
 }
 
@@ -507,7 +525,18 @@ fn run_family(ipv4: bool) {
     };
     writer.reconcile_with_removals(&disabled, &[], &[]).unwrap();
     drop(writer);
-    cleanup.finish();
+    cleanup.finish().unwrap();
+    let remaining_namespaces =
+        String::from_utf8_lossy(&checked("ip", &["netns", "list"]).unwrap().stdout).to_string();
+    for name in [&router, &provider, &endpoint_ns] {
+        assert!(
+            !remaining_namespaces
+                .lines()
+                .any(|line| line.split_whitespace().next() == Some(name.as_str())),
+            "namespace {name} remained after cleanup"
+        );
+    }
+    assert!(!temp.exists(), "temporary directory remained after cleanup");
 
     assert_eq!(
         checked(

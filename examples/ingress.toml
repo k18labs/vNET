@@ -19,6 +19,7 @@ nat = false
 uplink_interface = "uplink0"
 node_identity = "gateway-a"
 
+# The endpoint must be assigned to gateway-a so that the gateway can route to it.
 [[gateway.ingress]]
 endpoint = "web"
 external_address = "198.51.100.10"
