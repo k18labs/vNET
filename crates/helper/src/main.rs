@@ -353,8 +353,15 @@ mod linux {
 
     impl Service {
         fn reconcile(&self, network: &str) -> Result<Receipt, ProtocolError> {
-            let writer =
-                vnet_dataplane::NetworkWriter::acquire(network).map_err(map_writer_error)?;
+            let writer = match vnet_dataplane::NetworkWriter::acquire(network) {
+                Ok(writer) => writer,
+                Err(error) => {
+                    eprintln!(
+                        "vnet-helper: NetworkWriter::acquire for `{network}` failed: {error}"
+                    );
+                    return Err(map_writer_error(error));
+                }
+            };
             let _publication = self
                 .publication
                 .acquire()
@@ -376,7 +383,10 @@ mod linux {
                     writer.remove_network(&removed.endpoints),
                 ),
             };
-            operation.map_err(|_| ProtocolError::ReconcileFailed)?;
+            if let Err(error) = operation {
+                eprintln!("vnet-helper: local reconciliation of `{network}` failed: {error}");
+                return Err(ProtocolError::ReconcileFailed);
+            }
             let status_label = match status {
                 ReconcileStatus::Applied => "applied",
                 ReconcileStatus::Removed => "removed",

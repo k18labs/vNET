@@ -54,8 +54,16 @@ netns_reference_exists() {
 cleanup() {
   local status=$?
   trap - EXIT INT TERM
-  if [[ "$status" != 0 && "${VNET_KEEP_INTEGRATION_TMP:-0}" == 1 ]]; then
+  if [[ "$status" != 0 ]]; then
     echo "helper integration failed during phase: $phase" >&2
+    if [[ -f "$tmp/apply-output.txt" ]]; then
+      echo "allowlisted apply output:" >&2
+      cat "$tmp/apply-output.txt" >&2
+    fi
+    if [[ -f "$tmp/helper.log" ]]; then
+      echo "helper log:" >&2
+      cat "$tmp/helper.log" >&2
+    fi
   fi
   if [[ -n "$marker_path" ]]; then rm -f -- "$marker_path"; fi
   if [[ -n "$helper_pid" ]]; then
@@ -242,7 +250,10 @@ runuser -u "$denied_user" -- python3 "$tmp/deny-probe.py" "$socket"
 # This authorized, unprivileged mutation proves that the helper UID allowlist,
 # shared DB permissions, bootstrap lock, host-netns check and dataplane path work.
 phase="apply network as allowlisted unprivileged operator"
-run_operator apply "$tmp/allowed.toml" >/dev/null
+if ! run_operator apply "$tmp/allowed.toml" >"$tmp/apply-output.txt" 2>&1; then
+  cat "$tmp/apply-output.txt" >&2
+  exit 1
+fi
 ip netns exec "$router_ns" nft list table inet vnet >/dev/null
 
 # Remove the router policy to simulate drift. A same-network apply must restore it.
