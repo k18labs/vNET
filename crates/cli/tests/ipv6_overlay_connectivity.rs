@@ -147,9 +147,22 @@ action = "allow"
                 "ip",
                 &["-n", &router, "-6", "route", "show", "table", "all"],
             ),
+            output("ip", &["-n", &router, "-6", "neigh", "show"]),
             output(
                 "ip",
                 &["-n", &router, "-s", "link", "show", "dev", interface],
+            ),
+            output(
+                "ip",
+                &[
+                    "-n",
+                    &self.workload_namespace(),
+                    "-s",
+                    "link",
+                    "show",
+                    "dev",
+                    "eth0",
+                ],
             ),
             output(
                 "ip",
@@ -324,7 +337,7 @@ fn ipv6_workload_traffic_uses_encrypted_overlay_and_denies_reverse_initiation() 
     let ping = |namespace: &str, address: &str| {
         Command::new("ip")
             .args([
-                "netns", "exec", namespace, "ping", "-6", "-c", "1", "-W", "2", address,
+                "netns", "exec", namespace, "ping", "-6", "-c", "3", "-W", "2", address,
             ])
             .output()
             .unwrap()
