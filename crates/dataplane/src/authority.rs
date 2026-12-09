@@ -536,11 +536,13 @@ fn guard_structure_valid(rules: &str) -> bool {
     let statements: Vec<_> = chain
         .lines()
         .map(str::trim)
+        .map(|line| line.split('#').next().unwrap_or_default().trim())
         .filter(|line| !line.is_empty())
         .collect();
     map_valid
         && statements.len() == 2
-        && statements[0] == "type filter hook forward priority -310; policy drop;"
+        && (statements[0] == "type filter hook forward priority -310; policy drop;"
+            || statements[0] == "type filter hook forward priority raw - 10; policy drop;")
         && statements[1] == "meta nfproto vmap @active_family"
 }
 
@@ -587,6 +589,10 @@ mod tests {
             "meta nfproto vmap @active_family",
             "accept\n  meta nfproto vmap @active_family"
         )));
+        let listed = valid
+            .replace("chain forward_guard {", "chain forward_guard { # handle 3")
+            .replace("priority -310", "priority raw - 10");
+        assert!(guard_structure_valid(&listed));
     }
 
     #[test]
