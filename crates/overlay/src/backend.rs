@@ -390,7 +390,24 @@ impl Backend for LinuxBackend {
         }
         let mut up = Self::command(context, "ip");
         up.args(["link", "set", "dev", context.interface().as_str(), "up"]);
-        Self::checked(up)
+        Self::checked(up)?;
+        // A tunnel created after the router namespace enables global IPv6
+        // forwarding inherits `conf.default.forwarding`, which may be off.
+        // Set forwarding only on this managed tunnel so routed IPv6 traffic
+        // can cross it without changing host-wide or namespace-wide defaults.
+        if context.namespace().is_some() {
+            let mut forwarding = Self::command(context, "sysctl");
+            forwarding.args([
+                "-q",
+                "-w",
+                &format!(
+                    "net.ipv6.conf.{}.forwarding=1",
+                    context.interface().as_str()
+                ),
+            ]);
+            Self::checked(forwarding)?;
+        }
+        Ok(())
     }
     fn upsert_address(&mut self, context: &OverlayContext, address: IpNet) -> io::Result<()> {
         ownership::verify(context)?;

@@ -147,12 +147,27 @@ action = "allow"
                 "ip",
                 &["-n", &router, "-6", "route", "show", "table", "all"],
             ),
-            output("ip", &["netns", "exec", &router, "wg", "show", interface]),
+            output(
+                "ip",
+                &["-n", &router, "-s", "link", "show", "dev", interface],
+            ),
             output(
                 "ip",
                 &[
-                    "netns", "exec", &router, "nft", "list", "table", "inet", "vnet",
+                    "netns",
+                    "exec",
+                    &router,
+                    "sysctl",
+                    "-n",
+                    "net.ipv6.conf.all.forwarding",
+                    "net.ipv6.conf.default.forwarding",
+                    &format!("net.ipv6.conf.{interface}.forwarding"),
                 ],
+            ),
+            output("ip", &["netns", "exec", &router, "wg", "show", interface]),
+            output(
+                "ip",
+                &["netns", "exec", &router, "nft", "-a", "list", "ruleset"],
             ),
         ]
         .join("\n")
