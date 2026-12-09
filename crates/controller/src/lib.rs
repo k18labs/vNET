@@ -2,6 +2,7 @@
 
 use ipnet::IpNet;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use sha2::{Digest, Sha256};
 use std::{
     net::IpAddr,
     path::Path,
@@ -100,6 +101,50 @@ pub struct ReconciliationStatus {
     pub error: Option<String>,
 }
 
+/// Immutable, node-scoped policy and membership view published by the controller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthoritySnapshot {
+    pub controller: String,
+    pub node: String,
+    pub network: String,
+    pub revision: i64,
+    /// Canonically serialized JSON. The payload schema is validated by the API layer.
+    pub payload: String,
+    pub digest: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorityAssignment {
+    pub node: String,
+    pub network: String,
+    pub revision: Option<i64>,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeaseGrantRecord {
+    pub grant_id: i64,
+    pub challenge: String,
+    pub snapshot: AuthoritySnapshot,
+    pub duration_seconds: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentStatusReport {
+    pub controller: String,
+    pub node: String,
+    pub network: String,
+    pub grant_id: i64,
+    pub report_sequence: i64,
+    pub observed_revision: i64,
+    pub applied_revision: Option<i64>,
+    pub status: String,
+    pub received_at: i64,
+}
+
+pub const MAX_AUTHORITY_LEASE_SECONDS: u32 = 24 * 60 * 60;
+pub const AUTHORITY_GRANTS_PER_ASSIGNMENT: i64 = 256;
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -119,7 +164,12 @@ impl Store {
             CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY, network TEXT NOT NULL REFERENCES networks(name) ON DELETE CASCADE, subnet TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, UNIQUE(network,name), UNIQUE(network,address));
             CREATE TABLE IF NOT EXISTS removed_endpoints(network TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, endpoint TEXT NOT NULL, PRIMARY KEY(network,id));
             CREATE TABLE IF NOT EXISTS removed_networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, endpoints TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
-            CREATE TABLE IF NOT EXISTS reconciliation_status(network TEXT PRIMARY KEY, desired_revision INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);")?;
+            CREATE TABLE IF NOT EXISTS reconciliation_status(network TEXT PRIMARY KEY, desired_revision INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS authority_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), controller TEXT NOT NULL, next_revision INTEGER NOT NULL DEFAULT 1, next_grant_id INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE IF NOT EXISTS authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), PRIMARY KEY(node,network));
+            CREATE TABLE IF NOT EXISTS authority_snapshots(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, controller TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(node,network,revision));
+            CREATE TABLE IF NOT EXISTS authority_grants(grant_id INTEGER PRIMARY KEY, challenge TEXT NOT NULL, node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, issued_at INTEGER NOT NULL, UNIQUE(node,network,challenge), FOREIGN KEY(node,network,revision) REFERENCES authority_snapshots(node,network,revision));
+            CREATE TABLE IF NOT EXISTS authority_status(node TEXT NOT NULL, network TEXT NOT NULL, grant_id INTEGER NOT NULL, report_sequence INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL, received_at INTEGER NOT NULL, PRIMARY KEY(node,network), FOREIGN KEY(grant_id) REFERENCES authority_grants(grant_id));")?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -224,6 +274,373 @@ impl Store {
             revision,
             status: "accepted".into(),
         })
+    }
+
+    /// Pins the durable database to a stable controller identifier. Changing it requires
+    /// explicit state recovery so a restored backup cannot silently mint a new authority.
+    pub fn set_authority_controller(&self, controller: &str) -> Result<(), StoreError> {
+        validate_authority_text(controller, "controller")?;
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let existing: Option<String> = guard
+            .query_row(
+                "SELECT controller FROM authority_meta WHERE singleton=1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match existing {
+            Some(current) if current != controller => Err(StoreError::Stored(
+                "controller identity mismatch; explicit authority recovery is required".into(),
+            )),
+            Some(_) => Ok(()),
+            None => {
+                guard.execute(
+                    "INSERT INTO authority_meta(singleton,controller) VALUES(1,?1)",
+                    [controller],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Persist a dirty marker before changing policy or membership in another store.
+    /// Lease issuance remains disabled until `publish_authority` completes successfully.
+    pub fn begin_authority_publication(&self, node: &str, network: &str) -> Result<(), StoreError> {
+        validate_authority_text(node, "node")?;
+        validate_authority_text(network, "network")?;
+        let guard = self.0.lock().expect("database mutex poisoned");
+        guard.execute(
+            "INSERT INTO authority_assignments(node,network,revision,dirty) VALUES(?1,?2,NULL,1)
+             ON CONFLICT(node,network) DO UPDATE SET dirty=1",
+            params![node, network],
+        )?;
+        Ok(())
+    }
+
+    /// Publish one complete policy and membership view. Repeated identical publication
+    /// returns the existing immutable revision; changed and withdrawn payloads allocate
+    /// a controller-wide sequence that survives network deletion and recreation.
+    pub fn publish_authority(
+        &self,
+        node: &str,
+        network: &str,
+        payload: &serde_json::Value,
+    ) -> Result<AuthoritySnapshot, StoreError> {
+        validate_authority_text(node, "node")?;
+        validate_authority_text(network, "network")?;
+        let encoded =
+            serde_json::to_string(payload).map_err(|e| StoreError::Stored(e.to_string()))?;
+        let digest = format!("{:x}", Sha256::digest(encoded.as_bytes()));
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (controller, next_revision): (String, i64) = tx
+            .query_row(
+                "SELECT controller,next_revision FROM authority_meta WHERE singleton=1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::Stored("authority controller is not configured".into()))?;
+        let assignment: Option<(Option<i64>, bool)> = tx
+            .query_row(
+                "SELECT revision,dirty FROM authority_assignments WHERE node=?1 AND network=?2",
+                params![node, network],
+                |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
+            )
+            .optional()?;
+        if assignment.is_some_and(|(_, dirty)| !dirty) {
+            if let Some((revision, old_digest)) = tx
+                .query_row(
+                    "SELECT revision,digest FROM authority_snapshots WHERE node=?1 AND network=?2 ORDER BY revision DESC LIMIT 1",
+                    params![node, network],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            {
+                if old_digest == digest {
+                    let snapshot = AuthoritySnapshot { controller, node: node.into(), network: network.into(), revision, payload: encoded, digest };
+                    tx.commit()?;
+                    return Ok(snapshot);
+                }
+            }
+            return Err(StoreError::Stored(
+                "authority publication must be marked dirty before mutation".into(),
+            ));
+        }
+        if let Some((_, true)) = assignment {
+            if let Some((revision, old_digest)) = tx
+                .query_row(
+                    "SELECT revision,digest FROM authority_snapshots WHERE node=?1 AND network=?2 ORDER BY revision DESC LIMIT 1",
+                    params![node, network],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?
+            {
+                if old_digest == digest {
+                    tx.execute("UPDATE authority_assignments SET revision=?3,dirty=0 WHERE node=?1 AND network=?2", params![node,network,revision])?;
+                    let snapshot = AuthoritySnapshot { controller, node: node.into(), network: network.into(), revision, payload: encoded, digest };
+                    tx.commit()?;
+                    return Ok(snapshot);
+                }
+            }
+        }
+        let revision = next_revision;
+        tx.execute(
+            "INSERT INTO authority_snapshots(node,network,revision,controller,payload,digest) VALUES(?1,?2,?3,?4,?5,?6)",
+            params![node, network, revision, controller, encoded, digest],
+        )?;
+        tx.execute(
+            "UPDATE authority_meta SET next_revision=next_revision+1 WHERE singleton=1",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO authority_assignments(node,network,revision,dirty) VALUES(?1,?2,?3,0)
+             ON CONFLICT(node,network) DO UPDATE SET revision=excluded.revision,dirty=0",
+            params![node, network, revision],
+        )?;
+        tx.commit()?;
+        Ok(AuthoritySnapshot {
+            controller,
+            node: node.into(),
+            network: network.into(),
+            revision,
+            payload: encoded,
+            digest,
+        })
+    }
+
+    pub fn authority_assignment(
+        &self,
+        node: &str,
+        network: &str,
+    ) -> Result<Option<AuthorityAssignment>, StoreError> {
+        validate_authority_text(node, "node")?;
+        validate_authority_text(network, "network")?;
+        let guard = self.0.lock().expect("database mutex poisoned");
+        Ok(guard
+            .query_row(
+                "SELECT revision,dirty FROM authority_assignments WHERE node=?1 AND network=?2",
+                params![node, network],
+                |r| {
+                    Ok(AuthorityAssignment {
+                        node: node.into(),
+                        network: network.into(),
+                        revision: r.get(0)?,
+                        dirty: r.get::<_, i64>(1)? != 0,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Lists assignments for publication reconciliation, including dirty assignments
+    /// that still need a complete snapshot (for example, after a membership withdrawal).
+    pub fn authority_assignments(
+        &self,
+        network: Option<&str>,
+    ) -> Result<Vec<AuthorityAssignment>, StoreError> {
+        if let Some(network) = network {
+            validate_authority_text(network, "network")?;
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT node,network,revision,dirty FROM authority_assignments
+             WHERE (?1 IS NULL OR network=?1) ORDER BY network,node",
+        )?;
+        let rows = stmt.query_map([network], |r| {
+            Ok(AuthorityAssignment {
+                node: r.get(0)?,
+                network: r.get(1)?,
+                revision: r.get(2)?,
+                dirty: r.get::<_, i64>(3)? != 0,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    pub fn current_authority(
+        &self,
+        node: &str,
+        network: &str,
+    ) -> Result<Option<AuthoritySnapshot>, StoreError> {
+        validate_authority_text(node, "node")?;
+        validate_authority_text(network, "network")?;
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let assignment: Option<(Option<i64>, i64)> = guard
+            .query_row(
+                "SELECT revision,dirty FROM authority_assignments WHERE node=?1 AND network=?2",
+                params![node, network],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(revision), dirty)) = assignment else {
+            return Ok(None);
+        };
+        if dirty != 0 {
+            return Err(StoreError::Stored("authority assignment is dirty".into()));
+        }
+        authority_snapshot(&guard, node, network, revision)
+    }
+
+    /// Issues a one-use challenge-bound grant only for a clean current assignment.
+    /// Expired grants are pruned on issue and each assignment retains at most 256 grants.
+    pub fn issue_lease(
+        &self,
+        node: &str,
+        network: &str,
+        challenge: &str,
+        duration_seconds: u32,
+        now: i64,
+    ) -> Result<LeaseGrantRecord, StoreError> {
+        validate_authority_text(node, "node")?;
+        validate_authority_text(network, "network")?;
+        validate_authority_text(challenge, "challenge")?;
+        if challenge.len() > 256
+            || duration_seconds == 0
+            || duration_seconds > MAX_AUTHORITY_LEASE_SECONDS
+        {
+            return Err(StoreError::Stored(
+                "invalid authority challenge or lease duration".into(),
+            ));
+        }
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM authority_status WHERE grant_id IN (SELECT grant_id FROM authority_grants WHERE issued_at + duration_seconds < ?1)", [now])?;
+        tx.execute(
+            "DELETE FROM authority_grants WHERE issued_at + duration_seconds < ?1",
+            [now],
+        )?;
+        let assignment: Option<(Option<i64>, i64)> = tx
+            .query_row(
+                "SELECT revision,dirty FROM authority_assignments WHERE node=?1 AND network=?2",
+                params![node, network],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(revision), dirty)) = assignment else {
+            return Err(StoreError::NotFound(network.into()));
+        };
+        if dirty != 0 {
+            return Err(StoreError::Stored("authority assignment is dirty".into()));
+        }
+        let snapshot = authority_snapshot(&tx, node, network, revision)?
+            .ok_or_else(|| StoreError::Stored("current authority snapshot is missing".into()))?;
+        let grant_id: i64 = tx.query_row(
+            "SELECT next_grant_id FROM authority_meta WHERE singleton=1",
+            [],
+            |r| r.get(0),
+        )?;
+        tx.execute(
+            "UPDATE authority_meta SET next_grant_id=next_grant_id+1 WHERE singleton=1",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO authority_grants(grant_id,challenge,node,network,revision,duration_seconds,issued_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![grant_id,challenge,node,network,revision,duration_seconds,now],
+        )?;
+        tx.execute(
+            "DELETE FROM authority_status WHERE grant_id IN (
+                SELECT grant_id FROM authority_grants WHERE node=?1 AND network=?2
+                ORDER BY grant_id DESC LIMIT -1 OFFSET ?3
+             )",
+            params![node, network, AUTHORITY_GRANTS_PER_ASSIGNMENT],
+        )?;
+        tx.execute(
+            "DELETE FROM authority_grants WHERE node=?1 AND network=?2 AND grant_id IN (
+                SELECT grant_id FROM authority_grants WHERE node=?1 AND network=?2
+                ORDER BY grant_id DESC LIMIT -1 OFFSET ?3
+             )",
+            params![node, network, AUTHORITY_GRANTS_PER_ASSIGNMENT],
+        )?;
+        tx.commit()?;
+        Ok(LeaseGrantRecord {
+            grant_id,
+            challenge: challenge.into(),
+            snapshot,
+            duration_seconds,
+        })
+    }
+
+    /// Record only reports backed by a grant issued to this node and its current
+    /// authority revision. Grant IDs and report sequence prevent delayed reports
+    /// from overwriting newer health information.
+    pub fn record_agent_status(
+        &self,
+        report: &AgentStatusReport,
+        received_at: i64,
+    ) -> Result<(), StoreError> {
+        validate_authority_text(&report.controller, "controller")?;
+        validate_authority_text(&report.node, "node")?;
+        validate_authority_text(&report.network, "network")?;
+        if received_at <= 0
+            || report.report_sequence <= 0
+            || report.observed_revision <= 0
+            || report
+                .applied_revision
+                .is_some_and(|r| r < 0 || r > report.observed_revision)
+            || !matches!(
+                report.status.as_str(),
+                "pending" | "applied" | "degraded" | "expired" | "withdrawn"
+            )
+        {
+            return Err(StoreError::Stored("invalid agent status report".into()));
+        }
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let issued: Option<(String, i64)> = tx.query_row(
+            "SELECT g.node,g.revision FROM authority_grants g JOIN authority_snapshots s ON s.node=g.node AND s.network=g.network AND s.revision=g.revision WHERE g.grant_id=?1 AND g.network=?2 AND s.controller=?3",
+            params![report.grant_id,report.network,report.controller], |r| Ok((r.get(0)?,r.get(1)?)),
+        ).optional()?;
+        let Some((issued_node, issued_revision)) = issued else {
+            return Err(StoreError::Stored(
+                "status report references an unissued grant".into(),
+            ));
+        };
+        if issued_node != report.node || issued_revision != report.observed_revision {
+            return Err(StoreError::Stored(
+                "status report does not match its grant scope".into(),
+            ));
+        }
+        let current: Option<(Option<i64>,i64,i64)> = tx.query_row(
+            "SELECT a.revision,a.dirty,COALESCE(s.grant_id,0) FROM authority_assignments a LEFT JOIN authority_status s ON s.node=a.node AND s.network=a.network WHERE a.node=?1 AND a.network=?2",
+            params![report.node,report.network], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+        ).optional()?;
+        let Some((Some(revision), dirty, old_grant)) = current else {
+            return Err(StoreError::NotFound(report.network.clone()));
+        };
+        if dirty != 0 || revision != report.observed_revision || report.grant_id < old_grant {
+            return Err(StoreError::Stored(
+                "obsolete or dirty authority status report".into(),
+            ));
+        }
+        let prior: Option<(i64,i64)> = tx.query_row("SELECT grant_id,report_sequence FROM authority_status WHERE node=?1 AND network=?2", params![report.node,report.network], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        if prior.is_some_and(|(grant, sequence)| {
+            report.grant_id < grant
+                || (report.grant_id == grant && report.report_sequence <= sequence)
+        }) {
+            return Err(StoreError::Stored("obsolete agent status report".into()));
+        }
+        tx.execute(
+            "INSERT INTO authority_status(node,network,grant_id,report_sequence,observed_revision,applied_revision,status,received_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(node,network) DO UPDATE SET grant_id=excluded.grant_id,report_sequence=excluded.report_sequence,observed_revision=excluded.observed_revision,applied_revision=excluded.applied_revision,status=excluded.status,received_at=excluded.received_at",
+            params![report.node,report.network,report.grant_id,report.report_sequence,report.observed_revision,report.applied_revision,report.status,received_at],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn agent_status(
+        &self,
+        node: &str,
+        network: &str,
+    ) -> Result<Option<AgentStatusReport>, StoreError> {
+        validate_authority_text(node, "node")?;
+        validate_authority_text(network, "network")?;
+        let guard = self.0.lock().expect("database mutex poisoned");
+        Ok(guard.query_row(
+            "SELECT s.grant_id,s.report_sequence,s.observed_revision,s.applied_revision,s.status,s.received_at,p.controller FROM authority_status s JOIN authority_snapshots p ON p.node=s.node AND p.network=s.network AND p.revision=s.observed_revision WHERE s.node=?1 AND s.network=?2",
+            params![node,network], |r| Ok(AgentStatusReport { node:node.into(),network:network.into(),grant_id:r.get(0)?,report_sequence:r.get(1)?,observed_revision:r.get(2)?,applied_revision:r.get(3)?,status:r.get(4)?,received_at:r.get(5)?,controller:r.get(6)? }),
+        ).optional()?)
     }
 
     pub fn networks(&self) -> Result<Vec<(String, i64, NetworkConfig)>, StoreError> {
@@ -696,6 +1113,43 @@ impl Store {
     }
 }
 
+fn validate_authority_text(value: &str, field: &str) -> Result<(), StoreError> {
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(StoreError::Stored(format!("invalid authority {field}")));
+    }
+    Ok(())
+}
+
+fn authority_snapshot(
+    conn: &Connection,
+    node: &str,
+    network: &str,
+    revision: i64,
+) -> Result<Option<AuthoritySnapshot>, StoreError> {
+    let row: Option<(String, String, String)> = conn.query_row(
+        "SELECT controller,payload,digest FROM authority_snapshots WHERE node=?1 AND network=?2 AND revision=?3",
+        params![node,network,revision],
+        |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
+    ).optional()?;
+    row.map(|(controller, payload, digest)| {
+        let actual = format!("{:x}", Sha256::digest(payload.as_bytes()));
+        if actual != digest {
+            return Err(StoreError::Stored(
+                "authority snapshot digest mismatch".into(),
+            ));
+        }
+        Ok(AuthoritySnapshot {
+            controller,
+            node: node.into(),
+            network: network.into(),
+            revision,
+            payload,
+            digest,
+        })
+    })
+    .transpose()
+}
+
 fn random_endpoint_id(conn: &Connection) -> Result<String, StoreError> {
     Ok(conn
         .prepare_cached("SELECT lower(hex(randomblob(16)))")?
@@ -897,6 +1351,235 @@ mod tests {
             dns: None,
             gateway: None,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn authority_revision_survives_withdrawal_recreation_and_restart() {
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-authority-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let store = Store::open(&path).unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        store
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
+        let present = serde_json::json!({"state":"present","policy":{"default":"deny"}});
+        let first = store
+            .publish_authority("node-a", "production", &present)
+            .unwrap();
+        assert_eq!(
+            store
+                .publish_authority("node-a", "production", &present)
+                .unwrap(),
+            first
+        );
+        store
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
+        let withdrawn = store
+            .publish_authority(
+                "node-a",
+                "production",
+                &serde_json::json!({"state":"withdrawn"}),
+            )
+            .unwrap();
+        assert!(withdrawn.revision > first.revision);
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        reopened.set_authority_controller("controller-a").unwrap();
+        reopened
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
+        let recreated = reopened
+            .publish_authority("node-a", "production", &present)
+            .unwrap();
+        assert!(recreated.revision > withdrawn.revision);
+        assert!(matches!(
+            reopened.set_authority_controller("controller-b"),
+            Err(StoreError::Stored(_))
+        ));
+        drop(reopened);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn dirty_or_inconsistent_authority_cannot_issue_a_lease() {
+        let store = Store::in_memory().unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        store
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
+        store
+            .publish_authority(
+                "node-a",
+                "production",
+                &serde_json::json!({"state":"present"}),
+            )
+            .unwrap();
+        let grant = store
+            .issue_lease("node-a", "production", "fresh-challenge", 60, 1000)
+            .unwrap();
+        assert_eq!(grant.snapshot.revision, 1);
+        assert!(
+            store
+                .issue_lease("node-a", "production", "fresh-challenge", 60, 1000)
+                .is_err()
+        );
+        store
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
+        assert!(store.current_authority("node-a", "production").is_err());
+        assert!(
+            store
+                .issue_lease("node-a", "production", "another-challenge", 60, 1001)
+                .is_err()
+        );
+        assert!(
+            store
+                .authority_assignment("node-a", "production")
+                .unwrap()
+                .unwrap()
+                .dirty
+        );
+    }
+
+    #[test]
+    fn agent_status_is_scoped_to_issued_grants_and_rejects_old_reports() {
+        let store = Store::in_memory().unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        for node in ["node-a", "node-b"] {
+            store
+                .begin_authority_publication(node, "production")
+                .unwrap();
+            store
+                .publish_authority(
+                    node,
+                    "production",
+                    &serde_json::json!({"state":"present","node":node}),
+                )
+                .unwrap();
+        }
+        let a = store
+            .issue_lease("node-a", "production", "challenge-a", 30, 10)
+            .unwrap();
+        let b = store
+            .issue_lease("node-b", "production", "challenge-b", 30, 10)
+            .unwrap();
+        let report = AgentStatusReport {
+            controller: "controller-a".into(),
+            node: "node-a".into(),
+            network: "production".into(),
+            grant_id: a.grant_id,
+            report_sequence: 1,
+            observed_revision: a.snapshot.revision,
+            applied_revision: Some(a.snapshot.revision),
+            status: "applied".into(),
+            received_at: 20,
+        };
+        store.record_agent_status(&report, 77).unwrap();
+        let stored_report = store.agent_status("node-a", "production").unwrap().unwrap();
+        assert_eq!(stored_report.received_at, 77);
+        assert_eq!(stored_report.report_sequence, report.report_sequence);
+        assert_eq!(store.agent_status("node-b", "production").unwrap(), None);
+        assert_eq!(
+            store
+                .authority_assignments(Some("production"))
+                .unwrap()
+                .len(),
+            2
+        );
+        store
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
+        assert!(
+            store
+                .authority_assignments(Some("production"))
+                .unwrap()
+                .iter()
+                .any(|a| a.node == "node-a" && a.dirty)
+        );
+        let mut wrong_node = report.clone();
+        wrong_node.node = "node-b".into();
+        assert!(store.record_agent_status(&wrong_node, 78).is_err());
+        let mut stale = report;
+        stale.status = "degraded".into();
+        assert!(store.record_agent_status(&stale, 79).is_err());
+        let mut b_report = AgentStatusReport {
+            controller: "controller-a".into(),
+            node: "node-b".into(),
+            network: "production".into(),
+            grant_id: b.grant_id,
+            report_sequence: 1,
+            observed_revision: b.snapshot.revision,
+            applied_revision: None,
+            status: "pending".into(),
+            received_at: 21,
+        };
+        store.record_agent_status(&b_report, 80).unwrap();
+        assert_eq!(
+            store
+                .agent_status("node-b", "production")
+                .unwrap()
+                .unwrap()
+                .status,
+            "pending"
+        );
+        b_report.applied_revision = Some(b_report.observed_revision + 1);
+        assert!(store.record_agent_status(&b_report, 81).is_err());
+    }
+
+    #[test]
+    fn grant_history_is_bounded_and_pruned_grants_cannot_authorize_reports() {
+        let store = Store::in_memory().unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        store
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
+        let snapshot = store
+            .publish_authority(
+                "node-a",
+                "production",
+                &serde_json::json!({"state":"present"}),
+            )
+            .unwrap();
+        let oldest = store
+            .issue_lease("node-a", "production", "challenge-0", 30, 0)
+            .unwrap();
+        for index in 1..=(AUTHORITY_GRANTS_PER_ASSIGNMENT as usize) {
+            store
+                .issue_lease("node-a", "production", &format!("challenge-{index}"), 30, 0)
+                .unwrap();
+        }
+        let count: i64 = store.0.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM authority_grants WHERE node='node-a' AND network='production'",
+            [],
+            |row| row.get(0),
+        ).unwrap();
+        assert_eq!(count, AUTHORITY_GRANTS_PER_ASSIGNMENT);
+        let stale_report = AgentStatusReport {
+            controller: "controller-a".into(),
+            node: "node-a".into(),
+            network: "production".into(),
+            grant_id: oldest.grant_id,
+            report_sequence: 1,
+            observed_revision: snapshot.revision,
+            applied_revision: None,
+            status: "pending".into(),
+            received_at: 1,
+        };
+        assert!(store.record_agent_status(&stale_report, 1).is_err());
     }
 
     #[test]
