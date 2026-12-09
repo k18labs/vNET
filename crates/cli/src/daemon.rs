@@ -381,6 +381,8 @@ struct AdminCredentialsDocument {
 struct AdminCredentialDocument {
     token: String,
     scopes: Vec<vnet_api::AdminScope>,
+    #[serde(default)]
+    network_write: Vec<String>,
 }
 
 fn load_admin_credentials(path: &Path) -> Result<Vec<vnet_api::AdminCredential>> {
@@ -443,8 +445,16 @@ fn load_admin_credentials(path: &Path) -> Result<Vec<vnet_api::AdminCredential>>
             .credentials
             .into_iter()
             .map(|credential| {
-                vnet_api::AdminCredential::new(credential.token, credential.scopes)
-                    .context("invalid scoped admin credential")
+                if credential.network_write.is_empty() {
+                    vnet_api::AdminCredential::new(credential.token, credential.scopes)
+                } else {
+                    vnet_api::AdminCredential::new_network_scoped(
+                        credential.token,
+                        credential.scopes,
+                        credential.network_write,
+                    )
+                }
+                .context("invalid scoped admin credential")
             })
             .collect()
     }

@@ -7,7 +7,7 @@ pub use publication_lock::{PublicationGuard, PublicationLock};
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, to_bytes},
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -206,6 +206,7 @@ pub enum AdminScope {
 pub struct AdminCredential {
     token: ApiToken,
     scopes: BTreeSet<AdminScope>,
+    network_writes: BTreeSet<String>,
 }
 
 impl AdminCredential {
@@ -225,11 +226,56 @@ impl AdminCredential {
         Ok(Self {
             token: ApiToken::new(token).map_err(AdminCredentialError::InvalidToken)?,
             scopes,
+            network_writes: BTreeSet::new(),
         })
+    }
+
+    /// Creates an administrator credential whose network writes are restricted
+    /// to the supplied network names. `NetworkWrite` in `scopes` remains the
+    /// explicit global permission and cannot be combined with this method.
+    pub fn new_network_scoped(
+        token: impl AsRef<str>,
+        scopes: impl IntoIterator<Item = AdminScope>,
+        networks: impl IntoIterator<Item = String>,
+    ) -> Result<Self, AdminCredentialError> {
+        let scopes = scopes.into_iter().collect::<Vec<_>>();
+        let mut credential = if scopes.is_empty() {
+            Self {
+                token: ApiToken::new(token).map_err(AdminCredentialError::InvalidToken)?,
+                scopes: BTreeSet::new(),
+                network_writes: BTreeSet::new(),
+            }
+        } else {
+            Self::new(token, scopes)?
+        };
+        if credential.scopes.contains(&AdminScope::NetworkWrite) {
+            return Err(AdminCredentialError::NetworkScopeConflict);
+        }
+        let mut network_writes = BTreeSet::new();
+        for network in networks {
+            vnet_core::validate_name(&network)
+                .map_err(|_| AdminCredentialError::InvalidNetworkName(network.clone()))?;
+            if !network_writes.insert(network.clone()) {
+                return Err(AdminCredentialError::DuplicateNetwork(network));
+            }
+        }
+        if network_writes.is_empty() {
+            return Err(AdminCredentialError::EmptyNetworkScope);
+        }
+        credential.network_writes = network_writes;
+        Ok(credential)
     }
 
     fn allows(&self, scope: AdminScope) -> bool {
         self.scopes.contains(&scope)
+    }
+
+    fn allows_network_write(&self, networks: &[String]) -> bool {
+        self.allows(AdminScope::NetworkWrite)
+            || (!networks.is_empty()
+                && networks
+                    .iter()
+                    .all(|network| self.network_writes.contains(network)))
     }
 }
 
@@ -238,6 +284,10 @@ pub enum AdminCredentialError {
     InvalidToken(TokenError),
     EmptyScopes,
     DuplicateScope,
+    EmptyNetworkScope,
+    NetworkScopeConflict,
+    InvalidNetworkName(String),
+    DuplicateNetwork(String),
     DuplicateToken,
 }
 
@@ -247,6 +297,21 @@ impl fmt::Display for AdminCredentialError {
             Self::InvalidToken(error) => write!(f, "invalid admin credential token: {error}"),
             Self::EmptyScopes => f.write_str("admin credential must have at least one scope"),
             Self::DuplicateScope => f.write_str("admin credential scopes must be unique"),
+            Self::EmptyNetworkScope => {
+                f.write_str("network-scoped credential must name at least one network")
+            }
+            Self::NetworkScopeConflict => f.write_str(
+                "network-scoped credential cannot also include the global network_write scope",
+            ),
+            Self::InvalidNetworkName(network) => {
+                write!(
+                    f,
+                    "invalid network name in admin credential scope: {network}"
+                )
+            }
+            Self::DuplicateNetwork(network) => {
+                write!(f, "duplicate network in admin credential scope: {network}")
+            }
             Self::DuplicateToken => f.write_str("admin credential tokens must be unique"),
         }
     }
@@ -568,20 +633,94 @@ async fn authorize(
     else {
         return authentication_required();
     };
-    if credential.allows(required) {
+    if required != AdminScope::NetworkWrite && credential.allows(required) {
         return authorize_scoped_request(&access, request, next).await;
     }
 
+    if required == AdminScope::NetworkWrite && credential.allows(AdminScope::NetworkWrite) {
+        return authorize_scoped_request(&access, request, next).await;
+    }
+
+    if required == AdminScope::NetworkWrite {
+        match scoped_write_networks(request).await {
+            Ok((request, networks)) if credential.allows_network_write(&networks) => {
+                return authorize_scoped_request(&access, request, next).await;
+            }
+            Ok(_) => return insufficient_scope(required),
+            Err(response) => return response,
+        }
+    }
+
+    insufficient_scope(required)
+}
+
+fn insufficient_scope(scope: AdminScope) -> Response {
     (
         StatusCode::FORBIDDEN,
         Json(serde_json::json!({
             "error": {
                 "code": "insufficient_scope",
-                "message": format!("credential does not include the {} scope", scope_name(required))
+                "message": format!("credential does not include the {} scope", scope_name(scope))
             }
         })),
     )
         .into_response()
+}
+
+async fn scoped_write_networks(
+    request: Request<Body>,
+) -> Result<(Request<Body>, Vec<String>), Response> {
+    let path = request.uri().path();
+    if path == "/v1/networks" && request.method() == Method::POST {
+        let (parts, body) = request.into_parts();
+        let bytes = to_bytes(body, MAX_REQUEST_BODY_BYTES)
+            .await
+            .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE.into_response())?;
+        let network = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|body| {
+                body.get("network")?
+                    .get("name")?
+                    .as_str()
+                    .map(str::to_owned)
+            });
+        return Ok((
+            Request::from_parts(parts, Body::from(bytes)),
+            network.into_iter().collect(),
+        ));
+    }
+
+    let Some(remainder) = path.strip_prefix("/v1/networks/") else {
+        return Ok((request, Vec::new()));
+    };
+    let Some(name) = remainder.split('/').next().filter(|name| !name.is_empty()) else {
+        return Ok((request, Vec::new()));
+    };
+    // Network names are lowercase ASCII. Reject encoded or otherwise malformed
+    // path segments for scoped authorization rather than risk a decode mismatch.
+    if name
+        .bytes()
+        .any(|byte| !(byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    {
+        return Ok((request, Vec::new()));
+    }
+    let mut networks = vec![name.to_owned()];
+    if (request.method() == Method::POST || request.method() == Method::DELETE)
+        && remainder.contains("/peers/")
+        && let Some(peer) = remainder
+            .split("/peers/")
+            .nth(1)
+            .and_then(|tail| tail.split('/').next())
+    {
+        if peer
+            .bytes()
+            .any(|byte| !(byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+        {
+            return Ok((request, Vec::new()));
+        }
+        networks.push(peer.to_owned());
+    }
+    Ok((request, networks))
 }
 
 async fn authorize_scoped_request(
@@ -1703,6 +1842,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(legacy_admin.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn network_scoped_write_credentials_cannot_cross_network_boundaries() {
+        const PRODUCTION_WRITE: &str = "production-token-0123456789abcdef012345";
+        let app = router_with_admin_credentials(
+            Store::in_memory().unwrap(),
+            IdentityStore::in_memory().unwrap(),
+            ApiToken::new(TOKEN).unwrap(),
+            vec![
+                AdminCredential::new_network_scoped(
+                    PRODUCTION_WRITE,
+                    [AdminScope::Read],
+                    ["production".to_owned()],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let created = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::post("/v1/networks"), PRODUCTION_WRITE)
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+
+        let endpoint = app
+            .clone()
+            .oneshot(
+                authorized_as(
+                    Request::post("/v1/networks/production/endpoints")
+                        .header(header::IF_MATCH, "1"),
+                    PRODUCTION_WRITE,
+                )
+                .body(Body::from(r#"{"subnet":"frontend","name":"web"}"#))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(endpoint.status(), StatusCode::CREATED);
+
+        let other_network = network_body().replace("production", "analytics");
+        let denied_create = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::post("/v1/networks"), PRODUCTION_WRITE)
+                    .body(Body::from(other_network))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_create.status(), StatusCode::FORBIDDEN);
+
+        let denied_peer = app
+            .oneshot(
+                authorized_as(
+                    Request::post("/v1/networks/production/peers/analytics"),
+                    PRODUCTION_WRITE,
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(denied_peer.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

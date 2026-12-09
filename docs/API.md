@@ -24,7 +24,7 @@ The existing `--api-token-file` credential remains a full administrator. To give
 
 Credentials are loaded when `vnetd` starts. Changes to the file take effect after restarting the daemon; live reload is not supported.
 
-Use one `[[credentials]]` table per token. Tokens must be unique, printable ASCII, and at least 32 bytes. Scopes are `read`, `network_write`, and `identity_admin`; a credential may have more than one scope. Example (replace the sample values with independently generated secrets):
+Use one `[[credentials]]` table per token. Tokens must be unique, printable ASCII, and at least 32 bytes. Scopes are `read`, `network_write`, and `identity_admin`; a credential may have more than one scope. `network_write` grants access across all networks for compatibility. To restrict writes, omit that global scope and set `network_write` to a list of allowed network names. Example (replace the sample values with independently generated secrets):
 
 ```toml
 [[credentials]]
@@ -33,14 +33,15 @@ scopes = ["read"]
 
 [[credentials]]
 token = "replace-with-a-unique-network-token-at-least-32-bytes"
-scopes = ["read", "network_write"]
+scopes = ["read"]
+network_write = ["production", "analytics"]
 
 [[credentials]]
 token = "replace-with-a-unique-identity-token-at-least-32-bytes"
 scopes = ["identity_admin"]
 ```
 
-Install it for a root-run daemon with `sudo install -o root -g root -m 600 admin-credentials.toml /etc/vnet/admin-credentials.toml`. `read` permits non-identity `GET` and `HEAD` routes. `network_write` permits network, endpoint, and peering mutations across all networks; it is global and is not restricted to a named network. `identity_admin` permits the `/v1/identity/*` routes, including reads. Combine scopes when a client needs both ordinary reads and identity administration. A recognized token missing the route's scope gets `403 insufficient_scope`; a missing or unknown token remains `401`. The original API token continues to bypass scope checks as full admin. mTLS agent routes remain certificate-fingerprint scoped and do not use these administrator credentials.
+Install it for a root-run daemon with `sudo install -o root -g root -m 600 admin-credentials.toml /etc/vnet/admin-credentials.toml`. `read` permits non-identity `GET` and `HEAD` routes. Global `network_write` permits mutations across all networks. The `network_write = [...]` field permits network, endpoint, and peering mutations only for the listed network names; peering approvals and revocations require permission for both networks. `identity_admin` permits the `/v1/identity/*` routes, including reads. Combine scopes when a client needs both ordinary reads and identity administration. A recognized token missing the route's scope gets `403 insufficient_scope`; a missing or unknown token remains `401`. The original API token continues to bypass scope checks as full admin. mTLS agent routes remain certificate-fingerprint scoped and do not use these administrator credentials.
 
 ### Local privileged helper
 
@@ -92,7 +93,7 @@ Authorization: Bearer <token>
 The unauthenticated `GET /healthz` endpoint returns `{"status":"ok","api":"v1"}`. Management request bodies are limited to 64 KiB.
 Every response carries an `X-Request-ID`. Clients may supply a 1–128 character safe ASCII ID; invalid IDs receive `400`. Mutations use `If-Match` revisions and responses expose numeric revisions as quoted ETags.
 
-For scoped credentials, the API requires `read` for non-identity reads, `network_write` for network, endpoint, and peering writes, and `identity_admin` for every `/v1/identity/*` route. This first version uses global network-write authority because network creation/update carries its resource name in the request body; it does not claim per-network authorization.
+For scoped credentials, the API requires `read` for non-identity reads, either global `network_write` or a matching network-scoped write permission for network, endpoint, and peering writes, and `identity_admin` for every `/v1/identity/*` route. Network creation takes its scope from `network.name` in the bounded JSON request body. Peering writes require permission for both named networks.
 
 Authenticated mutations use process-local fixed-window limits shared by all clients of this loopback daemon. Ordinary `POST`, `PUT`, `PATCH`, and `DELETE` requests are limited to 120 requests per 60 seconds. Enrollment-token issuance and consumption (`POST /v1/identity/enrollments` and `POST /v1/identity/enroll`) share a stricter bucket of 10 requests per 60 seconds and do not consume the ordinary bucket. Limits reset when `vnetd` restarts and are not coordinated across processes. `GET` and health requests are not limited. A rejected request returns `429`, the stable error code `rate_limit_exceeded`, and a `Retry-After` header containing whole seconds.
 
