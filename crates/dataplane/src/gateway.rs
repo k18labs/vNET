@@ -654,6 +654,13 @@ mod tests {
         let gateway = config.gateway.as_mut().unwrap();
         gateway.nat = false;
         gateway.egress[0].destination = "2001:db8:ffff::/48".parse().unwrap();
+        gateway.egress.push(EgressRuleSpec {
+            name: "ping-v6".into(),
+            source: "allowed".into(),
+            destination: "2001:db8:ffff::/48".parse().unwrap(),
+            protocol: Protocol::Icmp,
+            ports: vec![],
+        });
         endpoints[0].address = "2001:db8:42:1::2".parse().unwrap();
         endpoints[1].address = "2001:db8:42:2::2".parse().unwrap();
         (config, endpoints)
@@ -710,6 +717,10 @@ mod tests {
         assert!(script.contains(
             "ct state established ct direction reply iifname \"uplink0\" oifname \"rif-client\" ct original ip6 saddr 2001:db8:42:1::2 ct original ip6 daddr 2001:db8:ffff::/48 ct original protocol tcp ct original proto-dst { 443 } accept"
         ));
+        assert!(script.contains(
+            "ip6 saddr 2001:db8:42:1::2 ip6 daddr 2001:db8:ffff::/48 meta l4proto ipv6-icmp accept comment \"gateway:ping-v6:client\""
+        ));
+        assert!(script.contains("ct original protocol ipv6-icmp"));
         assert!(!script.contains("masquerade"));
         assert!(!script.contains("2001:db8:42:2::2"));
     }
@@ -1141,13 +1152,22 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
                 enabled: true,
                 nat: false,
                 uplink_interface: Some("uplink0".into()),
-                egress: vec![EgressRuleSpec {
-                    name: "https-v6".into(),
-                    source: "workloads".into(),
-                    destination: "2001:db8:99::1/128".parse().unwrap(),
-                    protocol: Protocol::Tcp,
-                    ports: vec![8443],
-                }],
+                egress: vec![
+                    EgressRuleSpec {
+                        name: "https-v6".into(),
+                        source: "workloads".into(),
+                        destination: "2001:db8:99::1/128".parse().unwrap(),
+                        protocol: Protocol::Tcp,
+                        ports: vec![8443],
+                    },
+                    EgressRuleSpec {
+                        name: "ping-v6".into(),
+                        source: "workloads".into(),
+                        destination: "2001:db8:99::1/128".parse().unwrap(),
+                        protocol: Protocol::Icmp,
+                        ports: vec![],
+                    },
+                ],
             }),
         };
         let endpoints = [endpoint];
@@ -1283,6 +1303,22 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
             fs::read_to_string(&allowed_path).unwrap(),
             "2001:db8:42:1::2"
         );
+        checked(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                &endpoint_ns,
+                "ping",
+                "-6",
+                "-c",
+                "1",
+                "-W",
+                "2",
+                "2001:db8:99::1",
+            ],
+        )
+        .unwrap();
 
         let denied_path = temp.join("denied");
         let mut denied_server = run_server(&denied_path, "8444");
