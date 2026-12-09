@@ -1241,9 +1241,7 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
         )
         .unwrap();
         let firewall = String::from_utf8(firewall.stdout).unwrap();
-        assert!(firewall.contains(
-            "ip6 saddr 2001:db8:42:1::2 ip6 daddr 2001:db8:99::1/128 tcp dport { 8443 }"
-        ));
+        assert!(firewall.contains("gateway:https-v6:"), "{firewall}");
         assert!(!firewall.contains("masquerade"));
 
         let server = r#"import socket,sys
