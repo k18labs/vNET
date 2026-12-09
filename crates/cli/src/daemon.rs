@@ -1,10 +1,17 @@
 use anyhow::{Context, Result};
+use axum::{
+    body::Body,
+    extract::Request,
+    middleware::{self, Next},
+    response::Response,
+};
 use clap::Parser;
 use rustls::{
     RootCertStore, ServerConfig,
     pki_types::{CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
 };
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::Read,
@@ -39,6 +46,16 @@ struct Args {
     /// File containing the management API bearer token.
     #[arg(long, env = "VNET_API_TOKEN_FILE")]
     api_token_file: PathBuf,
+    /// Stable controller ID. Enables remote agent routes when paired with --agent-lease-seconds.
+    #[arg(long, env = "VNET_CONTROLLER_ID", requires = "agent_lease_seconds")]
+    agent_controller_id: Option<String>,
+    /// Explicit remote-agent lease length in seconds (maximum 86400).
+    #[arg(
+        long,
+        env = "VNET_AGENT_LEASE_SECONDS",
+        requires = "agent_controller_id"
+    )]
+    agent_lease_seconds: Option<u32>,
 }
 
 #[tokio::main]
@@ -71,8 +88,35 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let agent_config = match (args.agent_controller_id, args.agent_lease_seconds) {
+        (Some(controller), Some(lease_seconds)) => {
+            anyhow::ensure!(
+                tls.is_some(),
+                "remote agent routes require the mutual-TLS listener"
+            );
+            let config = vnet_api::agent::AgentApiConfig {
+                controller: controller.clone(),
+                lease_seconds,
+            };
+            anyhow::ensure!(
+                config.validate().is_ok(),
+                "invalid remote agent configuration"
+            );
+            store.set_authority_controller(&controller)?;
+            Some(config)
+        }
+        (None, None) => None,
+        _ => anyhow::bail!(
+            "--agent-controller-id and --agent-lease-seconds must be configured together"
+        ),
+    };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    let app = vnet_api::router_with_identity(store, identity, token);
+    let app = if let Some(config) = agent_config {
+        vnet_api::router_with_identity_and_agents(store, identity, token, config)
+            .layer(middleware::from_fn(attach_agent_certificate_fingerprint))
+    } else {
+        vnet_api::router_with_identity(store, identity, token)
+    };
     if let Some(tls) = tls {
         eprintln!(
             "vnetd API listening on https://{} (mutual TLS)",
@@ -90,6 +134,21 @@ async fn main() -> Result<()> {
         axum::serve(listener, app).await?;
     }
     Ok(())
+}
+
+async fn attach_agent_certificate_fingerprint(mut request: Request<Body>, next: Next) -> Response {
+    if let Some(tls) = request.extensions().get::<Arc<axum_server::tls::TlsInfo>>()
+        && let Some(leaf) = tls.peer_certificates.first()
+    {
+        let fingerprint = Sha256::digest(leaf)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        request
+            .extensions_mut()
+            .insert(vnet_api::agent::AgentCertificateFingerprint(fingerprint));
+    }
+    next.run(request).await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

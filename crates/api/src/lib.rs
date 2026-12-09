@@ -1,5 +1,7 @@
 //! Authenticated, local-only versioned management API.
 
+pub mod agent;
+
 use axum::{
     Json, Router,
     body::Body,
@@ -217,6 +219,24 @@ pub fn router_with_identity(store: Store, identity: IdentityStore, token: ApiTok
     build_router(store, Some(identity), token, RateLimitConfig::default())
 }
 
+/// Builds the administrator API plus the separate mTLS-only agent router.
+/// The caller must add the verified TLS fingerprint extension middleware to the
+/// resulting router and must not expose this variant over plaintext HTTP.
+pub fn router_with_identity_and_agents(
+    store: Store,
+    identity: IdentityStore,
+    token: ApiToken,
+    config: agent::AgentApiConfig,
+) -> Router {
+    build_router(
+        store.clone(),
+        Some(identity.clone()),
+        token,
+        RateLimitConfig::default(),
+    )
+    .merge(agent::router(store, identity, config))
+}
+
 pub fn router_with_rate_limits(store: Store, token: ApiToken, limits: RateLimitConfig) -> Router {
     build_router(store, None, token, limits)
 }
@@ -267,6 +287,15 @@ fn build_router(
             .route(
                 "/v1/identity/nodes/{identity}",
                 axum::routing::delete(revoke_identity),
+            );
+        api = api
+            .route(
+                "/v1/identity/agent-credentials",
+                axum::routing::post(provision_agent_credential).put(replace_agent_credential),
+            )
+            .route(
+                "/v1/identity/networks/{network}/nodes/{identity}/agent-credential",
+                axum::routing::delete(revoke_agent_credential),
             );
     }
     let api = api
@@ -619,6 +648,74 @@ async fn revoke_identity(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ProvisionAgentCredential {
+    network: String,
+    identity: String,
+    fingerprint: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReplaceAgentCredential {
+    network: String,
+    identity: String,
+    expected_fingerprint: String,
+    new_fingerprint: String,
+}
+
+async fn provision_agent_credential(
+    State(s): State<ApiState>,
+    Json(body): Json<ProvisionAgentCredential>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let credential = s
+        .identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .provision_agent_credential(&body.network, &body.identity, &body.fingerprint)?;
+    Ok((
+        StatusCode::CREATED,
+        Json(serde_json::json!({
+            "network":credential.network,
+            "identity":credential.identity,
+            "fingerprint":credential.fingerprint,
+        })),
+    ))
+}
+
+async fn replace_agent_credential(
+    State(s): State<ApiState>,
+    Json(body): Json<ReplaceAgentCredential>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let credential = s
+        .identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .replace_agent_credential(
+            &body.network,
+            &body.identity,
+            &body.expected_fingerprint,
+            &body.new_fingerprint,
+        )?;
+    Ok(Json(serde_json::json!({
+        "network":credential.network,
+        "identity":credential.identity,
+        "fingerprint":credential.fingerprint,
+    })))
+}
+
+async fn revoke_agent_credential(
+    State(s): State<ApiState>,
+    Path((network, identity)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    s.identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .revoke_agent_credential(&network, &identity)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn identity_peers(
     State(s): State<ApiState>,
     Path(network): Path<String>,
@@ -722,6 +819,7 @@ fn identity_error(error: IdentityError) -> Response {
     let (status, code) = match &error {
         IdentityError::NetworkRequired
         | IdentityError::InvalidValue
+        | IdentityError::InvalidCertificateFingerprint
         | IdentityError::InvalidEndpoint
         | IdentityError::EmptyPrefixes => (StatusCode::BAD_REQUEST, "invalid_identity_request"),
         IdentityError::InvalidToken => (StatusCode::UNAUTHORIZED, "invalid_enrollment_token"),
@@ -730,6 +828,12 @@ fn identity_error(error: IdentityError) -> Response {
         | IdentityError::DuplicateKey
         | IdentityError::PrefixConflict { .. } => (StatusCode::CONFLICT, "identity_conflict"),
         IdentityError::NodeNotFound(_) => (StatusCode::NOT_FOUND, "node_not_found"),
+        IdentityError::AgentCredentialNotFound => {
+            (StatusCode::NOT_FOUND, "agent_credential_not_found")
+        }
+        IdentityError::AgentCredentialMismatch => {
+            (PRECONDITION_FAILED, "agent_credential_mismatch")
+        }
         IdentityError::RotationMismatch | IdentityError::IdentityKeyMismatch => {
             (PRECONDITION_FAILED, "key_mismatch")
         }

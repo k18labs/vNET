@@ -348,41 +348,39 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
             )
             .optional()?;
-        if assignment.is_some_and(|(_, dirty)| !dirty) {
-            if let Some((revision, old_digest)) = tx
+        if assignment.is_some_and(|(_, dirty)| !dirty)
+            && let Some((revision, old_digest)) = tx
                 .query_row(
                     "SELECT revision,digest FROM authority_snapshots WHERE node=?1 AND network=?2 ORDER BY revision DESC LIMIT 1",
                     params![node, network],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?
-            {
-                if old_digest == digest {
-                    let snapshot = AuthoritySnapshot { controller, node: node.into(), network: network.into(), revision, payload: encoded, digest };
-                    tx.commit()?;
-                    return Ok(snapshot);
-                }
-            }
+            && old_digest == digest
+        {
+            let snapshot = AuthoritySnapshot { controller, node: node.into(), network: network.into(), revision, payload: encoded, digest };
+            tx.commit()?;
+            return Ok(snapshot);
+        }
+        if assignment.is_some_and(|(_, dirty)| !dirty) {
             return Err(StoreError::Stored(
                 "authority publication must be marked dirty before mutation".into(),
             ));
         }
-        if let Some((_, true)) = assignment {
-            if let Some((revision, old_digest)) = tx
+        if let Some((_, true)) = assignment
+            && let Some((revision, old_digest)) = tx
                 .query_row(
                     "SELECT revision,digest FROM authority_snapshots WHERE node=?1 AND network=?2 ORDER BY revision DESC LIMIT 1",
                     params![node, network],
                     |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?
-            {
-                if old_digest == digest {
-                    tx.execute("UPDATE authority_assignments SET revision=?3,dirty=0 WHERE node=?1 AND network=?2", params![node,network,revision])?;
-                    let snapshot = AuthoritySnapshot { controller, node: node.into(), network: network.into(), revision, payload: encoded, digest };
-                    tx.commit()?;
-                    return Ok(snapshot);
-                }
-            }
+            && old_digest == digest
+        {
+            tx.execute("UPDATE authority_assignments SET revision=?3,dirty=0 WHERE node=?1 AND network=?2", params![node,network,revision])?;
+            let snapshot = AuthoritySnapshot { controller, node: node.into(), network: network.into(), revision, payload: encoded, digest };
+            tx.commit()?;
+            return Ok(snapshot);
         }
         let revision = next_revision;
         tx.execute(
