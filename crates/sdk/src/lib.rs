@@ -56,6 +56,12 @@ impl ApiClient {
         })
     }
 
+    /// Check whether the controller's versioned HTTP API is responding.
+    pub async fn health(&self) -> Result<HealthStatus, ApiError> {
+        let response = self.send(Method::GET, "/healthz").await?;
+        self.decode(response).await
+    }
+
     /// Fetch a desired network and its current revision.
     pub async fn get_network(&self, name: &str) -> Result<Revisioned<NetworkConfig>, ApiError> {
         let response = self
@@ -542,6 +548,13 @@ impl ApiClient {
             kind: ErrorKind::Http,
         })
     }
+}
+
+/// Liveness response returned by the unauthenticated `GET /healthz` route.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct HealthStatus {
+    pub status: String,
+    pub api: String,
 }
 
 /// Endpoints returned by `GET /v1/networks/{name}/endpoints`.
