@@ -379,6 +379,29 @@ impl ApiClient {
         .await
     }
 
+    /// Issue an enrollment token with a caller-supplied idempotency key.
+    pub async fn issue_enrollment_idempotent(
+        &self,
+        network: &str,
+        identity: &str,
+        prefixes: &[IpNet],
+        expires_in_seconds: u64,
+        idempotency_key: &str,
+    ) -> Result<EnrollmentToken, ApiError> {
+        self.json_request_with_key(
+            Method::POST,
+            "/v1/identity/enrollments",
+            &IssueEnrollment {
+                network,
+                identity,
+                prefixes,
+                expires_in_seconds,
+            },
+            Some(idempotency_key),
+        )
+        .await
+    }
+
     /// Consume an enrollment token and enroll its bound identity.
     pub async fn enroll(
         &self,
@@ -392,6 +415,25 @@ impl ApiClient {
                 token,
                 tunnel_public_key,
             },
+        )
+        .await
+    }
+
+    /// Consume an enrollment token with a caller-supplied idempotency key.
+    pub async fn enroll_idempotent(
+        &self,
+        token: &str,
+        tunnel_public_key: &str,
+        idempotency_key: &str,
+    ) -> Result<EnrolledNode, ApiError> {
+        self.json_request_with_key(
+            Method::POST,
+            "/v1/identity/enroll",
+            &EnrollNode {
+                token,
+                tunnel_public_key,
+            },
+            Some(idempotency_key),
         )
         .await
     }
@@ -427,6 +469,28 @@ impl ApiClient {
         .await
     }
 
+    /// Rotate a membership tunnel key with a caller-supplied idempotency key.
+    pub async fn rotate_key_idempotent(
+        &self,
+        identity: &str,
+        network: Option<&str>,
+        expected_current_key: &str,
+        new_key: &str,
+        idempotency_key: &str,
+    ) -> Result<(), ApiError> {
+        self.empty_json_request_with_key(
+            Method::PUT,
+            &format!("/v1/identity/nodes/{}/key", path_segment(identity)),
+            &RotateKey {
+                network,
+                expected_current_key,
+                new_key,
+            },
+            Some(idempotency_key),
+        )
+        .await
+    }
+
     /// Set a membership's advertised WireGuard socket endpoint.
     pub async fn set_identity_endpoint(
         &self,
@@ -442,11 +506,42 @@ impl ApiClient {
         .await
     }
 
+    /// Set a membership's advertised endpoint with a caller-supplied key.
+    pub async fn set_identity_endpoint_idempotent(
+        &self,
+        identity: &str,
+        network: Option<&str>,
+        endpoint: SocketAddr,
+        idempotency_key: &str,
+    ) -> Result<(), ApiError> {
+        self.empty_json_request_with_key(
+            Method::PUT,
+            &format!("/v1/identity/nodes/{}/endpoint", path_segment(identity)),
+            &SetIdentityEndpoint { network, endpoint },
+            Some(idempotency_key),
+        )
+        .await
+    }
+
     /// Revoke an identity and all its network memberships.
     pub async fn revoke_identity(&self, identity: &str) -> Result<(), ApiError> {
         self.empty_request(
             Method::DELETE,
             &format!("/v1/identity/nodes/{}", path_segment(identity)),
+        )
+        .await
+    }
+
+    /// Revoke an identity with a caller-supplied idempotency key.
+    pub async fn revoke_identity_idempotent(
+        &self,
+        identity: &str,
+        idempotency_key: &str,
+    ) -> Result<(), ApiError> {
+        self.empty_request_with_key(
+            Method::DELETE,
+            &format!("/v1/identity/nodes/{}", path_segment(identity)),
+            Some(idempotency_key),
         )
         .await
     }
@@ -466,6 +561,27 @@ impl ApiClient {
                 identity,
                 fingerprint,
             },
+        )
+        .await
+    }
+
+    /// Provision an agent fingerprint with a caller-supplied idempotency key.
+    pub async fn provision_agent_credential_idempotent(
+        &self,
+        network: &str,
+        identity: &str,
+        fingerprint: &str,
+        idempotency_key: &str,
+    ) -> Result<AgentCredential, ApiError> {
+        self.json_request_with_key(
+            Method::POST,
+            "/v1/identity/agent-credentials",
+            &ProvisionAgentCredential {
+                network,
+                identity,
+                fingerprint,
+            },
+            Some(idempotency_key),
         )
         .await
     }
@@ -491,6 +607,29 @@ impl ApiClient {
         .await
     }
 
+    /// Replace an agent fingerprint with a caller-supplied idempotency key.
+    pub async fn replace_agent_credential_idempotent(
+        &self,
+        network: &str,
+        identity: &str,
+        expected_fingerprint: &str,
+        new_fingerprint: &str,
+        idempotency_key: &str,
+    ) -> Result<AgentCredential, ApiError> {
+        self.json_request_with_key(
+            Method::PUT,
+            "/v1/identity/agent-credentials",
+            &ReplaceAgentCredential {
+                network,
+                identity,
+                expected_fingerprint,
+                new_fingerprint,
+            },
+            Some(idempotency_key),
+        )
+        .await
+    }
+
     /// Revoke a remote agent certificate credential.
     pub async fn revoke_agent_credential(
         &self,
@@ -504,6 +643,25 @@ impl ApiClient {
                 path_segment(network),
                 path_segment(identity)
             ),
+        )
+        .await
+    }
+
+    /// Revoke an agent credential with a caller-supplied idempotency key.
+    pub async fn revoke_agent_credential_idempotent(
+        &self,
+        network: &str,
+        identity: &str,
+        idempotency_key: &str,
+    ) -> Result<(), ApiError> {
+        self.empty_request_with_key(
+            Method::DELETE,
+            &format!(
+                "/v1/identity/networks/{}/nodes/{}/agent-credential",
+                path_segment(network),
+                path_segment(identity)
+            ),
+            Some(idempotency_key),
         )
         .await
     }
@@ -546,6 +704,27 @@ impl ApiClient {
         .await
     }
 
+    /// Replace node endpoint assignments with a caller-supplied idempotency key.
+    pub async fn set_assigned_endpoints_idempotent(
+        &self,
+        network: &str,
+        identity: &str,
+        endpoint_ids: &[String],
+        idempotency_key: &str,
+    ) -> Result<AssignedEndpoints, ApiError> {
+        self.json_request_with_key(
+            Method::PUT,
+            &format!(
+                "/v1/identity/networks/{}/nodes/{}/endpoints",
+                path_segment(network),
+                path_segment(identity)
+            ),
+            &SetAgentEndpoints { endpoint_ids },
+            Some(idempotency_key),
+        )
+        .await
+    }
+
     /// Read the current publication and agent report status for a node.
     pub async fn node_status(&self, network: &str, identity: &str) -> Result<NodeStatus, ApiError> {
         let response = self
@@ -567,14 +746,25 @@ impl ApiClient {
         path: &str,
         body: &impl Serialize,
     ) -> Result<T, ApiError> {
-        let response = self
+        self.json_request_with_key(method, path, body, None).await
+    }
+
+    async fn json_request_with_key<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+        idempotency_key: Option<&str>,
+    ) -> Result<T, ApiError> {
+        let mut request = self
             .client
             .request(method, format!("{}{}", self.base_url, path))
             .bearer_auth(&self.token)
-            .json(body)
-            .send()
-            .await
-            .map_err(ApiError::transport)?;
+            .json(body);
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let response = request.send().await.map_err(ApiError::transport)?;
         self.decode(response).await
     }
 
@@ -584,25 +774,47 @@ impl ApiClient {
         path: &str,
         body: &impl Serialize,
     ) -> Result<(), ApiError> {
-        let response = self
+        self.empty_json_request_with_key(method, path, body, None)
+            .await
+    }
+
+    async fn empty_json_request_with_key(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+        idempotency_key: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let mut request = self
             .client
             .request(method, format!("{}{}", self.base_url, path))
             .bearer_auth(&self.token)
-            .json(body)
-            .send()
-            .await
-            .map_err(ApiError::transport)?;
+            .json(body);
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let response = request.send().await.map_err(ApiError::transport)?;
         self.empty_response(response).await
     }
 
     async fn empty_request(&self, method: Method, path: &str) -> Result<(), ApiError> {
-        let response = self
+        self.empty_request_with_key(method, path, None).await
+    }
+
+    async fn empty_request_with_key(
+        &self,
+        method: Method,
+        path: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<(), ApiError> {
+        let mut request = self
             .client
             .request(method, format!("{}{}", self.base_url, path))
-            .bearer_auth(&self.token)
-            .send()
-            .await
-            .map_err(ApiError::transport)?;
+            .bearer_auth(&self.token);
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let response = request.send().await.map_err(ApiError::transport)?;
         self.empty_response(response).await
     }
 

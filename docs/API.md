@@ -95,7 +95,7 @@ Every response carries an `X-Request-ID`. Clients may supply a 1–128 character
 
 Authenticated mutations may include an `Idempotency-Key` containing 1–128 ASCII letters, digits, or `-`, `_`, `.`, and `~`. The key is scoped to the bearer credential and request method, target, query, `If-Match`, content type, and exact body bytes. A matching successful request replays its original status, headers, and body for five minutes; the replay receives a fresh `X-Request-ID` and does not consume another rate-limit slot. Reusing a key for a different request returns `409 idempotency_key_reused`. Validation and other non-success responses are not cached, so a corrected request may reuse that key. Keys on reads are rejected with `400`.
 
-The Rust SDK exposes `apply_network_idempotent`, `create_endpoint_idempotent`, `delete_endpoint_idempotent`, and `delete_network_idempotent` for callers that need to recover from an ambiguous transport failure. These methods send the supplied key and do not retry automatically; retry with the same key, request body, and `If-Match` value.
+The Rust SDK exposes keyed variants for network and endpoint create/delete plus identity enrollment, key rotation, credential, revocation, and endpoint-assignment writes. These methods send the supplied key and do not retry automatically; retry with the same key, request body, and `If-Match` value.
 
 The current replay cache is process-local, holds up to 1,024 entries, and is cleared when `vnetd` restarts. Separate daemon processes do not share it. When full, new keyed mutations receive `503 idempotency_capacity_exceeded` until entries expire. Use one authoritative daemon process when relying on replay behavior; `If-Match` remains the concurrency safeguard across processes.
 
