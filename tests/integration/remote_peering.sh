@@ -237,15 +237,17 @@ nsrun "$worker_a" ip netns exec "$epns_a" python3 -u -m http.server 18082 --bind
 cat >"$tmp/echo_server.py" <<'PY'
 import socket,sys,time
 host,port,log=sys.argv[1],int(sys.argv[2]),sys.argv[3]
-server=socket.socket(); server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); server.bind((host,port)); server.listen(1)
-conn,_=server.accept()
+server=socket.socket(); server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); server.bind((host,port)); server.listen(4)
 with open(log,"a",buffering=1) as out:
     while True:
-        data=conn.recv(4)
-        if not data: break
-        seq=int.from_bytes(data,"big")
-        out.write(f"{time.monotonic():.6f},{seq}\n")
-        conn.sendall(data)
+        conn,_=server.accept()
+        with conn:
+            while True:
+                data=conn.recv(4)
+                if not data: break
+                seq=int.from_bytes(data,"big")
+                out.write(f"{time.monotonic():.6f},{seq}\n")
+                conn.sendall(data)
 PY
 cat >"$tmp/traffic_client.py" <<'PY'
 import socket,sys,time
@@ -317,20 +319,8 @@ wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18081/" >/dev/null
 
 # Keep one TCP flow active across revocation and record application-level echo
-# success, server receives, and conntrack state on both routers. Wait for the
-# server to be listening before starting the client so setup timing cannot
-# consume the active-flow assertion window.
-for _ in $(seq 1 60); do
-  if nsrun "$worker_b" ip netns exec "$epns_b" python3 - "$addr_b" 18083 <<'PY'
-import socket,sys
-s=socket.socket(); s.settimeout(.2)
-try: s.connect((sys.argv[1],int(sys.argv[2])))
-except OSError: raise SystemExit(1)
-finally: s.close()
-PY
-  then break; fi
-  sleep .1
-done
+# success, server receives, and conntrack state on both routers. The server
+# accepts repeated connections so readiness checks cannot consume its slot.
 nsrun "$worker_a" ip netns exec "$epns_a" python3 -u "$tmp/traffic_client.py" "$addr_b" 18083 "$tmp/traffic-client.csv" 12 \
   >"$tmp/traffic-client.log" 2>&1 & traffic_pid=$!
 for _ in $(seq 1 60); do
