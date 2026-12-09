@@ -195,3 +195,66 @@ fn publication_lock_requires_a_private_regular_file_at_a_trusted_path() {
     assert!(lock.acquire().is_err());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn group_publication_lock_is_shared_with_an_unprivileged_operator() {
+    const CHILD_DATABASE: &str = "VNET_TEST_GROUP_LOCK_CHILD_DATABASE";
+    const OPERATOR_UID: u32 = 65_534;
+    const OPERATOR_GID: u32 = 65_534;
+    if let Some(database) = std::env::var_os(CHILD_DATABASE) {
+        let database = PathBuf::from(database);
+        assert_eq!(unsafe { libc::setgid(OPERATOR_GID) }, 0);
+        assert_eq!(unsafe { libc::setuid(OPERATOR_UID) }, 0);
+        let lock = PublicationLock::for_database_in_group(&database, OPERATOR_GID).unwrap();
+        let error = lock
+            .acquire()
+            .err()
+            .expect("root-held flock must block operator");
+        assert_eq!(
+            error.raw_os_error(),
+            Some(libc::EWOULDBLOCK),
+            "expected flock contention, got {error}"
+        );
+        return;
+    }
+    if unsafe { libc::geteuid() } != 0 {
+        // CI without root cannot safely provision the root-owned setgid directory fixture.
+        eprintln!("skipping cross-UID publication-lock fixture: test process is not root");
+        return;
+    }
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let dir = PathBuf::from("/tmp").join(format!("vnet-publication-group-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let dir_c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::chown(dir_c.as_ptr(), 0, OPERATOR_GID) }, 0);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o2770)).unwrap();
+    let database = dir.join("controller.db");
+    fs::write(&database, b"").unwrap();
+    let db_c = std::ffi::CString::new(database.as_os_str().as_encoded_bytes()).unwrap();
+    assert_eq!(unsafe { libc::chown(db_c.as_ptr(), 0, OPERATOR_GID) }, 0);
+    fs::set_permissions(&database, fs::Permissions::from_mode(0o660)).unwrap();
+    let lock = PublicationLock::for_database_in_group(&database, OPERATOR_GID).unwrap();
+    let held = lock.acquire().unwrap();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "group_publication_lock_is_shared_with_an_unprivileged_operator",
+        ])
+        .env(CHILD_DATABASE, &database)
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&child.stdout),
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let metadata = fs::metadata(PublicationLock::database_path(&database).unwrap()).unwrap();
+    assert_eq!(metadata.uid(), 0);
+    assert_eq!(metadata.gid(), OPERATOR_GID);
+    assert_eq!(metadata.mode() & 0o7777, 0o660);
+    drop(held);
+    drop(lock);
+    fs::remove_dir_all(dir).unwrap();
+}

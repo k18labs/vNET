@@ -2101,6 +2101,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "vnet-helper"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "libc",
+ "serde_json",
+ "vnet-api",
+ "vnet-controller",
+ "vnet-core",
+ "vnet-dataplane",
+ "vnet-helper-protocol",
+]
+
+[[package]]
+name = "vnet-helper-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "vnet-identity"
 version = "0.1.0"
 dependencies = [

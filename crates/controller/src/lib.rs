@@ -175,6 +175,26 @@ impl Store {
         Self::from_connection(conn)
     }
 
+    /// Open a provisioned database without creating it or changing its permissions.
+    /// The caller is responsible for provisioning SQLite sidecar access in the parent directory.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref();
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.file_type().is_file() {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "database must be a regular non-symlink file",
+            )));
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        Self::from_connection(conn)
+    }
+
     pub fn in_memory() -> Result<Self, StoreError> {
         Self::from_connection(Connection::open_in_memory()?)
     }
@@ -1700,6 +1720,74 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use vnet_core::{NetworkSpec, SubnetSpec};
+
+    #[test]
+    fn existing_database_open_preserves_operator_permissions_and_rejects_missing_path() {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-open-existing-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let store = Store::open(&path).unwrap();
+        drop(store);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o660)).unwrap();
+            let opened = Store::open_existing(&path).unwrap();
+            drop(opened);
+            assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o660);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = Store::open_existing(&path).unwrap();
+        }
+        fs::remove_file(&path).unwrap();
+        assert!(Store::open_existing(&path).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_database_open_rejects_symlink() {
+        use std::os::unix::fs::symlink;
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-open-existing-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let alias = path.with_extension("link");
+        let store = Store::open(&path).unwrap();
+        drop(store);
+        symlink(&path, &alias).unwrap();
+        assert!(Store::open_existing(&alias).is_err());
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn existing_database_open_rejects_non_regular_file() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-open-existing-directory-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(Store::open_existing(&path).is_err());
+        std::fs::remove_dir(path).unwrap();
+    }
 
     fn config() -> NetworkConfig {
         NetworkConfig {
