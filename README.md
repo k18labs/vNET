@@ -14,6 +14,7 @@ vNET is a self-hosted virtual networking platform for Linux, written in Rust. It
 - `vnet-dns`: network-scoped authoritative DNS registry and UDP/TCP server adapter.
 - `vnet-identity`: one-time node enrollment, key rotation, and revocation primitives.
 - `vnet-api`: versioned HTTP API.
+- `vnet-sdk`: asynchronous typed Rust client for the management API.
 - `vnet-cli`: `vnet` command and `vnetd` local API daemon.
 
 The API binds only to `127.0.0.1` by default and refuses non-loopback addresses unless mutual TLS is configured. It requires a bearer token from a protected file and caps request bodies. See [API.md](docs/API.md).
