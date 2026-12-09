@@ -91,7 +91,7 @@
 - [ ] Run focused CLI tests to confirm failures before implementation.
 - [x] Implement the subcommands with no additional persistence table or API route; existing revisioned network API/SDK reads and writes carry `IngressRuleSpec`.
 - [x] Run focused `cargo test --locked -p vnet-cli exposure_` tests.
-- [x] Test repeated removal as an error without revision change, missing gateway owner, unavailable network, and stale revision rejection without overwriting a concurrent update.
+- [x] Test repeated removal as an error without revision change, final ingress-only gateway cleanup, gateway retention when egress remains, missing gateway owner, unavailable network, and stale revision rejection without overwriting a concurrent update.
 - [ ] Commit the CLI operations.
 
 ### Task 4: Privileged end-to-end acceptance and docs

@@ -629,18 +629,24 @@ fn remove_ingress_rule(
     port: u16,
     protocol: Protocol,
 ) -> Result<()> {
-    let gateway = config
-        .gateway
-        .as_mut()
-        .ok_or_else(|| anyhow::anyhow!("network `{network}` has no configured gateway"))?;
-    let before = gateway.ingress.len();
-    gateway.ingress.retain(|rule| {
-        !(rule.external_address == external_address
-            && rule.external_port == port
-            && rule.protocol == protocol)
-    });
-    if gateway.ingress.len() == before {
-        anyhow::bail!("no matching exposure exists on {external_address}:{port}");
+    let clear_gateway = {
+        let gateway = config
+            .gateway
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("network `{network}` has no configured gateway"))?;
+        let before = gateway.ingress.len();
+        gateway.ingress.retain(|rule| {
+            !(rule.external_address == external_address
+                && rule.external_port == port
+                && rule.protocol == protocol)
+        });
+        if gateway.ingress.len() == before {
+            anyhow::bail!("no matching exposure exists on {external_address}:{port}");
+        }
+        gateway.ingress.is_empty() && gateway.egress.is_empty()
+    };
+    if clear_gateway {
+        config.gateway = None;
     }
     Ok(())
 }
@@ -1314,7 +1320,48 @@ mod tests {
         );
         let (revision, config) = stored_network(&store, "remove").unwrap();
         assert_eq!(revision, 2);
-        assert!(config.gateway.unwrap().ingress.is_empty());
+        let gateway = config.gateway.unwrap();
+        assert!(gateway.ingress.is_empty());
+        assert_eq!(gateway.egress.len(), 1);
+    }
+
+    #[test]
+    fn exposure_removing_final_ingress_clears_ingress_only_gateway() {
+        let database = std::env::temp_dir().join(format!(
+            "vnet-cli-expose-final-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let identity_database = database.with_extension("identity.db");
+        let store = Store::open(&database).unwrap();
+        let mut initial = valid_exposure_config("final-ingress");
+        let gateway = initial.gateway.as_mut().unwrap();
+        gateway.nat = false;
+        gateway.egress.clear();
+        gateway.ingress.push(exposure_rule());
+        store.apply(&initial).unwrap();
+        let publisher =
+            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+
+        assert_eq!(
+            mutate_exposure(&store, &publisher, "final-ingress", |config| {
+                remove_ingress_rule(
+                    config,
+                    "final-ingress",
+                    "192.0.2.20".parse().unwrap(),
+                    443,
+                    Protocol::Tcp,
+                )
+            })
+            .unwrap(),
+            2
+        );
+        let (revision, config) = stored_network(&store, "final-ingress").unwrap();
+        assert_eq!(revision, 2);
+        assert!(config.gateway.is_none());
     }
 
     #[test]
