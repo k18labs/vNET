@@ -47,7 +47,11 @@ enum Command {
     Doctor,
     Status,
     /// Show a read-only snapshot of stored network and reconciliation counts.
-    Stats,
+    Stats {
+        /// Include live nftables policy counters for locally managed networks.
+        #[arg(long)]
+        live: bool,
+    },
     /// List authorized route intent.
     Routes {
         #[command(subcommand)]
@@ -1089,7 +1093,7 @@ fn main() -> Result<ExitCode> {
                 }
             }
         }
-        Command::Stats => {
+        Command::Stats { live } => {
             require_state_database(&cli.db)?;
             let store = Store::open(&cli.db)
                 .with_context(|| format!("open state database `{}`", cli.db.display()))?;
@@ -1100,6 +1104,24 @@ fn main() -> Result<ExitCode> {
             println!("  applied: {}", stats.applied);
             println!("  pending: {}", stats.pending);
             println!("  failed:  {}", stats.failed);
+            if live {
+                require_linux()?;
+                use vnet_controller::DesiredState;
+                println!("Live policy counters (since last reconcile):");
+                for state in store.desired_states()? {
+                    let DesiredState::Present(present) = state else {
+                        continue;
+                    };
+                    let writer = vnet_dataplane::NetworkWriter::acquire(&present.name)
+                        .with_context(|| format!("open local dataplane for `{}`", present.name))?;
+                    for counter in writer.policy_counters()? {
+                        println!(
+                            "  {}/{}: packets={} bytes={}",
+                            present.name, counter.policy, counter.packets, counter.bytes
+                        );
+                    }
+                }
+            }
         }
         Command::Routes {
             command: RoutesCommand::List { network },

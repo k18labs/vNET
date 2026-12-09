@@ -58,8 +58,17 @@ pub enum DataplaneError {
     RemoteOwned(String),
     #[error("remote lease has insufficient time remaining")]
     LeaseExpired,
+    #[error("invalid nftables policy counter output: {0}")]
+    CounterOutput(String),
     #[error("remote authority operation failed: {0}")]
     Authority(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PolicyCounter {
+    pub policy: String,
+    pub packets: u64,
+    pub bytes: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -105,6 +114,18 @@ impl<'a> NetworkWriter<'a> {
         endpoints: &[Endpoint],
     ) -> Result<(), DataplaneError> {
         self.reconcile_with_removals(config, endpoints, &[])
+    }
+
+    /// Read live policy counters while holding the same lock as reconciles.
+    pub fn policy_counters(&self) -> Result<Vec<PolicyCounter>, DataplaneError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::policy_counters(self.network)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
     }
 
     /// Quarantine forwarding before removing obsolete interfaces, then activate
@@ -573,6 +594,80 @@ mod linux {
         )
     }
 
+    pub(super) fn policy_counters(network: &str) -> Result<Vec<PolicyCounter>, DataplaneError> {
+        let router = router_namespace_name(network);
+        let output = checked(
+            "ip",
+            &[
+                "netns", "exec", &router, "nft", "-j", "list", "chain", "inet", "vnet", "forward",
+            ],
+        )?;
+        parse_policy_counters(&output.stdout)
+    }
+
+    fn parse_policy_counters(output: &[u8]) -> Result<Vec<PolicyCounter>, DataplaneError> {
+        use std::collections::BTreeMap;
+
+        let document: serde_json::Value = serde_json::from_slice(output)
+            .map_err(|error| DataplaneError::CounterOutput(error.to_string()))?;
+        let entries = document
+            .get("nftables")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| DataplaneError::CounterOutput("missing nftables array".into()))?;
+        let mut totals = BTreeMap::<String, (u64, u64)>::new();
+        for entry in entries {
+            let Some(rule) = entry.get("rule") else {
+                continue;
+            };
+            if rule.get("table").and_then(serde_json::Value::as_str) != Some("vnet")
+                || rule.get("chain").and_then(serde_json::Value::as_str) != Some("forward")
+            {
+                continue;
+            }
+            let Some(comment) = rule.get("comment").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(policy_label) = comment.strip_prefix("policy:") else {
+                continue;
+            };
+            let policy = policy_label.split(':').next().unwrap_or(policy_label);
+            let counter = rule
+                .get("expr")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|expressions| expressions.iter().find_map(|expr| expr.get("counter")))
+                .ok_or_else(|| {
+                    DataplaneError::CounterOutput(format!("missing counter for policy `{policy}`"))
+                })?;
+            let packets = counter
+                .get("packets")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    DataplaneError::CounterOutput(format!(
+                        "missing packet count for policy `{policy}`"
+                    ))
+                })?;
+            let bytes = counter
+                .get("bytes")
+                .and_then(serde_json::Value::as_u64)
+                .ok_or_else(|| {
+                    DataplaneError::CounterOutput(format!(
+                        "missing byte count for policy `{policy}`"
+                    ))
+                })?;
+            let total = totals.entry(policy.to_owned()).or_default();
+            total.0 = total.0.saturating_add(packets);
+            total.1 = total.1.saturating_add(bytes);
+        }
+        Ok(totals
+            .into_iter()
+            .map(|(policy, (packets, bytes))| PolicyCounter {
+                policy,
+                packets,
+                bytes,
+            })
+            .collect())
+    }
+
     pub(super) fn checked(program: &str, args: &[&str]) -> Result<Output, DataplaneError> {
         let output = Command::new(program).args(args).output().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -888,7 +983,7 @@ mod linux {
                 selector = format!("ct state new {selector}");
             }
             rules.push(format!(
-                "add rule inet vnet forward {selector} {} comment {}",
+                "add rule inet vnet forward {selector} counter {} comment {}",
                 if matches!(action, PolicyAction::Deny) {
                     "drop"
                 } else {
@@ -916,7 +1011,7 @@ mod linux {
                     ));
                 }
                 rules.push(format!(
-                    "add rule inet vnet forward {established} accept comment {}",
+                    "add rule inet vnet forward {established} counter accept comment {}",
                     nft_quote(&format!("policy:{}:established", policy.name))
                 ));
                 let mut response = format!(
@@ -938,7 +1033,7 @@ mod linux {
                     ));
                 }
                 rules.push(format!(
-                    "add rule inet vnet forward {response} accept comment {}",
+                    "add rule inet vnet forward {response} counter accept comment {}",
                     nft_quote(&format!("policy:{}:reply", policy.name))
                 ));
                 let mut related = format!(
@@ -960,7 +1055,7 @@ mod linux {
                     ));
                 }
                 rules.push(format!(
-                    "add rule inet vnet forward {related} accept comment {}",
+                    "add rule inet vnet forward {related} counter accept comment {}",
                     nft_quote(&format!("policy:{}:related", policy.name))
                 ));
             }
@@ -1503,7 +1598,7 @@ exec "$@""#,
         use super::*;
         use ipnet::IpNet;
         use std::{net::IpAddr, str::FromStr};
-        use vnet_core::{NetworkSpec, SubnetSpec};
+        use vnet_core::{NetworkSpec, PolicyAction, PolicySpec, Protocol, SubnetSpec};
 
         fn fixture(network: String) -> (NetworkConfig, Endpoint) {
             let config = NetworkConfig {
@@ -1566,6 +1661,60 @@ exec "$@""#,
             symlink(&target, &path).unwrap();
             assert!(!resolver_file_matches(&path, expected));
             fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn policy_counter_parser_aggregates_established_flow_rules() {
+            let output = br#"{"nftables":[
+                {"rule":{"family":"inet","table":"vnet","chain":"forward","comment":"policy:web","expr":[{"counter":{"packets":3,"bytes":300}},{"accept":null}]}},
+                {"rule":{"family":"inet","table":"vnet","chain":"forward","comment":"policy:web:reply","expr":[{"counter":{"packets":5,"bytes":500}},{"accept":null}]}},
+                {"rule":{"family":"inet","table":"vnet","chain":"forward","comment":"policy:blocked","expr":[{"counter":{"packets":2,"bytes":200}},{"drop":null}]}}
+            ]}"#;
+
+            assert_eq!(
+                parse_policy_counters(output).unwrap(),
+                vec![
+                    PolicyCounter {
+                        policy: "blocked".into(),
+                        packets: 2,
+                        bytes: 200,
+                    },
+                    PolicyCounter {
+                        policy: "web".into(),
+                        packets: 8,
+                        bytes: 800,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn firewall_policy_verdicts_include_counters() {
+            let (mut config, _) = fixture("counter-test".into());
+            config.policies = vec![
+                PolicySpec {
+                    name: "web".into(),
+                    source: "workload".into(),
+                    destination: "workload".into(),
+                    protocol: Protocol::Tcp,
+                    ports: vec![443],
+                    action: PolicyAction::Allow,
+                },
+                PolicySpec {
+                    name: "blocked".into(),
+                    source: "workload".into(),
+                    destination: "workload".into(),
+                    protocol: Protocol::Any,
+                    ports: vec![],
+                    action: PolicyAction::Deny,
+                },
+            ];
+            let script = firewall_script(&config, &[], None).unwrap();
+            assert!(script.contains("counter accept comment \"policy:web\""));
+            assert!(script.contains("counter accept comment \"policy:web:established\""));
+            assert!(script.contains("counter accept comment \"policy:web:reply\""));
+            assert!(script.contains("counter accept comment \"policy:web:related\""));
+            assert!(script.contains("counter drop comment \"policy:blocked\""));
         }
 
         fn forwarding(namespace: Option<&str>) -> String {
