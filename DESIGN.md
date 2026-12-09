@@ -163,7 +163,7 @@ vnet create production --cidr 10.100.0.0/16
 vnet subnet create production/frontend --cidr 10.100.1.0/24
 vnet subnet create production/backend --cidr 10.100.2.0/24
 vnet run --network production --subnet frontend --name webserver -- node server.js
-vnet expose production/webserver --port 443 --target-port 3000
+vnet expose add production webserver --external-address 198.51.100.10 --port 443 --target-port 3000 --protocol tcp
 vnet policy apply production.toml
 vnet apply production.toml
 vnet status
@@ -220,10 +220,6 @@ action = "allow"
 enabled = true
 domain = "production.vnet.internal"
 
-[gateway]
-enabled = true
-nat = true
-node_identity = "gateway-a"
 ```
 
 Gateway enablement and NAT configuration do not grant traffic permission. This example allows only the listed application flows plus necessary explicitly defined infrastructure traffic. Public exposure requires additional policy. Configuration must reject unknown security-sensitive fields, invalid CIDRs, missing references and ambiguous policies. Secrets must not be stored in ordinary TOML files. Add a schema version before stabilizing the format.
