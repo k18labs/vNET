@@ -1186,7 +1186,9 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
         ] {
             checked(
                 "ip",
-                &["-n", namespace, "-6", "addr", "add", address, "dev", device],
+                &[
+                    "-n", namespace, "-6", "addr", "add", address, "dev", device, "nodad",
+                ],
             )
             .unwrap();
             checked("ip", &["-n", namespace, "link", "set", device, "up"]).unwrap();
