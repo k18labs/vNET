@@ -313,7 +313,7 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
         validate_dns_domain(&dns.domain)?;
     }
     if let Some(gateway) = &config.gateway {
-        validate_gateway(gateway, &config.subnets)?;
+        validate_gateway(gateway, config)?;
     }
     let mut policy_names = HashSet::new();
     for policy in &config.policies {
@@ -342,7 +342,7 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
     Ok(())
 }
 
-fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(), ValidationError> {
+fn validate_gateway(gateway: &GatewaySpec, config: &NetworkConfig) -> Result<(), ValidationError> {
     if !gateway.enabled {
         if gateway.nat
             || gateway.uplink_interface.is_some()
@@ -384,7 +384,11 @@ fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(),
         if !names.insert(rule.name.as_str()) {
             return Err(ValidationError::DuplicateEgressRule(rule.name.clone()));
         }
-        let Some(source) = subnets.iter().find(|subnet| subnet.name == rule.source) else {
+        let Some(source) = config
+            .subnets
+            .iter()
+            .find(|subnet| subnet.name == rule.source)
+        else {
             return Err(ValidationError::UnknownSubnet(rule.source.clone()));
         };
         let source_is_v4 = matches!(source.cidr, IpNet::V4(_));
@@ -425,14 +429,19 @@ fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(),
             return Err(ValidationError::InvalidPort(rule.name.clone()));
         }
     }
-    validate_ingress(&gateway.ingress)
+    validate_ingress(&gateway.ingress, config.network.cidr)
 }
 
-fn validate_ingress(rules: &[IngressRuleSpec]) -> Result<(), ValidationError> {
+fn validate_ingress(rules: &[IngressRuleSpec], network: IpNet) -> Result<(), ValidationError> {
     let mut external_tuples = HashSet::new();
     for rule in rules {
         validate_name(&rule.endpoint)?;
         let address = rule.external_address;
+        if address.is_ipv4() != matches!(network, IpNet::V4(_)) {
+            return Err(ValidationError::InvalidGateway(format!(
+                "ingress external address `{address}` must use the same address family as network `{network}`"
+            )));
+        }
         if address.is_unspecified()
             || address.is_multicast()
             || address.is_loopback()
@@ -710,6 +719,24 @@ mod tests {
     }
 
     #[test]
+    fn rejects_ipv6_ingress_address_on_ipv4_network() {
+        let config = ingress_config(config(), vec![ingress_rule("2001:db8::42", "tcp")]);
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidGateway(message)) if message.contains("address family")
+        ));
+    }
+
+    #[test]
+    fn rejects_ipv4_ingress_address_on_ipv6_network() {
+        let config = ingress_config(ipv6_config(), vec![ingress_rule("192.0.2.42", "tcp")]);
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidGateway(message)) if message.contains("address family")
+        ));
+    }
+
+    #[test]
     fn schema_v1_gateway_can_omit_ingress() {
         let parsed: NetworkConfig =
             toml::from_str(include_str!("../../../examples/egress-nat.toml")).unwrap();
@@ -749,8 +776,16 @@ mod tests {
         ] {
             let mut rule = ingress_rule("192.0.2.42", "tcp");
             rule[field] = invalid;
+            let network = if rule["external_address"]
+                .as_str()
+                .is_some_and(|address| address.contains(':'))
+            {
+                ipv6_config()
+            } else {
+                config()
+            };
             assert!(
-                validate_config(&ingress_config(config(), vec![rule.clone()])).is_err(),
+                validate_config(&ingress_config(network, vec![rule.clone()])).is_err(),
                 "accepted invalid {field} in {rule}"
             );
         }
