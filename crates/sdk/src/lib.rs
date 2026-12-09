@@ -182,7 +182,40 @@ impl ApiClient {
         name: &str,
         expected_revision: i64,
     ) -> Result<Revisioned<Endpoint>, ApiError> {
-        let response = self
+        self.create_endpoint_inner(network, subnet, name, expected_revision, None)
+            .await
+    }
+
+    /// Allocate an endpoint with a caller-supplied idempotency key.
+    /// Reuse the same key and request after an ambiguous transport failure to
+    /// retrieve the original endpoint and revision from the controller.
+    pub async fn create_endpoint_idempotent(
+        &self,
+        network: &str,
+        subnet: &str,
+        name: &str,
+        expected_revision: i64,
+        idempotency_key: &str,
+    ) -> Result<Revisioned<Endpoint>, ApiError> {
+        self.create_endpoint_inner(
+            network,
+            subnet,
+            name,
+            expected_revision,
+            Some(idempotency_key),
+        )
+        .await
+    }
+
+    async fn create_endpoint_inner(
+        &self,
+        network: &str,
+        subnet: &str,
+        name: &str,
+        expected_revision: i64,
+        idempotency_key: Option<&str>,
+    ) -> Result<Revisioned<Endpoint>, ApiError> {
+        let mut request = self
             .client
             .request(
                 Method::POST,
@@ -194,10 +227,11 @@ impl ApiClient {
             )
             .bearer_auth(&self.token)
             .header(header::IF_MATCH, expected_revision)
-            .json(&CreateEndpoint { subnet, name })
-            .send()
-            .await
-            .map_err(ApiError::transport)?;
+            .json(&CreateEndpoint { subnet, name });
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let response = request.send().await.map_err(ApiError::transport)?;
         let response = self.ensure_success(response).await?;
         let revision = response_revision(&response)?;
         let endpoint = self.decode(response).await?;

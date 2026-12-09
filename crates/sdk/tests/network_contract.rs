@@ -142,3 +142,32 @@ async fn client_replays_an_idempotent_network_write() {
     );
     server.abort();
 }
+
+#[tokio::test]
+async fn client_replays_an_idempotent_endpoint_allocation() {
+    let store = vnet_controller::Store::in_memory().unwrap();
+    store.apply(&config()).unwrap();
+    let token = "sdk-endpoint-idempotency-token-0123456789";
+    let app = vnet_api::router(store.clone(), vnet_api::ApiToken::new(token).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = ApiClient::new(format!("http://{address}"), token).unwrap();
+
+    let created = client
+        .create_endpoint_idempotent("blue", "app", "web", 1, "sdk-endpoint-web-01")
+        .await
+        .unwrap();
+    let replay = client
+        .create_endpoint_idempotent("blue", "app", "web", 1, "sdk-endpoint-web-01")
+        .await
+        .unwrap();
+
+    assert_eq!(created.revision, replay.revision);
+    assert_eq!(created.value, replay.value);
+    assert_eq!(store.endpoints(Some("blue")).unwrap().len(), 1);
+    assert_eq!(store.networks().unwrap()[0].1, created.revision);
+    server.abort();
+}
