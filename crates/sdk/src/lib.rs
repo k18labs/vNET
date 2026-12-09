@@ -130,11 +130,37 @@ impl ApiClient {
         config: &NetworkConfig,
         expected_revision: Option<i64>,
     ) -> Result<Revisioned<ApplyResult>, ApiError> {
+        self.apply_network_inner(config, expected_revision, None)
+            .await
+    }
+
+    /// Create or update a network with a caller-supplied idempotency key.
+    /// Reuse the same key and request after an ambiguous transport failure to
+    /// retrieve the original successful response from the controller.
+    pub async fn apply_network_idempotent(
+        &self,
+        config: &NetworkConfig,
+        expected_revision: Option<i64>,
+        idempotency_key: &str,
+    ) -> Result<Revisioned<ApplyResult>, ApiError> {
+        self.apply_network_inner(config, expected_revision, Some(idempotency_key))
+            .await
+    }
+
+    async fn apply_network_inner(
+        &self,
+        config: &NetworkConfig,
+        expected_revision: Option<i64>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Revisioned<ApplyResult>, ApiError> {
         let mut request = self
             .client
             .request(Method::POST, format!("{}/v1/networks", self.base_url))
             .bearer_auth(&self.token)
             .json(config);
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
         if let Some(revision) = expected_revision {
             request = request.header(header::IF_MATCH, revision);
         }

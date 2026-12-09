@@ -110,3 +110,35 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
     assert_eq!(deleted_network.status, "deleting");
     server.abort();
 }
+
+#[tokio::test]
+async fn client_replays_an_idempotent_network_write() {
+    let store = vnet_controller::Store::in_memory().unwrap();
+    let token = "sdk-idempotency-token-0123456789abcdef";
+    let app = vnet_api::router(store.clone(), vnet_api::ApiToken::new(token).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = ApiClient::new(format!("http://{address}"), token).unwrap();
+
+    let created = client
+        .apply_network_idempotent(&config(), None, "sdk-create-blue-01")
+        .await
+        .unwrap();
+    let replay = client
+        .apply_network_idempotent(&config(), None, "sdk-create-blue-01")
+        .await
+        .unwrap();
+
+    assert_eq!(created.revision, replay.revision);
+    assert_eq!(created.value.network, replay.value.network);
+    assert_eq!(created.value.status, replay.value.status);
+    assert_eq!(
+        store.networks().unwrap()[0].1,
+        created.revision,
+        "the replay must not create a second desired-state revision"
+    );
+    server.abort();
+}
