@@ -626,14 +626,18 @@ fn require_gateway_target_assignment(
     Ok(())
 }
 
-fn should_reconcile_exposure_locally(store: &Store) -> Result<bool> {
+fn exposure_writer<'a>(
+    store: &Store,
+    network: &'a str,
+) -> Result<Option<vnet_dataplane::NetworkWriter<'a>>> {
     // In remote-authority mode the CLI database is the controller, not proof
-    // that this host owns the configured gateway uplink. Let the assigned agent
-    // reconcile the published snapshot on the gateway node.
+    // that this host owns the configured gateway uplink. Avoid even acquiring a
+    // local writer, since the gateway namespace may be owned by a remote agent.
     if store.authority_controller()?.is_some() {
-        return Ok(false);
+        return Ok(None);
     }
-    Ok(true)
+    require_linux()?;
+    Ok(Some(vnet_dataplane::NetworkWriter::acquire(network)?))
 }
 
 fn reconcile_held(
@@ -996,9 +1000,8 @@ fn main() -> Result<ExitCode> {
                     target_port,
                     protocol,
                 } => {
-                    require_linux()?;
                     let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
-                    let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
+                    let writer = exposure_writer(&store, &network)?;
                     mutate_exposure(&store, &publisher, &network, |config| {
                         let gateway = config.gateway.as_mut().ok_or_else(|| {
                             anyhow::anyhow!("network `{network}` has no configured gateway")
@@ -1019,8 +1022,8 @@ fn main() -> Result<ExitCode> {
                         });
                         Ok(())
                     })?;
-                    if should_reconcile_exposure_locally(&store)? {
-                        reconcile_held(&store, &network, &writer)?;
+                    if let Some(writer) = writer.as_ref() {
+                        reconcile_held(&store, &network, writer)?;
                         println!(
                             "published {network}/{endpoint} {protocol:?} {external_address}:{port} -> {target_port}"
                         );
@@ -1036,9 +1039,8 @@ fn main() -> Result<ExitCode> {
                     port,
                     protocol,
                 } => {
-                    require_linux()?;
                     let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
-                    let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
+                    let writer = exposure_writer(&store, &network)?;
                     mutate_exposure(&store, &publisher, &network, |config| {
                         let gateway = config.gateway.as_mut().ok_or_else(|| {
                             anyhow::anyhow!("network `{network}` has no configured gateway")
@@ -1056,8 +1058,8 @@ fn main() -> Result<ExitCode> {
                         }
                         Ok(())
                     })?;
-                    if should_reconcile_exposure_locally(&store)? {
-                        reconcile_held(&store, &network, &writer)?;
+                    if let Some(writer) = writer.as_ref() {
+                        reconcile_held(&store, &network, writer)?;
                         println!(
                             "removed exposure {network} {protocol:?} {external_address}:{port}"
                         );
@@ -1171,7 +1173,7 @@ mod tests {
         let endpoint = store.create_endpoint("remote", "app", "web").unwrap();
         store.set_authority_controller("controller-a").unwrap();
 
-        assert!(!should_reconcile_exposure_locally(&store).unwrap());
+        assert!(exposure_writer(&store, "remote").unwrap().is_none());
         assert!(require_gateway_target_assignment(&store, "remote", "web", "gateway-a").is_err());
         store
             .set_agent_endpoints("gateway-a", "remote", std::slice::from_ref(&endpoint.id))
