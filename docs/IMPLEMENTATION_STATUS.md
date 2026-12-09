@@ -44,7 +44,7 @@ The Linux `vnet-agent` can pull and validate controller snapshots over mTLS, per
 | v0.2 declarative policy, anti-spoofing, privilege separation | Partial | Policy and source validation are enforced; apply, network and endpoint lifecycle, and local exposure changes use the narrow helper; workload and overlay dataplane CLI operations remain privileged in-process; document revocation/audit behavior |
 | v0.3 WireGuard, node enrollment, remote agents | In progress | Manual and remote-agent overlay reconciliation work on Linux. mTLS pull/status, scoped credentials, generation-fenced node snapshots, endpoint assignment, a fail-closed lease gate and bounded automatic policy/WireGuard application exist; physical multi-host acceptance remains |
 | v0.4 private DNS, NAT, ingress, integrations | In progress | Private UDP/TCP A/AAAA DNS, explicitly authorized IPv4 NAT, routed IPv6 gateway egress, and gateway-owned TCP/UDP ingress exposure are implemented with fail-closed reconciliation; peering, and container/VM adapters remain |
-| v0.5 metrics and diagnostics | Partial | `doctor` prerequisite diagnostics, stored-state `vnet stats` counts, and `vnet stats --live` nftables policy packet/byte counters exist; exported traffic metrics, broader observability and optional acceleration remain |
+| v0.5 metrics and diagnostics | Partial | `doctor` prerequisite diagnostics, stored-state `vnet stats` counts, live nftables policy packet/byte counters, and Prometheus text output exist; scrape endpoints, broader observability and optional acceleration remain |
 | v1.0 HA, stable API, packaging, security review | Not implemented | Single-controller correctness and migrations first; HA, signed/reproducible packages, API stability and independent security review |
 
 ## Verification evidence
@@ -69,6 +69,7 @@ The CI workflow runs formatting, Clippy with warnings denied, Rust tests, and pr
 - Identity API tests cover one-time token enrollment, active peer listing, expected-key rotation, revocation, and authentication.
 - `vnet stats` tests count persisted networks, endpoints, and applied/pending/failed revisions without creating a missing database.
 - `vnet stats --live` reads local nftables policy counters under the network writer lock. Counters aggregate the initial verdict and its connection-state rules and reset when reconciliation rebuilds the firewall table.
+- `vnet stats --live --format prometheus` emits state gauges and policy packet/byte counters in Prometheus text format; labels are escaped and output is covered by unit tests.
 - Privileged provider-namespace acceptance tests verify authorized IPv4 TCP NAT (including the provider-observed translated address), denied ports, blocked-subnet routing, explicit ICMP replies, repeat-reconcile idempotence, IPv6 default-route absence for IPv4-only rules, gateway disable cleanup, missing-uplink fail-closed behavior, and unchanged host forwarding/firewall state after network deletion. IPv6 egress acceptance verifies routed traffic without NAT and denies unlisted ports.
 - A Rustls handshake test rejects a client without a certificate and accepts a client certificate signed by the configured CA.
 

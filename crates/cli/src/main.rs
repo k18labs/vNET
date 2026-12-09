@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use std::{
     fs,
     net::IpAddr,
@@ -51,6 +51,9 @@ enum Command {
         /// Include live nftables policy counters for locally managed networks.
         #[arg(long)]
         live: bool,
+        /// Output format. Prometheus output requires `--live`.
+        #[arg(long, value_enum, default_value = "text")]
+        format: StatsFormat,
     },
     /// List authorized route intent.
     Routes {
@@ -110,6 +113,13 @@ struct Stats {
     failed: usize,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum StatsFormat {
+    #[default]
+    Text,
+    Prometheus,
+}
+
 fn collect_stats(store: &Store) -> Result<Stats> {
     use vnet_controller::DesiredState;
 
@@ -138,6 +148,55 @@ fn collect_stats(store: &Store) -> Result<Stats> {
         }
     }
     Ok(stats)
+}
+
+fn prometheus_escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+}
+
+fn format_prometheus_stats(
+    stats: &Stats,
+    counters: &[(String, vnet_dataplane::PolicyCounter)],
+) -> String {
+    let mut output = String::from(
+        "# HELP vnet_networks Present desired networks.\n# TYPE vnet_networks gauge\n",
+    );
+    output.push_str(&format!("vnet_networks {}\n", stats.networks));
+    output.push_str(
+        "# HELP vnet_endpoints Present desired endpoints.\n# TYPE vnet_endpoints gauge\n",
+    );
+    output.push_str(&format!("vnet_endpoints {}\n", stats.endpoints));
+    output.push_str("# HELP vnet_reconciliations Reconciliation states by status.\n# TYPE vnet_reconciliations gauge\n");
+    output.push_str(&format!(
+        "vnet_reconciliations{{status=\"applied\"}} {}\n",
+        stats.applied
+    ));
+    output.push_str(&format!(
+        "vnet_reconciliations{{status=\"pending\"}} {}\n",
+        stats.pending
+    ));
+    output.push_str(&format!(
+        "vnet_reconciliations{{status=\"failed\"}} {}\n",
+        stats.failed
+    ));
+    output.push_str("# HELP vnet_policy_packets Packets matched by policy since the last firewall reconcile.\n# TYPE vnet_policy_packets counter\n");
+    output.push_str("# HELP vnet_policy_bytes Bytes matched by policy since the last firewall reconcile.\n# TYPE vnet_policy_bytes counter\n");
+    for (network, counter) in counters {
+        let network = prometheus_escape_label(network);
+        let policy = prometheus_escape_label(&counter.policy);
+        output.push_str(&format!(
+            "vnet_policy_packets{{network=\"{network}\",policy=\"{policy}\"}} {}\n",
+            counter.packets
+        ));
+        output.push_str(&format!(
+            "vnet_policy_bytes{{network=\"{network}\",policy=\"{policy}\"}} {}\n",
+            counter.bytes
+        ));
+    }
+    output
 }
 
 fn collect_policies(store: &Store, network: Option<&str>) -> Result<Vec<serde_json::Value>> {
@@ -1093,21 +1152,19 @@ fn main() -> Result<ExitCode> {
                 }
             }
         }
-        Command::Stats { live } => {
+        Command::Stats { live, format } => {
             require_state_database(&cli.db)?;
             let store = Store::open(&cli.db)
                 .with_context(|| format!("open state database `{}`", cli.db.display()))?;
             let stats = collect_stats(&store)?;
-            println!("Networks: {}", stats.networks);
-            println!("Endpoints: {}", stats.endpoints);
-            println!("Reconciliation:");
-            println!("  applied: {}", stats.applied);
-            println!("  pending: {}", stats.pending);
-            println!("  failed:  {}", stats.failed);
-            if live {
+            anyhow::ensure!(
+                format != StatsFormat::Prometheus || live,
+                "Prometheus stats output requires `--live`"
+            );
+            let counters = if live {
                 require_linux()?;
                 use vnet_controller::DesiredState;
-                println!("Live policy counters (since last reconcile):");
+                let mut counters = Vec::new();
                 for state in store.desired_states()? {
                     let DesiredState::Present(present) = state else {
                         continue;
@@ -1115,10 +1172,30 @@ fn main() -> Result<ExitCode> {
                     let writer = vnet_dataplane::NetworkWriter::acquire(&present.name)
                         .with_context(|| format!("open local dataplane for `{}`", present.name))?;
                     for counter in writer.policy_counters()? {
-                        println!(
-                            "  {}/{}: packets={} bytes={}",
-                            present.name, counter.policy, counter.packets, counter.bytes
-                        );
+                        counters.push((present.name.clone(), counter));
+                    }
+                }
+                counters
+            } else {
+                Vec::new()
+            };
+            match format {
+                StatsFormat::Prometheus => print!("{}", format_prometheus_stats(&stats, &counters)),
+                StatsFormat::Text => {
+                    println!("Networks: {}", stats.networks);
+                    println!("Endpoints: {}", stats.endpoints);
+                    println!("Reconciliation:");
+                    println!("  applied: {}", stats.applied);
+                    println!("  pending: {}", stats.pending);
+                    println!("  failed:  {}", stats.failed);
+                    if live {
+                        println!("Live policy counters (since last reconcile):");
+                        for (network, counter) in counters {
+                            println!(
+                                "  {network}/{}: packets={} bytes={}",
+                                counter.policy, counter.packets, counter.bytes
+                            );
+                        }
                     }
                 }
             }
@@ -2105,6 +2182,37 @@ mod tests {
                 failed: 1,
             }
         );
+    }
+
+    #[test]
+    fn prometheus_stats_export_state_and_live_policy_counters() {
+        let stats = Stats {
+            networks: 2,
+            endpoints: 5,
+            applied: 1,
+            pending: 1,
+            failed: 0,
+        };
+        let counters = vec![(
+            "prod".into(),
+            vnet_dataplane::PolicyCounter {
+                policy: "web".into(),
+                packets: 7,
+                bytes: 512,
+            },
+        )];
+
+        let output = format_prometheus_stats(&stats, &counters);
+        assert!(output.contains("vnet_networks 2\n"));
+        assert!(output.contains("vnet_endpoints 5\n"));
+        assert!(output.contains("vnet_reconciliations{status=\"pending\"} 1\n"));
+        assert!(output.contains("vnet_policy_packets{network=\"prod\",policy=\"web\"} 7\n"));
+        assert!(output.contains("vnet_policy_bytes{network=\"prod\",policy=\"web\"} 512\n"));
+    }
+
+    #[test]
+    fn prometheus_label_values_are_escaped() {
+        assert_eq!(prometheus_escape_label("a\\b\"c\nd"), "a\\\\b\\\"c\\nd");
     }
 
     #[test]

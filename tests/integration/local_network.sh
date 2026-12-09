@@ -99,6 +99,24 @@ assert_policy_counter() {
 # kernel counters, not just the parser's synthetic nftables fixture.
 assert_policy_counter "front-to-back-http"
 
+assert_prometheus_policy_counter() {
+  local policy="$1"
+  local output
+  output="$("$bin" --db "$db" stats --live --format prometheus)"
+  if ! grep -F "vnet_policy_packets{network=\"$network\",policy=\"$policy\"}" <<<"$output" | grep -Eq ' [1-9][0-9]*$'; then
+    echo "Prometheus output did not report packets for $policy" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+  if ! grep -F "vnet_policy_bytes{network=\"$network\",policy=\"$policy\"}" <<<"$output" | grep -Eq ' [1-9][0-9]*$'; then
+    echo "Prometheus output did not report bytes for $policy" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+}
+
+assert_prometheus_policy_counter "front-to-back-http"
+
 # Two independent routing namespaces can own identical prefixes and addresses.
 # Each client must reach its own endpoint and never the same-address peer in the
 # other network context.
@@ -228,6 +246,7 @@ if ip netns exec "$client_ns" curl -fsS --max-time 2 http://10.250.2.2:18080/ >/
   exit 1
 fi
 assert_policy_counter "deny-front-to-back-http"
+assert_prometheus_policy_counter "deny-front-to-back-http"
 kill "$server_pid" 2>/dev/null || true
 wait "$server_pid" 2>/dev/null || true
 server_pid=""
