@@ -505,9 +505,9 @@ pub(super) fn reconcile_endpoint_routes(
 }
 
 fn endpoint_route_ready(
-    plan: &GatewayPlan,
     endpoint: &Endpoint,
     ipv4: bool,
+    expected: bool,
 ) -> Result<bool, DataplaneError> {
     let namespace = super::endpoint_name(endpoint);
     let family = if ipv4 { "-4" } else { "-6" };
@@ -515,26 +515,31 @@ fn endpoint_route_ready(
         "ip",
         &["-j", family, "-n", &namespace, "route", "show", "default"],
     )?;
-    let expected = plan.endpoint_authorized_family(endpoint, ipv4);
     let (gateway, _, _) = super::transit_pair(endpoint)?;
-    let present = endpoint_routes_ready(endpoint, &gateway.to_string(), &output.stdout)?;
+    let present = endpoint_routes_ready(endpoint, &gateway.to_string(), expected, &output.stdout)?;
     Ok(expected == present)
 }
 
 fn endpoint_routes_ready(
     endpoint: &Endpoint,
     gateway: &str,
+    expected: bool,
     inventory: &[u8],
 ) -> Result<bool, DataplaneError> {
     let routes: Vec<RouteInventory> = serde_json::from_slice(inventory)
         .map_err(|error| gateway_error(format!("cannot inspect endpoint route: {error}")))?;
+    if !expected {
+        return Ok(routes.is_empty());
+    }
+    if routes.len() != 1 {
+        return Ok(false);
+    }
     let source = endpoint.address.to_string();
-    Ok(routes.iter().any(|route| {
-        route.dst.as_deref() == Some("default")
-            && route.dev.as_deref() == Some("eth0")
-            && route.gateway.as_deref() == Some(gateway)
-            && route.prefsrc.as_deref() == Some(source.as_str())
-    }))
+    let route = &routes[0];
+    Ok(route.dst.as_deref() == Some("default")
+        && route.dev.as_deref() == Some("eth0")
+        && route.gateway.as_deref() == Some(gateway)
+        && route.prefsrc.as_deref() == Some(source.as_str()))
 }
 
 fn collect_gateway_comments(value: &serde_json::Value, comments: &mut Vec<String>) {
@@ -561,19 +566,30 @@ fn collect_gateway_comments(value: &serde_json::Value, comments: &mut Vec<String
 pub(super) fn ready(
     router: &str,
     network: &str,
-    plan: &GatewayPlan,
+    plan: Option<&GatewayPlan>,
     endpoints: &[Endpoint],
 ) -> Result<bool, DataplaneError> {
-    if attest(router, network, plan).is_err() {
+    if let Some(plan) = plan
+        && attest(router, network, plan).is_err()
+    {
         return Ok(false);
     }
     for endpoint in endpoints {
-        if !endpoint_route_ready(plan, endpoint, true)?
-            || !endpoint_route_ready(plan, endpoint, false)?
-        {
+        if !endpoint_route_ready(
+            endpoint,
+            true,
+            plan.is_some_and(|plan| plan.endpoint_authorized_family(endpoint, true)),
+        )? || !endpoint_route_ready(
+            endpoint,
+            false,
+            plan.is_some_and(|plan| plan.endpoint_authorized_family(endpoint, false)),
+        )? {
             return Ok(false);
         }
     }
+    let Some(plan) = plan else {
+        return Ok(true);
+    };
     let output = super::checked(
         "ip",
         &[
@@ -832,16 +848,30 @@ mod tests {
         let endpoint = &endpoints[0];
         let correct =
             br#"[{"dst":"default","gateway":"169.254.1.1","dev":"eth0","prefsrc":"10.42.1.2"}]"#;
-        assert!(endpoint_routes_ready(endpoint, "169.254.1.1", correct).unwrap());
+        assert!(endpoint_routes_ready(endpoint, "169.254.1.1", true, correct).unwrap());
         for wrong in [
             br#"[{"dst":"default","gateway":"169.254.1.9","dev":"eth0","prefsrc":"10.42.1.2"}]"#
                 .as_slice(),
             br#"[{"dst":"default","gateway":"169.254.1.1","dev":"eth1","prefsrc":"10.42.1.2"}]"#
                 .as_slice(),
             br#"[{"dst":"default","gateway":"169.254.1.1","dev":"eth0"}]"#.as_slice(),
+            br#"[{"dst":"default","gateway":"169.254.1.1","dev":"eth0","prefsrc":"10.42.1.2"},{"dst":"default","gateway":"192.0.2.1","dev":"eth1","prefsrc":"10.42.1.2"}]"#.as_slice(),
+            br#"[{"dst":"default","gateway":"169.254.1.1","dev":"eth0","prefsrc":"10.42.1.2"},{"dst":"default","gateway":"169.254.1.1","dev":"eth0","prefsrc":"10.42.1.2"}]"#.as_slice(),
         ] {
-            assert!(!endpoint_routes_ready(endpoint, "169.254.1.1", wrong).unwrap());
+            assert!(!endpoint_routes_ready(endpoint, "169.254.1.1", true, wrong).unwrap());
         }
+        let absent = b"[]";
+        assert!(endpoint_routes_ready(endpoint, "169.254.1.1", false, absent).unwrap());
+        assert!(!endpoint_routes_ready(endpoint, "169.254.1.1", false, correct).unwrap());
+        assert!(
+            !endpoint_routes_ready(
+                endpoint,
+                "169.254.1.1",
+                false,
+                br#"[{"dst":"default","gateway":"192.0.2.1","dev":"eth1"}]"#
+            )
+            .unwrap()
+        );
     }
 
     #[test]

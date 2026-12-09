@@ -1222,9 +1222,7 @@ mod linux {
         config: &NetworkConfig,
         endpoints: &[Endpoint],
     ) -> Result<bool, DataplaneError> {
-        let Some(plan) = gateway::build(config, endpoints)? else {
-            return Ok(true);
-        };
+        let plan = gateway::build(config, endpoints)?;
         let router = router_namespace_name(&config.network.name);
         if !std::path::Path::new("/run/netns")
             .join(&router)
@@ -1232,7 +1230,7 @@ mod linux {
         {
             return Ok(false);
         }
-        gateway::ready(&router, &config.network.name, &plan, endpoints)
+        gateway::ready(&router, &config.network.name, plan.as_ref(), endpoints)
     }
 
     pub fn remove_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError> {
