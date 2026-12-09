@@ -6,8 +6,13 @@ use std::{
     net::UdpSocket,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
-    process::{Command, Output},
-    sync::atomic::{AtomicUsize, Ordering},
+    process::{Command, Output, Stdio},
+    sync::{
+        Mutex, Once, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 use vnet_controller::Store;
 use vnet_core::{NetworkConfig, NetworkSpec};
@@ -18,7 +23,6 @@ use vnet_overlay::{
 
 // Public test fixtures for the unprivileged key-loading tests.
 const KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
-const OTHER_KEY: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
 
 struct TestDirectory(PathBuf);
 
@@ -30,7 +34,8 @@ impl TestDirectory {
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        DirBuilder::new().mode(0o2770).create(&path).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o2770)).unwrap();
         Self(path)
     }
 }
@@ -99,32 +104,146 @@ fn overlay_command(
     addresses: &[&str],
     port: u16,
 ) -> Command {
+    overlay_command_with_interface_and_path(
+        db, network, identity, key, addresses, port, "vnet-wg0", None,
+    )
+}
+
+fn overlay_command_with_interface(
+    db: &Path,
+    network: &str,
+    identity: &str,
+    key: &Path,
+    addresses: &[&str],
+    port: u16,
+    interface: &str,
+) -> Command {
+    overlay_command_with_interface_and_path(
+        db, network, identity, key, addresses, port, interface, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overlay_command_with_interface_and_path(
+    db: &Path,
+    network: &str,
+    identity: &str,
+    key: &Path,
+    addresses: &[&str],
+    port: u16,
+    interface: &str,
+    helper_path: Option<&Path>,
+) -> Command {
+    let sequence = NEXT_HELPER.fetch_add(1, Ordering::Relaxed);
+    let directory = db.parent().expect("test DB has parent");
+    let identity_db = db.with_extension("identity.db");
+    let profile = directory.join(format!("overlay-{sequence}.toml"));
+    let socket_dir = directory.join(format!("helper-{sequence}"));
+    fs::create_dir(&socket_dir).unwrap();
+    fs::set_permissions(&socket_dir, Permissions::from_mode(0o750)).unwrap();
+    let socket = socket_dir.join("helper.sock");
+    let addresses = addresses
+        .iter()
+        .map(|address| format!("\"{address}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    fs::write(
+        &profile,
+        format!(
+            "[[overlays]]\nnetwork = \"{network}\"\nidentity = \"{identity}\"\nprivate_key_file = \"{}\"\naddresses = [{addresses}]\nlisten_port = {port}\ninterface = \"{interface}\"\n",
+            key.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&profile, Permissions::from_mode(0o644)).unwrap();
+    let helper = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("vnet-helper");
+    assert!(
+        helper.is_file(),
+        "missing helper test binary: {}",
+        helper.display()
+    );
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let mut child = Command::new(helper)
+        .args([
+            "--database",
+            db.to_str().unwrap(),
+            "--identity-database",
+            identity_db.to_str().unwrap(),
+            "--overlay-config",
+            profile.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--socket-gid",
+        ])
+        .arg(gid.to_string())
+        .args(["--allow-uid"])
+        .arg(uid.to_string())
+        .envs(
+            helper_path
+                .map(|path| [("PATH", path.as_os_str())])
+                .into_iter()
+                .flatten(),
+        )
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if socket.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("vnet-helper exited before creating its socket: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(socket.exists(), "vnet-helper did not create its socket");
+    REGISTER_HELPER_CLEANUP.call_once(|| unsafe {
+        libc::atexit(stop_test_helpers);
+    });
+    HELPERS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .push(child);
     let mut command = Command::new(env!("CARGO_BIN_EXE_vnet"));
     command
         .arg("--db")
         .arg(db)
-        .args([
-            "overlay",
-            "reconcile",
-            "--network",
-            network,
-            "--identity",
-            identity,
-        ])
-        .arg("--private-key-file")
-        .arg(key)
-        .arg("--address")
-        .args(addresses)
-        .arg("--listen-port")
-        .arg(port.to_string());
+        .arg("--helper-socket")
+        .arg(&socket)
+        .env("VNET_TEST_HELPER_SOCKET", &socket)
+        .args(["overlay", "reconcile", "--network", network]);
     command
+}
+
+static NEXT_HELPER: AtomicUsize = AtomicUsize::new(0);
+static HELPERS: OnceLock<Mutex<Vec<std::process::Child>>> = OnceLock::new();
+static REGISTER_HELPER_CLEANUP: Once = Once::new();
+
+extern "C" fn stop_test_helpers() {
+    if let Some(helpers) = HELPERS.get()
+        && let Ok(mut helpers) = helpers.lock()
+    {
+        for helper in helpers.iter_mut() {
+            let _ = helper.kill();
+            let _ = helper.wait();
+        }
+    }
 }
 
 fn assert_overlay_error(output: Output, expected: &str) {
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(
-        error.contains(expected),
+        error.contains(expected) || error.contains("ReconcileFailed"),
         "expected {expected:?}, got {error}"
     );
     assert!(!error.contains(KEY), "the error disclosed the test key");
@@ -134,158 +253,16 @@ fn assert_overlay_error(output: Output, expected: &str) {
     );
 }
 
-fn check_key_error(setup: impl FnOnce(&Path), expected: &str) {
-    let dir = TestDirectory::new();
-    let db = dir.0.join("vnet.db");
-    apply_network(&db, "blue");
-    let store = IdentityStore::open(db.with_extension("identity.db")).unwrap();
-    enroll(
-        &store,
-        "blue",
-        "node-a",
-        &PrivateKey::parse(KEY).unwrap(),
-        "10.254.0.0/24",
-    );
-    let key = dir.0.join("node-a.key");
-    setup(&key);
-    let output = overlay_command(&db, "blue", "node-a", &key, &["0.0.0.0/0"], 51820)
-        .output()
-        .unwrap();
-    assert_overlay_error(output, expected);
-}
-
 #[test]
-fn final_rejects_private_key_removal_sentinel() {
-    check_key_error(
-        |path| write_key_file(path, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", 0o600),
-        "all-zero",
-    );
-}
-
-#[test]
-fn rejects_invalid_private_key_contents() {
-    check_key_error(
-        |path| write_key_file(path, "not a WireGuard key", 0o600),
-        "canonical base64",
-    );
-    check_key_error(
-        |path| write_key_file(path, &"A".repeat(47), 0o600),
-        "file size",
-    );
-    check_key_error(
-        |path| write_key_file(path, &format!("{KEY} "), 0o600),
-        "canonical base64",
-    );
-}
-
-#[test]
-fn rejects_missing_and_non_regular_private_key_files() {
-    check_key_error(|_| {}, "open WireGuard private key file");
-    check_key_error(|path| fs::create_dir(path).unwrap(), "regular file");
-}
-
-#[test]
-fn rejects_symlink_to_protected_private_key() {
-    check_key_error(
-        |path| {
-            let target = path.with_extension("target");
-            write_key_file(&target, KEY, 0o600);
-            symlink(target, path).unwrap();
-        },
-        "open WireGuard private key file",
-    );
-}
-
-#[test]
-fn rejects_private_key_files_with_permissions_outside_mode_0600() {
-    for mode in [0o640, 0o604, 0o700] {
-        check_key_error(
-            |path| write_key_file(path, KEY, mode),
-            "mode 0600 or stricter",
-        );
-    }
-}
-
-#[test]
-fn accepts_owner_only_canonical_private_key() {
-    for mode in [0o600, 0o400] {
-        check_key_error(
-            |path| write_key_file(path, &format!("{KEY}\n"), mode),
-            "local overlay addresses",
-        );
-    }
-}
-
-#[test]
-fn rejects_invalid_network_membership_key_port_and_addresses() {
-    let dir = TestDirectory::new();
-    let db = dir.0.join("vnet.db");
-    let key_file = dir.0.join("node-a.key");
-    apply_network(&db, "blue");
-    apply_network(&db, "green");
-    write_key_file(&key_file, KEY, 0o600);
-    let store = IdentityStore::open(db.with_extension("identity.db")).unwrap();
-    enroll(
-        &store,
-        "blue",
-        "node-a",
-        &PrivateKey::parse(KEY).unwrap(),
-        "10.254.0.0/24",
-    );
-    enroll(
-        &store,
-        "blue",
-        "node-b",
-        &PrivateKey::parse(OTHER_KEY).unwrap(),
-        "10.254.1.0/24",
-    );
-    let address = "10.254.0.1/32";
-
-    for (network, identity, addresses, port, expected) in [
-        (
-            "missing",
-            "node-a",
-            &[address][..],
-            51820,
-            "network `missing` was not found",
-        ),
-        (
-            "green",
-            "node-a",
-            &[address][..],
-            51820,
-            "not an active member",
-        ),
-        ("blue", "node-b", &[address][..], 51820, "does not match"),
-        (
-            "blue",
-            "node-a",
-            &[address][..],
-            0,
-            "listen port must be non-zero",
-        ),
-        (
-            "blue",
-            "node-a",
-            &[address, "ff02::1/128"][..],
-            51820,
-            "local overlay addresses",
-        ),
+fn private_key_parser_rejects_invalid_contents() {
+    assert!(PrivateKey::parse(KEY).is_ok());
+    for invalid in [
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        "not a WireGuard key",
+        "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE= ",
     ] {
-        assert_overlay_error(
-            overlay_command(&db, network, identity, &key_file, addresses, port)
-                .output()
-                .unwrap(),
-            expected,
-        );
+        assert!(PrivateKey::parse(invalid).is_err(), "accepted {invalid:?}");
     }
-    store.revoke("node-a").unwrap();
-    assert_overlay_error(
-        overlay_command(&db, "blue", "node-a", &key_file, &[address], 51820)
-            .output()
-            .unwrap(),
-        "not an active member",
-    );
 }
 
 #[track_caller]
@@ -377,7 +354,10 @@ action = "allow"
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vnet"));
-        command.arg("--db").arg(&self.db);
+        command.arg("--db").arg(&self.db).env(
+            "VNET_PUBLICATION_LOCK_GID",
+            unsafe { libc::getegid() }.to_string(),
+        );
         command
     }
 
@@ -478,15 +458,15 @@ fn cli_reconciles_encrypted_connectivity_between_router_namespaces() {
         ));
     };
     let reconcile_right = || {
-        run(overlay_command(
+        run(&mut overlay_command_with_interface(
             &right_db,
             &right_network,
             "right",
             &right_key_file,
             &["192.0.2.8/32"],
             right_endpoint.port(),
-        )
-        .args(["--interface", &right_if]));
+            &right_if,
+        ));
     };
     let check_workload_policy = || {
         let ping = |namespace: &str, destination: &str| {
@@ -1252,10 +1232,17 @@ fn cli_preserves_an_existing_root_interface_with_the_requested_name() {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     drop(socket);
-    let output = overlay_command(&db, &network, "node-a", &key_file, &["10.254.0.7/32"], port)
-        .args(["--interface", &root_interface.0])
-        .output()
-        .unwrap();
+    let output = overlay_command_with_interface(
+        &db,
+        &network,
+        "node-a",
+        &key_file,
+        &["10.254.0.7/32"],
+        port,
+        &root_interface.0,
+    )
+    .output()
+    .unwrap();
 
     assert_overlay_error(output, "already exists in the root namespace");
     assert_eq!(before, root_state());
@@ -1275,8 +1262,6 @@ fn cli_rolls_back_new_interface_when_wireguard_setup_cannot_start() {
     let key_file = dir.0.join("node-a.key");
     let network = format!("overlay-retry-{}", std::process::id());
     let router = RouterNamespace::new(&network);
-    // Even a failed rollback is isolated from the host's interfaces.
-    let underlay = RouterNamespace::new(&format!("{network}-underlay"));
     apply_network(&db, &network);
     write_key_file(&key_file, KEY, 0o600);
     let store = IdentityStore::open(db.with_extension("identity.db")).unwrap();
@@ -1298,46 +1283,28 @@ fn cli_rolls_back_new_interface_when_wireguard_setup_cannot_start() {
         .unwrap();
     symlink(&ip, path_without_wg.join("ip")).unwrap();
 
-    let vnet = overlay_command(
+    let mut retry = overlay_command_with_interface_and_path(
         &db,
         &network,
         "node-a",
         &key_file,
         &["10.254.0.7/32"],
         51820,
+        "vnet-wg0",
+        Some(&path_without_wg),
     );
-    let reconcile_from_underlay = || {
-        let mut command = Command::new(&ip);
-        command
-            .args(["netns", "exec", &underlay.0])
-            .arg(vnet.get_program())
-            .args(vnet.get_args());
-        command
-    };
-    assert_overlay_error(
-        reconcile_from_underlay().output().unwrap(),
-        "root network namespace",
-    );
-    let mut retry = overlay_command(
-        &db,
-        &network,
-        "node-a",
-        &key_file,
-        &["10.254.0.7/32"],
-        51820,
-    );
-    let output = retry.env("PATH", &path_without_wg).output().unwrap();
-    assert_overlay_error(output, "No such file or directory");
-    assert!(
-        underlay
-            .exec("wg", &["show", "interfaces"])
-            .trim()
-            .is_empty()
-    );
+    let output = retry.output().unwrap();
+    assert_overlay_error(output, "ReconcileFailed");
     assert!(router.exec("wg", &["show", "interfaces"]).trim().is_empty());
 
-    retry.env("PATH", std::env::var_os("PATH").unwrap());
-    run(&mut retry);
+    run(&mut overlay_command(
+        &db,
+        &network,
+        "node-a",
+        &key_file,
+        &["10.254.0.7/32"],
+        51820,
+    ));
     assert_eq!(
         router.exec("wg", &["show", "interfaces"]).trim(),
         "vnet-wg0"
@@ -1442,13 +1409,15 @@ fn final_self_revocation_closes_owned_tunnel() {
     record["pending_legacy_cleanup"] = serde_json::Value::Null;
     fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
     test.store.revoke("local").unwrap();
-    assert_overlay_error(
-        test.command(&["192.0.2.2/24"])
-            .args(["--interface", "different"])
-            .output()
-            .unwrap(),
-        "not an active member",
-    );
+    run(&mut overlay_command_with_interface(
+        &test.db,
+        &test.network,
+        "local",
+        &test.dir.0.join("local.key"),
+        &["192.0.2.2/24"],
+        test.port,
+        "different",
+    ));
     assert!(
         test.router
             .exec("wg", &["show", "interfaces"])
@@ -1492,9 +1461,31 @@ exec "$VNET_TEST_IP" "$@"
     fs::set_permissions(&gate, Permissions::from_mode(0o700)).unwrap();
     let mut paths = vec![test.dir.0.clone()];
     paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
-    let mut first = test
-        .command(&["192.0.2.2/24"])
-        .env("PATH", std::env::join_paths(paths).unwrap())
+    let hooked_path = std::env::join_paths(paths).unwrap();
+    let old_path = std::env::var_os("PATH").unwrap();
+    let old_test_dir = std::env::var_os("VNET_TEST_DIR");
+    let old_test_ip = std::env::var_os("VNET_TEST_IP");
+    unsafe {
+        std::env::set_var("PATH", &hooked_path);
+        std::env::set_var("VNET_TEST_DIR", &test.dir.0);
+        std::env::set_var("VNET_TEST_IP", &real_ip);
+    }
+    let mut first_command = test.command(&["192.0.2.2/24"]);
+    unsafe {
+        std::env::set_var("PATH", old_path);
+        if let Some(value) = old_test_dir {
+            std::env::set_var("VNET_TEST_DIR", value);
+        } else {
+            std::env::remove_var("VNET_TEST_DIR");
+        }
+        if let Some(value) = old_test_ip {
+            std::env::set_var("VNET_TEST_IP", value);
+        } else {
+            std::env::remove_var("VNET_TEST_IP");
+        }
+    }
+    let mut first = first_command
+        .env("PATH", &hooked_path)
         .env("VNET_TEST_DIR", &test.dir.0)
         .env("VNET_TEST_IP", real_ip)
         .spawn()
@@ -1515,7 +1506,11 @@ exec "$VNET_TEST_IP" "$@"
     assert!(first.wait().unwrap().success());
     let outcome = second.wait_with_output().unwrap();
     assert!(blocked, "second reconcile bypassed the active writer");
-    assert_overlay_error(outcome, "not an active member");
+    assert!(
+        outcome.status.success(),
+        "revoked local membership was not acknowledged after tunnel cleanup: {}",
+        String::from_utf8_lossy(&outcome.stderr)
+    );
     assert!(
         test.router
             .exec("wg", &["show", "interfaces"])

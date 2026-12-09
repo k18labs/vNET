@@ -145,7 +145,14 @@ mod linux {
         let response_body = read_frame_deadline(stream, deadline)?;
         let response: Response = serde_json::from_slice(&response_body)
             .map_err(|_| HelperClientError::MalformedResponse)?;
-        if response.version != VERSION || response.request_id != request.request_id {
+        let unauthenticated = response.request_id.is_empty()
+            && matches!(
+                &response.result,
+                Err(vnet_helper_protocol::ProtocolError::Unauthorized)
+            );
+        if response.version != VERSION
+            || (!unauthenticated && response.request_id != request.request_id)
+        {
             return Err(HelperClientError::InvalidResponse);
         }
         let receipt = response.result.map_err(HelperClientError::Service)?;
@@ -422,6 +429,33 @@ mod linux {
             assert_eq!(
                 error,
                 HelperClientError::Service(ProtocolError::RemoteOwned)
+            );
+        }
+
+        #[test]
+        fn reports_early_authentication_denial_without_a_request_id() {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            let responder = std::thread::spawn(move || {
+                let _request = read_frame(&mut server).unwrap();
+                let response = Response {
+                    version: VERSION,
+                    request_id: String::new(),
+                    result: Err(ProtocolError::Unauthorized),
+                };
+                write_frame(&mut server, &serde_json::to_vec(&response).unwrap()).unwrap();
+            });
+            let error = exchange(
+                &mut client,
+                request(),
+                1,
+                ReconcileStatus::Applied,
+                Duration::from_secs(1),
+            )
+            .unwrap_err();
+            responder.join().unwrap();
+            assert_eq!(
+                error,
+                HelperClientError::Service(ProtocolError::Unauthorized)
             );
         }
 

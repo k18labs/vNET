@@ -526,21 +526,24 @@ mod linux {
 
         fn handle(&self, stream: &mut UnixStream, allowed: &[u32]) -> io::Result<()> {
             stream.set_nonblocking(true)?;
-            let (cred, pidfd) = match authenticate(stream, allowed) {
-                Ok(peer) => peer,
-                Err(_) => {
-                    return send(
-                        stream,
-                        response(String::new(), Err(ProtocolError::Unauthorized)),
-                    );
-                }
-            };
+            // Read the bounded frame before replying so a client cannot receive an
+            // early denial while it is still writing. Authentication still gates
+            // parsing and every stateful operation below.
             let body = match read_request_frame(stream) {
                 Ok(body) => body,
                 Err(_) => {
                     return send(
                         stream,
                         response(String::new(), Err(ProtocolError::InvalidRequest)),
+                    );
+                }
+            };
+            let (cred, pidfd) = match authenticate(stream, allowed) {
+                Ok(peer) => peer,
+                Err(_) => {
+                    return send(
+                        stream,
+                        response(String::new(), Err(ProtocolError::Unauthorized)),
                     );
                 }
             };
