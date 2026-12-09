@@ -2,6 +2,8 @@
 
 `vnetd` exposes the versioned `/v1` API on loopback. It stores desired state; the separate `vnet-agent` process reconciles it into the local Linux dataplane and records observed revisions. A successful HTTP write means the desired change was stored, not necessarily applied yet. Check the network status route to see reconciliation state.
 
+Declarative TOML configurations use the top-level `schema_version = 1` field. Existing files without it are read as version 1 for compatibility; unknown versions are rejected before validation or apply.
+
 ## Start the daemon
 
 Create a token file readable only by the account running `vnetd`:

@@ -180,6 +180,8 @@ These commands are interface proposals. `expose` must require explicit gateway s
 ## 9. Declarative configuration
 
 ```toml
+schema_version = 1
+
 [network]
 name = "production"
 cidr = "10.100.0.0/16"

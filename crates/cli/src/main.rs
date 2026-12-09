@@ -34,6 +34,16 @@ enum Command {
     Status,
     /// Show a read-only snapshot of stored network and reconciliation counts.
     Stats,
+    /// List authorized route intent.
+    Routes {
+        #[command(subcommand)]
+        command: RoutesCommand,
+    },
+    /// List configured network policies.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommand,
+    },
     Run {
         #[arg(long)]
         network: String,
@@ -100,6 +110,69 @@ fn collect_stats(store: &Store) -> Result<Stats> {
         }
     }
     Ok(stats)
+}
+
+fn collect_policies(store: &Store, network: Option<&str>) -> Result<Vec<serde_json::Value>> {
+    let mut policies = Vec::new();
+    for state in store.desired_states()? {
+        let vnet_controller::DesiredState::Present(present) = state else {
+            continue;
+        };
+        if network.is_some_and(|selected| selected != present.name) {
+            continue;
+        }
+        for policy in present.config.policies {
+            policies.push(serde_json::json!({
+                "network": present.name,
+                "revision": present.revision,
+                "state": "desired",
+                "policy": policy,
+            }));
+        }
+    }
+    Ok(policies)
+}
+
+fn collect_routes(
+    store: &Store,
+    identities: Option<&IdentityStore>,
+    network: Option<&str>,
+) -> Result<Vec<serde_json::Value>> {
+    let mut routes = Vec::new();
+    for state in store.desired_states()? {
+        let vnet_controller::DesiredState::Present(present) = state else {
+            continue;
+        };
+        if network.is_some_and(|selected| selected != present.name) {
+            continue;
+        }
+        for subnet in &present.config.subnets {
+            routes.push(serde_json::json!({
+                "network": present.name,
+                "revision": present.revision,
+                "state": "desired",
+                "kind": "local_subnet",
+                "destination": subnet.cidr,
+                "subnet": subnet.name,
+            }));
+        }
+        if let Some(identities) = identities {
+            for peer in identities.authorized_peers(&present.name)? {
+                for prefix in peer.allowed_prefixes {
+                    routes.push(serde_json::json!({
+                        "network": present.name,
+                        "revision": present.revision,
+                        "state": "desired",
+                        "kind": "overlay_peer",
+                        "destination": prefix,
+                        "peer": peer.identity,
+                        "underlay_endpoint": peer.endpoint,
+                    }));
+                }
+            }
+        }
+    }
+    Ok(routes)
 }
 
 fn require_state_database(path: &Path) -> Result<()> {
@@ -255,6 +328,22 @@ enum EndpointCommand {
 #[derive(Subcommand)]
 enum NetworkCommand {
     Delete { name: String },
+}
+
+#[derive(Subcommand)]
+enum RoutesCommand {
+    List {
+        #[arg(long)]
+        network: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PolicyCommand {
+    List {
+        #[arg(long)]
+        network: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -595,6 +684,44 @@ fn main() -> Result<ExitCode> {
             println!("  applied: {}", stats.applied);
             println!("  pending: {}", stats.pending);
             println!("  failed:  {}", stats.failed);
+        }
+        Command::Routes {
+            command: RoutesCommand::List { network },
+        } => {
+            require_state_database(&cli.db)?;
+            let store = Store::open(&cli.db)
+                .with_context(|| format!("open state database `{}`", cli.db.display()))?;
+            let identity_path = identity_db.clone();
+            if !identity_path.is_file() {
+                eprintln!(
+                    "note: identity database `{}` is unavailable; overlay route entries are omitted",
+                    identity_path.display()
+                );
+            }
+            let identities = identity_path
+                .is_file()
+                .then(|| IdentityStore::open(&identity_path))
+                .transpose()
+                .with_context(|| format!("open identity database `{}`", identity_path.display()))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&collect_routes(
+                    &store,
+                    identities.as_ref(),
+                    network.as_deref(),
+                )?)?
+            );
+        }
+        Command::Policy {
+            command: PolicyCommand::List { network },
+        } => {
+            require_state_database(&cli.db)?;
+            let store = Store::open(&cli.db)
+                .with_context(|| format!("open state database `{}`", cli.db.display()))?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&collect_policies(&store, network.as_deref(),)?)?
+            );
         }
         Command::Run {
             network,
@@ -1070,5 +1197,46 @@ mod tests {
         let error = require_state_database(&path).unwrap_err();
         assert!(error.to_string().contains("state database"));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn policy_and_route_lists_show_desired_config_and_active_overlay_authorization() {
+        const PUBLIC_KEY: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+        let store = Store::in_memory().unwrap();
+        let mut network = config("listed");
+        network.policies.push(vnet_core::PolicySpec {
+            name: "web".into(),
+            source: "app".into(),
+            destination: "app".into(),
+            protocol: vnet_core::Protocol::Tcp,
+            ports: vec![443],
+            action: vnet_core::PolicyAction::Allow,
+        });
+        store.apply(&network).unwrap();
+
+        let identities = IdentityStore::in_memory().unwrap();
+        let token = identities
+            .issue_enrollment("listed", "node-b", &["10.200.0.0/24".parse().unwrap()], 500)
+            .unwrap();
+        identities.enroll(&token.secret, PUBLIC_KEY, 100).unwrap();
+
+        let policies = collect_policies(&store, Some("listed")).unwrap();
+        assert_eq!(policies.len(), 1);
+        assert_eq!(policies[0]["policy"]["name"], "web");
+        assert!(
+            collect_policies(&store, Some("missing"))
+                .unwrap()
+                .is_empty()
+        );
+
+        let routes = collect_routes(&store, Some(&identities), Some("listed")).unwrap();
+        assert!(routes.iter().any(|route| {
+            route["kind"] == "local_subnet" && route["destination"] == "10.0.1.0/24"
+        }));
+        assert!(routes.iter().any(|route| {
+            route["kind"] == "overlay_peer"
+                && route["destination"] == "10.200.0.0/24"
+                && route["peer"] == "node-b"
+        }));
     }
 }

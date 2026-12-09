@@ -6,6 +6,12 @@ use std::{collections::HashSet, net::IpAddr, str::FromStr};
 use thiserror::Error;
 
 pub const API_VERSION: &str = "v1";
+/// Version of the declarative network configuration format.
+pub const CONFIG_SCHEMA_VERSION: u32 = 1;
+
+fn default_config_schema_version() -> u32 {
+    CONFIG_SCHEMA_VERSION
+}
 
 /// Stable hash used for local namespace/link names and transit addresses.
 pub fn dataplane_hash(parts: &[&str]) -> u64 {
@@ -63,18 +69,70 @@ pub enum ValidationError {
     AddressOutside { address: IpAddr, subnet: IpNet },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct NetworkConfig {
     pub network: NetworkSpec,
-    #[serde(default)]
     pub subnets: Vec<SubnetSpec>,
-    #[serde(default)]
     pub policies: Vec<PolicySpec>,
-    #[serde(default)]
     pub dns: Option<DnsSpec>,
-    #[serde(default)]
     pub gateway: Option<GatewaySpec>,
+}
+
+// Keep schema_version at the serialized boundary so adding versioning does not
+// force every in-process NetworkConfig constructor to carry wire-format state.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkConfigDocument {
+    #[serde(default = "default_config_schema_version")]
+    schema_version: u32,
+    network: NetworkSpec,
+    #[serde(default)]
+    subnets: Vec<SubnetSpec>,
+    #[serde(default)]
+    policies: Vec<PolicySpec>,
+    #[serde(default)]
+    dns: Option<DnsSpec>,
+    #[serde(default)]
+    gateway: Option<GatewaySpec>,
+}
+
+impl Serialize for NetworkConfig {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        NetworkConfigDocument {
+            schema_version: CONFIG_SCHEMA_VERSION,
+            network: self.network.clone(),
+            subnets: self.subnets.clone(),
+            policies: self.policies.clone(),
+            dns: self.dns.clone(),
+            gateway: self.gateway.clone(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for NetworkConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let document = NetworkConfigDocument::deserialize(deserializer)?;
+        if document.schema_version != CONFIG_SCHEMA_VERSION {
+            return Err(serde::de::Error::custom(format!(
+                "unsupported network config schema_version {}; this vNET build supports {}",
+                document.schema_version, CONFIG_SCHEMA_VERSION
+            )));
+        }
+        Ok(Self {
+            network: document.network,
+            subnets: document.subnets,
+            policies: document.policies,
+            dns: document.dns,
+            gateway: document.gateway,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -431,6 +489,39 @@ mod tests {
     #[test]
     fn accepts_nested_non_overlapping_subnets() {
         assert!(validate_config(&config()).is_ok());
+    }
+
+    #[test]
+    fn config_schema_version_defaults_for_existing_files_and_is_emitted() {
+        let source = r#"
+            [network]
+            name = "production"
+            cidr = "10.100.0.0/16"
+        "#;
+        let parsed: NetworkConfig = toml::from_str(source).unwrap();
+        assert_eq!(parsed.network.name, "production");
+
+        let serialized = serde_json::to_value(parsed).unwrap();
+        assert_eq!(serialized["schema_version"], CONFIG_SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn config_schema_version_accepts_current_and_rejects_unsupported_versions() {
+        let current = r#"
+            schema_version = 1
+            [network]
+            name = "production"
+            cidr = "10.100.0.0/16"
+        "#;
+        assert!(toml::from_str::<NetworkConfig>(current).is_ok());
+
+        let future = current.replace("schema_version = 1", "schema_version = 2");
+        let error = toml::from_str::<NetworkConfig>(&future).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("unsupported network config schema_version 2")
+        );
     }
 
     #[test]
