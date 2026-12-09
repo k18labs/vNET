@@ -1266,6 +1266,25 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
         assert!(firewall.contains("gateway:https-v6:"), "{firewall}");
         assert!(!firewall.contains("masquerade"));
 
+        // Resolve the router and provider neighbors before checking TCP. The
+        // first IPv6 packet may be consumed by neighbor discovery.
+        checked(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                &endpoint_ns,
+                "ping",
+                "-6",
+                "-c",
+                "3",
+                "-W",
+                "2",
+                "2001:db8:99::1",
+            ],
+        )
+        .unwrap();
+
         let server = r#"import socket,sys
 s=socket.socket(socket.AF_INET6);s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1);s.bind(('2001:db8:99::1',int(sys.argv[2])));s.listen(1);s.settimeout(3)
 try:
@@ -1303,22 +1322,6 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
             fs::read_to_string(&allowed_path).unwrap(),
             "2001:db8:42:1::2"
         );
-        checked(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                &endpoint_ns,
-                "ping",
-                "-6",
-                "-c",
-                "1",
-                "-W",
-                "2",
-                "2001:db8:99::1",
-            ],
-        )
-        .unwrap();
 
         let denied_path = temp.join("denied");
         let mut denied_server = run_server(&denied_path, "8444");
