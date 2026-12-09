@@ -231,6 +231,21 @@ fn reconcile_caps_wireguard_mtu_to_discovered_ipv6_underlay_path() {
 }
 
 #[test]
+fn reconcile_caps_wireguard_mtu_to_discovered_ipv4_underlay_path() {
+    let desired = config(vec![peer("remote", KEY_B, &["10.42.0.2/32"])])
+        .with_mtu(1500)
+        .unwrap();
+    let mut backend = MockBackend {
+        underlay_mtu: Some(1380),
+        ..Default::default()
+    };
+
+    reconcile(&mut backend, &desired).unwrap();
+
+    assert_eq!(backend.state.mtu, Some(1312));
+}
+
+#[test]
 fn final_local_addresses_respect_workload_hosts_and_subnets() {
     for (address, protected) in [
         ("10.0.1.2/32", "10.0.1.2/32"),
