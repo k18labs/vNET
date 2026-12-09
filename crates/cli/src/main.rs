@@ -39,6 +39,11 @@ enum Command {
         #[command(subcommand)]
         command: RoutesCommand,
     },
+    /// List active node memberships in configured networks.
+    Nodes {
+        #[command(subcommand)]
+        command: NodesCommand,
+    },
     /// List configured network policies.
     Policy {
         #[command(subcommand)]
@@ -173,6 +178,33 @@ fn collect_routes(
         }
     }
     Ok(routes)
+}
+
+fn collect_nodes(
+    store: &Store,
+    identities: &IdentityStore,
+    network: Option<&str>,
+) -> Result<Vec<serde_json::Value>> {
+    let mut nodes = Vec::new();
+    for state in store.desired_states()? {
+        let vnet_controller::DesiredState::Present(present) = state else {
+            continue;
+        };
+        if network.is_some_and(|selected| selected != present.name) {
+            continue;
+        }
+        for peer in identities.authorized_peers(&present.name)? {
+            nodes.push(serde_json::json!({
+                "network": present.name,
+                "identity": peer.identity,
+                "state": "active",
+                "public_key": peer.tunnel_public_key,
+                "endpoint": peer.endpoint,
+                "allowed_prefixes": peer.allowed_prefixes,
+            }));
+        }
+    }
+    Ok(nodes)
 }
 
 fn require_state_database(path: &Path) -> Result<()> {
@@ -332,6 +364,14 @@ enum NetworkCommand {
 
 #[derive(Subcommand)]
 enum RoutesCommand {
+    List {
+        #[arg(long)]
+        network: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum NodesCommand {
     List {
         #[arg(long)]
         network: Option<String>,
@@ -711,6 +751,32 @@ fn main() -> Result<ExitCode> {
                     network.as_deref(),
                 )?)?
             );
+        }
+        Command::Nodes {
+            command: NodesCommand::List { network },
+        } => {
+            require_state_database(&cli.db)?;
+            let store = Store::open(&cli.db)
+                .with_context(|| format!("open state database `{}`", cli.db.display()))?;
+            if !identity_db.is_file() {
+                eprintln!(
+                    "note: identity database `{}` is unavailable; no enrolled nodes are listed",
+                    identity_db.display()
+                );
+                println!("[]");
+            } else {
+                let identities = IdentityStore::open(&identity_db).with_context(|| {
+                    format!("open identity database `{}`", identity_db.display())
+                })?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&collect_nodes(
+                        &store,
+                        &identities,
+                        network.as_deref(),
+                    )?)?
+                );
+            }
         }
         Command::Policy {
             command: PolicyCommand::List { network },
@@ -1219,12 +1285,31 @@ mod tests {
             .issue_enrollment("listed", "node-b", &["10.200.0.0/24".parse().unwrap()], 500)
             .unwrap();
         identities.enroll(&token.secret, PUBLIC_KEY, 100).unwrap();
+        identities
+            .set_membership_endpoint(
+                Some("listed"),
+                "node-b",
+                "192.0.2.20:51820".parse().unwrap(),
+            )
+            .unwrap();
 
         let policies = collect_policies(&store, Some("listed")).unwrap();
         assert_eq!(policies.len(), 1);
         assert_eq!(policies[0]["policy"]["name"], "web");
         assert!(
             collect_policies(&store, Some("missing"))
+                .unwrap()
+                .is_empty()
+        );
+
+        let nodes = collect_nodes(&store, &identities, None).unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0]["network"], "listed");
+        assert_eq!(nodes[0]["identity"], "node-b");
+        assert_eq!(nodes[0]["state"], "active");
+        assert_eq!(nodes[0]["endpoint"], "192.0.2.20:51820");
+        assert!(
+            collect_nodes(&store, &identities, Some("missing"))
                 .unwrap()
                 .is_empty()
         );

@@ -34,6 +34,7 @@ Development requires Rust 1.89 or newer. Linux also needs `iproute2`, `nftables`
 cargo run -p vnet-cli --bin vnet -- validate examples/production.toml
 cargo run -p vnet-cli --bin vnet -- apply examples/production.toml
 cargo run -p vnet-cli --bin vnet -- status
+cargo run -p vnet-cli --bin vnet -- nodes list
 cargo run -p vnet-cli --bin vnet -- stats
 cargo run -p vnet-cli --bin vnet -- doctor
 install -d -m 700 "$HOME/.config/vnet"
