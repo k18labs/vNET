@@ -175,7 +175,7 @@ vnet stats
 vnet doctor
 ```
 
-These commands are interface proposals. `expose` must require explicit gateway selection or an unambiguous configured gateway and authorization; port 443 does not automatically imply TLS termination. `apply` should support validation, dry-run, revision conflict detection and structured output. Destructive commands should require explicit intent. `run` should preserve process exit status and clean up endpoint resources.
+`expose add`, `expose list`, and `expose remove` manage revisioned TCP/UDP ingress rules on the network's explicitly configured gateway. Each rule names the external unicast address and port, protocol, endpoint, and target port. `GatewaySpec.node_identity` identifies the uplink-owning node; the target endpoint must also be assigned to that node. The dataplane performs tuple-scoped DNAT and forwarding, preserves client source addresses, and does not terminate TLS. Removing the final ingress rule disables an ingress-only gateway while preserving any configured egress rules. `apply` supports validation, dry-run, revision conflict detection and structured output. Destructive commands require explicit intent. `run` preserves process exit status and cleans up endpoint resources.
 
 ## 9. Declarative configuration
 
@@ -223,6 +223,7 @@ domain = "production.vnet.internal"
 [gateway]
 enabled = true
 nat = true
+node_identity = "gateway-a"
 ```
 
 Gateway enablement and NAT configuration do not grant traffic permission. This example allows only the listed application flows plus necessary explicitly defined infrastructure traffic. Public exposure requires additional policy. Configuration must reject unknown security-sensitive fields, invalid CIDRs, missing references and ambiguous policies. Secrets must not be stored in ordinary TOML files. Add a schema version before stabilizing the format.

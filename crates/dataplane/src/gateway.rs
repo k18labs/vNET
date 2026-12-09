@@ -711,6 +711,10 @@ mod tests {
         EgressRuleSpec, Endpoint, GatewaySpec, NetworkConfig, NetworkSpec, Protocol, SubnetSpec,
     };
 
+    #[cfg(target_os = "linux")]
+    #[path = "gateway_ingress_acceptance.rs"]
+    mod ingress_acceptance;
+
     fn fixture() -> (NetworkConfig, Vec<Endpoint>) {
         let config = NetworkConfig {
             network: NetworkSpec {

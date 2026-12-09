@@ -82,11 +82,27 @@ Endpoint unassignment records cleanup in the same transaction as the assignment 
 
 Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence.
 
-## Explicit outbound gateway
+## Explicit gateway ingress and egress
 
-An enabled `[gateway]` requires `enabled = true`, `uplink_interface`, and at least one `[[gateway.egress]]` rule. IPv4 egress rules require `nat = true` and match an IPv4 source subnet to an IPv4 destination CIDR. IPv6 egress rules match an IPv6 source subnet to an IPv6 destination CIDR and do not use NAT; their source prefix must be routable back through the uplink. Both families require explicit protocol and (for TCP/UDP) destination ports. NAT does not itself authorize traffic. An endpoint receives a default route only for an address family covered by an egress rule, and the router firewall enforces the rule's destination, protocol, and ports.
+An enabled `[gateway]` requires `enabled = true`, `uplink_interface`, and at least one explicit ingress or egress rule. IPv4 egress rules require `nat = true` and match an IPv4 source subnet to an IPv4 destination CIDR. IPv6 egress rules match an IPv6 source subnet to an IPv6 destination CIDR and do not use NAT; their source prefix must be routable back through the uplink. Both families require explicit protocol and (for TCP/UDP) destination ports. NAT does not itself authorize traffic. An endpoint receives a default route only for an address family covered by an egress rule or an active ingress exposure, and the router firewall enforces the configured tuples.
 
-The operator must pre-provision a supported `veth`, `macvlan`, or `ipvlan` uplink inside the network's private router namespace. Give it the configured interface name, alias `vnet-gateway:<network-name>`, and a unicast default route for each address family used by the egress rules. IPv4 rules additionally require a usable IPv4 uplink address for masquerading; IPv6 requires a usable non-link-local IPv6 uplink address. vNET checks the required state before enabling forwarding and never creates, renames, or changes the uplink. For example, the network in `examples/egress-nat.toml` expects an `uplink0` with alias `vnet-gateway:production-egress`. Applying a revision with the gateway disabled removes gateway rules and endpoint default routes before forwarding resumes. Ingress exposure and network peering are not implemented.
+The operator must pre-provision a supported `veth`, `macvlan`, or `ipvlan` uplink inside the network's private router namespace. Give it the configured interface name, alias `vnet-gateway:<network-name>`, and a unicast default route for each address family used by gateway rules. IPv4 egress rules additionally require a usable IPv4 uplink address for masquerading; ingress requires each explicitly selected external address to be assigned to the uplink. IPv6 requires a usable non-link-local IPv6 uplink address. vNET checks the required state before enabling forwarding and never creates, renames, or changes the uplink. For example, the network in `examples/egress-nat.toml` expects an `uplink0` with alias `vnet-gateway:production-egress`. Applying a revision with the gateway disabled removes gateway rules and endpoint default routes before forwarding resumes.
+
+### Ingress exposure
+
+`GatewaySpec.node_identity` names the node that owns the gateway uplink. It is required when ingress rules are present. Remote agents other than that node apply shared network policy without reconciling gateway state. Each exposed endpoint must be assigned to the gateway node; cross-node gateway-to-endpoint routing is not supported yet.
+
+An ingress rule names an endpoint, an external unicast address assigned to the uplink, `tcp` or `udp`, an external port, and a target port. The bind address and endpoint must use the network's IP family. Each external `(address, protocol, port)` tuple is unique. vNET installs DNAT plus tuple-scoped conntrack forwarding and a family-specific endpoint reply route. It preserves the client source address, adds no source NAT, and does not terminate TLS. Unpublished ports remain denied.
+
+Use the revisioned CLI to publish or remove a rule:
+
+```sh
+vnet expose add production web --external-address 198.51.100.10 --port 8443 --target-port 8080 --protocol tcp
+vnet expose list production
+vnet expose remove production --external-address 198.51.100.10 --port 8443 --protocol tcp
+```
+
+Removing the last ingress rule from an ingress-only gateway removes that gateway configuration. If egress rules remain, the gateway stays enabled with those rules.
 
 The `vnet-sdk` Rust crate provides an authenticated async API client for listing and reading networks, reading reconciliation status, desired policy and route intent, listing authorized nodes, applying and deleting networks, listing/creating/deleting endpoints, and the documented administrator identity and agent-credential routes. Mutations use revision preconditions where the API requires them; the client preserves returned revisions and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. One-time enrollment tokens are redacted from the SDK type's debug output.
 

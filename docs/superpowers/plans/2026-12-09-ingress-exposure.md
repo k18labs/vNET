@@ -105,10 +105,11 @@
 - The acceptance topology uses an isolated external/provider namespace, the pre-provisioned router uplink, and one endpoint namespace.
 - The test starts TCP and UDP listeners on endpoint target ports and verifies provider traffic reaches only configured translations over IPv4 and IPv6.
 
-- [ ] Add privileged tests for authorized traffic, unpublished ports, external-to-target port translation, removal, endpoint removal, drift repair, and unchanged host forwarding/firewall state.
-- [ ] Run the new privileged test locally and verify its network objects are cleaned up after both success and failure.
-- [ ] Add the test to the Linux CI job; document explicit bind addresses and no TLS termination in `examples/ingress.toml`, README, and API docs.
-- [ ] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, and the privileged ingress test.
+- [x] Add privileged tests for authorized traffic, unpublished ports, external-to-target port translation, removal, endpoint removal, drift repair, and unchanged host forwarding/firewall state.
+- [x] Run the new privileged tests locally and verify their network objects are cleaned up after success; cleanup guards also run during panic.
+- [x] Add the tests to the Linux CI job; document explicit bind addresses and no TLS termination in `examples/ingress.toml`, README, and API docs.
+- [x] Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and the privileged ingress tests.
+- [ ] Complete `cargo test --workspace --locked`; the WSL build was stopped while compiling test binaries after about 5m30.
 - [ ] Commit and push the verified feature; confirm PR CI and CodeQL checks.
 
 ## Execution Notes
