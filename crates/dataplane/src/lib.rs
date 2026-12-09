@@ -177,6 +177,22 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    pub fn endpoints_ready(&self, endpoints: &[Endpoint]) -> Result<bool, DataplaneError> {
+        self.check_scope(self.network)?;
+        for endpoint in endpoints {
+            self.check_scope(&endpoint.network)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::endpoints_ready(self.network, endpoints)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     pub fn remove_endpoint(&self, endpoint: &Endpoint) -> Result<(), DataplaneError> {
         self.check_scope(&endpoint.network)?;
         #[cfg(target_os = "linux")]
@@ -210,6 +226,7 @@ mod linux {
     mod gateway;
     use super::*;
     use std::{
+        collections::HashSet,
         env, fs,
         io::{self, Write},
         net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -1054,6 +1071,74 @@ mod linux {
         Ok(())
     }
 
+    #[derive(serde::Deserialize)]
+    struct LinkInfo {
+        ifname: String,
+        ifindex: Option<u32>,
+        iflink: Option<u32>,
+    }
+
+    fn namespace_links(namespace: &str) -> Result<Vec<LinkInfo>, DataplaneError> {
+        let output = checked("ip", &["-j", "-n", namespace, "link", "show"])?;
+        serde_json::from_slice(&output.stdout).map_err(|error| {
+            DataplaneError::InvalidEndpoint(format!(
+                "cannot inspect interfaces in {namespace}: {error}"
+            ))
+        })
+    }
+
+    fn namespace_names() -> Result<HashSet<String>, DataplaneError> {
+        let output = checked("ip", &["netns", "list"])?;
+        Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .map(str::to_owned)
+            .collect())
+    }
+
+    fn paired_endpoint_links(
+        router_links: &[LinkInfo],
+        endpoint_links: &[LinkInfo],
+        router_interface: &str,
+    ) -> bool {
+        let endpoint = endpoint_links.iter().find(|link| link.ifname == "eth0");
+        let router = router_links
+            .iter()
+            .find(|link| link.ifname == router_interface);
+        match (router, endpoint) {
+            (Some(router), Some(endpoint)) => {
+                router.iflink == endpoint.ifindex && endpoint.iflink == router.ifindex
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn endpoints_ready(
+        network: &str,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        let router = router_namespace_name(network);
+        let namespaces = namespace_names()?;
+        if !namespaces.contains(&router) {
+            return Ok(false);
+        }
+        let router_links = namespace_links(&router)?;
+        for endpoint in endpoints {
+            if endpoint.network != network {
+                return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
+            }
+            let namespace = endpoint_name(endpoint);
+            if !namespaces.contains(&namespace) {
+                return Ok(false);
+            }
+            let endpoint_links = namespace_links(&namespace)?;
+            if !paired_endpoint_links(&router_links, &endpoint_links, &router_if(endpoint)) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn gateway_ready(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
@@ -1323,6 +1408,20 @@ exec "$@""#,
                 address: IpAddr::from_str("10.211.1.2").unwrap(),
             };
             (config, endpoint)
+        }
+
+        #[test]
+        fn endpoint_health_requires_mutually_linked_veth_indexes() {
+            let router: Vec<LinkInfo> =
+                serde_json::from_str(r#"[{"ifname":"r123","ifindex":4,"iflink":5}]"#).unwrap();
+            let endpoint: Vec<LinkInfo> =
+                serde_json::from_str(r#"[{"ifname":"eth0","ifindex":5,"iflink":4}]"#).unwrap();
+            assert!(paired_endpoint_links(&router, &endpoint, "r123"));
+
+            let unrelated: Vec<LinkInfo> =
+                serde_json::from_str(r#"[{"ifname":"eth0","ifindex":5,"iflink":8}]"#).unwrap();
+            assert!(!paired_endpoint_links(&router, &unrelated, "r123"));
+            assert!(!paired_endpoint_links(&router, &endpoint, "r456"));
         }
 
         fn forwarding(namespace: Option<&str>) -> String {
@@ -1639,6 +1738,14 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
             checked("ip", &["-n", &router, "link", "set", &rif, "netns", "1"]).unwrap();
             assert!(!link_exists(Some(&router), &rif));
             assert!(link_exists(Some(&ens), "eth0"));
+
+            let writer = NetworkWriter::acquire(&network).unwrap();
+            assert!(
+                !writer
+                    .endpoints_ready(std::slice::from_ref(&endpoint))
+                    .unwrap()
+            );
+            drop(writer);
 
             let recovery = reconcile(&config, std::slice::from_ref(&endpoint));
             let repaired = link_exists(Some(&router), &rif)

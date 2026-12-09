@@ -29,6 +29,9 @@ pub trait Dataplane: Send + Sync {
     fn gateway_ready(&self, _config: &NetworkConfig, _endpoints: &[Endpoint]) -> bool {
         false
     }
+    fn endpoints_ready(&self, _endpoints: &[Endpoint]) -> bool {
+        true
+    }
     fn reconcile(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), String>;
     fn reconcile_with_removals(
         &self,
@@ -86,6 +89,9 @@ impl Dataplane for vnet_dataplane::NetworkWriter<'_> {
     }
     fn gateway_ready(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> bool {
         self.gateway_ready(config, endpoints).unwrap_or(false)
+    }
+    fn endpoints_ready(&self, endpoints: &[Endpoint]) -> bool {
+        self.endpoints_ready(endpoints).unwrap_or(false)
     }
     fn reconcile(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), String> {
         self.reconcile(config, endpoints).map_err(|e| e.to_string())
@@ -204,6 +210,8 @@ impl<D: Dataplane> Agent<D> {
             && !matches!(&desired, DesiredState::Present(state)
                 if state.config.gateway.as_ref().is_some_and(|gateway| gateway.enabled)
                     && !writer.gateway_ready(&state.config, &state.endpoints))
+            && !matches!(&desired, DesiredState::Present(state)
+                if !writer.endpoints_ready(&state.endpoints))
         {
             return self.acknowledge(&desired);
         }
@@ -309,6 +317,7 @@ mod tests {
     #[derive(Default)]
     struct FakeDataplane {
         results: Mutex<VecDeque<Result<(), String>>>,
+        endpoint_health: Mutex<VecDeque<bool>>,
         calls: Mutex<Vec<String>>,
         seen_endpoints: Mutex<Vec<Vec<String>>>,
         before_lock: Option<std::sync::Arc<std::sync::Barrier>>,
@@ -348,6 +357,14 @@ mod tests {
                 .unwrap()
                 .push(endpoints.iter().map(|ep| ep.name.clone()).collect());
             self.result(format!("reconcile:{}", config.network.name))
+        }
+
+        fn endpoints_ready(&self, _endpoints: &[Endpoint]) -> bool {
+            self.endpoint_health
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(true)
         }
 
         fn remove_endpoint(&self, endpoint: &Endpoint) -> Result<(), String> {
@@ -630,6 +647,33 @@ mod tests {
         agent.reconcile_once().unwrap();
         // The fake gateway inspector reports not ready, like a removed uplink
         // or missing endpoint default route. Same revision must be repaired.
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(
+            *agent.dataplane().calls.lock().unwrap(),
+            ["reconcile:production", "reconcile:production"]
+        );
+    }
+
+    #[test]
+    fn same_revision_endpoint_link_drift_forces_reconciliation() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .create_endpoint("production", "frontend", "web")
+            .unwrap();
+        let agent = Agent::with_dataplane(
+            store,
+            FakeDataplane {
+                endpoint_health: Mutex::new(VecDeque::from([true, false])),
+                ..FakeDataplane::default()
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
         agent.reconcile_once().unwrap();
 
         assert_eq!(
