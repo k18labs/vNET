@@ -959,6 +959,7 @@ mod tests {
                 enabled: false,
                 nat: false,
                 uplink_interface: None,
+                ingress: vec![],
                 egress: vec![],
             }),
         }

@@ -198,6 +198,19 @@ pub struct GatewaySpec {
     pub uplink_interface: Option<String>,
     #[serde(default)]
     pub egress: Vec<EgressRuleSpec>,
+    // Preserve the serialized shape of egress-only gateways for older agents.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ingress: Vec<IngressRuleSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IngressRuleSpec {
+    pub endpoint: String,
+    pub external_address: IpAddr,
+    pub protocol: Protocol,
+    pub external_port: u16,
+    pub target_port: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -331,9 +344,13 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
 
 fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(), ValidationError> {
     if !gateway.enabled {
-        if gateway.nat || gateway.uplink_interface.is_some() || !gateway.egress.is_empty() {
+        if gateway.nat
+            || gateway.uplink_interface.is_some()
+            || !gateway.egress.is_empty()
+            || !gateway.ingress.is_empty()
+        {
             return Err(ValidationError::InvalidGateway(
-                "disabled gateway must not retain NAT, uplink, or egress settings".into(),
+                "disabled gateway must not retain NAT, uplink, egress, or ingress settings".into(),
             ));
         }
         return Ok(());
@@ -354,9 +371,9 @@ fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(),
             "invalid Linux uplink interface name `{uplink}`"
         )));
     }
-    if gateway.egress.is_empty() {
+    if gateway.egress.is_empty() && gateway.ingress.is_empty() {
         return Err(ValidationError::InvalidGateway(
-            "enabled gateway requires at least one explicit egress rule".into(),
+            "enabled gateway requires at least one explicit egress or ingress rule".into(),
         ));
     }
 
@@ -406,6 +423,41 @@ fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(),
         }
         if rule.ports.contains(&0) {
             return Err(ValidationError::InvalidPort(rule.name.clone()));
+        }
+    }
+    validate_ingress(&gateway.ingress)
+}
+
+fn validate_ingress(rules: &[IngressRuleSpec]) -> Result<(), ValidationError> {
+    let mut external_tuples = HashSet::new();
+    for rule in rules {
+        validate_name(&rule.endpoint)?;
+        let address = rule.external_address;
+        if address.is_unspecified()
+            || address.is_multicast()
+            || address.is_loopback()
+            || matches!(address, IpAddr::V4(ip) if ip.is_broadcast())
+            || matches!(address, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some())
+        {
+            return Err(ValidationError::InvalidGateway(format!(
+                "ingress external address `{address}` must be a non-loopback unicast address"
+            )));
+        }
+        if !matches!(rule.protocol, Protocol::Tcp | Protocol::Udp) {
+            return Err(ValidationError::InvalidGateway(
+                "ingress protocol must be TCP or UDP".into(),
+            ));
+        }
+        if rule.external_port == 0 || rule.target_port == 0 {
+            return Err(ValidationError::InvalidGateway(
+                "ingress external and target ports must be nonzero".into(),
+            ));
+        }
+        if !external_tuples.insert((address, rule.protocol, rule.external_port)) {
+            return Err(ValidationError::InvalidGateway(format!(
+                "duplicate ingress exposure for {address} port {} ({:?})",
+                rule.external_port, rule.protocol
+            )));
         }
     }
     Ok(())
@@ -619,11 +671,112 @@ mod tests {
         ));
     }
 
+    fn ingress_rule(address: &str, protocol: &str) -> serde_json::Value {
+        serde_json::json!({
+            "endpoint": "web",
+            "external_address": address,
+            "protocol": protocol,
+            "external_port": 443,
+            "target_port": 3000
+        })
+    }
+
+    fn ingress_config(mut config: NetworkConfig, rules: Vec<serde_json::Value>) -> NetworkConfig {
+        config.gateway = Some(
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "uplink_interface": "eth0",
+                "ingress": rules
+            }))
+            .unwrap(),
+        );
+        config
+    }
+
+    #[test]
+    fn accepts_explicit_tcp_and_udp_ingress_without_egress_or_nat() {
+        for (config, address) in [(config(), "192.0.2.42"), (ipv6_config(), "2001:db8::42")] {
+            let config = ingress_config(
+                config,
+                vec![ingress_rule(address, "tcp"), ingress_rule(address, "udp")],
+            );
+            validate_config(&config).unwrap();
+            let encoded = serde_json::to_value(config).unwrap();
+            assert_eq!(
+                encoded["gateway"]["ingress"],
+                serde_json::json!([ingress_rule(address, "tcp"), ingress_rule(address, "udp")])
+            );
+        }
+    }
+
+    #[test]
+    fn schema_v1_gateway_can_omit_ingress() {
+        let parsed: NetworkConfig =
+            toml::from_str(include_str!("../../../examples/egress-nat.toml")).unwrap();
+        validate_config(&parsed).unwrap();
+        assert!(
+            serde_json::to_value(parsed).unwrap()["gateway"]
+                .get("ingress")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_ingress_tuple_even_when_target_differs() {
+        let first = ingress_rule("192.0.2.42", "tcp");
+        let mut second = first.clone();
+        second["endpoint"] = "other-web".into();
+        second["target_port"] = 3001.into();
+        assert!(validate_config(&ingress_config(config(), vec![first, second])).is_err());
+    }
+
+    #[test]
+    fn rejects_invalid_ingress_addresses_protocols_names_and_ports() {
+        for (field, invalid) in [
+            ("external_address", "0.0.0.0".into()),
+            ("external_address", "127.0.0.1".into()),
+            ("external_address", "224.0.0.1".into()),
+            ("external_address", "255.255.255.255".into()),
+            ("external_address", "::".into()),
+            ("external_address", "::1".into()),
+            ("external_address", "ff02::1".into()),
+            ("external_address", "::ffff:192.0.2.42".into()),
+            ("protocol", "icmp".into()),
+            ("protocol", "any".into()),
+            ("endpoint", "Invalid_Name".into()),
+            ("external_port", 0.into()),
+            ("target_port", 0.into()),
+        ] {
+            let mut rule = ingress_rule("192.0.2.42", "tcp");
+            rule[field] = invalid;
+            assert!(
+                validate_config(&ingress_config(config(), vec![rule.clone()])).is_err(),
+                "accepted invalid {field} in {rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_ingress_without_an_enabled_gateway_and_uplink() {
+        let mut config = ingress_config(config(), vec![ingress_rule("192.0.2.42", "udp")]);
+        config.gateway.as_mut().unwrap().uplink_interface = None;
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+        config.gateway.as_mut().unwrap().enabled = false;
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+    }
+
     fn valid_gateway() -> GatewaySpec {
         GatewaySpec {
             enabled: true,
             nat: true,
             uplink_interface: Some("eth0".into()),
+            ingress: vec![],
             egress: vec![EgressRuleSpec {
                 name: "web-egress".into(),
                 source: "frontend".into(),
@@ -654,7 +807,7 @@ mod tests {
     }
 
     #[test]
-    fn enabled_gateway_requires_explicit_egress_and_uplink() {
+    fn enabled_gateway_requires_an_explicit_rule_and_uplink() {
         let mut c = config();
         let mut gateway = valid_gateway();
         gateway.egress.clear();
@@ -708,6 +861,7 @@ mod tests {
             enabled: true,
             nat: false,
             uplink_interface: Some("eth0".into()),
+            ingress: vec![],
             egress: vec![EgressRuleSpec {
                 name: "web-egress".into(),
                 source: "frontend".into(),
@@ -786,6 +940,7 @@ mod tests {
             enabled: true,
             nat: true,
             uplink_interface: None,
+            ingress: vec![],
             egress: vec![],
         });
         assert!(matches!(

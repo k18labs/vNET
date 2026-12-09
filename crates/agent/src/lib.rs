@@ -651,6 +651,7 @@ mod tests {
             enabled: true,
             nat: true,
             uplink_interface: Some("uplink0".into()),
+            ingress: vec![],
             egress: vec![EgressRuleSpec {
                 name: "web-egress".into(),
                 source: "frontend".into(),

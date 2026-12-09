@@ -636,6 +636,7 @@ mod tests {
                 enabled: true,
                 nat: true,
                 uplink_interface: Some("uplink0".into()),
+                ingress: vec![],
                 egress: vec![EgressRuleSpec {
                     name: "https-out".into(),
                     source: "allowed".into(),
@@ -1181,6 +1182,7 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
                 enabled: true,
                 nat: false,
                 uplink_interface: Some("uplink0".into()),
+                ingress: vec![],
                 egress: vec![
                     EgressRuleSpec {
                         name: "https-v6".into(),
