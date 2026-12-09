@@ -505,9 +505,16 @@ impl Backend for LinuxBackend {
             &receipt.pending,
             &mut fresh,
         )?;
-        if fresh.ambiguous_routes.contains(route) || !fresh.routes.contains(route) {
+        if !fresh.routes.contains(route) {
+            receipt.forget_route(context, route)?;
             return Err(io::Error::other(format!(
-                "ambiguous or changed route {}",
+                "absent or changed route {}",
+                route.prefix
+            )));
+        }
+        if fresh.ambiguous_routes.contains(route) {
+            return Err(io::Error::other(format!(
+                "ambiguous route {}",
                 route.prefix
             )));
         }
@@ -530,12 +537,7 @@ impl Backend for LinuxBackend {
         // iproute2 omits universe scope in its compact JSON output.
         c.args(["scope", route.scope.as_deref().unwrap_or("global")]);
         Self::checked(c)?;
-        if receipt.pending.contains(route) {
-            let mut pending = receipt.pending.clone();
-            pending.remove(route);
-            receipt.store_pending(context, pending)?;
-        }
-        Ok(())
+        receipt.forget_route(context, route)
     }
 }
 

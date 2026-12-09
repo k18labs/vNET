@@ -159,6 +159,19 @@ pub(super) struct VerifiedReceipt {
 }
 
 impl VerifiedReceipt {
+    pub(super) fn forget_route(
+        self,
+        context: &OverlayContext,
+        route: &ObservedRoute,
+    ) -> io::Result<()> {
+        if self.pending.contains(route) {
+            let mut remaining = self.pending.clone();
+            remaining.remove(route);
+            return self.store_pending(context, remaining);
+        }
+        Ok(())
+    }
+
     pub(super) fn store_pending(
         mut self,
         context: &OverlayContext,

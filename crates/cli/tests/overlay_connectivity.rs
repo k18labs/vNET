@@ -706,7 +706,12 @@ fn with_orphan_routes(label: &str, check: impl FnOnce(&RouterNamespace, &str, Co
     let key_file = dir.0.join("local.key");
     write_key_file(&key_file, key.expose_secret(), 0o600);
     let interface = "vnet-wg0";
-    let mut command = overlay_command(&db, &network, "local", &key_file, &["10.254.9.1/32"], 51820);
+    let port = UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut command = overlay_command(&db, &network, "local", &key_file, &["10.254.9.1/32"], port);
     run(&mut command);
     check(&router, interface, command);
 }
@@ -1069,6 +1074,82 @@ fn legacy_cleanup_receipt_retries_after_revocation_and_preserves_replacement() {
         run(&mut command);
         assert!(!show(owned).is_empty());
         assert!(!show(changed).is_empty());
+    });
+}
+
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn exact_delete_refresh_forgets_only_absent_or_changed_legacy_claims() {
+    with_orphan_routes("exact-retry", |router, interface, mut command| {
+        let gone = "10.254.2.0/24";
+        let changed = "10.254.3.0/24";
+        let retained = "10.254.4.0/24";
+        let key = generate_key().public_key();
+        router.exec(
+            "wg",
+            &[
+                "set",
+                interface,
+                "peer",
+                key.as_str(),
+                "allowed-ips",
+                &[gone, changed, retained].join(","),
+            ],
+        );
+        let route = |verb: &str, prefix: &str, proto: &str| {
+            router.exec(
+                "ip",
+                &["route", verb, prefix, "dev", interface, "proto", proto],
+            )
+        };
+        for prefix in [gone, changed, retained] {
+            route("add", prefix, "boot");
+        }
+        let context = OverlayContext::new(
+            InterfaceName::new(interface).unwrap(),
+            Some(NamespaceName::new(&router.0).unwrap()),
+            254,
+        )
+        .with_socket_namespace(vnet_overlay::SocketNamespace::Root)
+        .with_owner(vnet_overlay::NodeIdentity::new("local").unwrap());
+        let mut backend = LinuxBackend::new();
+        let claims = backend.inspect(&context).unwrap().routes;
+        assert_eq!(claims.len(), 3);
+        backend.retain_legacy_routes(&context, &claims).unwrap();
+        backend.remove_peer(&context, &key).unwrap();
+        route("del", gone, "boot");
+        route("del", changed, "boot");
+        route("add", changed, "static");
+        for claim in &claims {
+            if claim.prefix != retained.parse().unwrap() {
+                assert!(
+                    backend
+                        .remove_route(&context, claim)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("changed")
+                );
+            }
+        }
+        let show = |prefix: &str| router.exec("ip", &["route", "show", "exact", prefix]);
+        assert!(show(changed).contains("proto static"));
+        // Restore the original attributes before any full inspection.
+        route("del", changed, "static");
+        route("add", gone, "boot");
+        route("add", changed, "boot");
+        run(&mut command);
+        assert!(
+            !show(gone).is_empty(),
+            "an observed absence must retire the claim"
+        );
+        assert!(
+            !show(changed).is_empty(),
+            "an observed replacement must retire the claim"
+        );
+        assert!(
+            show(retained).is_empty(),
+            "the other pending claim must survive"
+        );
     });
 }
 
