@@ -24,8 +24,10 @@
 - Invalid endpoint/network/subnet or duplicate transit input is rejected before namespace/sysctl mutation.
 - Failure applying the nftables transaction leaves both address-family forwarding sysctls disabled.
 - A preexisting `inet vnet` table with missing or altered base-chain hooks cannot be mistaken for an enforced firewall.
+- Invalid endpoint data produces no namespace or forwarding side effects.
 - Failure reconciling a link or DNS after policy installation leaves both forwarding sysctls disabled.
 - Successful reconciliation enables forwarding only after nftables, endpoint links and DNS are ready.
+- Failure while enabling the second address family rolls the first family back to disabled.
 - Reconciliation failure does not modify host-root forwarding sysctls.
 
 ## File Structure
@@ -43,12 +45,12 @@
 
 **Interfaces:** Keep the public `reconcile(config, endpoints)` signature and existing lock boundary. Add no new dependencies unless the test harness proves one is required.
 
-- [ ] Add a privileged regression that forces nftables installation to fail after entering the router namespace, then asserts IPv4 and IPv6 forwarding remain disabled and host-root forwarding values are unchanged.
+- [ ] Add privileged regressions for an injected nftables failure, malformed endpoint with no namespace/sysctl side effects, and a preexisting `inet vnet` table whose base hooks/default-drop policies were altered.
 - [ ] Run the focused privileged test against the current implementation and confirm it fails because forwarding is enabled before firewall installation.
 - [ ] Validate every endpoint's network, subnet, transit allocation and unique transit address before namespace or sysctl mutation.
 - [ ] Set both router forwarding sysctls to zero before firewall/link/DNS changes.
 - [ ] Rebuild the dedicated `inet vnet` table, base-chain hooks, drop policies, and complete ruleset in one nftables transaction before creating or bringing up endpoint links; reconcile links and DNS while forwarding remains disabled.
-- [ ] Enable both forwarding sysctls only after every prior stage succeeds; preserve fail-closed state on any error.
+- [ ] Enable both forwarding sysctls only after every prior stage succeeds; if either enable fails, roll both back to disabled and preserve fail-closed state.
 - [ ] Run focused unit/privileged tests, the workspace suite, formatting and Clippy; update status evidence.
 - [ ] Commit as `fix(dataplane): stage policy before enabling forwarding`.
 
