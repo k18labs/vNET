@@ -57,7 +57,13 @@ pub enum DataplaneError {
 }
 
 #[cfg(target_os = "linux")]
+#[path = "."]
 mod linux {
+    #[allow(
+        dead_code,
+        reason = "The DNS owner lifecycle consumes this transport in the following change"
+    )]
+    mod dns_control;
     use super::*;
     use sha2::{Digest, Sha256};
     use std::{

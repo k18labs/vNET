@@ -13,7 +13,9 @@ vnet-core = { path = "../core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+serde.workspace = true
+serde_json.workspace = true
 sha2 = "0.10"
 signal-hook = "0.3"
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
 vnet-dns = { path = "../dns" }

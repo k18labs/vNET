@@ -1784,6 +1784,8 @@ version = "0.1.0"
 dependencies = [
  "ipnet",
  "libc",
+ "serde",
+ "serde_json",
  "sha2",
  "signal-hook",
  "thiserror",
