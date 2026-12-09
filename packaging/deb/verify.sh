@@ -21,6 +21,10 @@ test -s "$root/usr/share/doc/vnet/copyright"
 grep -q '/usr/sbin/vnetd ' "$root/lib/systemd/system/vnetd.service"
 grep -q '/usr/sbin/vnet-agent ' "$root/lib/systemd/system/vnet-agent.service"
 grep -q '/usr/sbin/vnet-helper ' "$root/lib/systemd/system/vnet-helper.service"
+grep -q '^CapabilityBoundingSet=$' "$root/lib/systemd/system/vnetd.service"
+grep -q '^AmbientCapabilities=$' "$root/lib/systemd/system/vnetd.service"
+grep -q '^RestrictNamespaces=yes$' "$root/lib/systemd/system/vnetd.service"
+grep -q '^ProtectKernelTunables=yes$' "$root/lib/systemd/system/vnetd.service"
 for script in postinst prerm postrm; do
     sh -n "$control/$script"
 done
