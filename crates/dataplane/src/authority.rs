@@ -510,16 +510,27 @@ fn inspect_guard(router: &str) -> Result<LeaseGateState, DataplaneError> {
             open_ipv6: false,
         });
     }
-    let open_ipv4 = rules
-        .lines()
-        .any(|line| line.contains("ipv4 timeout") && line.contains(": accept expires"));
-    let open_ipv6 = rules
-        .lines()
-        .any(|line| line.contains("ipv6 timeout") && line.contains(": accept expires"));
+    let entries = rules
+        .split_once("elements = {")
+        .and_then(|(_, tail)| tail.split_once('}').map(|(entries, _)| entries))
+        .unwrap_or_default();
+    let open_ipv4 = has_timed_accept(entries, "ipv4");
+    let open_ipv6 = has_timed_accept(entries, "ipv6");
     Ok(LeaseGateState {
         installed,
         open_ipv4,
         open_ipv6,
+    })
+}
+
+fn has_timed_accept(entries: &str, family: &str) -> bool {
+    entries.split(',').any(|entry| {
+        let entry = entry.trim();
+        entry
+            .strip_prefix(family)
+            .is_some_and(|suffix| suffix.starts_with(' ') || suffix.starts_with(':'))
+            && entry.contains(": accept")
+            && entry.contains("expires")
     })
 }
 
@@ -593,6 +604,18 @@ mod tests {
             .replace("chain forward_guard {", "chain forward_guard { # handle 3")
             .replace("priority -310", "priority raw - 10");
         assert!(guard_structure_valid(&listed));
+    }
+
+    #[test]
+    fn inspect_accepts_kernel_listing_of_timed_verdicts() {
+        let listed = "table inet vnet_lease { map active_family { type nf_proto : verdict; flags timeout; elements = { ipv4 : accept expires 400ms, ipv6 : accept expires 400ms } } }";
+        let entries = listed
+            .split_once("elements = {")
+            .and_then(|(_, tail)| tail.split_once('}').map(|(entries, _)| entries))
+            .unwrap_or_default();
+        assert!(has_timed_accept(entries, "ipv4"));
+        assert!(has_timed_accept(entries, "ipv6"));
+        assert!(!has_timed_accept(entries, "ip"));
     }
 
     #[test]
