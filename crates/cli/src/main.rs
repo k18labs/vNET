@@ -70,6 +70,11 @@ enum Command {
         #[command(subcommand)]
         command: PolicyCommand,
     },
+    /// Manage explicit bilateral network peering approvals.
+    Peer {
+        #[command(subcommand)]
+        command: PeerCommand,
+    },
     Run {
         #[arg(long)]
         network: String,
@@ -521,6 +526,23 @@ enum PolicyCommand {
     List {
         #[arg(long)]
         network: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum PeerCommand {
+    /// Approve peering from one side; the other network must also approve.
+    Approve {
+        network: String,
+        peer: String,
+    },
+    List {
+        network: String,
+    },
+    /// Revoke the relationship from either side.
+    Revoke {
+        network: String,
+        peer: String,
     },
 }
 
@@ -1263,6 +1285,27 @@ fn main() -> Result<ExitCode> {
                 "{}",
                 serde_json::to_string_pretty(&collect_policies(&store, network.as_deref(),)?)?
             );
+        }
+        Command::Peer { command } => {
+            require_state_database(&cli.db)?;
+            let store = Store::open(&cli.db)
+                .with_context(|| format!("open state database `{}`", cli.db.display()))?;
+            match command {
+                PeerCommand::Approve { network, peer } => {
+                    let result = store.approve_network_peering(&network, &peer)?;
+                    println!("{}", serde_json::to_string_pretty(&result)?);
+                }
+                PeerCommand::List { network } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&store.network_peerings(&network)?)?
+                    );
+                }
+                PeerCommand::Revoke { network, peer } => {
+                    store.revoke_network_peering(&network, &peer)?;
+                    println!("revoked peering {network} <-> {peer}");
+                }
+            }
         }
         Command::Run {
             network,

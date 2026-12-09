@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use std::{
@@ -310,6 +310,11 @@ fn build_router(
         .route("/v1/networks/{name}/status", get(network_status))
         .route("/v1/networks/{name}/policies", get(network_policies))
         .route("/v1/networks/{name}/routes", get(network_routes))
+        .route("/v1/networks/{name}/peers", get(network_peerings))
+        .route(
+            "/v1/networks/{name}/peers/{peer}",
+            post(approve_network_peering).delete(revoke_network_peering),
+        )
         .route(
             "/v1/networks/{name}/endpoints",
             get(endpoints).post(create_endpoint),
@@ -556,6 +561,41 @@ async fn network_routes(
         "state": "desired",
         "items": items,
     })))
+}
+
+async fn network_peerings(
+    State(s): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let items = s.store.network_peerings(&name)?;
+    Ok(Json(serde_json::json!({
+        "apiVersion": "v1",
+        "network": name,
+        "items": items,
+    })))
+}
+
+async fn approve_network_peering(
+    State(s): State<ApiState>,
+    Path((name, peer)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    let peering = s.store.approve_network_peering(&name, &peer)?;
+    Ok((
+        if peering.active {
+            StatusCode::OK
+        } else {
+            StatusCode::ACCEPTED
+        },
+        Json(serde_json::json!({"apiVersion":"v1","peering":peering})),
+    ))
+}
+
+async fn revoke_network_peering(
+    State(s): State<ApiState>,
+    Path((name, peer)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    s.store.revoke_network_peering(&name, &peer)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn apply_network(
@@ -1129,6 +1169,7 @@ impl axum::response::IntoResponse for ApiError {
         let status = match &error {
             StoreError::NotFound(_)
             | StoreError::EndpointNotFound { .. }
+            | StoreError::PeeringNotFound { .. }
             | StoreError::SubnetNotFound { .. } => StatusCode::NOT_FOUND,
             StoreError::EndpointExists(_)
             | StoreError::EndpointAssigned { .. }
@@ -1136,7 +1177,9 @@ impl axum::response::IntoResponse for ApiError {
             | StoreError::Exhausted(_)
             | StoreError::TransitSlotsExhausted(_)
             | StoreError::DeletionPending(_)
-            | StoreError::NetworkInUse(_) => StatusCode::CONFLICT,
+            | StoreError::NetworkInUse(_)
+            | StoreError::PeerPrefixOverlap
+            | StoreError::SelfPeering => StatusCode::CONFLICT,
             StoreError::Validation(_) => StatusCode::BAD_REQUEST,
             StoreError::InvalidEndpointAssignment => StatusCode::BAD_REQUEST,
             StoreError::PreconditionRequired(_) => PRECONDITION_REQUIRED,
@@ -1509,6 +1552,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn network_peering_api_requires_each_side_and_supports_revoke() {
+        let store = Store::in_memory().unwrap();
+        let production: vnet_core::NetworkConfig = serde_json::from_str(network_body()).unwrap();
+        store.apply(&production).unwrap();
+        let mut analytics = production.clone();
+        analytics.network.name = "analytics".into();
+        analytics.network.cidr = "10.200.0.0/16".parse().unwrap();
+        analytics.subnets[0].cidr = "10.200.1.0/24".parse().unwrap();
+        store.apply(&analytics).unwrap();
+        let app = router(store, ApiToken::new(TOKEN).unwrap());
+
+        let pending = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks/production/peers/analytics"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending.status(), StatusCode::ACCEPTED);
+        let pending: serde_json::Value =
+            serde_json::from_slice(&to_bytes(pending.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(pending["peering"]["active"], false);
+
+        let active = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks/analytics/peers/production"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(active.status(), StatusCode::OK);
+        let active: serde_json::Value =
+            serde_json::from_slice(&to_bytes(active.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(active["peering"]["active"], true);
+
+        let revoked = app
+            .oneshot(
+                authorized(Request::delete("/v1/networks/analytics/peers/production"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
     }
 
     #[tokio::test]

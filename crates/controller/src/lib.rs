@@ -42,6 +42,12 @@ pub enum StoreError {
     EndpointExists(String),
     #[error("endpoint `{name}` was not found in network `{network}`")]
     EndpointNotFound { network: String, name: String },
+    #[error("network peering cannot connect a network to itself")]
+    SelfPeering,
+    #[error("network prefixes overlap and cannot be peered")]
+    PeerPrefixOverlap,
+    #[error("network peering between `{network}` and `{peer}` was not found")]
+    PeeringNotFound { network: String, peer: String },
     #[error("a revision precondition is required for network `{0}`")]
     PreconditionRequired(String),
     #[error("network `{network}` is at revision {current}, not requested revision {expected}")]
@@ -112,6 +118,16 @@ pub struct ReconciliationStatus {
     pub applied_revision: Option<i64>,
     pub status: String,
     pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkPeering {
+    pub network: String,
+    pub peer: String,
+    pub approved_by_network: bool,
+    pub approved_by_peer: bool,
+    pub active: bool,
 }
 
 /// Immutable, node-scoped policy and membership view published by the controller.
@@ -208,6 +224,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS removed_endpoints(network TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, endpoint TEXT NOT NULL, PRIMARY KEY(network,id));
             CREATE TABLE IF NOT EXISTS removed_networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, endpoints TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS reconciliation_status(network TEXT PRIMARY KEY, desired_revision INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS network_peerings(network_a TEXT NOT NULL, network_b TEXT NOT NULL, approved_a INTEGER NOT NULL DEFAULT 0 CHECK(approved_a IN(0,1)), approved_b INTEGER NOT NULL DEFAULT 0 CHECK(approved_b IN(0,1)), PRIMARY KEY(network_a,network_b), CHECK(network_a < network_b));
             CREATE TABLE IF NOT EXISTS authority_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), controller TEXT NOT NULL, next_revision INTEGER NOT NULL DEFAULT 1, next_grant_id INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0), PRIMARY KEY(node,network));
             CREATE TABLE IF NOT EXISTS authority_snapshots(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, controller TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(node,network,revision));
@@ -316,6 +333,7 @@ impl Store {
                 }
             }
         }
+        ensure_network_peer_prefixes(&tx, &config.network.name, config)?;
         if old.is_none() {
             // A reused name starts a new incarnation at revision one.
             tx.execute(
@@ -967,6 +985,93 @@ impl Store {
         }
     }
 
+    /// Record this network's approval to peer with `peer`. The relationship stays
+    /// pending until each network has independently approved it.
+    pub fn approve_network_peering(
+        &self,
+        network: &str,
+        peer: &str,
+    ) -> Result<NetworkPeering, StoreError> {
+        if network == peer {
+            return Err(StoreError::SelfPeering);
+        }
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let local = load_network_config(&tx, network)?;
+        let remote = load_network_config(&tx, peer)?;
+        if local.subnets.iter().any(|left| {
+            remote
+                .subnets
+                .iter()
+                .any(|right| ipnet_overlaps(left.cidr, right.cidr))
+        }) {
+            return Err(StoreError::PeerPrefixOverlap);
+        }
+        let (a, b, local_is_a) = ordered_pair(network, peer);
+        tx.execute(
+            "INSERT INTO network_peerings(network_a,network_b,approved_a,approved_b) VALUES(?1,?2,?3,?4) ON CONFLICT(network_a,network_b) DO UPDATE SET approved_a=CASE WHEN ?5 THEN 1 ELSE network_peerings.approved_a END, approved_b=CASE WHEN ?5 THEN network_peerings.approved_b ELSE 1 END",
+            params![a, b, local_is_a, !local_is_a, local_is_a],
+        )?;
+        let (approved_a, approved_b): (bool, bool) = tx.query_row(
+            "SELECT approved_a,approved_b FROM network_peerings WHERE network_a=?1 AND network_b=?2",
+            params![a,b],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        tx.commit()?;
+        Ok(NetworkPeering {
+            network: network.into(),
+            peer: peer.into(),
+            approved_by_network: if local_is_a { approved_a } else { approved_b },
+            approved_by_peer: if local_is_a { approved_b } else { approved_a },
+            active: approved_a && approved_b,
+        })
+    }
+
+    pub fn network_peerings(&self, network: &str) -> Result<Vec<NetworkPeering>, StoreError> {
+        self.get_network(network)?;
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT network_a,network_b,approved_a,approved_b FROM network_peerings WHERE network_a=?1 OR network_b=?1 ORDER BY network_a,network_b",
+        )?;
+        let mut peerings = Vec::new();
+        for row in stmt.query_map([network], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })? {
+            let (a, b, approved_a, approved_b) = row?;
+            let local_is_a = network == a;
+            peerings.push(NetworkPeering {
+                network: network.into(),
+                peer: if local_is_a { b } else { a },
+                approved_by_network: if local_is_a { approved_a } else { approved_b },
+                approved_by_peer: if local_is_a { approved_b } else { approved_a },
+                active: approved_a && approved_b,
+            });
+        }
+        Ok(peerings)
+    }
+
+    /// Either network can revoke the whole peering relationship immediately.
+    pub fn revoke_network_peering(&self, network: &str, peer: &str) -> Result<(), StoreError> {
+        let (a, b, _) = ordered_pair(network, peer);
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let changed = guard.execute(
+            "DELETE FROM network_peerings WHERE network_a=?1 AND network_b=?2",
+            params![a, b],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::PeeringNotFound {
+                network: network.into(),
+                peer: peer.into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn create_endpoint(
         &self,
         network: &str,
@@ -1308,6 +1413,10 @@ impl Store {
         tx.execute(
             "INSERT INTO removed_networks(name,revision,endpoints) VALUES(?1,?2,?3) ON CONFLICT(name) DO UPDATE SET revision=excluded.revision,endpoints=excluded.endpoints,updated_at=CURRENT_TIMESTAMP",
             params![network, revision, encoded],
+        )?;
+        tx.execute(
+            "DELETE FROM network_peerings WHERE network_a=?1 OR network_b=?1",
+            [network],
         )?;
         tx.execute("DELETE FROM removed_endpoints WHERE network=?1", [network])?;
         tx.execute("DELETE FROM networks WHERE name=?1", [network])?;
@@ -1715,6 +1824,67 @@ fn check_revision(network: &str, current: i64, expected: Option<i64>) -> Result<
     Ok(())
 }
 
+fn ordered_pair<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str, bool) {
+    if left < right {
+        (left, right, true)
+    } else {
+        (right, left, false)
+    }
+}
+
+fn load_network_config(
+    tx: &rusqlite::Transaction<'_>,
+    name: &str,
+) -> Result<NetworkConfig, StoreError> {
+    let encoded: Option<String> = tx
+        .query_row("SELECT config FROM networks WHERE name=?1", [name], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    let Some(encoded) = encoded else {
+        return Err(StoreError::NotFound(name.into()));
+    };
+    serde_json::from_str(&encoded).map_err(|error| StoreError::Stored(error.to_string()))
+}
+
+fn ensure_network_peer_prefixes(
+    tx: &rusqlite::Transaction<'_>,
+    network: &str,
+    config: &NetworkConfig,
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT CASE WHEN network_a=?1 THEN network_b ELSE network_a END FROM network_peerings WHERE network_a=?1 OR network_b=?1",
+    )?;
+    let peers = stmt
+        .query_map([network], |row| row.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    for peer in peers {
+        let other = load_network_config(tx, &peer)?;
+        if config.subnets.iter().any(|left| {
+            other
+                .subnets
+                .iter()
+                .any(|right| ipnet_overlaps(left.cidr, right.cidr))
+        }) {
+            return Err(StoreError::PeerPrefixOverlap);
+        }
+    }
+    Ok(())
+}
+
+fn ipnet_overlaps(left: IpNet, right: IpNet) -> bool {
+    match (left, right) {
+        (IpNet::V4(left), IpNet::V4(right)) => {
+            left.contains(&right.network()) || right.contains(&left.network())
+        }
+        (IpNet::V6(left), IpNet::V6(right)) => {
+            left.contains(&right.network()) || right.contains(&left.network())
+        }
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1805,6 +1975,98 @@ mod tests {
             dns: None,
             gateway: None,
         }
+    }
+
+    fn second_config(name: &str, cidr: &str, subnet: &str) -> NetworkConfig {
+        let mut config = config();
+        config.network.name = name.into();
+        config.network.cidr = cidr.parse().unwrap();
+        config.subnets[0].cidr = subnet.parse().unwrap();
+        config
+    }
+
+    #[test]
+    fn network_peering_requires_bilateral_approval_and_revokes_immediately() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .apply(&second_config(
+                "analytics",
+                "10.200.0.0/16",
+                "10.200.1.0/24",
+            ))
+            .unwrap();
+
+        let pending = store
+            .approve_network_peering("production", "analytics")
+            .unwrap();
+        assert!(pending.approved_by_network);
+        assert!(!pending.approved_by_peer);
+        assert!(!pending.active);
+        assert_eq!(
+            store.network_peerings("analytics").unwrap()[0],
+            NetworkPeering {
+                network: "analytics".into(),
+                peer: "production".into(),
+                approved_by_network: false,
+                approved_by_peer: true,
+                active: false,
+            }
+        );
+
+        let active = store
+            .approve_network_peering("analytics", "production")
+            .unwrap();
+        assert!(active.active);
+        assert!(
+            store
+                .approve_network_peering("analytics", "production")
+                .unwrap()
+                .active
+        );
+
+        store
+            .revoke_network_peering("production", "analytics")
+            .unwrap();
+        assert!(store.network_peerings("production").unwrap().is_empty());
+        assert!(matches!(
+            store.revoke_network_peering("production", "analytics"),
+            Err(StoreError::PeeringNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn network_peering_rejects_overlaps_and_network_updates_that_create_them() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .apply(&second_config(
+                "analytics",
+                "10.100.0.0/16",
+                "10.100.1.128/25",
+            ))
+            .unwrap();
+        assert!(matches!(
+            store.approve_network_peering("production", "analytics"),
+            Err(StoreError::PeerPrefixOverlap)
+        ));
+
+        store
+            .apply(&second_config("isolated", "10.201.0.0/16", "10.201.1.0/24"))
+            .unwrap();
+        store
+            .approve_network_peering("production", "isolated")
+            .unwrap();
+        store
+            .approve_network_peering("isolated", "production")
+            .unwrap();
+        let mut changed = second_config("production", "10.0.0.0/8", "10.201.1.0/24");
+        assert!(matches!(
+            store.apply_if_revision(&changed, Some(1)),
+            Err(StoreError::PeerPrefixOverlap)
+        ));
+        changed.subnets[0].cidr = "10.100.1.0/24".parse().unwrap();
+        assert!(store.apply_if_revision(&changed, Some(1)).is_ok());
     }
 
     fn publish_current(
