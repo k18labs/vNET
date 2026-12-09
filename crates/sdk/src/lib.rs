@@ -124,6 +124,103 @@ impl ApiClient {
         .await
     }
 
+    /// List direct peering approvals involving a network.
+    pub async fn network_peerings(&self, name: &str) -> Result<NetworkPeeringList, ApiError> {
+        self.decode(
+            self.send(
+                Method::GET,
+                &format!("/v1/networks/{}/peers", path_segment(name)),
+            )
+            .await?,
+        )
+        .await
+    }
+
+    /// Approve direct peering from one network's side.
+    pub async fn approve_network_peering(
+        &self,
+        network: &str,
+        peer: &str,
+    ) -> Result<NetworkPeering, ApiError> {
+        self.approve_network_peering_inner(network, peer, None)
+            .await
+    }
+
+    /// Approve direct peering with a caller-supplied idempotency key.
+    pub async fn approve_network_peering_idempotent(
+        &self,
+        network: &str,
+        peer: &str,
+        idempotency_key: &str,
+    ) -> Result<NetworkPeering, ApiError> {
+        self.approve_network_peering_inner(network, peer, Some(idempotency_key))
+            .await
+    }
+
+    async fn approve_network_peering_inner(
+        &self,
+        network: &str,
+        peer: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<NetworkPeering, ApiError> {
+        let response = self
+            .client
+            .request(
+                Method::POST,
+                format!(
+                    "{}/v1/networks/{}/peers/{}",
+                    self.base_url,
+                    path_segment(network),
+                    path_segment(peer)
+                ),
+            )
+            .bearer_auth(&self.token);
+        let response = if let Some(key) = idempotency_key {
+            response.header("Idempotency-Key", key)
+        } else {
+            response
+        }
+        .send()
+        .await
+        .map_err(ApiError::transport)?;
+        let result: NetworkPeeringMutation = self.decode(response).await?;
+        Ok(result.peering)
+    }
+
+    /// Revoke direct peering approval from one network's side.
+    pub async fn revoke_network_peering(&self, network: &str, peer: &str) -> Result<(), ApiError> {
+        self.revoke_network_peering_inner(network, peer, None).await
+    }
+
+    /// Revoke direct peering with a caller-supplied idempotency key.
+    pub async fn revoke_network_peering_idempotent(
+        &self,
+        network: &str,
+        peer: &str,
+        idempotency_key: &str,
+    ) -> Result<(), ApiError> {
+        self.revoke_network_peering_inner(network, peer, Some(idempotency_key))
+            .await
+    }
+
+    async fn revoke_network_peering_inner(
+        &self,
+        network: &str,
+        peer: &str,
+        idempotency_key: Option<&str>,
+    ) -> Result<(), ApiError> {
+        self.empty_request_with_key(
+            Method::DELETE,
+            &format!(
+                "/v1/networks/{}/peers/{}",
+                path_segment(network),
+                path_segment(peer)
+            ),
+            idempotency_key,
+        )
+        .await
+    }
+
     /// Create or update a network definition. Supply its current revision when updating.
     pub async fn apply_network(
         &self,
@@ -923,6 +1020,31 @@ pub struct NetworkRouteList {
     pub revision: i64,
     pub state: String,
     pub items: Vec<RouteIntent>,
+}
+
+/// One direct peering relationship and each network's explicit approval.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkPeering {
+    pub network: String,
+    pub peer: String,
+    pub approved_by_network: bool,
+    pub approved_by_peer: bool,
+    pub active: bool,
+}
+
+/// Direct peering relationships involving a network.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkPeeringList {
+    pub api_version: String,
+    pub network: String,
+    pub items: Vec<NetworkPeering>,
+}
+
+#[derive(Deserialize)]
+struct NetworkPeeringMutation {
+    peering: NetworkPeering,
 }
 
 /// Result returned after requesting endpoint deletion.
