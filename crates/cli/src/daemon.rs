@@ -151,19 +151,8 @@ async fn main() -> Result<()> {
 }
 
 fn publication_lock_path(database: &Path) -> Result<PathBuf> {
-    let mut database = database
-        .canonicalize()
-        .context("failed to resolve controller database")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        anyhow::ensure!(
-            database.metadata()?.nlink() == 1,
-            "controller database has multiple hard links"
-        );
-    }
-    database.as_mut_os_string().push(".publication.lock");
-    Ok(database)
+    vnet_api::PublicationLock::database_path(database)
+        .context("failed to resolve controller publication lock path")
 }
 
 async fn attach_agent_certificate_fingerprint(mut request: Request<Body>, next: Next) -> Response {

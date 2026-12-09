@@ -14,6 +14,8 @@ use vnet_identity::IdentityStore;
 struct Cli {
     #[arg(long, env = "VNET_DB", default_value = "vnet.db")]
     db: PathBuf,
+    #[arg(long, global = true, env = "VNET_IDENTITY_DB")]
+    identity_db: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -108,6 +110,127 @@ fn require_state_database(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn identity_database(cli: &Cli) -> PathBuf {
+    cli.identity_db
+        .clone()
+        .unwrap_or_else(|| cli.db.with_extension("identity.db"))
+}
+
+#[derive(Clone, Default)]
+struct AuthorityPublisher {
+    lock: vnet_api::PublicationLock,
+    identity: Option<IdentityStore>,
+}
+
+impl AuthorityPublisher {
+    fn for_store(database: &Path, identity_database: &Path, store: &Store) -> Result<Self> {
+        let lock = vnet_api::PublicationLock::for_database(database)
+            .context("failed to resolve controller publication lock")?;
+        let identity = store
+            .authority_controller()?
+            .map(|_| IdentityStore::open(identity_database))
+            .transpose()
+            .with_context(|| {
+                format!(
+                    "failed to open identity database `{}`",
+                    identity_database.display()
+                )
+            })?;
+        Ok(Self { lock, identity })
+    }
+
+    fn with_identity(database: &Path, identity: IdentityStore) -> Result<Self> {
+        Ok(Self {
+            lock: vnet_api::PublicationLock::for_database(database)
+                .context("failed to resolve controller publication lock")?,
+            identity: Some(identity),
+        })
+    }
+
+    fn mutate_network<T>(
+        &self,
+        store: &Store,
+        network: &str,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self
+            .lock
+            .acquire()
+            .context("failed to acquire controller publication lock")?;
+        let generations = self
+            .identity
+            .as_ref()
+            .map(|identity| vnet_api::authority::mark_network_dirty(store, identity, network))
+            .transpose()?;
+        let result = operation();
+        if let (Some(identity), Some(generations)) = (&self.identity, generations) {
+            vnet_api::authority::publish_network(store, identity, network, &generations)
+                .context("failed to publish CLI network mutation")?;
+        }
+        result
+    }
+
+    fn publish_after_network_mutation<T>(
+        &self,
+        store: &Store,
+        network: &str,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self
+            .lock
+            .acquire()
+            .context("failed to acquire controller publication lock")?;
+        let result = operation();
+        if let Some(identity) = &self.identity {
+            let generations = store
+                .authority_assignments(Some(network))?
+                .into_iter()
+                .map(|assignment| (assignment.node, assignment.generation))
+                .collect();
+            vnet_api::authority::publish_network(store, identity, network, &generations)
+                .context("failed to publish CLI network removal")?;
+        }
+        result
+    }
+
+    fn mutate_identity<T>(
+        &self,
+        store: &Store,
+        network_lookup: impl FnOnce() -> Result<Vec<String>>,
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self
+            .lock
+            .acquire()
+            .context("failed to acquire controller publication lock")?;
+        let networks = network_lookup()?;
+        let mut generations = std::collections::BTreeMap::new();
+        if let Some(identity) = &self.identity {
+            for network in &networks {
+                generations.insert(
+                    network.clone(),
+                    vnet_api::authority::mark_network_dirty(store, identity, network)?,
+                );
+            }
+        }
+        let result = operation();
+        if let Some(identity) = &self.identity {
+            for network in &networks {
+                if let Some(network_generations) = generations.get(network) {
+                    vnet_api::authority::publish_network(
+                        store,
+                        identity,
+                        network,
+                        network_generations,
+                    )
+                    .context("failed to publish CLI identity mutation")?;
+                }
+            }
+        }
+        result
+    }
 }
 #[derive(Subcommand)]
 enum EndpointCommand {
@@ -215,7 +338,7 @@ fn read_wireguard_private_key(path: &Path) -> Result<vnet_overlay::PrivateKey> {
 }
 
 #[cfg(target_os = "linux")]
-fn reconcile_overlay(db: &Path, args: OverlayReconcileArgs) -> Result<()> {
+fn reconcile_overlay(db: &Path, identity_db: &Path, args: OverlayReconcileArgs) -> Result<()> {
     use vnet_overlay::{
         InterfaceName, LinuxBackend, NamespaceName, OverlayContext, SocketNamespace,
     };
@@ -224,8 +347,7 @@ fn reconcile_overlay(db: &Path, args: OverlayReconcileArgs) -> Result<()> {
     let store = Store::open(db)?;
     store.get_network(&args.network)?;
     let key = read_wireguard_private_key(&args.private_key_file)?;
-    let identity_db = db.with_extension("identity.db");
-    let identities = IdentityStore::open(&identity_db)
+    let identities = IdentityStore::open(identity_db)
         .with_context(|| format!("open identity database {}", identity_db.display()))?;
     let namespace = NamespaceName::new(vnet_dataplane::router_namespace_name(&args.network))?;
     let context = OverlayContext::new(InterfaceName::new(args.interface)?, Some(namespace), 254)
@@ -268,7 +390,7 @@ fn reconcile_overlay(db: &Path, args: OverlayReconcileArgs) -> Result<()> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn reconcile_overlay(_db: &Path, _args: OverlayReconcileArgs) -> Result<()> {
+fn reconcile_overlay(_db: &Path, _identity_db: &Path, _args: OverlayReconcileArgs) -> Result<()> {
     require_linux()
 }
 
@@ -325,24 +447,28 @@ fn reconcile_held(
 
 fn create_endpoint(
     store: &Store,
+    publisher: &AuthorityPublisher,
     network: &str,
     subnet: &str,
     name: &str,
 ) -> Result<vnet_core::Endpoint> {
     let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
-    create_endpoint_held(store, network, subnet, name, &writer)
+    create_endpoint_held(store, publisher, network, subnet, name, &writer)
 }
 
 fn create_endpoint_held(
     store: &Store,
+    publisher: &AuthorityPublisher,
     network: &str,
     subnet: &str,
     name: &str,
     writer: &vnet_dataplane::NetworkWriter<'_>,
 ) -> Result<vnet_core::Endpoint> {
-    let endpoint = store.create_endpoint(network, subnet, name)?;
+    let endpoint = publisher.mutate_network(store, network, || {
+        Ok(store.create_endpoint(network, subnet, name)?)
+    })?;
     if let Err(error) = reconcile_held(store, network, writer) {
-        if let Err(rollback) = cleanup_incarnation(store, &endpoint, writer) {
+        if let Err(rollback) = cleanup_incarnation(store, publisher, &endpoint, writer) {
             return Err(error.context(format!("endpoint rollback failed: {rollback:#}")));
         }
         return Err(error);
@@ -352,10 +478,13 @@ fn create_endpoint_held(
 
 fn cleanup_incarnation(
     store: &Store,
+    publisher: &AuthorityPublisher,
     endpoint: &vnet_core::Endpoint,
     writer: &vnet_dataplane::NetworkWriter<'_>,
 ) -> Result<()> {
-    if store.request_removal_if_incarnation(endpoint)? {
+    if publisher.publish_after_network_mutation(store, &endpoint.network, || {
+        Ok(store.request_removal_if_incarnation(endpoint)?)
+    })? {
         reconcile_held(store, &endpoint.network, writer)?;
     }
     Ok(())
@@ -363,17 +492,25 @@ fn cleanup_incarnation(
 
 fn remove_endpoint_held(
     store: &Store,
+    publisher: &AuthorityPublisher,
     network: &str,
     name: &str,
     writer: &vnet_dataplane::NetworkWriter<'_>,
 ) -> Result<()> {
-    store.request_endpoint_removal(network, name)?;
+    publisher.publish_after_network_mutation(store, network, || {
+        Ok(store.request_endpoint_removal(network, name)?)
+    })?;
     reconcile_held(store, network, writer)
 }
 
-fn remove_endpoint(store: &Store, network: &str, name: &str) -> Result<()> {
+fn remove_endpoint(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    network: &str,
+    name: &str,
+) -> Result<()> {
     let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
-    remove_endpoint_held(store, network, name, &writer)
+    remove_endpoint_held(store, publisher, network, name, &writer)
 }
 
 fn read_config(path: &PathBuf) -> Result<NetworkConfig> {
@@ -382,6 +519,7 @@ fn read_config(path: &PathBuf) -> Result<NetworkConfig> {
 }
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    let identity_db = identity_database(&cli);
     match cli.command {
         Command::Validate { file } => {
             let c = read_config(&file)?;
@@ -407,7 +545,9 @@ fn main() -> Result<ExitCode> {
             }
             require_linux()?;
             let store = Store::open(&cli.db)?;
-            let result = store.apply(&c)?;
+            let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+            let network = c.network.name.clone();
+            let result = publisher.mutate_network(&store, &network, || Ok(store.apply(&c)?))?;
             reconcile(&store, &result.network)?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
@@ -464,8 +604,10 @@ fn main() -> Result<ExitCode> {
         } => {
             require_linux()?;
             let store = Store::open(&cli.db)?;
+            let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
             let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
-            let endpoint = create_endpoint_held(&store, &network, &subnet, &name, &writer)?;
+            let endpoint =
+                create_endpoint_held(&store, &publisher, &network, &subnet, &name, &writer)?;
             // API desired-state updates can commit while the writer is held.
             // A generation cannot reappear after deletion.
             if !store
@@ -473,12 +615,12 @@ fn main() -> Result<ExitCode> {
                 .iter()
                 .any(|current| current.id == endpoint.id)
             {
-                cleanup_incarnation(&store, &endpoint, &writer)?;
+                cleanup_incarnation(&store, &publisher, &endpoint, &writer)?;
                 anyhow::bail!("endpoint was removed before workload launch");
             }
             let result = writer.run(&endpoint, &command);
             let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
-            cleanup_incarnation(&store, &endpoint, &writer)?;
+            cleanup_incarnation(&store, &publisher, &endpoint, &writer)?;
             return Ok(ExitCode::from(result? as u8));
         }
         Command::Network {
@@ -486,8 +628,11 @@ fn main() -> Result<ExitCode> {
         } => {
             require_linux()?;
             let store = Store::open(&cli.db)?;
+            let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
             let writer = vnet_dataplane::NetworkWriter::acquire(&name)?;
-            let removal = store.request_network_removal(&name)?;
+            let removal = publisher.publish_after_network_mutation(&store, &name, || {
+                Ok(store.request_network_removal(&name)?)
+            })?;
             writer.remove_network(&removal.endpoints)?;
             store.record_reconciliation(
                 &name,
@@ -509,12 +654,14 @@ fn main() -> Result<ExitCode> {
                     name,
                 } => {
                     require_linux()?;
-                    let endpoint = create_endpoint(&store, &network, &subnet, &name)?;
+                    let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+                    let endpoint = create_endpoint(&store, &publisher, &network, &subnet, &name)?;
                     println!("{}", serde_json::to_string_pretty(&endpoint)?);
                 }
                 EndpointCommand::Delete { network, name } => {
                     require_linux()?;
-                    remove_endpoint(&store, &network, &name)?;
+                    let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+                    remove_endpoint(&store, &publisher, &network, &name)?;
                     println!("removed {network}/{name}");
                 }
                 EndpointCommand::Namespace { network, name } => {
@@ -538,17 +685,32 @@ fn main() -> Result<ExitCode> {
         }
         Command::Overlay {
             command: OverlayCommand::Reconcile(args),
-        } => reconcile_overlay(&cli.db, args)?,
+        } => reconcile_overlay(&cli.db, &identity_db, args)?,
         Command::Identity { command } => match command {
             IdentityCommand::Endpoint {
                 network,
                 identity,
                 address,
             } => {
-                let path = cli.db.with_extension("identity.db");
-                let store = IdentityStore::open(&path)
-                    .with_context(|| format!("open identity database `{}`", path.display()))?;
-                store.set_membership_endpoint(network.as_deref(), &identity, address)?;
+                let identities = IdentityStore::open(&identity_db).with_context(|| {
+                    format!("open identity database `{}`", identity_db.display())
+                })?;
+                let store = Store::open(&cli.db)?;
+                let publisher = AuthorityPublisher::with_identity(&cli.db, identities.clone())?;
+                publisher.mutate_identity(
+                    &store,
+                    || match network.clone() {
+                        Some(network) => Ok(vec![network]),
+                        None => Ok(identities.membership_networks(&identity)?),
+                    },
+                    || {
+                        Ok(identities.set_membership_endpoint(
+                            network.as_deref(),
+                            &identity,
+                            address,
+                        )?)
+                    },
+                )?;
                 println!("updated WireGuard endpoint for {identity} to {address}");
             }
         },
@@ -604,6 +766,131 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cli_mutations_publish_locked_remote_authority_changes() {
+        const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+        let database = std::env::temp_dir().join(format!(
+            "vnet-cli-authority-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let identity_database = database.with_extension("identity.db");
+        let store = Store::open(&database).unwrap();
+        let identities = IdentityStore::open(&identity_database).unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        store.apply(&config("remote")).unwrap();
+        let token = identities
+            .issue_enrollment(
+                "remote",
+                "node-a",
+                &[IpNet::from_str("10.0.1.0/24").unwrap()],
+                500,
+            )
+            .unwrap();
+        identities.enroll(&token.secret, KEY_A, 100).unwrap();
+        let publisher =
+            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+
+        let mut changed = config("remote");
+        changed.policies.push(vnet_core::PolicySpec {
+            name: "allow-http".into(),
+            source: "app".into(),
+            destination: "app".into(),
+            protocol: vnet_core::Protocol::Tcp,
+            ports: vec![8080],
+            action: vnet_core::PolicyAction::Allow,
+        });
+        publisher
+            .mutate_network(&store, "remote", || Ok(store.apply(&changed)?))
+            .unwrap();
+        let snapshot = |store: &Store| -> serde_json::Value {
+            serde_json::from_str(
+                &store
+                    .current_authority("node-a", "remote")
+                    .unwrap()
+                    .unwrap()
+                    .payload,
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            snapshot(&store)["networkConfig"]["policies"][0]["ports"][0],
+            8080
+        );
+
+        let endpoint = publisher
+            .mutate_network(&store, "remote", || {
+                Ok(store.create_endpoint("remote", "app", "api")?)
+            })
+            .unwrap();
+        publisher
+            .publish_after_network_mutation(&store, "remote", || {
+                store.set_agent_endpoints(
+                    "node-a",
+                    "remote",
+                    std::slice::from_ref(&endpoint.id),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(snapshot(&store)["endpoints"][0]["id"], endpoint.id);
+
+        publisher
+            .publish_after_network_mutation(&store, "remote", || {
+                Ok(store.request_endpoint_removal("remote", "api")?)
+            })
+            .unwrap();
+        assert_eq!(snapshot(&store)["removedEndpoints"][0]["id"], endpoint.id);
+
+        publisher
+            .mutate_identity(
+                &store,
+                || Ok(identities.membership_networks("node-a")?),
+                || {
+                    Ok(identities.set_membership_endpoint(
+                        Some("remote"),
+                        "node-a",
+                        "198.51.100.10:51820".parse().unwrap(),
+                    )?)
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            snapshot(&store)["localNode"]["endpoint"],
+            "198.51.100.10:51820"
+        );
+
+        publisher
+            .publish_after_network_mutation(&store, "remote", || {
+                Ok(store.request_network_removal("remote")?)
+            })
+            .unwrap();
+        assert_eq!(snapshot(&store)["state"], "withdrawn");
+        assert_eq!(snapshot(&store)["endpoints"][0]["id"], endpoint.id);
+
+        drop(publisher);
+        drop(identities);
+        drop(store);
+        let mut publication_lock = database.clone();
+        publication_lock
+            .as_mut_os_string()
+            .push(".publication.lock");
+        for path in [
+            database.clone(),
+            identity_database.clone(),
+            database.with_extension("sqlite-wal"),
+            database.with_extension("sqlite-shm"),
+            publication_lock,
+            identity_database.with_extension("db-wal"),
+            identity_database.with_extension("db-shm"),
+        ] {
+            let _ = fs::remove_file(path);
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "requires root, iproute2 and nftables"]
@@ -632,8 +919,9 @@ mod tests {
         let network = format!("cli-endpoint-race-{}", std::process::id());
         let mut cleanup = Cleanup(network.clone(), Vec::new());
         let store = Store::in_memory().unwrap();
+        let publisher = AuthorityPublisher::default();
         store.apply(&config(&network)).unwrap();
-        let endpoint = create_endpoint(&store, &network, "app", "worker").unwrap();
+        let endpoint = create_endpoint(&store, &publisher, &network, "app", "worker").unwrap();
         cleanup.1.push(endpoint.clone());
         let endpoint_ns = vnet_dataplane::endpoint_namespace(&endpoint);
         let endpoint_mount = Path::new("/run/netns").join(&endpoint_ns);
@@ -678,7 +966,7 @@ mod tests {
         drop(obstruction);
 
         // A direct delete retry consumes the persisted tombstone and restores forwarding.
-        remove_endpoint(&store, &network, "worker").unwrap();
+        remove_endpoint(&store, &publisher, &network, "worker").unwrap();
         assert!(!endpoint_mount.exists());
         assert_eq!(forwarding(), "1\n1\n");
         let Some(vnet_controller::DesiredState::Present(applied)) =

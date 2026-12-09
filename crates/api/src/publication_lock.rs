@@ -27,6 +27,27 @@ impl PublicationLock {
         }
     }
 
+    /// Resolve the controller database to the same stable sidecar lock path
+    /// used by the daemon and direct CLI writers.
+    pub fn database_path(database: &Path) -> io::Result<PathBuf> {
+        let mut database = database.canonicalize()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if database.metadata()?.nlink() != 1 {
+                return Err(io::Error::other(
+                    "controller database has multiple hard links",
+                ));
+            }
+        }
+        database.as_mut_os_string().push(".publication.lock");
+        Ok(database)
+    }
+
+    pub fn for_database(database: &Path) -> io::Result<Self> {
+        Ok(Self::new(Self::database_path(database)?))
+    }
+
     pub fn acquire(&self) -> io::Result<PublicationGuard<'_>> {
         let local = self
             .local

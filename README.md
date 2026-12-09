@@ -55,7 +55,7 @@ sudo cargo run -p vnet-agent -- --db "$HOME/.local/share/vnet/vnet.db"
 
 ## Manual WireGuard overlay
 
-On each Linux host, apply the network to create its private router namespace. In each host's identity database, enroll the local node and its peers under the same network name used by `vnet apply`. The CLI derives the identity database from `--db`. For example, `/var/lib/vnet/vnet.db` uses `/var/lib/vnet/vnet.identity.db`.
+On each Linux host, apply the network to create its private router namespace. In each host's identity database, enroll the local node and its peers under the same network name used by `vnet apply`. The CLI derives the identity database from `--db` by default; use `--identity-db` or `VNET_IDENTITY_DB` to match a daemon configured with a custom path. For example, `/var/lib/vnet/vnet.db` uses `/var/lib/vnet/vnet.identity.db`.
 
 Keep all memberships managed on a host in its authoritative identity database. Enroll a distinct WireGuard key for each node and network membership. Give each router on a host a separate UDP listen port. Record the reachable endpoint for each membership. The authenticated endpoint and key-rotation APIs accept a `network` field. Specify the network whenever a node has multiple memberships.
 
