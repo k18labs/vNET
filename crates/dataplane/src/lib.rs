@@ -157,6 +157,26 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    pub fn dns_state_ready(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        for endpoint in endpoints {
+            self.check_scope(&endpoint.network)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::dns_state_ready(config, endpoints)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     pub fn gateway_ready(
         &self,
         config: &NetworkConfig,
@@ -405,6 +425,65 @@ mod linux {
 
     pub(super) fn dns_ready(config: &NetworkConfig) -> Result<bool, DataplaneError> {
         dns_owner::ready(&config.network.name, dns_bind(config))
+    }
+
+    fn resolver_file_matches(path: &std::path::Path, expected: &str) -> bool {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        let Ok(file) = options.open(path) else {
+            return false;
+        };
+        let Ok(metadata) = file.metadata() else {
+            return false;
+        };
+        if !metadata.is_file() || metadata.len() != expected.len() as u64 {
+            return false;
+        }
+        let mut actual = String::new();
+        file.take(expected.len() as u64 + 1)
+            .read_to_string(&mut actual)
+            .is_ok()
+            && actual == expected
+    }
+
+    fn resolver_file_absent(endpoint: &Endpoint) -> bool {
+        matches!(
+            fs::symlink_metadata(resolver_path(endpoint)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        )
+    }
+
+    pub(super) fn dns_state_ready(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        for endpoint in endpoints {
+            if endpoint.network != config.network.name {
+                return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
+            }
+        }
+        let enabled = config.dns.as_ref().is_some_and(|dns| dns.enabled);
+        if !enabled {
+            return Ok(
+                !owns_dns(&config.network.name) && endpoints.iter().all(resolver_file_absent)
+            );
+        }
+        if !dns_ready(config)? {
+            return Ok(false);
+        }
+        for endpoint in endpoints {
+            let (resolver, _, _) = transit_pair(endpoint)?;
+            let expected = format!("nameserver {resolver}\noptions attempts:1 timeout:1\n");
+            if !resolver_file_matches(&resolver_path(endpoint), &expected) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn reconcile_dns(
@@ -1424,6 +1503,29 @@ exec "$@""#,
             assert!(!paired_endpoint_links(&router, &endpoint, "r456"));
         }
 
+        #[test]
+        fn resolver_file_health_requires_exact_regular_file_contents() {
+            use std::os::unix::fs::symlink;
+
+            let root =
+                std::env::temp_dir().join(format!("vnet-resolver-health-{}", std::process::id()));
+            let path = root.join("resolv.conf");
+            let target = root.join("target.conf");
+            let expected = "nameserver 169.254.0.1\noptions attempts:1 timeout:1\n";
+            fs::create_dir_all(&root).unwrap();
+            assert!(!resolver_file_matches(&path, expected));
+
+            fs::write(&path, expected).unwrap();
+            assert!(resolver_file_matches(&path, expected));
+            fs::write(&path, "nameserver 127.0.0.1\n").unwrap();
+            assert!(!resolver_file_matches(&path, expected));
+            fs::write(&target, expected).unwrap();
+            fs::remove_file(&path).unwrap();
+            symlink(&target, &path).unwrap();
+            assert!(!resolver_file_matches(&path, expected));
+            fs::remove_dir_all(root).unwrap();
+        }
+
         fn forwarding(namespace: Option<&str>) -> String {
             let args = [
                 "sysctl",
@@ -1756,6 +1858,31 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
                 repaired,
                 "partial veth state was not repaired: {recovery:?}"
             );
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, nftables, and private DNS listener support"]
+        fn linux_backend_repairs_endpoint_resolver_file_drift() {
+            let network = format!("resolver-recovery-{}", std::process::id());
+            let (mut config, endpoint) = fixture(network.clone());
+            config.dns = Some(vnet_core::DnsSpec {
+                enabled: true,
+                domain: "example.test".into(),
+            });
+            let endpoints = [endpoint.clone()];
+            reconcile(&config, &endpoints).unwrap();
+            let path = resolver_path(&endpoint);
+            let writer = NetworkWriter::acquire(&network).unwrap();
+            assert!(writer.dns_state_ready(&config, &endpoints).unwrap());
+            fs::write(&path, "nameserver 127.0.0.1\n").unwrap();
+            assert!(!writer.dns_state_ready(&config, &endpoints).unwrap());
+            drop(writer);
+
+            reconcile(&config, &endpoints).unwrap();
+            let writer = NetworkWriter::acquire(&network).unwrap();
+            assert!(writer.dns_state_ready(&config, &endpoints).unwrap());
+            drop(writer);
+            remove_network(&network, &endpoints).unwrap();
         }
     }
 }

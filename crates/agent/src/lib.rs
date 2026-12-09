@@ -26,6 +26,9 @@ pub trait Dataplane: Send + Sync {
     fn dns_ready(&self, _config: &NetworkConfig) -> bool {
         false
     }
+    fn dns_state_ready(&self, _config: &NetworkConfig, _endpoints: &[Endpoint]) -> bool {
+        true
+    }
     fn gateway_ready(&self, _config: &NetworkConfig, _endpoints: &[Endpoint]) -> bool {
         false
     }
@@ -86,6 +89,9 @@ impl Dataplane for vnet_dataplane::NetworkWriter<'_> {
     fn dns_ready(&self, config: &NetworkConfig) -> bool {
         // Full reconciliation quarantines the router and records any persistent failure.
         self.dns_ready(config).unwrap_or(false)
+    }
+    fn dns_state_ready(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> bool {
+        self.dns_state_ready(config, endpoints).unwrap_or(false)
     }
     fn gateway_ready(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> bool {
         self.gateway_ready(config, endpoints).unwrap_or(false)
@@ -206,7 +212,7 @@ impl<D: Dataplane> Agent<D> {
                 .as_ref()
                 .is_some_and(|s| s.applied_revision == Some(revision) && s.status != "error")
             && !matches!(&desired, DesiredState::Present(state)
-                if state.config.dns.as_ref().is_some_and(|dns| dns.enabled) && !writer.dns_ready(&state.config))
+                if !writer.dns_state_ready(&state.config, &state.endpoints))
             && !matches!(&desired, DesiredState::Present(state)
                 if state.config.gateway.as_ref().is_some_and(|gateway| gateway.enabled)
                     && !writer.gateway_ready(&state.config, &state.endpoints))
@@ -318,6 +324,7 @@ mod tests {
     struct FakeDataplane {
         results: Mutex<VecDeque<Result<(), String>>>,
         endpoint_health: Mutex<VecDeque<bool>>,
+        dns_state_health: Mutex<VecDeque<bool>>,
         calls: Mutex<Vec<String>>,
         seen_endpoints: Mutex<Vec<Vec<String>>>,
         before_lock: Option<std::sync::Arc<std::sync::Barrier>>,
@@ -361,6 +368,18 @@ mod tests {
 
         fn endpoints_ready(&self, _endpoints: &[Endpoint]) -> bool {
             self.endpoint_health
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(true)
+        }
+
+        fn dns_ready(&self, _config: &NetworkConfig) -> bool {
+            true
+        }
+
+        fn dns_state_ready(&self, _config: &NetworkConfig, _endpoints: &[Endpoint]) -> bool {
+            self.dns_state_health
                 .lock()
                 .unwrap()
                 .pop_front()
@@ -666,6 +685,38 @@ mod tests {
             store,
             FakeDataplane {
                 endpoint_health: Mutex::new(VecDeque::from([true, false])),
+                ..FakeDataplane::default()
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(
+            *agent.dataplane().calls.lock().unwrap(),
+            ["reconcile:production", "reconcile:production"]
+        );
+    }
+
+    #[test]
+    fn same_revision_dns_resolver_drift_forces_reconciliation() {
+        let store = Store::in_memory().unwrap();
+        let mut desired = config();
+        desired.dns = Some(vnet_core::DnsSpec {
+            enabled: true,
+            domain: "example.test".into(),
+        });
+        store.apply(&desired).unwrap();
+        store
+            .create_endpoint("production", "frontend", "web")
+            .unwrap();
+        let agent = Agent::with_dataplane(
+            store,
+            FakeDataplane {
+                dns_state_health: Mutex::new(VecDeque::from([true, false])),
                 ..FakeDataplane::default()
             },
             Duration::from_secs(1),

@@ -2,6 +2,7 @@ use super::authority::*;
 use super::*;
 use std::{
     cell::{Cell, RefCell},
+    collections::VecDeque,
     os::unix::fs::PermissionsExt,
 };
 use vnet_overlay::{OverlayConfig, OverlayContext};
@@ -76,6 +77,7 @@ struct Router {
     during_apply: Cell<u64>,
     ttl: Cell<Option<Duration>>,
     owns_dns: Cell<bool>,
+    dns_state: RefCell<VecDeque<bool>>,
 }
 impl Router {
     fn step(&self, event: &'static str) -> Result<(), RemoteAgentError> {
@@ -172,6 +174,13 @@ impl RouterWriter for Router {
     fn dns(&self, _: &NetworkConfig) -> Result<bool, RemoteAgentError> {
         self.step("dns").map(|_| true)
     }
+    fn dns_state_ready(
+        &self,
+        config: &NetworkConfig,
+        _endpoints: &[Endpoint],
+    ) -> Result<bool, RemoteAgentError> {
+        Ok(self.dns(config)? && self.dns_state.borrow_mut().pop_front().unwrap_or(true))
+    }
     fn retire(&self, _: &OverlayContext) -> Result<(), RemoteAgentError> {
         self.step("retire")
     }
@@ -222,6 +231,27 @@ fn changed_authority_and_same_revision_healthy_renewal() {
     let mut restarted = Session::default();
     router.run(&f, &mut restarted, &r).unwrap();
     assert!(router.events.take().contains(&"policy"));
+}
+
+#[test]
+fn same_revision_dns_resolver_drift_reapplies_before_renewing_lease() {
+    let f = Fixture::new();
+    let router = Router::default();
+    let mut session = Session::default();
+    let response = f.response(7);
+    router.run(&f, &mut session, &response).unwrap();
+    router.events.take();
+    router.dns_state.borrow_mut().extend([false, true]);
+
+    assert_eq!(
+        router.run(&f, &mut session, &response).unwrap(),
+        ReportStatus::Applied
+    );
+    let repaired = router.events.take();
+    assert!(repaired.contains(&"close"));
+    assert!(repaired.contains(&"policy"));
+    assert!(repaired.contains(&"overlay"));
+    assert_eq!(repaired.last(), Some(&"arm"));
 }
 #[test]
 fn watermark_rejects_rollback_equivocation_and_controller_replacement_after_restart() {

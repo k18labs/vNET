@@ -243,6 +243,13 @@ pub(super) trait RouterWriter {
     }
     fn owns_dns(&self) -> bool;
     fn dns(&self, config: &NetworkConfig) -> Result<bool, Error>;
+    fn dns_state_ready(
+        &self,
+        config: &NetworkConfig,
+        _endpoints: &[Endpoint],
+    ) -> Result<bool, Error> {
+        self.dns(config)
+    }
     fn retire(&self, context: &OverlayContext) -> Result<(), Error>;
     fn remove(&self, endpoints: &[Endpoint]) -> Result<(), Error>;
 }
@@ -309,6 +316,13 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
     }
     fn dns(&self, config: &NetworkConfig) -> Result<bool, Error> {
         Ok(!config.dns.as_ref().is_some_and(|dns| dns.enabled) || self.dns_ready(config)?)
+    }
+    fn dns_state_ready(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, Error> {
+        Ok(self.dns_state_ready(config, endpoints)?)
     }
     fn retire(&self, context: &OverlayContext) -> Result<(), Error> {
         if self.router_present()? {
@@ -419,7 +433,7 @@ pub(super) fn apply(
                         "private DNS is owned by the exiting one-shot agent; run the resident agent",
                     ));
                 }
-                writer.dns(&network_config)
+                writer.dns_state_ready(&network_config, &endpoints)
             };
             let gateway_ready = || {
                 if network_config
