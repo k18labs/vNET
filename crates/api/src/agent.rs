@@ -369,11 +369,12 @@ mod tests {
     fn configured_router() -> (Router, Store, IdentityStore) {
         let store = Store::in_memory().unwrap();
         store.set_authority_controller(CONTROLLER).unwrap();
-        store.begin_authority_publication("node-a", "blue").unwrap();
+        let generation = store.begin_authority_publication("node-a", "blue").unwrap();
         store
             .publish_authority(
                 "node-a",
                 "blue",
+                generation,
                 &serde_json::json!({"state":"present","node":"node-a"}),
             )
             .unwrap();
@@ -527,11 +528,14 @@ mod tests {
     #[tokio::test]
     async fn status_rejects_foreign_grants_and_unscoped_identity_fields() {
         let (app, store, _) = configured_router();
+        let other_generation = store.begin_authority_publication("node-b", "blue").unwrap();
         let other = store
-            .begin_authority_publication("node-b", "blue")
-            .and_then(|_| {
-                store.publish_authority("node-b", "blue", &serde_json::json!({"state":"present"}))
-            })
+            .publish_authority(
+                "node-b",
+                "blue",
+                other_generation,
+                &serde_json::json!({"state":"present"}),
+            )
             .unwrap();
         let grant = store
             .issue_lease(

@@ -103,6 +103,8 @@ async fn main() -> Result<()> {
                 "invalid remote agent configuration"
             );
             store.set_authority_controller(&controller)?;
+            vnet_api::authority::recover_all(&store, &identity)
+                .context("failed to recover remote-agent authority before serving")?;
             Some(config)
         }
         (None, None) => None,

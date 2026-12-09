@@ -54,7 +54,16 @@ pub enum DataplaneError {
         disable: Box<DataplaneError>,
         guard: Box<DataplaneError>,
     },
+    #[error("network `{0}` is owned by a remote vNET agent")]
+    RemoteOwned(String),
+    #[error("remote authority operation failed: {0}")]
+    Authority(String),
 }
+
+#[cfg(target_os = "linux")]
+mod authority;
+#[cfg(target_os = "linux")]
+pub use authority::{LeaseGateState, RemoteNetworkWriter};
 
 /// Serializes one network's desired-state snapshot, dataplane mutation and acknowledgment.
 pub struct NetworkWriter<'a> {
@@ -67,9 +76,11 @@ impl<'a> NetworkWriter<'a> {
     pub fn acquire(network: &'a str) -> Result<Self, DataplaneError> {
         #[cfg(target_os = "linux")]
         {
+            let lock = linux::network_writer_lock(network)?;
+            authority::ensure_local_allowed(network)?;
             Ok(Self {
                 network,
-                _lock: linux::network_writer_lock(network)?,
+                _lock: lock,
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -409,7 +420,7 @@ mod linux {
         )
     }
 
-    fn checked(program: &str, args: &[&str]) -> Result<Output, DataplaneError> {
+    pub(super) fn checked(program: &str, args: &[&str]) -> Result<Output, DataplaneError> {
         let output = Command::new(program).args(args).output().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 DataplaneError::MissingCommand(program.into())
@@ -433,7 +444,11 @@ mod linux {
         Ok(output)
     }
 
-    fn checked_stdin(program: &str, args: &[&str], input: &str) -> Result<Output, DataplaneError> {
+    pub(super) fn checked_stdin(
+        program: &str,
+        args: &[&str],
+        input: &str,
+    ) -> Result<Output, DataplaneError> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -482,7 +497,7 @@ mod linux {
         Ok(output)
     }
 
-    fn ns_exists(name: &str) -> bool {
+    pub(super) fn ns_exists(name: &str) -> bool {
         Command::new("ip")
             .args(["netns", "list"])
             .output()
@@ -522,7 +537,7 @@ mod linux {
         Ok(())
     }
 
-    fn ensure_namespace(name: &str) -> Result<(), DataplaneError> {
+    pub(super) fn ensure_namespace(name: &str) -> Result<(), DataplaneError> {
         if !ns_exists(name) {
             checked("ip", &["netns", "add", name])?;
         }
@@ -950,6 +965,7 @@ mod linux {
     pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
         let registry = prepare(config, endpoints)?;
         let _lock = network_writer_lock(&config.network.name)?;
+        authority::ensure_local_allowed(&config.network.name)?;
         reconcile_locked(config, endpoints, &[], registry)
     }
 
@@ -994,6 +1010,7 @@ mod linux {
 
     pub fn remove_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError> {
         let _lock = network_writer_lock(&endpoint.network)?;
+        authority::ensure_local_allowed(&endpoint.network)?;
         remove_endpoint_locked(endpoint)
     }
 

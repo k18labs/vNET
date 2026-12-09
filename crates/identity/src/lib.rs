@@ -165,6 +165,39 @@ impl IdentityStore {
         })
     }
 
+    /// Reads the network scope stored for a token without consuming the token.
+    /// This lookup does not make an expired token usable; [`Self::enroll`] still
+    /// performs the authoritative expiry check and consumes expired tokens.
+    pub fn enrollment_network(&self, secret: &str) -> Result<String, IdentityError> {
+        validate_value(secret)?;
+        let hash = token_hash(secret);
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        guard
+            .query_row(
+                "SELECT network FROM enrollment_tokens WHERE token_hash=?1",
+                [hash.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(IdentityError::InvalidToken)
+    }
+
+    /// Returns the currently active network memberships for an identity in
+    /// sorted order. Call before revoking the identity when cleanup must visit
+    /// every affected network; inactive memberships are intentionally omitted.
+    pub fn membership_networks(&self, identity: &str) -> Result<Vec<String>, IdentityError> {
+        validate_value(identity)?;
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        let mut statement = guard.prepare(
+            "SELECT m.network FROM memberships m JOIN nodes n USING(identity)
+             WHERE m.identity=?1 AND n.active=1 ORDER BY m.network",
+        )?;
+        statement
+            .query_map([identity], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(IdentityError::from)
+    }
+
     /// Atomically consumes a token and creates its bound membership.
     pub fn enroll(
         &self,
@@ -893,6 +926,47 @@ mod tests {
             store.enroll(&expired.secret, KEY_B, 99),
             Err(IdentityError::InvalidToken)
         ));
+    }
+
+    #[test]
+    fn enrollment_network_lookup_is_non_consuming_and_membership_networks_are_active_only() {
+        let store = IdentityStore::in_memory().unwrap();
+        let blue = store
+            .issue_enrollment("blue", "node-a", &[prefix("10.0.0.0/24")], 200)
+            .unwrap();
+        assert_eq!(store.enrollment_network(&blue.secret).unwrap(), "blue");
+        assert_eq!(store.enrollment_network(&blue.secret).unwrap(), "blue");
+        store.enroll(&blue.secret, KEY_A, 100).unwrap();
+        assert!(matches!(
+            store.enrollment_network(&blue.secret),
+            Err(IdentityError::InvalidToken)
+        ));
+
+        let green = store
+            .issue_enrollment("green", "node-a", &[prefix("10.1.0.0/24")], 200)
+            .unwrap();
+        assert_eq!(store.enrollment_network(&green.secret).unwrap(), "green");
+        store.enroll(&green.secret, KEY_B, 100).unwrap();
+        assert_eq!(
+            store.membership_networks("node-a").unwrap(),
+            vec!["blue".to_owned(), "green".to_owned()]
+        );
+
+        let expired = store
+            .issue_enrollment("red", "node-b", &[prefix("10.2.0.0/24")], 100)
+            .unwrap();
+        assert_eq!(store.enrollment_network(&expired.secret).unwrap(), "red");
+        assert!(matches!(
+            store.enroll(&expired.secret, KEY_C, 100),
+            Err(IdentityError::ExpiredToken)
+        ));
+        assert!(matches!(
+            store.enrollment_network(&expired.secret),
+            Err(IdentityError::InvalidToken)
+        ));
+
+        store.revoke("node-a").unwrap();
+        assert!(store.membership_networks("node-a").unwrap().is_empty());
     }
 
     #[test]

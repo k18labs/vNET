@@ -1,0 +1,342 @@
+//! Build and publish node-scoped immutable authority snapshots.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    fmt,
+};
+use vnet_controller::{Store, StoreError};
+use vnet_core::{Endpoint, NetworkConfig};
+use vnet_identity::{AuthorizedPeer, IdentityError, IdentityStore};
+
+#[derive(Debug)]
+pub enum AuthorityError {
+    Store(StoreError),
+    Identity(IdentityError),
+    Serialization(String),
+    MissingGeneration { node: String, network: String },
+}
+
+impl fmt::Display for AuthorityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(error) => write!(f, "authority storage failed: {error}"),
+            Self::Identity(error) => write!(f, "authority identity lookup failed: {error}"),
+            Self::Serialization(error) => {
+                write!(f, "authority snapshot serialization failed: {error}")
+            }
+            Self::MissingGeneration { node, network } => {
+                write!(f, "authority generation is missing for {node}/{network}")
+            }
+        }
+    }
+}
+
+impl Error for AuthorityError {}
+
+impl From<StoreError> for AuthorityError {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl From<IdentityError> for AuthorityError {
+    fn from(error: IdentityError) -> Self {
+        Self::Identity(error)
+    }
+}
+
+/// Mark every known assignment and current active member dirty before changing
+/// policy or membership in its source store. Calling this again after a new member
+/// becomes active creates its dirty row before publication.
+pub fn mark_network_dirty(
+    store: &Store,
+    identity: &IdentityStore,
+    network: &str,
+) -> Result<BTreeMap<String, i64>, AuthorityError> {
+    if store.authority_controller()?.is_none() {
+        return Ok(BTreeMap::new());
+    }
+
+    let assignments = store.authority_assignments(Some(network))?;
+    let active_peers = identity.authorized_peers(network)?;
+    let mut nodes: BTreeSet<String> = assignments.into_iter().map(|row| row.node).collect();
+    nodes.extend(active_peers.into_iter().map(|peer| peer.identity));
+    let mut generations = BTreeMap::new();
+    for node in nodes {
+        let generation = store.begin_authority_publication(&node, network)?;
+        generations.insert(node, generation);
+    }
+    Ok(generations)
+}
+
+/// Recompute the complete authority payload for each previously assigned or
+/// currently active node in a network. A clean assignment whose content changed
+/// is rejected by `publish_authority`, which requires callers to dirty it first.
+pub fn publish_network(
+    store: &Store,
+    identity: &IdentityStore,
+    network: &str,
+    generations: &BTreeMap<String, i64>,
+) -> Result<(), AuthorityError> {
+    if store.authority_controller()?.is_none() {
+        return Ok(());
+    }
+
+    let assignments = store.authority_assignments(Some(network))?;
+    let active_peers = identity.authorized_peers(network)?;
+    let current_config = store
+        .networks()?
+        .into_iter()
+        .find(|(name, _, _)| name == network)
+        .map(|(_, _, config)| config);
+
+    let mut peer_by_node = active_peers
+        .iter()
+        .cloned()
+        .map(|peer| (peer.identity.clone(), peer))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut nodes: BTreeSet<String> = assignments.into_iter().map(|row| row.node).collect();
+    nodes.extend(peer_by_node.keys().cloned());
+
+    for node in nodes {
+        let generation = ensure_authority_assignment(store, &node, network, generations)?;
+        let Some(config) = current_config.as_ref() else {
+            store.publish_authority(&node, network, generation, &withdrawn_payload())?;
+            continue;
+        };
+        let Some(local_peer) = peer_by_node.remove(&node) else {
+            store.publish_authority(&node, network, generation, &withdrawn_payload())?;
+            continue;
+        };
+        let endpoints = store.assigned_endpoints(&node, network)?;
+        let payload = present_payload(config, &endpoints, &local_peer, &active_peers)?;
+        store.publish_authority(&node, network, generation, &payload)?;
+    }
+    Ok(())
+}
+
+fn ensure_authority_assignment(
+    store: &Store,
+    node: &str,
+    network: &str,
+    generations: &BTreeMap<String, i64>,
+) -> Result<i64, AuthorityError> {
+    if store.authority_assignment(node, network)?.is_some() {
+        return generations
+            .get(node)
+            .copied()
+            .ok_or_else(|| AuthorityError::MissingGeneration {
+                node: node.into(),
+                network: network.into(),
+            });
+    }
+    Ok(store.begin_authority_publication(node, network)?)
+}
+
+/// Recover every desired network and every network that has a prior assignment.
+/// Dirty rows are recomputed from current sources. A clean row that no longer
+/// matches those sources causes `publish_network` to fail closed.
+pub fn recover_all(store: &Store, identity: &IdentityStore) -> Result<(), AuthorityError> {
+    if store.authority_controller()?.is_none() {
+        return Ok(());
+    }
+    let mut networks: BTreeSet<String> = store.desired_network_names()?.into_iter().collect();
+    let assignments = store.authority_assignments(None)?;
+    networks.extend(
+        assignments
+            .iter()
+            .map(|assignment| assignment.network.clone()),
+    );
+    for network in networks {
+        let generations = assignments
+            .iter()
+            .filter(|assignment| assignment.network == network)
+            .map(|assignment| (assignment.node.clone(), assignment.generation))
+            .collect();
+        publish_network(store, identity, &network, &generations)?;
+    }
+    Ok(())
+}
+
+fn present_payload(
+    config: &NetworkConfig,
+    endpoints: &[Endpoint],
+    local_peer: &AuthorizedPeer,
+    all_peers: &[AuthorizedPeer],
+) -> Result<serde_json::Value, AuthorityError> {
+    let network_config = serde_json::to_value(config)
+        .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
+    let endpoints = serde_json::to_value(endpoints)
+        .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
+    let local_node = serde_json::json!({
+        "identity": local_peer.identity,
+        "tunnelPublicKey": local_peer.tunnel_public_key,
+        "endpoint": local_peer.endpoint,
+        "allowedPrefixes": local_peer.allowed_prefixes,
+    });
+    let peers = all_peers
+        .iter()
+        .filter(|peer| peer.identity != local_peer.identity)
+        .map(|peer| {
+            serde_json::json!({
+                "identity": peer.identity,
+                "tunnelPublicKey": peer.tunnel_public_key,
+                "endpoint": peer.endpoint,
+                "allowedPrefixes": peer.allowed_prefixes,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "schemaVersion": 1,
+        "state": "present",
+        "networkConfig": network_config,
+        "endpoints": endpoints,
+        "localNode": local_node,
+        "peers": peers,
+    }))
+}
+
+fn withdrawn_payload() -> serde_json::Value {
+    serde_json::json!({"schemaVersion":1,"state":"withdrawn"})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ipnet::IpNet;
+    use std::str::FromStr;
+
+    const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+    const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+
+    fn config() -> NetworkConfig {
+        NetworkConfig {
+            network: vnet_core::NetworkSpec {
+                name: "blue".into(),
+                cidr: IpNet::from_str("10.0.0.0/16").unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![vnet_core::SubnetSpec {
+                name: "workloads".into(),
+                cidr: IpNet::from_str("10.0.1.0/24").unwrap(),
+            }],
+            policies: vec![],
+            dns: None,
+            gateway: None,
+        }
+    }
+
+    fn add_member(identity: &IdentityStore, node: &str, key: &str, prefix: &str) {
+        let enrollment = identity
+            .issue_enrollment("blue", node, &[prefix.parse().unwrap()], 200)
+            .unwrap();
+        identity.enroll(&enrollment.secret, key, 100).unwrap();
+    }
+
+    fn stores() -> (Store, IdentityStore) {
+        let store = Store::in_memory().unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        store.apply(&config()).unwrap();
+        let identity = IdentityStore::in_memory().unwrap();
+        add_member(&identity, "node-a", KEY_A, "10.1.0.0/24");
+        add_member(&identity, "node-b", KEY_B, "10.2.0.0/24");
+        (store, identity)
+    }
+
+    #[test]
+    fn publishes_present_snapshots_for_all_active_members_with_local_scope() {
+        let (store, identity) = stores();
+        let endpoint = store.create_endpoint("blue", "workloads", "api").unwrap();
+        store
+            .set_agent_endpoints("node-a", "blue", std::slice::from_ref(&endpoint.id))
+            .unwrap();
+        let generations = BTreeMap::from([(
+            "node-a".to_owned(),
+            store
+                .authority_assignment("node-a", "blue")
+                .unwrap()
+                .unwrap()
+                .generation,
+        )]);
+
+        publish_network(&store, &identity, "blue", &generations).unwrap();
+
+        let a = store.current_authority("node-a", "blue").unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&a.payload).unwrap();
+        assert_eq!(payload["schemaVersion"], 1);
+        assert_eq!(payload["state"], "present");
+        assert_eq!(payload["localNode"]["identity"], "node-a");
+        assert_eq!(payload["endpoints"][0]["id"], endpoint.id);
+        assert_eq!(payload["peers"][0]["identity"], "node-b");
+
+        let b = store.current_authority("node-b", "blue").unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&b.payload).unwrap();
+        assert_eq!(payload["localNode"]["identity"], "node-b");
+        assert_eq!(payload["endpoints"].as_array().unwrap().len(), 0);
+        assert_eq!(payload["peers"][0]["identity"], "node-a");
+    }
+
+    #[test]
+    fn dirty_marking_includes_prior_assignments_and_active_members() {
+        let (store, identity) = stores();
+        let generation = store
+            .begin_authority_publication("old-node", "blue")
+            .unwrap();
+        store
+            .publish_authority("old-node", "blue", generation, &withdrawn_payload())
+            .unwrap();
+
+        let generations = mark_network_dirty(&store, &identity, "blue").unwrap();
+
+        for node in ["old-node", "node-a", "node-b"] {
+            assert!(
+                store
+                    .authority_assignment(node, "blue")
+                    .unwrap()
+                    .unwrap()
+                    .dirty
+            );
+        }
+        assert_eq!(generations.len(), 3);
+    }
+
+    #[test]
+    fn recovery_publishes_withdrawal_and_rejects_unmarked_source_drift() {
+        let (store, identity) = stores();
+        publish_network(&store, &identity, "blue", &BTreeMap::new()).unwrap();
+        let before = store.current_authority("node-b", "blue").unwrap().unwrap();
+
+        mark_network_dirty(&store, &identity, "blue").unwrap();
+        identity.revoke("node-b").unwrap();
+        recover_all(&store, &identity).unwrap();
+        let withdrawn = store.current_authority("node-b", "blue").unwrap().unwrap();
+        let payload: serde_json::Value = serde_json::from_str(&withdrawn.payload).unwrap();
+        assert!(withdrawn.revision > before.revision);
+        assert_eq!(payload, withdrawn_payload());
+
+        // A source update without the dirty bracket cannot silently replace a clean view.
+        identity
+            .set_membership_endpoint(Some("blue"), "node-a", "127.0.0.1:51820".parse().unwrap())
+            .unwrap();
+        assert!(recover_all(&store, &identity).is_err());
+        assert!(
+            !store
+                .authority_assignment("node-a", "blue")
+                .unwrap()
+                .unwrap()
+                .dirty
+        );
+    }
+
+    #[test]
+    fn disabled_remote_authority_is_a_no_op() {
+        let store = Store::in_memory().unwrap();
+        let identity = IdentityStore::in_memory().unwrap();
+        let generations = mark_network_dirty(&store, &identity, "blue").unwrap();
+        publish_network(&store, &identity, "blue", &generations).unwrap();
+        recover_all(&store, &identity).unwrap();
+        assert!(store.authority_assignments(None).unwrap().is_empty());
+    }
+}

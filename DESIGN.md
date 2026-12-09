@@ -1,9 +1,9 @@
 # vNET — Technical Design Specification
 
 **Organization:** K18Labs  
-**Repository:** `k18labs/vnet` (proposed)  
+**Repository:** [`k18labs/vNET`](https://github.com/k18labs/vNET)
 **Specification:** 0.1.0-draft  
-**Status:** Proposed architecture; not implemented or security-audited
+**Status:** Target architecture; partially implemented and not security-audited
 
 ## 1. Vision
 

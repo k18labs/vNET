@@ -1,6 +1,7 @@
 //! Authenticated, local-only versioned management API.
 
 pub mod agent;
+pub mod authority;
 
 use axum::{
     Json, Router,
@@ -208,6 +209,7 @@ impl std::error::Error for TokenError {}
 struct ApiState {
     store: Store,
     identity: Option<IdentityStore>,
+    authority_publication_lock: Arc<Mutex<()>>,
 }
 
 pub fn router(store: Store, token: ApiToken) -> Router {
@@ -296,6 +298,10 @@ fn build_router(
             .route(
                 "/v1/identity/networks/{network}/nodes/{identity}/agent-credential",
                 axum::routing::delete(revoke_agent_credential),
+            )
+            .route(
+                "/v1/identity/networks/{network}/nodes/{identity}/endpoints",
+                get(get_agent_endpoints).put(set_agent_endpoints),
             );
     }
     let api = api
@@ -307,7 +313,11 @@ fn build_router(
             authorize,
         ))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
-        .with_state(ApiState { store, identity });
+        .with_state(ApiState {
+            store,
+            identity,
+            authority_publication_lock: Arc::new(Mutex::new(())),
+        });
 
     Router::new()
         .route(
@@ -450,7 +460,10 @@ async fn apply_network(
     Json(config): Json<vnet_core::NetworkConfig>,
 ) -> Result<Response, ApiError> {
     let expected = optional_if_match(&headers)?;
-    let result = s.store.apply_if_revision(&config, expected)?;
+    let network = config.network.name.clone();
+    let result = mutate_network_authority(&s, &network, || {
+        s.store.apply_if_revision(&config, expected)
+    })?;
     Ok((
         StatusCode::ACCEPTED,
         [(header::ETAG, etag(result.revision))],
@@ -490,9 +503,10 @@ async fn delete_endpoint(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let expected = required_if_match(&headers, &network)?;
-    let removed = s
-        .store
-        .remove_endpoint_if_revision(&network, &endpoint, expected)?;
+    let removed = publish_after_store_mutation(&s, &network, || {
+        s.store
+            .remove_endpoint_if_revision(&network, &endpoint, expected)
+    })?;
     Ok((
         StatusCode::ACCEPTED,
         [(header::ETAG, etag(expected + 1))],
@@ -507,7 +521,9 @@ async fn delete_network(
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let expected = required_if_match(&headers, &name)?;
-    s.store.remove_network_if_revision(&name, expected)?;
+    publish_after_store_mutation(&s, &name, || {
+        s.store.remove_network_if_revision(&name, expected)
+    })?;
     Ok((
         StatusCode::ACCEPTED,
         Json(serde_json::json!({"network":name,"status":"deleting"})),
@@ -577,11 +593,18 @@ async fn enroll_node(
     State(s): State<ApiState>,
     Json(body): Json<EnrollNode>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let node = s
+    let identity_store = s
         .identity
         .as_ref()
-        .expect("identity routes require an identity store")
-        .enroll(&body.token, &body.tunnel_public_key, unix_time_seconds()?)?;
+        .expect("identity routes require an identity store");
+    let _authority_guard = s
+        .authority_publication_lock
+        .lock()
+        .expect("authority publication mutex poisoned");
+    let network = identity_store.enrollment_network(&body.token)?;
+    let generations = authority::mark_network_dirty(&s.store, identity_store, &network)?;
+    let node = identity_store.enroll(&body.token, &body.tunnel_public_key, unix_time_seconds()?)?;
+    authority::publish_network(&s.store, identity_store, &network, &generations)?;
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({
@@ -613,10 +636,24 @@ async fn set_identity_endpoint(
     Path(identity): Path<String>,
     Json(body): Json<SetIdentityEndpoint>,
 ) -> Result<StatusCode, ApiError> {
-    s.identity
+    let identity_store = s
+        .identity
         .as_ref()
-        .expect("identity routes require an identity store")
-        .set_membership_endpoint(body.network.as_deref(), &identity, body.endpoint)?;
+        .expect("identity routes require an identity store");
+    mutate_identity_authority(
+        &s,
+        || match body.network.clone() {
+            Some(network) => Ok(vec![network]),
+            None => identity_store.membership_networks(&identity),
+        },
+        || {
+            identity_store.set_membership_endpoint(
+                body.network.as_deref(),
+                &identity,
+                body.endpoint,
+            )
+        },
+    )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -625,15 +662,25 @@ async fn rotate_identity_key(
     Path(identity): Path<String>,
     Json(body): Json<RotateIdentityKey>,
 ) -> Result<StatusCode, ApiError> {
-    s.identity
+    let identity_store = s
+        .identity
         .as_ref()
-        .expect("identity routes require an identity store")
-        .rotate_membership_key(
-            body.network.as_deref(),
-            &identity,
-            &body.expected_current_key,
-            &body.new_key,
-        )?;
+        .expect("identity routes require an identity store");
+    mutate_identity_authority(
+        &s,
+        || match body.network.clone() {
+            Some(network) => Ok(vec![network]),
+            None => identity_store.membership_networks(&identity),
+        },
+        || {
+            identity_store.rotate_membership_key(
+                body.network.as_deref(),
+                &identity,
+                &body.expected_current_key,
+                &body.new_key,
+            )
+        },
+    )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -641,10 +688,15 @@ async fn revoke_identity(
     State(s): State<ApiState>,
     Path(identity): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    s.identity
+    let identity_store = s
+        .identity
         .as_ref()
-        .expect("identity routes require an identity store")
-        .revoke(&identity)?;
+        .expect("identity routes require an identity store");
+    mutate_identity_authority(
+        &s,
+        || identity_store.membership_networks(&identity),
+        || identity_store.revoke(&identity),
+    )?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -716,6 +768,138 @@ async fn revoke_agent_credential(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SetAgentEndpoints {
+    endpoint_ids: Vec<String>,
+}
+
+async fn get_agent_endpoints(
+    State(s): State<ApiState>,
+    Path((network, identity)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let peers = s
+        .identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .authorized_peers(&network)?;
+    if !peers.iter().any(|peer| peer.identity == identity) {
+        return Err(IdentityError::NodeNotFound(identity).into());
+    }
+    let endpoints = s.store.assigned_endpoints(&identity, &network)?;
+    Ok(Json(
+        serde_json::json!({"network":network,"identity":identity,"items":endpoints}),
+    ))
+}
+
+async fn set_agent_endpoints(
+    State(s): State<ApiState>,
+    Path((network, identity)): Path<(String, String)>,
+    Json(body): Json<SetAgentEndpoints>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _authority_guard = s
+        .authority_publication_lock
+        .lock()
+        .expect("authority publication mutex poisoned");
+    let peers = s
+        .identity
+        .as_ref()
+        .expect("identity routes require an identity store")
+        .authorized_peers(&network)?;
+    if !peers.iter().any(|peer| peer.identity == identity) {
+        return Err(IdentityError::NodeNotFound(identity).into());
+    }
+    s.store
+        .set_agent_endpoints(&identity, &network, &body.endpoint_ids)?;
+    let generations = current_authority_generations(&s.store, &network)?;
+    if let Some(identity_store) = s.identity.as_ref() {
+        authority::publish_network(&s.store, identity_store, &network, &generations)?;
+    }
+    let endpoints = s.store.assigned_endpoints(&identity, &network)?;
+    Ok(Json(
+        serde_json::json!({"network":network,"identity":identity,"items":endpoints}),
+    ))
+}
+
+fn current_authority_generations(
+    store: &Store,
+    network: &str,
+) -> Result<std::collections::BTreeMap<String, i64>, ApiError> {
+    Ok(store
+        .authority_assignments(Some(network))?
+        .into_iter()
+        .map(|assignment| (assignment.node, assignment.generation))
+        .collect())
+}
+
+fn mutate_network_authority<T>(
+    state: &ApiState,
+    network: &str,
+    operation: impl FnOnce() -> Result<T, StoreError>,
+) -> Result<T, ApiError> {
+    let _authority_guard = state
+        .authority_publication_lock
+        .lock()
+        .expect("authority publication mutex poisoned");
+    let generations = if let Some(identity) = state.identity.as_ref() {
+        authority::mark_network_dirty(&state.store, identity, network)?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let result = operation();
+    if let Some(identity) = state.identity.as_ref() {
+        authority::publish_network(&state.store, identity, network, &generations)?;
+    }
+    result.map_err(ApiError::from)
+}
+
+fn publish_after_store_mutation<T>(
+    state: &ApiState,
+    network: &str,
+    operation: impl FnOnce() -> Result<T, StoreError>,
+) -> Result<T, ApiError> {
+    let _authority_guard = state
+        .authority_publication_lock
+        .lock()
+        .expect("authority publication mutex poisoned");
+    let result = operation();
+    if let Some(identity) = state.identity.as_ref() {
+        let generations = current_authority_generations(&state.store, network)?;
+        authority::publish_network(&state.store, identity, network, &generations)?;
+    }
+    result.map_err(ApiError::from)
+}
+
+fn mutate_identity_authority<T>(
+    state: &ApiState,
+    network_lookup: impl FnOnce() -> Result<Vec<String>, IdentityError>,
+    operation: impl FnOnce() -> Result<T, IdentityError>,
+) -> Result<T, ApiError> {
+    let _authority_guard = state
+        .authority_publication_lock
+        .lock()
+        .expect("authority publication mutex poisoned");
+    let networks = network_lookup()?;
+    let mut generations = std::collections::BTreeMap::new();
+    if let Some(identity) = state.identity.as_ref() {
+        for network in &networks {
+            generations.insert(
+                network.clone(),
+                authority::mark_network_dirty(&state.store, identity, network)?,
+            );
+        }
+    }
+    let result = operation();
+    if let Some(identity) = state.identity.as_ref() {
+        for network in &networks {
+            if let Some(network_generations) = generations.get(network) {
+                authority::publish_network(&state.store, identity, network, network_generations)?;
+            }
+        }
+    }
+    result.map_err(ApiError::from)
+}
+
 async fn identity_peers(
     State(s): State<ApiState>,
     Path(network): Path<String>,
@@ -759,6 +943,7 @@ enum ApiError {
     Store(StoreError),
     Identity(IdentityError),
     Protocol(ProtocolError),
+    Authority(authority::AuthorityError),
 }
 impl From<StoreError> for ApiError {
     fn from(value: StoreError) -> Self {
@@ -775,12 +960,25 @@ impl From<IdentityError> for ApiError {
         Self::Identity(value)
     }
 }
+impl From<authority::AuthorityError> for ApiError {
+    fn from(value: authority::AuthorityError) -> Self {
+        Self::Authority(value)
+    }
+}
 impl axum::response::IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         let error = match self {
             ApiError::Store(error) => error,
             ApiError::Protocol(error) => return error.into_response(),
             ApiError::Identity(error) => return identity_error(error),
+            ApiError::Authority(error) => {
+                let _ = error;
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({"error":{"code":"authority_publication_unavailable","message":"authority publication is pending; agents remain blocked"}})),
+                )
+                    .into_response();
+            }
         };
         if let StoreError::RevisionMismatch {
             expected, current, ..
@@ -797,12 +995,14 @@ impl axum::response::IntoResponse for ApiError {
             | StoreError::EndpointNotFound { .. }
             | StoreError::SubnetNotFound { .. } => StatusCode::NOT_FOUND,
             StoreError::EndpointExists(_)
+            | StoreError::EndpointAssigned { .. }
             | StoreError::EndpointDeletionPending(_)
             | StoreError::Exhausted(_)
             | StoreError::TransitSlotsExhausted(_)
             | StoreError::DeletionPending(_)
             | StoreError::NetworkInUse(_) => StatusCode::CONFLICT,
             StoreError::Validation(_) => StatusCode::BAD_REQUEST,
+            StoreError::InvalidEndpointAssignment => StatusCode::BAD_REQUEST,
             StoreError::PreconditionRequired(_) => PRECONDITION_REQUIRED,
             StoreError::RevisionMismatch { .. } => unreachable!(),
             _ => StatusCode::INTERNAL_SERVER_ERROR,
