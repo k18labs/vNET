@@ -84,6 +84,21 @@ if [[ "$ready" != true ]]; then
   exit 1
 fi
 
+assert_policy_counter() {
+  local policy="$1"
+  local output
+  output="$("$bin" --db "$db" stats --live)"
+  if ! grep -F "$network/$policy: packets=" <<<"$output" | grep -Eq 'packets=[1-9][0-9]* bytes=[1-9][0-9]*'; then
+    echo "live policy counters did not report traffic for $policy" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+}
+
+# Check both an allowed flow and an explicitly denied flow against the live
+# kernel counters, not just the parser's synthetic nftables fixture.
+assert_policy_counter "front-to-back-http"
+
 # Two independent routing namespaces can own identical prefixes and addresses.
 # Each client must reach its own endpoint and never the same-address peer in the
 # other network context.
@@ -212,6 +227,7 @@ if ip netns exec "$client_ns" curl -fsS --max-time 2 http://10.250.2.2:18080/ >/
   echo "explicit deny did not override allow" >&2
   exit 1
 fi
+assert_policy_counter "deny-front-to-back-http"
 kill "$server_pid" 2>/dev/null || true
 wait "$server_pid" 2>/dev/null || true
 server_pid=""
