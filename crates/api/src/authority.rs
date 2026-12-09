@@ -5,7 +5,7 @@ use std::{
     error::Error,
     fmt,
 };
-use vnet_controller::{DesiredState, Store, StoreError};
+use vnet_controller::{Store, StoreError};
 use vnet_core::{Endpoint, NetworkConfig};
 use vnet_identity::{AuthorizedPeer, IdentityError, IdentityStore};
 
@@ -79,17 +79,6 @@ pub fn publish_network(
     network: &str,
     generations: &BTreeMap<String, i64>,
 ) -> Result<(), AuthorityError> {
-    publish_network_with_retirements(store, identity, network, generations, &BTreeMap::new())
-}
-
-/// Publish snapshots with endpoint ownership changes captured before mutation.
-pub fn publish_network_with_retirements(
-    store: &Store,
-    identity: &IdentityStore,
-    network: &str,
-    generations: &BTreeMap<String, i64>,
-    extra_retirements: &BTreeMap<String, Vec<Endpoint>>,
-) -> Result<(), AuthorityError> {
     if store.authority_controller()?.is_none() {
         return Ok(());
     }
@@ -101,12 +90,6 @@ pub fn publish_network_with_retirements(
         .into_iter()
         .find(|(name, _, _)| name == network)
         .map(|(_, _, config)| config);
-    let desired_state = store.desired_state(network)?;
-    let removed_endpoints = match &desired_state {
-        Some(DesiredState::Present(state)) => state.removed_endpoints.clone(),
-        Some(DesiredState::Removed(state)) => state.endpoints.clone(),
-        None => Vec::new(),
-    };
 
     let mut peer_by_node = active_peers
         .iter()
@@ -118,34 +101,24 @@ pub fn publish_network_with_retirements(
 
     for node in nodes {
         let generation = ensure_authority_assignment(store, &node, network, generations)?;
-        let Some(config) = current_config.as_ref() else {
-            let mut retired = store.assigned_endpoints(&node, network)?;
-            retired.extend(removed_endpoints.iter().cloned());
-            retired.sort_by(|a, b| a.id.cmp(&b.id));
-            retired.dedup_by(|a, b| a.id == b.id);
-            store.publish_authority(&node, network, generation, &withdrawn_payload(&retired)?)?;
-            continue;
-        };
-        let Some(local_peer) = peer_by_node.remove(&node) else {
-            let mut retired = store.assigned_endpoints(&node, network)?;
-            retired.extend(removed_endpoints.iter().cloned());
-            retired.sort_by(|a, b| a.id.cmp(&b.id));
-            retired.dedup_by(|a, b| a.id == b.id);
-            store.publish_authority(&node, network, generation, &withdrawn_payload(&retired)?)?;
-            continue;
-        };
         let endpoints = store.assigned_endpoints(&node, network)?;
-        let mut retire_on_node = removed_endpoints.clone();
-        retire_on_node.extend(extra_retirements.get(&node).into_iter().flatten().cloned());
+        let mut retire_on_node = store.retired_agent_endpoints(&node, network)?;
+        let present = current_config.as_ref().zip(peer_by_node.remove(&node));
+        if present.is_none() {
+            retire_on_node.extend(endpoints.iter().cloned());
+        }
         retire_on_node.sort_by(|a, b| a.id.cmp(&b.id));
         retire_on_node.dedup_by(|a, b| a.id == b.id);
-        let payload = present_payload(
-            config,
-            &endpoints,
-            &retire_on_node,
-            &local_peer,
-            &active_peers,
-        )?;
+        let payload = match present {
+            Some((config, local_peer)) => present_payload(
+                config,
+                &endpoints,
+                &retire_on_node,
+                &local_peer,
+                &active_peers,
+            )?,
+            None => withdrawn_payload(&retire_on_node)?,
+        };
         store.publish_authority(&node, network, generation, &payload)?;
     }
     Ok(())
@@ -360,6 +333,9 @@ mod tests {
         publish_network(&store, &identity, "blue", &generations).unwrap();
 
         store.remove_endpoint("blue", "api").unwrap();
+        store
+            .acknowledge_present("blue", store.get_network("blue").unwrap().0)
+            .unwrap();
         let generations = store
             .authority_assignments(Some("blue"))
             .unwrap()
@@ -373,6 +349,92 @@ mod tests {
             let payload: serde_json::Value = serde_json::from_str(&snapshot.payload).unwrap();
             assert_eq!(payload["removedEndpoints"][0]["id"], endpoint.id);
         }
+    }
+
+    #[test]
+    fn unassignment_recovery_retains_cleanup_until_acknowledged_or_reassigned() {
+        let path =
+            std::env::temp_dir().join(format!("vnet-retirement-{}.sqlite", std::process::id()));
+        let store = Store::open(&path).unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        store.apply(&config()).unwrap();
+        let identity = IdentityStore::in_memory().unwrap();
+        add_member(&identity, "node-a", KEY_A, "10.0.1.0/24");
+        add_member(&identity, "node-b", KEY_B, "10.0.2.0/24");
+        let a = store.create_endpoint("blue", "workloads", "a").unwrap();
+        let b = store.create_endpoint("blue", "workloads", "b").unwrap();
+        store
+            .set_agent_endpoints("node-a", "blue", &[a.id.clone(), b.id.clone()])
+            .unwrap();
+        recover_all(&store, &identity).unwrap();
+        store
+            .set_agent_endpoints("node-a", "blue", std::slice::from_ref(&b.id))
+            .unwrap();
+        drop(store); // The assignment committed before publication.
+        let store = Store::open(&path).unwrap();
+        recover_all(&store, &identity).unwrap();
+        let payload = |node: &str| {
+            let snap = store.current_authority(node, "blue").unwrap().unwrap();
+            serde_json::from_str::<serde_json::Value>(&snap.payload).unwrap()
+        };
+        assert_eq!(payload("node-a")["removedEndpoints"][0]["id"], a.id);
+        assert_eq!(payload("node-a")["endpoints"][0]["id"], b.id);
+        assert_eq!(payload("node-b")["removedEndpoints"], serde_json::json!([]));
+        recover_all(&store, &identity).unwrap();
+        store.set_agent_endpoints("node-a", "blue", &[]).unwrap();
+        recover_all(&store, &identity).unwrap();
+        assert_eq!(
+            payload("node-a")["removedEndpoints"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        store
+            .set_agent_endpoints("node-a", "blue", std::slice::from_ref(&a.id))
+            .unwrap();
+        recover_all(&store, &identity).unwrap();
+        assert_eq!(
+            payload("node-a")["removedEndpoints"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(payload("node-a")["removedEndpoints"][0]["id"], b.id);
+        let grant = store
+            .issue_lease("node-a", "blue", "acknowledge", 30, 100)
+            .unwrap();
+        let rev = grant.snapshot.revision;
+        store
+            .record_agent_status(
+                &vnet_controller::AgentStatusReport {
+                    controller: "controller-a".into(),
+                    node: "node-a".into(),
+                    network: "blue".into(),
+                    grant_id: grant.grant_id,
+                    report_sequence: 1,
+                    observed_revision: rev,
+                    applied_revision: Some(rev),
+                    status: "applied".into(),
+                    received_at: 101,
+                },
+                101,
+            )
+            .unwrap();
+        recover_all(&store, &identity).unwrap();
+        store.set_agent_endpoints("node-a", "blue", &[]).unwrap();
+        recover_all(&store, &identity).unwrap();
+        assert_eq!(
+            payload("node-a")["removedEndpoints"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(payload("node-a")["removedEndpoints"][0]["id"], a.id);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

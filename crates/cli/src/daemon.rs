@@ -8,6 +8,7 @@ use axum::{
 use clap::Parser;
 use rustls::{
     RootCertStore, ServerConfig,
+    pki_types::pem::PemObject,
     pki_types::{CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
 };
@@ -218,7 +219,7 @@ fn build_tls_config(paths: &TlsPaths) -> Result<axum_server::tls_rustls::RustlsC
             paths.certificate.display()
         )
     })?;
-    let certificates = rustls_pemfile::certs(&mut std::io::BufReader::new(certificate_file))
+    let certificates = CertificateDer::pem_reader_iter(std::io::BufReader::new(certificate_file))
         .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()?;
     anyhow::ensure!(
         !certificates.is_empty(),
@@ -246,7 +247,9 @@ fn build_tls_config(paths: &TlsPaths) -> Result<axum_server::tls_rustls::RustlsC
         );
     }
     let private_key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut std::io::BufReader::new(key_file))?
+        PrivateKeyDer::pem_reader_iter(std::io::BufReader::new(key_file))
+            .next()
+            .transpose()?
             .context("TLS private key file contains no supported private key")?;
 
     let ca_file = File::open(&paths.client_ca).with_context(|| {
@@ -255,7 +258,7 @@ fn build_tls_config(paths: &TlsPaths) -> Result<axum_server::tls_rustls::RustlsC
             paths.client_ca.display()
         )
     })?;
-    let ca_certificates = rustls_pemfile::certs(&mut std::io::BufReader::new(ca_file))
+    let ca_certificates = CertificateDer::pem_reader_iter(std::io::BufReader::new(ca_file))
         .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()?;
     anyhow::ensure!(
         !ca_certificates.is_empty(),

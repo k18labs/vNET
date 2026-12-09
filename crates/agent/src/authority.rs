@@ -215,9 +215,15 @@ pub(super) struct Session {
     policy_fingerprint: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProcessLifetime {
+    OneShot,
+    Resident,
+}
+
 pub(super) trait RouterWriter {
     fn close(&self) -> Result<(), Error>;
-    fn arm(&self, remaining: Duration) -> Result<(), Error>;
+    fn arm(&self, remaining: &dyn Fn() -> Result<Duration, Error>) -> Result<(), Error>;
     fn gate(&self) -> Result<LeaseGateState, Error>;
     fn policy(
         &self,
@@ -228,6 +234,7 @@ pub(super) trait RouterWriter {
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error>;
     fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error>;
     fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error>;
+    fn owns_dns(&self) -> bool;
     fn dns(&self, config: &NetworkConfig) -> Result<bool, Error>;
     fn retire(&self, context: &OverlayContext) -> Result<(), Error>;
     fn remove(&self, endpoints: &[Endpoint]) -> Result<(), Error>;
@@ -237,8 +244,11 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
     fn close(&self) -> Result<(), Error> {
         Ok(self.close()?)
     }
-    fn arm(&self, remaining: Duration) -> Result<(), Error> {
-        Ok(self.arm(remaining)?)
+    fn arm(&self, remaining: &dyn Fn() -> Result<Duration, Error>) -> Result<(), Error> {
+        match self.arm_with_remaining(|| remaining().ok()) {
+            Err(vnet_dataplane::DataplaneError::LeaseExpired) => Err(Error::Expired),
+            other => Ok(other?),
+        }
     }
     fn gate(&self) -> Result<LeaseGateState, Error> {
         Ok(self.inspect()?)
@@ -284,11 +294,17 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
         let policy = inspect(&["nft", "-s", "list", "table", "inet", "vnet"])?;
         Ok(format!("{:x}", Sha256::digest(policy)))
     }
+    fn owns_dns(&self) -> bool {
+        self.owns_dns()
+    }
     fn dns(&self, config: &NetworkConfig) -> Result<bool, Error> {
         Ok(!config.dns.as_ref().is_some_and(|dns| dns.enabled) || self.dns_ready(config)?)
     }
     fn retire(&self, context: &OverlayContext) -> Result<(), Error> {
-        Ok(LinuxBackend::new().retire_member(context)?)
+        if self.router_present()? {
+            LinuxBackend::new().retire_member(context)?;
+        }
+        Ok(())
     }
     fn remove(&self, endpoints: &[Endpoint]) -> Result<(), Error> {
         Ok(self.remove_network(endpoints)?)
@@ -304,6 +320,7 @@ pub(super) fn apply(
     session: &mut Session,
     response: &PullResponse,
     writer: &impl RouterWriter,
+    lifetime: ProcessLifetime,
     elapsed: impl Fn() -> Result<Duration, Error>,
 ) -> Result<ReportStatus, Error> {
     let duration = Duration::from_secs(response.duration_seconds.min(cfg.max_lease_seconds).into());
@@ -347,7 +364,7 @@ pub(super) fn apply(
     let payload = serde_json::from_value::<AuthorityPayload>(response.payload.clone())
         .map_err(|e| Error::InvalidSnapshot(e.to_string()))?;
     let arm = || {
-        writer.arm(remaining()?)?;
+        writer.arm(&remaining)?;
         // Kernel verification in arm can also consume the last milliseconds.
         remaining()?;
         Ok::<_, Error>(())
@@ -383,6 +400,17 @@ pub(super) fn apply(
             vnet_core::validate_config(&network_config)
                 .map_err(|e| Error::InvalidSnapshot(e.to_string()))?;
             let desired = overlay_config(cfg, local_node, peers)?;
+            let dns_ready = || {
+                if lifetime == ProcessLifetime::OneShot
+                    && network_config.dns.as_ref().is_some_and(|dns| dns.enabled)
+                    && writer.owns_dns()
+                {
+                    return Err(Error::Config(
+                        "private DNS is owned by the exiting one-shot agent; run the resident agent",
+                    ));
+                }
+                writer.dns(&network_config)
+            };
             if !changed
                 && session.accepted.as_ref() == Some(&accepted)
                 && let Some(policy) = &session.policy_fingerprint
@@ -392,7 +420,7 @@ pub(super) fn apply(
                     && gate.open_ipv4
                     && gate.open_ipv6
                     && writer.inspect_overlay(&desired)?
-                    && writer.dns(&network_config)?
+                    && dns_ready()?
                     && writer
                         .policy_health(&network_config)
                         .is_ok_and(|actual| actual == *policy)
@@ -411,7 +439,7 @@ pub(super) fn apply(
             if !gate.installed
                 || gate.open_ipv4
                 || gate.open_ipv6
-                || !writer.dns(&network_config)?
+                || !dns_ready()?
                 || !writer.inspect_overlay(&desired)?
             {
                 return Err(Error::Authority(

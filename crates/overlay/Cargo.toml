@@ -12,4 +12,4 @@ ipnet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }

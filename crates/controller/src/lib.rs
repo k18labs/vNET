@@ -156,6 +156,14 @@ pub struct AgentStatusReport {
     pub received_at: i64,
 }
 
+#[derive(Debug)]
+pub struct NodeAuthorityStatus {
+    pub desired_revision: Option<i64>,
+    pub publication_pending: bool,
+    /// The last observation and its original grant deadline (Unix seconds).
+    pub last_report: Option<(AgentStatusReport, i64)>,
+}
+
 pub const MAX_AUTHORITY_LEASE_SECONDS: u32 = 24 * 60 * 60;
 pub const AUTHORITY_GRANTS_PER_ASSIGNMENT: i64 = 256;
 
@@ -171,10 +179,11 @@ impl Store {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+    fn from_connection(mut conn: Connection) -> Result<Self, StoreError> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch("CREATE TABLE IF NOT EXISTS networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY, network TEXT NOT NULL REFERENCES networks(name) ON DELETE CASCADE, subnet TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, UNIQUE(network,name), UNIQUE(network,address));
             CREATE TABLE IF NOT EXISTS removed_endpoints(network TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, endpoint TEXT NOT NULL, PRIMARY KEY(network,id));
             CREATE TABLE IF NOT EXISTS removed_networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, endpoints TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -183,19 +192,21 @@ impl Store {
             CREATE TABLE IF NOT EXISTS authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0), PRIMARY KEY(node,network));
             CREATE TABLE IF NOT EXISTS authority_snapshots(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, controller TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(node,network,revision));
             CREATE TABLE IF NOT EXISTS authority_grants(grant_id INTEGER PRIMARY KEY, challenge TEXT NOT NULL, node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, issued_at INTEGER NOT NULL, UNIQUE(node,network,challenge), FOREIGN KEY(node,network,revision) REFERENCES authority_snapshots(node,network,revision));
-            CREATE TABLE IF NOT EXISTS authority_status(node TEXT NOT NULL, network TEXT NOT NULL, grant_id INTEGER NOT NULL, report_sequence INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL, received_at INTEGER NOT NULL, PRIMARY KEY(node,network), FOREIGN KEY(grant_id) REFERENCES authority_grants(grant_id));
             CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);")?;
-        let has_generation: bool = conn.query_row(
+        let has_generation: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('authority_assignments') WHERE name='generation')",
             [],
             |row| row.get(0),
         )?;
         if !has_generation {
-            conn.execute(
+            tx.execute(
                 "ALTER TABLE authority_assignments ADD COLUMN generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0)",
                 [],
             )?;
         }
+        migrate_authority_status(&tx)?;
+        migrate_endpoint_retirements(&tx)?;
+        tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
 
@@ -622,11 +633,21 @@ impl Store {
             return Ok(());
         }
 
+        // Compact acknowledged cleanup only while changing an assignment. Clean
+        // recovery must still be able to reproduce the currently published digest.
+        compact_acknowledged_retirements(&tx, network, Some(node))?;
         tx.execute(
             "INSERT INTO authority_assignments(node,network,revision,dirty,generation)
              VALUES(?1,?2,NULL,1,1)
              ON CONFLICT(node,network) DO UPDATE SET dirty=1,generation=authority_assignments.generation+1",
             params![node, network],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO agent_endpoint_retirements(node,network,id,endpoint)
+             SELECT a.node,e.network,e.id,json_object('id',e.id,'network',e.network,'subnet',e.subnet,'name',e.name,'address',e.address)
+             FROM agent_endpoint_assignments a JOIN endpoints e ON e.id=a.endpoint_id
+             WHERE a.node=?1 AND a.network=?2",
+            params![node,network],
         )?;
         tx.execute(
             "DELETE FROM agent_endpoint_assignments WHERE node=?1 AND network=?2",
@@ -639,8 +660,23 @@ impl Store {
                 params![network, node, endpoint_id],
             )?;
         }
+        tx.execute("DELETE FROM agent_endpoint_retirements WHERE node=?1 AND network=?2
+            AND id IN (SELECT endpoint_id FROM agent_endpoint_assignments WHERE node=?1 AND network=?2)",
+            params![node,network])?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn retired_agent_endpoints(
+        &self,
+        node: &str,
+        network: &str,
+    ) -> Result<Vec<Endpoint>, StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let mut stmt = guard.prepare("SELECT endpoint FROM agent_endpoint_retirements WHERE node=?1 AND network=?2 ORDER BY id")?;
+        stmt.query_map(params![node, network], |r| r.get::<_, String>(0))?
+            .map(|row| serde_json::from_str(&row?).map_err(|e| StoreError::Stored(e.to_string())))
+            .collect()
     }
 
     pub fn assigned_endpoints(
@@ -709,7 +745,6 @@ impl Store {
         }
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM authority_status WHERE grant_id IN (SELECT grant_id FROM authority_grants WHERE issued_at + duration_seconds < ?1)", [now])?;
         tx.execute(
             "DELETE FROM authority_grants WHERE issued_at + duration_seconds < ?1",
             [now],
@@ -741,13 +776,6 @@ impl Store {
         tx.execute(
             "INSERT INTO authority_grants(grant_id,challenge,node,network,revision,duration_seconds,issued_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![grant_id,challenge,node,network,revision,duration_seconds,now],
-        )?;
-        tx.execute(
-            "DELETE FROM authority_status WHERE grant_id IN (
-                SELECT grant_id FROM authority_grants WHERE node=?1 AND network=?2
-                ORDER BY grant_id DESC LIMIT -1 OFFSET ?3
-             )",
-            params![node, network, AUTHORITY_GRANTS_PER_ASSIGNMENT],
         )?;
         tx.execute(
             "DELETE FROM authority_grants WHERE node=?1 AND network=?2 AND grant_id IN (
@@ -791,11 +819,11 @@ impl Store {
         }
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let issued: Option<(String, i64)> = tx.query_row(
-            "SELECT g.node,g.revision FROM authority_grants g JOIN authority_snapshots s ON s.node=g.node AND s.network=g.network AND s.revision=g.revision WHERE g.grant_id=?1 AND g.network=?2 AND s.controller=?3",
-            params![report.grant_id,report.network,report.controller], |r| Ok((r.get(0)?,r.get(1)?)),
+        let issued: Option<(String, i64, i64)> = tx.query_row(
+            "SELECT g.node,g.revision,g.issued_at+g.duration_seconds FROM authority_grants g JOIN authority_snapshots s ON s.node=g.node AND s.network=g.network AND s.revision=g.revision WHERE g.grant_id=?1 AND g.network=?2 AND s.controller=?3",
+            params![report.grant_id,report.network,report.controller], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)),
         ).optional()?;
-        let Some((issued_node, issued_revision)) = issued else {
+        let Some((issued_node, issued_revision, grant_expires_at)) = issued else {
             return Err(StoreError::Stored(
                 "status report references an unissued grant".into(),
             ));
@@ -825,8 +853,8 @@ impl Store {
             return Err(StoreError::Stored("obsolete agent status report".into()));
         }
         tx.execute(
-            "INSERT INTO authority_status(node,network,grant_id,report_sequence,observed_revision,applied_revision,status,received_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(node,network) DO UPDATE SET grant_id=excluded.grant_id,report_sequence=excluded.report_sequence,observed_revision=excluded.observed_revision,applied_revision=excluded.applied_revision,status=excluded.status,received_at=excluded.received_at",
-            params![report.node,report.network,report.grant_id,report.report_sequence,report.observed_revision,report.applied_revision,report.status,received_at],
+            "INSERT INTO authority_status(node,network,grant_id,report_sequence,observed_revision,applied_revision,status,received_at,grant_expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node,network) DO UPDATE SET grant_id=excluded.grant_id,report_sequence=excluded.report_sequence,observed_revision=excluded.observed_revision,applied_revision=excluded.applied_revision,status=excluded.status,received_at=excluded.received_at,grant_expires_at=excluded.grant_expires_at",
+            params![report.node,report.network,report.grant_id,report.report_sequence,report.observed_revision,report.applied_revision,report.status,received_at,grant_expires_at],
         )?;
         tx.commit()?;
         Ok(())
@@ -837,12 +865,49 @@ impl Store {
         node: &str,
         network: &str,
     ) -> Result<Option<AgentStatusReport>, StoreError> {
+        Ok(self
+            .node_authority_status(node, network)?
+            .and_then(|s| s.last_report.map(|(r, _)| r)))
+    }
+
+    /// Read the assignment and its latest accepted report from one SQLite view.
+    pub fn node_authority_status(
+        &self,
+        node: &str,
+        network: &str,
+    ) -> Result<Option<NodeAuthorityStatus>, StoreError> {
         validate_authority_text(node, "node")?;
         validate_authority_text(network, "network")?;
         let guard = self.0.lock().expect("database mutex poisoned");
         Ok(guard.query_row(
-            "SELECT s.grant_id,s.report_sequence,s.observed_revision,s.applied_revision,s.status,s.received_at,p.controller FROM authority_status s JOIN authority_snapshots p ON p.node=s.node AND p.network=s.network AND p.revision=s.observed_revision WHERE s.node=?1 AND s.network=?2",
-            params![node,network], |r| Ok(AgentStatusReport { node:node.into(),network:network.into(),grant_id:r.get(0)?,report_sequence:r.get(1)?,observed_revision:r.get(2)?,applied_revision:r.get(3)?,status:r.get(4)?,received_at:r.get(5)?,controller:r.get(6)? }),
+            "SELECT a.revision,a.dirty,s.grant_id,s.report_sequence,s.observed_revision,s.applied_revision,
+                s.status,s.received_at,p.controller,s.grant_expires_at FROM authority_assignments a
+             LEFT JOIN authority_status s ON s.node=a.node AND s.network=a.network
+             LEFT JOIN authority_snapshots p ON p.node=s.node AND p.network=s.network AND p.revision=s.observed_revision
+             WHERE a.node=?1 AND a.network=?2",
+            params![node, network], |row| {
+                let last_report = if let Some(grant_id) = row.get(2)? {
+                    let report = AgentStatusReport {
+                        node: node.into(),
+                        network: network.into(),
+                        grant_id,
+                        report_sequence: row.get(3)?,
+                        observed_revision: row.get(4)?,
+                        applied_revision: row.get(5)?,
+                        status: row.get(6)?,
+                        received_at: row.get(7)?,
+                        controller: row.get(8)?,
+                    };
+                    Some((report, row.get(9)?))
+                } else {
+                    None
+                };
+                Ok(NodeAuthorityStatus {
+                    desired_revision: row.get(0)?,
+                    publication_pending: row.get(1)?,
+                    last_report,
+                })
+            },
         ).optional()?)
     }
 
@@ -1107,6 +1172,7 @@ impl Store {
             name,
             address: IpAddr::from_str(&address).map_err(|e| StoreError::Stored(e.to_string()))?,
         };
+        compact_acknowledged_retirements(tx, network, None)?;
         tx.execute(
             "UPDATE authority_assignments SET dirty=1,generation=generation+1
              WHERE network=?1",
@@ -1119,6 +1185,11 @@ impl Store {
         )?;
         let encoded =
             serde_json::to_string(&endpoint).map_err(|e| StoreError::Stored(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO agent_endpoint_retirements(node,network,id,endpoint)
+            SELECT node,network,?2,?3 FROM authority_assignments WHERE network=?1",
+            params![network, endpoint.id, encoded],
+        )?;
         tx.execute(
             "INSERT INTO removed_endpoints(network,id,revision,endpoint) VALUES(?1,?2,?3,?4) ON CONFLICT(network,id) DO UPDATE SET revision=excluded.revision,endpoint=excluded.endpoint",
             params![network, endpoint.id, revision, encoded],
@@ -1184,6 +1255,7 @@ impl Store {
             return Err(StoreError::NotFound(network.into()));
         };
         check_revision(network, revision - 1, expected_revision)?;
+        compact_acknowledged_retirements(&tx, network, None)?;
         tx.execute(
             "UPDATE authority_assignments SET dirty=1,generation=generation+1 WHERE network=?1",
             [network],
@@ -1207,6 +1279,12 @@ impl Store {
         }
         let encoded =
             serde_json::to_string(&endpoints).map_err(|e| StoreError::Stored(e.to_string()))?;
+        tx.execute(
+            "INSERT OR REPLACE INTO agent_endpoint_retirements(node,network,id,endpoint)
+            SELECT a.node,a.network,json_extract(e.value,'$.id'),e.value
+            FROM authority_assignments a,json_each(?2) e WHERE a.network=?1",
+            params![network, encoded],
+        )?;
         tx.execute(
             "INSERT INTO removed_networks(name,revision,endpoints) VALUES(?1,?2,?3) ON CONFLICT(name) DO UPDATE SET revision=excluded.revision,endpoints=excluded.endpoints,updated_at=CURRENT_TIMESTAMP",
             params![network, revision, encoded],
@@ -1360,6 +1438,82 @@ fn authority_snapshot(
         })
     })
     .transpose()
+}
+
+fn migrate_authority_status(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let legacy: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_list('authority_status') WHERE \"table\"='authority_grants')",
+        [], |row| row.get(0),
+    )?;
+    if legacy {
+        tx.execute(
+            "ALTER TABLE authority_status RENAME TO authority_status_legacy",
+            [],
+        )?;
+    }
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS authority_status(
+        node TEXT NOT NULL, network TEXT NOT NULL, grant_id INTEGER NOT NULL, report_sequence INTEGER NOT NULL,
+        observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL,
+        received_at INTEGER NOT NULL, grant_expires_at INTEGER NOT NULL, PRIMARY KEY(node,network),
+        FOREIGN KEY(node,network,observed_revision) REFERENCES authority_snapshots(node,network,revision))")?;
+    if legacy {
+        tx.execute_batch("INSERT INTO authority_status(node,network,grant_id,report_sequence,observed_revision,applied_revision,status,received_at,grant_expires_at)
+            SELECT s.node,s.network,s.grant_id,s.report_sequence,s.observed_revision,s.applied_revision,s.status,s.received_at,g.issued_at+g.duration_seconds
+            FROM authority_status_legacy s JOIN authority_grants g ON g.grant_id=s.grant_id;
+            DROP TABLE authority_status_legacy")?;
+    }
+    Ok(())
+}
+
+fn compact_acknowledged_retirements(
+    tx: &rusqlite::Transaction<'_>,
+    network: &str,
+    node: Option<&str>,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM agent_endpoint_retirements WHERE network=?1 AND (?2 IS NULL OR node=?2)
+         AND node IN (
+             SELECT a.node FROM authority_assignments a JOIN authority_status s ON s.node=a.node AND s.network=a.network
+             WHERE a.network=?1 AND a.dirty=0 AND s.observed_revision=a.revision
+             AND ((s.status='applied' AND s.applied_revision=a.revision) OR s.status='withdrawn'))",
+        params![network,node],
+    )?;
+    Ok(())
+}
+
+fn migrate_endpoint_retirements(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='agent_endpoint_retirements')",
+        [], |row| row.get(0),
+    )?;
+    if exists {
+        return Ok(());
+    }
+    tx.execute_batch("CREATE TABLE agent_endpoint_retirements(
+        node TEXT NOT NULL, network TEXT NOT NULL, id TEXT NOT NULL, endpoint TEXT NOT NULL,
+        PRIMARY KEY(node,network,id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network));
+        -- Recover pending cleanup from the last durable snapshot, including an
+        -- older daemon which committed an unassignment but never published it.
+        WITH current AS (
+            SELECT s.node,s.network,s.payload FROM authority_assignments a JOIN authority_snapshots s
+            ON (s.node,s.network,s.revision)=(a.node,a.network,a.revision)
+            WHERE json_extract(s.payload,'$.schemaVersion')=1 AND json_extract(s.payload,'$.state') IN ('present','withdrawn')
+        ), old_endpoints AS (
+            SELECT c.node,c.network,e.value AS endpoint FROM current c,json_each(c.payload,'$.endpoints') e
+            UNION ALL
+            SELECT c.node,c.network,e.value FROM current c,json_each(c.payload,'$.removedEndpoints') e
+        )
+        INSERT OR IGNORE INTO agent_endpoint_retirements(node,network,id,endpoint)
+        SELECT o.node,o.network,json_extract(o.endpoint,'$.id'),o.endpoint FROM old_endpoints o
+        WHERE NOT EXISTS(SELECT 1 FROM agent_endpoint_assignments a WHERE a.node=o.node AND a.network=o.network
+            AND a.endpoint_id=json_extract(o.endpoint,'$.id'));
+        INSERT OR IGNORE INTO agent_endpoint_retirements(node,network,id,endpoint)
+        SELECT a.node,a.network,r.id,r.endpoint FROM removed_endpoints r
+        JOIN authority_assignments a ON a.network=r.network;
+        INSERT OR IGNORE INTO agent_endpoint_retirements(node,network,id,endpoint)
+        SELECT a.node,a.network,json_extract(e.value,'$.id'),e.value FROM removed_networks r
+        JOIN authority_assignments a ON a.network=r.name,json_each(r.endpoints) e")?;
+    Ok(())
 }
 
 fn random_endpoint_id(conn: &Connection) -> Result<String, StoreError> {
@@ -2097,6 +2251,18 @@ mod tests {
         let oldest = store
             .issue_lease("node-a", "production", "challenge-0", 30, 0)
             .unwrap();
+        let report = AgentStatusReport {
+            controller: "controller-a".into(),
+            node: "node-a".into(),
+            network: "production".into(),
+            grant_id: oldest.grant_id,
+            report_sequence: 1,
+            observed_revision: snapshot.revision,
+            applied_revision: None,
+            status: "pending".into(),
+            received_at: 1,
+        };
+        store.record_agent_status(&report, 1).unwrap();
         for index in 1..=(AUTHORITY_GRANTS_PER_ASSIGNMENT as usize) {
             store
                 .issue_lease("node-a", "production", &format!("challenge-{index}"), 30, 0)
@@ -2108,18 +2274,125 @@ mod tests {
             |row| row.get(0),
         ).unwrap();
         assert_eq!(count, AUTHORITY_GRANTS_PER_ASSIGNMENT);
-        let stale_report = AgentStatusReport {
-            controller: "controller-a".into(),
-            node: "node-a".into(),
-            network: "production".into(),
-            grant_id: oldest.grant_id,
-            report_sequence: 1,
-            observed_revision: snapshot.revision,
-            applied_revision: None,
-            status: "pending".into(),
-            received_at: 1,
+        assert_eq!(
+            store.agent_status("node-a", "production").unwrap().unwrap(),
+            report
+        );
+        let replay = AgentStatusReport {
+            report_sequence: 2,
+            ..report
         };
-        assert!(store.record_agent_status(&stale_report, 1).is_err());
+        assert!(store.record_agent_status(&replay, 1).is_err());
+    }
+
+    #[test]
+    fn legacy_dirty_assignment_migrates_last_published_endpoint_cleanup() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-retirement-migration-{}.sqlite",
+            std::process::id()
+        ));
+        let store = Store::open(&path).unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        let config = config();
+        let network = &config.network.name;
+        store.apply(&config).unwrap();
+        let endpoint = store
+            .create_endpoint(network, &config.subnets[0].name, "web")
+            .unwrap();
+        store
+            .set_agent_endpoints("node-a", network, std::slice::from_ref(&endpoint.id))
+            .unwrap();
+        publish_current(&store, "node-a", network,
+            &serde_json::json!({"schemaVersion":1, "state":"present", "endpoints":[endpoint], "removedEndpoints":[]})).unwrap();
+        store.set_agent_endpoints("node-a", network, &[]).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TABLE agent_endpoint_retirements")
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        let retired = reopened.retired_agent_endpoints("node-a", network).unwrap();
+        assert_eq!(retired.len(), 1);
+        assert_eq!(retired[0].id, endpoint.id);
+        assert!(
+            reopened
+                .assigned_endpoints("node-a", network)
+                .unwrap()
+                .is_empty()
+        );
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offline_report_survives_legacy_migration_restart_and_grant_expiration() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-status-migration-{}.sqlite",
+            std::process::id()
+        ));
+        let store = Store::open(&path).unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        for node in ["offline", "online"] {
+            store.begin_authority_publication(node, "blue").unwrap();
+            publish_current(
+                &store,
+                node,
+                "blue",
+                &serde_json::json!({"state":"present"}),
+            )
+            .unwrap();
+        }
+        let grant = store
+            .issue_lease("offline", "blue", "challenge", 10, 100)
+            .unwrap();
+        let report = AgentStatusReport {
+            controller: "controller-a".into(),
+            node: "offline".into(),
+            network: "blue".into(),
+            grant_id: grant.grant_id,
+            report_sequence: 1,
+            observed_revision: grant.snapshot.revision,
+            applied_revision: Some(grant.snapshot.revision),
+            status: "applied".into(),
+            received_at: 101,
+        };
+        store.record_agent_status(&report, 101).unwrap();
+        store.0.lock().unwrap().execute_batch("ALTER TABLE authority_status RENAME TO saved;
+            CREATE TABLE authority_status(node TEXT NOT NULL, network TEXT NOT NULL, grant_id INTEGER NOT NULL,
+                report_sequence INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER,
+                status TEXT NOT NULL, received_at INTEGER NOT NULL, PRIMARY KEY(node,network),
+                FOREIGN KEY(grant_id) REFERENCES authority_grants(grant_id));
+            INSERT INTO authority_status SELECT node,network,grant_id,report_sequence,observed_revision,applied_revision,status,received_at FROM saved;
+            DROP TABLE saved").unwrap();
+        drop(store);
+        let reopened = Store::open(&path).unwrap();
+        reopened
+            .issue_lease("online", "blue", "fresh", 10, 200)
+            .unwrap();
+        assert_eq!(
+            reopened
+                .node_authority_status("offline", "blue")
+                .unwrap()
+                .unwrap()
+                .last_report,
+            Some((report.clone(), 110))
+        );
+        assert!(
+            reopened
+                .record_agent_status(
+                    &AgentStatusReport {
+                        report_sequence: 2,
+                        ..report
+                    },
+                    201
+                )
+                .is_err()
+        );
+        assert!(reopened.agent_status("online", "blue").unwrap().is_none());
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

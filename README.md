@@ -2,7 +2,7 @@
 
 vNET is a self-hosted virtual networking platform for Linux, written in Rust. It is designed around isolated L3 networks, default-deny authorization, durable desired state, and encrypted WireGuard overlays.
 
-> **Development status:** early implementation. The v0.1 local dataplane is functional for Linux: each network has a private router namespace, endpoints have isolated namespaces and routed veth links, and `nftables` enforces default-deny plus configured TCP/UDP/ICMP policies. Private UDP and TCP DNS for A/AAAA records works inside local workload namespaces. A local admin API supports one-time node enrollment and key management; optional mutual TLS can protect remote API access. Operators can reconcile WireGuard peers manually on Linux. Remote node enrollment, automatic peer propagation, gateways, and independent security review remain incomplete. Do not use this version to isolate production workloads.
+> **Development status:** early implementation. The v0.1 local dataplane is functional for Linux: each network has a private router namespace, endpoints have isolated namespaces and routed veth links, and `nftables` enforces default-deny plus configured TCP/UDP/ICMP policies. Private UDP and TCP DNS for A/AAAA records works inside local workload namespaces. The admin API supports node enrollment and key management. Optional mTLS protects remote administration and supports scoped agent pull/status; Linux agents can apply controller-assigned policy and WireGuard peers behind a bounded dual-stack lease gate. Physical two-host acceptance, strict wall-clock lease timing across kernel dispatch/suspend, gateways, privilege separation, and independent security review remain incomplete. Do not use this version to isolate production workloads.
 
 ## Workspace
 
@@ -25,7 +25,7 @@ cargo build --workspace --release
 cargo test --workspace
 ```
 
-Development requires Rust 1.88 or newer. Linux also needs `iproute2`, `nftables`, and `wireguard-tools`. Network namespace and firewall operations require root or the relevant Linux capabilities. Windows can compile the control-plane workspace but cannot run the Linux dataplane.
+Development requires Rust 1.89 or newer. Linux also needs `iproute2`, `nftables`, and `wireguard-tools`. Network namespace and firewall operations require root or the relevant Linux capabilities. Windows can compile the control-plane workspace but cannot run the Linux dataplane.
 
 ## Quick start (control-plane preview)
 
@@ -76,7 +76,7 @@ vNET creates the WireGuard interface and UDP socket in the root network namespac
 
 **Writer coordination.** Use one coordinated writer for each tenant's routing tables and interfaces. Local vNET writers hold an exclusive lock at `/run/vnet-writers/<router-namespace>`. Integrations that modify the same state must hold that lock for their full operation. Keep the lock files in place. Linux route inspection and the following add or delete use separate netlink operations. An independent writer can change an overlapping prefix in that interval, including during an exclusive exact-prefix add.
 
-Rerun reconciliation on each participating host after a membership, endpoint, or key change. It withdraws revoked peers before reporting unrelated route conflicts and removes an owned tunnel when its local membership is revoked. Automatic controller-to-agent propagation remains a separate milestone.
+For locally managed routers, rerun reconciliation on each participating host after a membership, endpoint, or key change. Remotely managed routers receive assigned membership and endpoint changes through the authenticated controller agent channel. It withdraws revoked peers before reporting unrelated route conflicts and removes an owned tunnel when its local membership is revoked. See [API.md](docs/API.md) for remote agent setup requirements and [implementation status](docs/IMPLEMENTATION_STATUS.md) for the remaining acceptance gaps.
 
 See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage and current verification evidence.
 

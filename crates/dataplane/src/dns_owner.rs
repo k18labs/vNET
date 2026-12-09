@@ -395,8 +395,7 @@ pub(super) fn stop(network: &str) -> Result<(), DataplaneError> {
     )
 }
 
-#[cfg(test)]
-pub(super) fn owns(network: &str) -> bool {
+pub(crate) fn owns(network: &str) -> bool {
     LOCAL.lock().unwrap().contains_key(network)
 }
 

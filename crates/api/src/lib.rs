@@ -348,6 +348,10 @@ fn build_router(
             .route(
                 "/v1/identity/networks/{network}/nodes/{identity}/endpoints",
                 get(get_agent_endpoints).put(set_agent_endpoints),
+            )
+            .route(
+                "/v1/identity/networks/{network}/nodes/{identity}/status",
+                get(get_agent_status),
             );
     }
     let api = api
@@ -817,6 +821,46 @@ struct SetAgentEndpoints {
     endpoint_ids: Vec<String>,
 }
 
+async fn get_agent_status(
+    State(s): State<ApiState>,
+    Path((network, identity)): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let view = s
+        .store
+        .node_authority_status(&identity, &network)?
+        .ok_or_else(|| IdentityError::NodeNotFound(identity.clone()))?;
+    let now = unix_time_seconds()?;
+    let (freshness, last_report) = match view.last_report {
+        Some((report, expires_at)) => {
+            let freshness = if (report.received_at..expires_at).contains(&now) {
+                "recent"
+            } else {
+                "stale"
+            };
+            (
+                freshness,
+                Some(serde_json::json!({
+                    "status": report.status,
+                    "observedRevision": report.observed_revision,
+                    "appliedRevision": report.applied_revision,
+                    "receivedAt": report.received_at,
+                    "contactAgeSeconds": now.saturating_sub(report.received_at).max(0),
+                    "grantExpiresAt": expires_at,
+                })),
+            )
+        }
+        None => ("neverReported", None),
+    };
+    Ok(Json(serde_json::json!({
+        "identity": identity,
+        "network": network,
+        "desiredRevision": view.desired_revision,
+        "publicationPending": view.publication_pending,
+        "freshness": freshness,
+        "lastReport": last_report,
+    })))
+}
+
 async fn get_agent_endpoints(
     State(s): State<ApiState>,
     Path((network, identity)): Path<(String, String)>,
@@ -849,28 +893,11 @@ async fn set_agent_endpoints(
     if !peers.iter().any(|peer| peer.identity == identity) {
         return Err(IdentityError::NodeNotFound(identity).into());
     }
-    let previous_endpoints = s.store.assigned_endpoints(&identity, &network)?;
     s.store
         .set_agent_endpoints(&identity, &network, &body.endpoint_ids)?;
     let generations = current_authority_generations(&s.store, &network)?;
     if let Some(identity_store) = s.identity.as_ref() {
-        let current = s.store.assigned_endpoints(&identity, &network)?;
-        let current_ids = current
-            .iter()
-            .map(|endpoint| endpoint.id.as_str())
-            .collect::<std::collections::BTreeSet<_>>();
-        let retired = previous_endpoints
-            .into_iter()
-            .filter(|endpoint| !current_ids.contains(endpoint.id.as_str()))
-            .collect::<Vec<_>>();
-        let retirements = std::collections::BTreeMap::from([(identity.clone(), retired)]);
-        authority::publish_network_with_retirements(
-            &s.store,
-            identity_store,
-            &network,
-            &generations,
-            &retirements,
-        )?;
+        authority::publish_network(&s.store, identity_store, &network, &generations)?;
     }
     let endpoints = s.store.assigned_endpoints(&identity, &network)?;
     Ok(Json(
@@ -1182,6 +1209,101 @@ mod tests {
         builder
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .header(header::CONTENT_TYPE, "application/json")
+    }
+
+    #[tokio::test]
+    async fn admin_reads_independent_recent_stale_and_unreported_node_states() {
+        let store = Store::in_memory().unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        let app = router_with_identity(
+            store.clone(),
+            IdentityStore::in_memory().unwrap(),
+            ApiToken::new(TOKEN).unwrap(),
+        );
+        let now = unix_time_seconds().unwrap();
+        for (node, issued_at) in [("offline", now - 200), ("online", now), ("new", now)] {
+            let generation = store.begin_authority_publication(node, "blue").unwrap();
+            let snap = store
+                .publish_authority(
+                    node,
+                    "blue",
+                    generation,
+                    &serde_json::json!({"state":"present"}),
+                )
+                .unwrap();
+            if node != "new" {
+                let grant = store
+                    .issue_lease(node, "blue", "contact", 60, issued_at)
+                    .unwrap();
+                store
+                    .record_agent_status(
+                        &vnet_controller::AgentStatusReport {
+                            controller: "controller-a".into(),
+                            node: node.into(),
+                            network: "blue".into(),
+                            grant_id: grant.grant_id,
+                            report_sequence: 1,
+                            observed_revision: snap.revision,
+                            applied_revision: Some(snap.revision),
+                            status: "applied".into(),
+                            received_at: issued_at,
+                        },
+                        issued_at,
+                    )
+                    .unwrap();
+            }
+        }
+        let uri = |node: &str| format!("/v1/identity/networks/blue/nodes/{node}/status");
+        let denied = app
+            .clone()
+            .oneshot(Request::get(uri("offline")).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        for (node, freshness) in [
+            ("offline", "stale"),
+            ("online", "recent"),
+            ("new", "neverReported"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    authorized(Request::get(uri(node)))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let view: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(view["freshness"], freshness);
+            assert_eq!(view["identity"], node);
+            if node == "new" {
+                assert!(view["lastReport"].is_null());
+                continue;
+            }
+            assert_eq!(view["lastReport"]["status"], "applied");
+            assert_eq!(
+                view["lastReport"]["appliedRevision"],
+                view["desiredRevision"]
+            );
+            if node == "offline" {
+                assert!(view["lastReport"]["contactAgeSeconds"].as_i64().unwrap() >= 200);
+            }
+        }
+        let missing = app
+            .oneshot(
+                authorized(Request::get(
+                    "/v1/identity/networks/green/nodes/online/status",
+                ))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

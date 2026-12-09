@@ -75,6 +75,7 @@ struct Router {
     elapsed: Cell<u64>,
     during_apply: Cell<u64>,
     ttl: Cell<Option<Duration>>,
+    owns_dns: Cell<bool>,
 }
 impl Router {
     fn step(&self, event: &'static str) -> Result<(), RemoteAgentError> {
@@ -91,9 +92,14 @@ impl Router {
         session: &mut Session,
         response: &PullResponse,
     ) -> Result<ReportStatus, RemoteAgentError> {
-        apply(&f.cfg, session, response, self, || {
-            Ok(Duration::from_secs(self.elapsed.get()))
-        })
+        apply(
+            &f.cfg,
+            session,
+            response,
+            self,
+            ProcessLifetime::Resident,
+            || Ok(Duration::from_secs(self.elapsed.get())),
+        )
     }
 }
 impl RouterWriter for Router {
@@ -101,7 +107,11 @@ impl RouterWriter for Router {
         self.open.set(false);
         self.step("close")
     }
-    fn arm(&self, ttl: Duration) -> Result<(), RemoteAgentError> {
+    fn arm(
+        &self,
+        remaining: &dyn Fn() -> Result<Duration, RemoteAgentError>,
+    ) -> Result<(), RemoteAgentError> {
+        let ttl = remaining()?;
         self.step("arm")?;
         self.open.set(true);
         self.ttl.set(Some(ttl));
@@ -155,6 +165,9 @@ impl RouterWriter for Router {
     fn policy_health(&self, _: &NetworkConfig) -> Result<String, RemoteAgentError> {
         self.step("policy-health")
             .map(|_| "policy-fingerprint".into())
+    }
+    fn owns_dns(&self) -> bool {
+        self.owns_dns.get()
     }
     fn dns(&self, _: &NetworkConfig) -> Result<bool, RemoteAgentError> {
         self.step("dns").map(|_| true)
@@ -401,7 +414,12 @@ async fn observed_applied_and_expired_reports_never_extend_a_failed_or_replayed_
     let router = Router::default();
     server.response.replace(Some(f.response(3)));
     server.reject_status.set(true);
-    assert!(agent.poll(&mut state, &router, &server).await.is_err());
+    assert!(
+        agent
+            .poll(&mut state, &router, &server, ProcessLifetime::Resident)
+            .await
+            .is_err()
+    );
     assert_eq!(server.reports.take(), [(3, ReportStatus::Applied, Some(3))]);
     assert_eq!(
         router.events.take().iter().filter(|e| **e == "arm").count(),
@@ -412,26 +430,51 @@ async fn observed_applied_and_expired_reports_never_extend_a_failed_or_replayed_
     server.reject_status.set(false);
     server.replay.set(true);
     server.response.replace(Some(f.response(3)));
-    assert!(agent.poll(&mut state, &router, &server).await.is_err());
+    assert!(
+        agent
+            .poll(&mut state, &router, &server, ProcessLifetime::Resident)
+            .await
+            .is_err()
+    );
     assert!(router.events.take().is_empty());
     server.replay.set(false);
     let mut wrong = f.response(4);
     wrong.node = "foreign".into();
     server.response.replace(Some(wrong));
-    assert!(agent.poll(&mut state, &router, &server).await.is_err());
+    assert!(
+        agent
+            .poll(&mut state, &router, &server, ProcessLifetime::Resident)
+            .await
+            .is_err()
+    );
     assert!(router.events.take().is_empty());
-    assert!(agent.poll(&mut state, &router, &server).await.is_err());
+    assert!(
+        agent
+            .poll(&mut state, &router, &server, ProcessLifetime::Resident)
+            .await
+            .is_err()
+    );
     assert!(router.events.take().is_empty());
     assert_eq!(router.ttl.get(), old_ttl);
     assert!(server.reports.take().is_empty());
     // Simulate expiry without sleeping. The clock tracks time from request start.
     state.last_grant.as_mut().unwrap().duration = Duration::ZERO;
-    assert!(agent.poll(&mut state, &router, &server).await.is_err());
+    assert!(
+        agent
+            .poll(&mut state, &router, &server, ProcessLifetime::Resident)
+            .await
+            .is_err()
+    );
     assert_eq!(server.reports.take(), [(3, ReportStatus::Expired, Some(3))]);
     assert!(router.events.take().is_empty());
     server.response.replace(Some(f.response(4)));
     router.unhealthy.set(Some("overlay"));
-    assert!(agent.poll(&mut state, &router, &server).await.is_err());
+    assert!(
+        agent
+            .poll(&mut state, &router, &server, ProcessLifetime::Resident)
+            .await
+            .is_err()
+    );
     assert_eq!(
         server.reports.take(),
         [(4, ReportStatus::Degraded, Some(3))]
@@ -456,4 +499,42 @@ fn writable_ancestor_cannot_substitute_the_watermark_directory() {
     );
     assert!(!router.open.get());
     assert!(!f.cfg.accepted_state.exists());
+}
+
+#[test]
+fn one_shot_grant_requires_dns_that_outlives_the_process() {
+    let f = Fixture::new();
+    let mut response = f.response(1);
+    response.payload["networkConfig"]["dns"] =
+        serde_json::json!({"enabled":true,"domain":"blue.test"});
+    response.digest = digest_payload(&response.payload).unwrap();
+    let router = Router::default();
+    let mut session = Session::default();
+    router.owns_dns.set(true);
+    assert!(
+        apply(
+            &f.cfg,
+            &mut session,
+            &response,
+            &router,
+            ProcessLifetime::OneShot,
+            || Ok(Duration::ZERO)
+        )
+        .is_err()
+    );
+    assert!(!router.open.get());
+    assert!(!router.events.take().contains(&"arm"));
+    router.owns_dns.set(false);
+    assert_eq!(
+        apply(
+            &f.cfg,
+            &mut session,
+            &response,
+            &router,
+            ProcessLifetime::OneShot,
+            || Ok(Duration::ZERO)
+        )
+        .unwrap(),
+        ReportStatus::Applied
+    );
 }

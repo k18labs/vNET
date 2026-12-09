@@ -65,10 +65,15 @@ Authenticated mutations use process-local fixed-window limits shared by all clie
 | `POST` / `PUT` | `/v1/identity/agent-credentials` | Provision or replace a node's mTLS client-certificate SHA-256 fingerprint; JSON fields use `network`, `identity`, and `fingerprint` (replacement also requires `expectedFingerprint` and `newFingerprint`) |
 | `DELETE` | `/v1/identity/networks/{network}/nodes/{identity}/agent-credential` | Revoke that node's remote-agent certificate |
 | `GET` / `PUT` | `/v1/identity/networks/{network}/nodes/{identity}/endpoints` | Read or assign the endpoint IDs included in that node's authority snapshot; PUT body: `{"endpointIds":["endpoint-id"]}` |
+| `GET` | `/v1/identity/networks/{network}/nodes/{identity}/status` | Read the assignment's desired revision, publication state and last report using administrator authentication. |
 | `POST` | `/v1/agent/pull` | mTLS-only challenge-bound authority pull; configured only when the daemon's agent listener is enabled |
 | `POST` | `/v1/agent/status` | mTLS-only status report scoped to the certificate identity and issued grant |
 
 Key and endpoint updates require the network when a node has multiple memberships. Each membership has a distinct tunnel credential. Revocation applies to every membership of the node.
+
+The per-node status read returns `freshness` as `neverReported`, `recent` or `stale`. Before the first report, `lastReport` is null. Subsequently it contains the reported status, observed and applied revisions, controller receipt time, contact age in seconds, and the reporting grant's expiry time. Timestamps use Unix seconds. The last report survives grant expiry and controller restart. Its freshness is recent only between controller receipt and the original grant deadline. The report describes the agent's observation at that time. An unknown node/network assignment returns 404. A dirty assignment has `publicationPending: true` and its desired revision is the last published revision, if any.
+
+Endpoint unassignment records cleanup in the same transaction as the assignment change. Later authority snapshots carry the retired endpoint to its former owner across missed updates and controller restarts. Reassignment to that owner cancels its pending cleanup. A later assignment change can discard cleanup acknowledged by the agent.
 
 Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence. A remote SDK/client is not implemented yet.
 

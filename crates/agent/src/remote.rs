@@ -19,7 +19,7 @@ use vnet_dataplane::RemoteNetworkWriter;
 
 #[path = "authority.rs"]
 mod authority;
-use authority::{Session, apply, restricted_file};
+use authority::{ProcessLifetime, Session, apply, restricted_file};
 
 const MAX_LEASE_SECONDS: u32 = vnet_controller::MAX_AUTHORITY_LEASE_SECONDS;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -124,9 +124,13 @@ impl RemoteAgent {
 
     /// A single in-flight challenge owns this request clock and its one opportunity to arm.
     pub async fn poll_once(&self) -> Result<(), RemoteAgentError> {
+        self.poll_for(ProcessLifetime::OneShot).await
+    }
+
+    async fn poll_for(&self, lifetime: ProcessLifetime) -> Result<(), RemoteAgentError> {
         let mut state = self.state.lock().await;
         let writer = self.writer()?;
-        self.poll(&mut state, &writer, self).await
+        self.poll(&mut state, &writer, self, lifetime).await
     }
 
     async fn poll(
@@ -134,6 +138,7 @@ impl RemoteAgent {
         state: &mut PollState,
         writer: &impl authority::RouterWriter,
         transport: &impl Transport,
+        lifetime: ProcessLifetime,
     ) -> Result<(), RemoteAgentError> {
         let challenge = fresh_challenge();
         let started = RequestStart::now()?;
@@ -179,9 +184,14 @@ impl RemoteAgent {
             grant_id: response.grant_id,
             revision: response.revision,
         };
-        let result = apply(&self.config, &mut state.session, &response, writer, || {
-            started.elapsed()
-        });
+        let result = apply(
+            &self.config,
+            &mut state.session,
+            &response,
+            writer,
+            lifetime,
+            || started.elapsed(),
+        );
         let status = match &result {
             Ok(status) => *status,
             Err(RemoteAgentError::Expired) => ReportStatus::Expired,
@@ -224,7 +234,7 @@ impl RemoteAgent {
             tokio::select! {
                 biased;
                 _ = &mut shutdown => return Ok(()),
-                result = self.poll_once() => {
+                result = self.poll_for(ProcessLifetime::Resident) => {
                     if let Err(error) = result {
                         eprintln!("vnet-agent remote poll failed: {error}");
                     }
@@ -239,18 +249,11 @@ impl RemoteAgent {
     }
 
     fn writer(&self) -> Result<RemoteNetworkWriter<'_>, RemoteAgentError> {
-        match RemoteNetworkWriter::acquire(
+        Ok(RemoteNetworkWriter::for_poll(
             &self.config.network,
             &self.config.controller_id,
             &self.config.node,
-        ) {
-            Ok(writer) => Ok(writer),
-            Err(_) => Ok(RemoteNetworkWriter::claim(
-                &self.config.network,
-                &self.config.controller_id,
-                &self.config.node,
-            )?),
-        }
+        )?)
     }
 
     fn validate_envelope(

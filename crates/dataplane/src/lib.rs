@@ -56,6 +56,8 @@ pub enum DataplaneError {
     },
     #[error("network `{0}` is owned by a remote vNET agent")]
     RemoteOwned(String),
+    #[error("remote lease has insufficient time remaining")]
+    LeaseExpired,
     #[error("remote authority operation failed: {0}")]
     Authority(String),
 }
@@ -361,6 +363,8 @@ mod linux {
         }
     }
 
+    pub(super) use dns_owner::owns as owns_dns;
+
     pub(super) fn dns_ready(config: &NetworkConfig) -> Result<bool, DataplaneError> {
         dns_owner::ready(&config.network.name, dns_bind(config))
     }
@@ -449,6 +453,14 @@ mod linux {
         args: &[&str],
         input: &str,
     ) -> Result<Output, DataplaneError> {
+        checked_stdin_with(program, args, || Ok(input))
+    }
+
+    pub(super) fn checked_stdin_with<T: AsRef<str>>(
+        program: &str,
+        args: &[&str],
+        input: impl FnOnce() -> Result<T, DataplaneError>,
+    ) -> Result<Output, DataplaneError> {
         let mut child = Command::new(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -467,17 +479,20 @@ mod linux {
                     }
                 }
             })?;
-        child
-            .stdin
-            .as_mut()
-            .expect("stdin was piped")
-            .write_all(input.as_bytes())
-            .map_err(|e| DataplaneError::Command {
-                program: program.into(),
-                arguments: args.join(" "),
-                code: None,
-                stderr: e.to_string(),
-            })?;
+        // Generate time-sensitive input after spawn. Close stdin and reap
+        // the child even when the deadline elapsed or the pipe failed.
+        let mut stdin = child.stdin.take().expect("stdin was piped");
+        let written = input().and_then(|input| {
+            stdin
+                .write_all(input.as_ref().as_bytes())
+                .map_err(|e| DataplaneError::Command {
+                    program: program.into(),
+                    arguments: args.join(" "),
+                    code: None,
+                    stderr: e.to_string(),
+                })
+        });
+        drop(stdin);
         let output = child
             .wait_with_output()
             .map_err(|e| DataplaneError::Command {
@@ -486,6 +501,7 @@ mod linux {
                 code: None,
                 stderr: e.to_string(),
             })?;
+        written?;
         if !output.status.success() {
             return Err(DataplaneError::Command {
                 program: program.into(),

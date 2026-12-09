@@ -30,117 +30,96 @@ pub struct RemoteNetworkWriter<'a> {
     node: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OpenMode {
+    Claim,
+    Reopen,
+    Poll,
+}
+
 impl<'a> RemoteNetworkWriter<'a> {
-    /// Claim a router for remote management. This explicitly installs the gate in
-    /// its closed state before persisting the marker. Existing foreign ownership is
-    /// never overwritten.
+    /// Explicitly create the router and close its gate.
     pub fn claim(network: &'a str, controller: &str, node: &str) -> Result<Self, DataplaneError> {
-        validate_identity(network, controller, node)?;
-        #[cfg(target_os = "linux")]
-        {
-            let lock = super::linux::network_writer_lock(network)?;
-            let requested = Owner {
-                network: network.into(),
-                controller: controller.into(),
-                node: node.into(),
-            };
-            let existing = match read_owner(network) {
-                Ok(existing) => existing,
-                Err(error) => {
-                    let router = super::linux::router_namespace_name(network);
-                    if super::linux::ns_exists(&router) {
-                        fail_closed(&router);
-                    }
-                    return Err(error);
-                }
-            };
-            if existing.as_ref().is_some_and(|owner| owner != &requested) {
-                return Err(DataplaneError::Authority(
-                    "remote router is already claimed by a different owner".into(),
-                ));
-            }
-            if existing.is_none() {
-                // Refuse to adopt a leftover kernel guard with no durable owner
-                // record. That state needs explicit administrator recovery.
-                ensure_local_allowed(network)?;
-            }
-            let router = super::linux::router_namespace_name(network);
-            super::linux::ensure_namespace(&router)?;
-            if let Err(error) = ensure_guard_closed(&router) {
-                fail_closed(&router);
-                return Err(error);
-            }
-            let owner = Owner {
-                network: network.into(),
-                controller: controller.into(),
-                node: node.into(),
-            };
-            write_owner(&owner)?;
-            Ok(Self {
-                inner: NetworkWriter {
-                    network,
-                    _lock: lock,
-                },
-                controller: controller.into(),
-                node: node.into(),
-            })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (network, controller, node);
-            Err(DataplaneError::Unsupported)
-        }
+        Self::open(network, controller, node, OpenMode::Claim)
     }
 
-    /// Reopen a previously claimed router after checking its exact durable owner.
-    /// The current timed grant is kept intact when the guard is already healthy.
+    /// Reopen a claimed assignment without recreating a withdrawn router.
     pub fn acquire(network: &'a str, controller: &str, node: &str) -> Result<Self, DataplaneError> {
+        Self::open(network, controller, node, OpenMode::Reopen)
+    }
+
+    /// Hold the existing writer lock across a poll. Claim an unmanaged router
+    /// closed, but leave an absent namespace absent until policy is staged.
+    pub fn for_poll(
+        network: &'a str,
+        controller: &str,
+        node: &str,
+    ) -> Result<Self, DataplaneError> {
+        Self::open(network, controller, node, OpenMode::Poll)
+    }
+
+    fn open(
+        network: &'a str,
+        controller: &str,
+        node: &str,
+        mode: OpenMode,
+    ) -> Result<Self, DataplaneError> {
         validate_identity(network, controller, node)?;
-        #[cfg(target_os = "linux")]
-        {
-            let lock = super::linux::network_writer_lock(network)?;
-            let router = super::linux::router_namespace_name(network);
-            let owner = match read_owner(network) {
-                Ok(Some(owner)) => owner,
-                Ok(None) => {
-                    if super::linux::ns_exists(&router) {
-                        fail_closed(&router);
-                    }
-                    return Err(DataplaneError::Authority(
-                        "remote router ownership marker is missing".into(),
-                    ));
+        let lock = super::linux::network_writer_lock(network)?;
+        let router = super::linux::router_namespace_name(network);
+        let exists = namespace_present(&router)?;
+        let requested = Owner {
+            network: network.into(),
+            controller: controller.into(),
+            node: node.into(),
+        };
+        let owner = read_owner(network).inspect_err(|_| {
+            if exists {
+                fail_closed(&router);
+            }
+        })?;
+        if owner.as_ref().is_some_and(|owned| owned != &requested) {
+            return Err(DataplaneError::Authority(
+                "remote router is owned by a different controller or node".into(),
+            ));
+        }
+        if owner.is_none() {
+            if mode == OpenMode::Reopen {
+                if exists {
+                    fail_closed(&router);
                 }
-                Err(error) => {
-                    if super::linux::ns_exists(&router) {
-                        fail_closed(&router);
-                    }
-                    return Err(error);
-                }
-            };
-            if owner.controller != controller || owner.node != node {
                 return Err(DataplaneError::Authority(
-                    "remote router is owned by a different controller or node".into(),
+                    "remote router ownership marker is missing".into(),
                 ));
             }
+            // Never adopt an orphaned kernel guard after marker loss.
+            ensure_local_allowed(network)?;
+        }
+        if mode == OpenMode::Claim && !exists {
             super::linux::ensure_namespace(&router)?;
-            if let Err(error) = ensure_guard_exists(&router) {
-                fail_closed(&router);
-                return Err(error);
-            }
-            Ok(Self {
-                inner: NetworkWriter {
-                    network,
-                    _lock: lock,
-                },
-                controller: controller.into(),
-                node: node.into(),
-            })
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (network, controller, node);
-            Err(DataplaneError::Unsupported)
+        if exists || mode == OpenMode::Claim {
+            let result = if owner.is_none() || mode == OpenMode::Claim {
+                ensure_guard_closed(&router)
+            } else {
+                ensure_guard_exists(&router)
+            };
+            result.inspect_err(|_| fail_closed(&router))?;
         }
+        if owner.is_none() {
+            write_owner(&requested)?;
+        }
+        Ok(Self {
+            inner: NetworkWriter {
+                network,
+                _lock: lock,
+            },
+            controller: requested.controller,
+            node: requested.node,
+        })
+    }
+    pub fn router_present(&self) -> Result<bool, DataplaneError> {
+        namespace_present(&super::linux::router_namespace_name(self.inner.network))
     }
 
     pub fn controller(&self) -> &str {
@@ -156,6 +135,9 @@ impl<'a> RemoteNetworkWriter<'a> {
         #[cfg(target_os = "linux")]
         {
             let router = super::linux::router_namespace_name(self.inner.network);
+            if !namespace_present(&router)? {
+                return Ok(LeaseGateState::default());
+            }
             inspect_guard(&router)
         }
         #[cfg(not(target_os = "linux"))]
@@ -169,6 +151,9 @@ impl<'a> RemoteNetworkWriter<'a> {
         #[cfg(target_os = "linux")]
         {
             let router = super::linux::router_namespace_name(self.inner.network);
+            if !namespace_present(&router)? {
+                return Ok(());
+            }
             if let Err(error) = ensure_guard_exists(&router)
                 .and_then(|_| nft_batch(&router, "flush map inet vnet_lease active_family\n"))
             {
@@ -183,46 +168,71 @@ impl<'a> RemoteNetworkWriter<'a> {
         }
     }
 
-    /// Arm both address families together. Durations are rounded down to nft's
-    /// millisecond resolution so the kernel cannot extend the requested deadline.
+    /// Arm both families for at most the available duration, including setup.
     pub fn arm(&self, remaining: Duration) -> Result<(), DataplaneError> {
-        let milliseconds = remaining.as_millis();
-        if milliseconds == 0 || remaining > MAX_LEASE || milliseconds > u64::MAX as u128 {
+        if remaining > MAX_LEASE {
             return Err(DataplaneError::Authority(
-                "lease duration is outside the supported range".into(),
+                "lease exceeds the supported maximum".into(),
             ));
         }
-        #[cfg(target_os = "linux")]
-        {
-            let router = super::linux::router_namespace_name(self.inner.network);
-            let script = format!(
-                "flush map inet vnet_lease active_family\nadd element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : accept, ipv6 timeout {milliseconds}ms : accept }}\n"
-            );
-            if let Err(error) =
-                ensure_guard_exists(&router).and_then(|_| nft_batch(&router, &script))
-            {
-                fail_closed(&router);
-                return Err(error);
-            }
-            let state = match inspect_guard(&router) {
-                Ok(state) => state,
-                Err(error) => {
-                    fail_closed(&router);
-                    return Err(error);
-                }
-            };
-            if !state.open_ipv4 || !state.open_ipv6 {
-                fail_closed(&router);
+        let start = std::time::Instant::now();
+        self.arm_with_remaining(|| remaining.checked_sub(start.elapsed()))
+    }
+
+    /// Read the grant clock after spawning the nft child and again after
+    /// kernel verification. The remote agent supplies its suspend-aware clock.
+    pub fn arm_with_remaining(
+        &self,
+        remaining: impl Fn() -> Option<Duration>,
+    ) -> Result<(), DataplaneError> {
+        let router = super::linux::router_namespace_name(self.inner.network);
+        let result = (|| {
+            ensure_guard_exists(&router)?;
+            super::linux::checked_stdin_with(
+                "ip",
+                &["netns", "exec", &router, "nft", "-f", "-"],
+                || {
+                    let time = remaining().ok_or(DataplaneError::LeaseExpired)?;
+                    if time > MAX_LEASE {
+                        return Err(DataplaneError::Authority(
+                            "lease exceeds the supported maximum".into(),
+                        ));
+                    }
+                    // Reserve dispatch and inspection time. Readback below checks
+                    // the observed expiry even when scheduling takes longer.
+                    let milliseconds = time
+                        .checked_sub(Duration::from_millis(25))
+                        .filter(|t| t.as_millis() > 0)
+                        .ok_or(DataplaneError::LeaseExpired)?
+                        .as_millis();
+                    Ok(format!("flush map inet vnet_lease active_family
+add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : accept, ipv6 timeout {milliseconds}ms : accept }}
+"))
+                },
+            )?;
+            let (gate, longest) = inspect_guard_expiry(&router)?;
+            let left = remaining().ok_or(DataplaneError::LeaseExpired)?;
+            if !gate.installed || !gate.open_ipv4 || !gate.open_ipv6 {
                 return Err(DataplaneError::Authority(
-                    "kernel did not arm both address families".into(),
+                    "kernel did not arm both lease families".into(),
                 ));
             }
+            // nft prints the remaining time at millisecond resolution. Comparing
+            // the earlier kernel sample against the later clock is conservative.
+            if longest
+                .checked_add(Duration::from_millis(1))
+                .is_none_or(|ttl| ttl > left)
+            {
+                return Err(DataplaneError::LeaseExpired);
+            }
             Ok(())
+        })();
+        if result.is_err() {
+            // Revoke the lease first. Leave normal forwarding ready for a
+            // future validated grant if the empty map can be confirmed.
+            self.close()?;
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Err(DataplaneError::Unsupported)
-        }
+        result
     }
 
     pub fn reconcile(
@@ -230,7 +240,7 @@ impl<'a> RemoteNetworkWriter<'a> {
         config: &vnet_core::NetworkConfig,
         endpoints: &[vnet_core::Endpoint],
     ) -> Result<(), DataplaneError> {
-        self.inner.reconcile(config, endpoints)
+        self.reconcile_with_removals(config, endpoints, &[])
     }
 
     pub fn reconcile_with_removals(
@@ -239,6 +249,12 @@ impl<'a> RemoteNetworkWriter<'a> {
         endpoints: &[vnet_core::Endpoint],
         removed: &[vnet_core::Endpoint],
     ) -> Result<(), DataplaneError> {
+        self.inner.check_scope(&config.network.name)?;
+        let router = super::linux::router_namespace_name(self.inner.network);
+        if !namespace_present(&router)? {
+            super::linux::ensure_namespace(&router)?;
+            ensure_guard_closed(&router).inspect_err(|_| fail_closed(&router))?;
+        }
         self.inner
             .reconcile_with_removals(config, endpoints, removed)
     }
@@ -247,12 +263,17 @@ impl<'a> RemoteNetworkWriter<'a> {
         self.inner.dns_ready(config)
     }
 
+    /// Whether the private DNS listeners are owned by this process.
+    pub fn owns_dns(&self) -> bool {
+        super::linux::owns_dns(self.inner.network)
+    }
+
     pub fn remove_network(&self, endpoints: &[vnet_core::Endpoint]) -> Result<(), DataplaneError> {
         self.inner.remove_network(endpoints)
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LeaseGateState {
     pub installed: bool,
     pub open_ipv4: bool,
@@ -303,6 +324,10 @@ pub(crate) fn ensure_local_allowed(network: &str) -> Result<(), DataplaneError> 
         let _ = network;
         Err(DataplaneError::Unsupported)
     }
+}
+
+fn namespace_present(router: &str) -> Result<bool, DataplaneError> {
+    Ok(Path::new("/run/netns").join(router).try_exists()?)
 }
 
 fn validate_identity(network: &str, controller: &str, node: &str) -> Result<(), DataplaneError> {
@@ -488,6 +513,10 @@ fn ensure_guard_closed(router: &str) -> Result<(), DataplaneError> {
 
 #[cfg(target_os = "linux")]
 fn inspect_guard(router: &str) -> Result<LeaseGateState, DataplaneError> {
+    Ok(inspect_guard_expiry(router)?.0)
+}
+
+fn inspect_guard_expiry(router: &str) -> Result<(LeaseGateState, Duration), DataplaneError> {
     let output = super::linux::checked(
         "ip",
         &[
@@ -504,34 +533,61 @@ fn inspect_guard(router: &str) -> Result<LeaseGateState, DataplaneError> {
     let rules = String::from_utf8_lossy(&output.stdout);
     let installed = guard_structure_valid(&rules);
     if !installed {
-        return Ok(LeaseGateState {
-            installed: false,
-            open_ipv4: false,
-            open_ipv6: false,
-        });
+        return Ok((
+            LeaseGateState {
+                installed: false,
+                open_ipv4: false,
+                open_ipv6: false,
+            },
+            Duration::ZERO,
+        ));
     }
     let entries = rules
         .split_once("elements = {")
         .and_then(|(_, tail)| tail.split_once('}').map(|(entries, _)| entries))
         .unwrap_or_default();
-    let open_ipv4 = has_timed_accept(entries, "ipv4");
-    let open_ipv6 = has_timed_accept(entries, "ipv6");
-    Ok(LeaseGateState {
-        installed,
-        open_ipv4,
-        open_ipv6,
+    let ipv4 = timed_accept(entries, "ipv4");
+    let ipv6 = timed_accept(entries, "ipv6");
+    Ok((
+        LeaseGateState {
+            installed,
+            open_ipv4: ipv4.is_some(),
+            open_ipv6: ipv6.is_some(),
+        },
+        ipv4.max(ipv6).unwrap_or_default(),
+    ))
+}
+
+fn timed_accept(entries: &str, family: &str) -> Option<Duration> {
+    entries.split(',').find_map(|entry| {
+        let mut words = entry.split_whitespace();
+        if words.next()? != family || !entry.contains(": accept") {
+            return None;
+        }
+        words.find(|w| *w == "expires")?;
+        nft_duration(words.next()?)
     })
 }
 
-fn has_timed_accept(entries: &str, family: &str) -> bool {
-    entries.split(',').any(|entry| {
-        let entry = entry.trim();
-        entry
-            .strip_prefix(family)
-            .is_some_and(|suffix| suffix.starts_with(' ') || suffix.starts_with(':'))
-            && entry.contains(": accept")
-            && entry.contains("expires")
-    })
+fn nft_duration(mut text: &str) -> Option<Duration> {
+    let mut millis = 0_u64;
+    while !text.is_empty() {
+        let digits = text.find(|c: char| !c.is_ascii_digit())?;
+        let value = text[..digits].parse::<u64>().ok()?;
+        let suffix = &text[digits..];
+        let (unit, factor) = [
+            ("ms", 1),
+            ("s", 1_000),
+            ("m", 60_000),
+            ("h", 3_600_000),
+            ("d", 86_400_000),
+        ]
+        .into_iter()
+        .find(|(unit, _)| suffix.starts_with(unit))?;
+        millis = millis.checked_add(value.checked_mul(factor)?)?;
+        text = &suffix[unit.len()..];
+    }
+    (millis > 0).then(|| Duration::from_millis(millis))
 }
 
 fn guard_structure_valid(rules: &str) -> bool {
@@ -586,6 +642,28 @@ fn fail_closed(router: &str) {
 mod tests {
     use super::*;
 
+    struct TestRouter {
+        network: String,
+        router: String,
+    }
+    impl TestRouter {
+        fn new(prefix: &str) -> Self {
+            let network = format!("{prefix}-{}", std::process::id());
+            let router = super::super::linux::router_namespace_name(&network);
+            assert!(!namespace_present(&router).unwrap());
+            assert!(read_owner(&network).unwrap().is_none());
+            Self { network, router }
+        }
+    }
+    impl Drop for TestRouter {
+        fn drop(&mut self) {
+            if namespace_present(&self.router).unwrap_or(false) {
+                let _ = super::super::linux::checked("ip", &["netns", "del", &self.router]);
+            }
+            let _ = fs::remove_file(marker_path(&self.network));
+        }
+    }
+
     #[test]
     fn gate_structure_requires_early_drop_timeout_map_and_both_families() {
         let valid = "table inet vnet_lease {\n map active_family {\n  type nf_proto : verdict\n  flags timeout\n  elements = { ipv4 timeout 1s : accept expires 1s, ipv6 timeout 1s : accept expires 1s }\n }\n chain forward_guard {\n  type filter hook forward priority -310; policy drop;\n  meta nfproto vmap @active_family\n }\n}";
@@ -613,32 +691,62 @@ mod tests {
             .split_once("elements = {")
             .and_then(|(_, tail)| tail.split_once('}').map(|(entries, _)| entries))
             .unwrap_or_default();
-        assert!(has_timed_accept(entries, "ipv4"));
-        assert!(has_timed_accept(entries, "ipv6"));
-        assert!(!has_timed_accept(entries, "ip"));
+        assert!(timed_accept(entries, "ipv4").is_some());
+        assert!(timed_accept(entries, "ipv6").is_some());
+        assert!(timed_accept(entries, "ip").is_none());
+        assert_eq!(
+            nft_duration("1m2s340ms"),
+            Some(Duration::from_millis(62_340))
+        );
+        assert_eq!(nft_duration("0ms"), None);
+    }
+
+    #[test]
+    #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
+    fn deadline_lost_during_arm_verification_closes_both_families() {
+        let fixture = TestRouter::new("vnet-arm-deadline");
+        let network = &fixture.network;
+        let writer = RemoteNetworkWriter::claim(network, "controller-test", "node-test").unwrap();
+        for verified_remaining in [None, Some(Duration::from_millis(100))] {
+            let first = std::cell::Cell::new(true);
+            let result = writer.arm_with_remaining(|| {
+                if first.replace(false) {
+                    Some(Duration::from_secs(2))
+                } else {
+                    verified_remaining
+                }
+            });
+            let gate = writer.inspect().unwrap();
+            assert!(matches!(result, Err(DataplaneError::LeaseExpired)));
+            assert!(gate.installed && !gate.open_ipv4 && !gate.open_ipv6);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root and iproute2"]
+    fn reopening_withdrawn_owner_keeps_router_absent() {
+        let fixture = TestRouter::new("vnet-withdrawn");
+        let network = &fixture.network;
+        for _ in 0..2 {
+            let writer =
+                RemoteNetworkWriter::for_poll(network, "controller-test", "node-test").unwrap();
+            assert!(!writer.router_present().unwrap());
+            assert!(!writer.inspect().unwrap().installed);
+            writer.close().unwrap();
+            writer.remove_network(&[]).unwrap();
+            assert!(!writer.router_present().unwrap());
+        }
+        let reopened =
+            RemoteNetworkWriter::acquire(network, "controller-test", "node-test").unwrap();
+        assert!(!reopened.router_present().unwrap());
     }
 
     #[test]
     #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
     fn linux_lease_map_expires_both_families_closed() {
-        struct Cleanup {
-            network: String,
-            router: String,
-        }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = super::super::linux::checked("ip", &["netns", "del", &self.router]);
-                let _ = fs::remove_file(marker_path(&self.network));
-            }
-        }
-
-        let network = format!("lease-expiry-{}", std::process::id());
-        let router = super::super::linux::router_namespace_name(&network);
-        let _cleanup = Cleanup {
-            network: network.clone(),
-            router,
-        };
-        let writer = RemoteNetworkWriter::claim(&network, "controller-test", "node-test").unwrap();
+        let fixture = TestRouter::new("lease-expiry");
+        let network = &fixture.network;
+        let writer = RemoteNetworkWriter::claim(network, "controller-test", "node-test").unwrap();
         let closed = writer.inspect().unwrap();
         assert!(closed.installed);
         assert!(!closed.open_ipv4 && !closed.open_ipv6);
