@@ -1,0 +1,43 @@
+# Cross-Process DNS Ownership and Updates
+
+## Goal
+
+Let `vnet-agent` and CLI commands reconcile the same network without binding competing DNS servers. A DNS update must be confirmed by the process that owns the UDP/TCP port before dataplane reconciliation reports success or enables forwarding.
+
+## Current behavior
+
+`vnet-dataplane` starts an authoritative DNS listener in the router namespace and stores its registry and thread in a process-local map. A later reconcile in that process replaces the registry in place. A different process has no way to find or update that registry, so it attempts to bind port 53 and fails while the first process is running. DNS registry construction also validates full names, so it must happen before router/firewall mutation.
+
+## Approaches considered
+
+1. **Root-owned Unix-domain control socket (selected):** The process that owns the UDP/TCP sockets also owns a local stream socket. Other reconciler processes send a complete network-scoped registry replacement or stop request and wait for an explicit acknowledgment. This keeps one DNS listener, provides an immediate readiness boundary, and needs no new long-running service. It adds a small local protocol and stale-socket/startup coordination.
+2. **Shared registry file with polling:** Reconciler processes atomically write a shared registry file; the DNS server polls and reloads it. This avoids a request protocol but makes readiness depend on polling and needs a separate status/ack file to satisfy ordering. It also expands the privileged on-disk state and crash-recovery rules.
+3. **Separate `vnet-dnsd` service:** A dedicated daemon owns all network DNS listeners and exposes a control API. This gives a clean service boundary but adds a process, installation, supervision, upgrade, and shutdown work that the current self-contained agent does not require.
+
+The Unix socket is the recommended design because an acknowledged update can fit the existing agent/CLI model and preserve direct CLI operation when no agent is running. The user delegated the architecture choice to the implementation team; this document records the selected tradeoff.
+
+## Design
+
+- Create a root-owned runtime directory with mode `0700`; place one socket and one startup lock per network using a stable hash of the network identifier. Socket files use mode `0600` and are validated as sockets beneath the trusted directory.
+- Exactly one process owns the DNS UDP/TCP listener for a router namespace. It also owns the matching control socket. The listener thread remains pinned to the router network namespace; the pathname socket is reachable by other local processes.
+- Use a versioned, bounded JSON request containing a request ID, network name, and either a complete registry replacement (zone plus endpoint IDs, names and addresses) or a stop operation. The owner validates the message by rebuilding the registry through the existing constructors and checks the network matches the socket scope.
+- Apply a registry replacement under the existing registry write lock and acknowledge the request ID only after the replacement is visible to DNS queries. Reconciliation waits for that acknowledgment before enabling forwarding.
+- A stop request removes the server instance and socket in the owner process, then acknowledges completion. A local owner uses the same update/stop behavior without IPC. If the owner exits, its listener and socket disappear; the next reconciler may acquire the startup lock and become owner.
+- Serialize owner discovery/startup with a root-owned per-network lock. On connection failure, remove a stale socket only after verifying its file type and trusted parent, then recheck ownership while holding the lock before starting a listener.
+- Malformed messages, mismatched network names, untrusted sockets, timeouts, and rejected registry updates fail the reconcile. They never trigger a second DNS bind. The router remains forwarding-disabled on such a failed dataplane update.
+- DNS-disabled revisions send a stop request and remove endpoint resolver files. The owner reports stop completion before the dataplane operation continues.
+- Validate and build the desired DNS registry before namespace, firewall, link, or forwarding changes. Reuse the validated registry request for both local updates and remote IPC.
+
+## Acceptance
+
+- A running agent owns port 53; a separate CLI reconcile updates endpoint records through the socket and receives an acknowledgment without creating a second listener.
+- A CLI update whose owner rejects the registry or times out leaves forwarding disabled and keeps the previous registry intact.
+- A DNS-disabled revision stops the server owned by another process and removes endpoint resolver configuration.
+- Simultaneous startup attempts produce one listener owner; the other process sends it an update.
+- Stale sockets after owner termination are recovered only after trusted-path checks.
+- Messages over the configured size limit, malformed JSON, unsupported protocol versions, and wrong-network requests are rejected without registry changes.
+- The listener continues to answer UDP and TCP A/AAAA queries from the current registry after cross-process replacement.
+
+## License
+
+The implementation and dependencies remain compatible with the repository's Apache-2.0 license.
