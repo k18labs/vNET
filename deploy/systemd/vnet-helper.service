@@ -10,8 +10,11 @@ Group=root
 UMask=0007
 Environment=VNET_HELPER_DATABASE=/var/lib/vnet/vnet.db
 Environment=VNET_HELPER_SOCKET=/run/vnet-helper/helper.sock
-ExecStart=/usr/local/sbin/vnet-helper --database ${VNET_HELPER_DATABASE} --socket ${VNET_HELPER_SOCKET} --socket-gid 2001 --allow-uid 1001
-ExecStartPre=/usr/bin/install -d -o root -g 2001 -m 0750 /run/vnet-helper
+Environment=VNET_OPERATOR_GID=2001
+Environment=VNET_OPERATOR_UID=1001
+EnvironmentFile=-/etc/default/vnet-helper
+ExecStart=/usr/local/sbin/vnet-helper --database ${VNET_HELPER_DATABASE} --socket ${VNET_HELPER_SOCKET} --socket-gid ${VNET_OPERATOR_GID} --allow-uid ${VNET_OPERATOR_UID}
+ExecStartPre=/usr/bin/install -d -o root -g ${VNET_OPERATOR_GID} -m 0750 /run/vnet-helper
 Restart=on-failure
 RestartSec=2s
 NoNewPrivileges=yes

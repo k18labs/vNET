@@ -31,15 +31,20 @@ Example with Linux systemd (replace the example IDs, executable path, and databa
 ```sh
 sudo groupadd --gid 2001 vnet-operators
 sudo useradd --uid 1001 --gid 2001 --create-home vnet-operator
+sudo install -o root -g root -m 755 target/release/vnet-helper /usr/local/sbin/vnet-helper
+sudo install -o root -g root -m 755 target/release/vnet /usr/local/bin/vnet
 sudo install -d -o root -g vnet-operators -m 2770 /var/lib/vnet
 sudo install -o vnet-operator -g vnet-operators -m 600 /dev/null /var/lib/vnet/vnet.db
 sudo install -d -o root -g vnet-operators -m 2770 /etc/vnet
+sudo install -o root -g root -m 644 deploy/systemd/vnet-helper.env.example /etc/default/vnet-helper
 sudo install -o root -g root -m 644 deploy/systemd/vnet-helper.service /etc/systemd/system/vnet-helper.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now vnet-helper.service
 ```
 
-Configure `VNET_PUBLICATION_LOCK_GID=2001` in the CLI and `vnetd` environment. Start and enable the helper before using non-root CLI mutations: at startup it creates the shared group publication-lock sidecar so the first non-root CLI mutation can acquire it. Start the CLI as `vnet-operator` with `--db /var/lib/vnet/vnet.db`; `vnetd` must use the same database and GID. The example unit pins `/var/lib/vnet/vnet.db`, socket path, socket GID, and allowlisted UID. Only allow UIDs that own and can access the configured database. Frame I/O has an absolute deadline; reconciliation itself is synchronous and can take longer.
+Edit `/etc/default/vnet-helper` before starting the service if your operator account or group uses different numeric IDs, or if you use different database or socket paths. The environment file is optional; without it, the unit uses the example values above. Keep it root-owned and writable only by root because it selects the helper's database and authorization IDs.
+
+Configure `VNET_PUBLICATION_LOCK_GID=2001` in the CLI and `vnetd` environment, using the configured operator GID. Start and enable the helper before using non-root CLI mutations: at startup it creates the shared group publication-lock sidecar so the first non-root CLI mutation can acquire it. Start the CLI as `vnet-operator` with `--db /var/lib/vnet/vnet.db`; `vnetd` must use the same database and GID. Only allow UIDs that own and can access the configured database. Frame I/O has an absolute deadline; reconciliation itself is synchronous and can take longer.
 
 For a remote listener, provide all three TLS options. The server certificate chain must match its private key; `--client-ca` is the operator-managed CA that signs client certificates. Partial TLS configuration is rejected, and Unix server-key files must be regular files with no group or world permissions.
 
