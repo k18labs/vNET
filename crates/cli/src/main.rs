@@ -9,6 +9,9 @@ use vnet_controller::Store;
 use vnet_core::{NetworkConfig, validate_config};
 use vnet_identity::IdentityStore;
 
+#[cfg(feature = "memguard")]
+mod memguard_runtime;
+
 #[derive(Parser)]
 #[command(name = "vnet", version, about = "Manage self-hosted vNET networks")]
 struct Cli {
@@ -158,6 +161,9 @@ fn read_config(path: &PathBuf) -> Result<NetworkConfig> {
 }
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    #[cfg(feature = "memguard")]
+    memguard_runtime::initialize()?;
+
     match cli.command {
         Command::Validate { file } => {
             let c = read_config(&file)?;
