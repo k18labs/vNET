@@ -668,6 +668,7 @@ pub(super) fn inspect_routes(
     // Table and device are scoped below. Keep duplicate rows, including routes
     // with forwarding attributes absent from the deletion command.
     let mut metrics_by_destination = BTreeMap::<(IpNet, String), Vec<u32>>::new();
+    let mut legacy_v4_candidates = BTreeMap::<IpNet, usize>::new();
     let mut unknown_v6_protocol = BTreeSet::new();
     for row in rows {
         let table = match route_label(&row, "table")?.as_deref() {
@@ -744,6 +745,15 @@ pub(super) fn inspect_routes(
         let hops = row["nexthops"].as_array();
         let dev = context.interface().as_str();
         let object = row.get("nhid").is_some();
+        let on_v4_device = on_device
+            || hops
+                .and_then(|h| h.first())
+                .is_some_and(|hop| hop["dev"] == dev);
+        // Legacy IPv4 routes use a wildcard metric. Reject competing boot
+        // routes on the device even when the exact tagged-route filters differ.
+        if !ipv6 && protocol == "3" && on_v4_device {
+            *legacy_v4_candidates.entry(prefix).or_default() += 1;
+        }
         // ip6_route_del tests each sibling protocol. A multipath dump reports only
         // the first protocol. Nexthop objects bypass the output-device check.
         let source_default = ["from", "src"].iter().all(|field| {
@@ -762,12 +772,7 @@ pub(super) fn inspect_routes(
                     v.as_u64() == Some(0) || matches!(v.as_str(), Some("0" | "0x00" | "0x0"))
                 })
             });
-            !object
-                && zero_tos
-                && (on_device
-                    || hops
-                        .and_then(|h| h.first())
-                        .is_some_and(|hop| hop["dev"] == dev))
+            !object && zero_tos && on_v4_device
         };
         let matches_type_and_scope = ipv6
             || protocol == "3"
@@ -806,15 +811,25 @@ pub(super) fn inspect_routes(
         }
     }
     for route in &state.routes {
-        if let Some(metrics) = metrics_by_destination.get(&(route.prefix, route.protocol.clone())) {
-            let matches = metrics
-                .iter()
-                .filter(|metric| route.wildcard_metric() || Some(**metric) == route.metric);
-            if matches.take(2).count() == 2
-                || unknown_v6_protocol.contains(&(route.prefix, route.metric))
-            {
-                state.ambiguous_routes.insert(route.clone());
-            }
+        let ambiguous = if route.wildcard_metric() {
+            legacy_v4_candidates
+                .get(&route.prefix)
+                .is_some_and(|count| *count > 1)
+        } else {
+            metrics_by_destination
+                .get(&(route.prefix, route.protocol.clone()))
+                .is_some_and(|metrics| {
+                    metrics
+                        .iter()
+                        .filter(|metric| Some(**metric) == route.metric)
+                        .take(2)
+                        .count()
+                        == 2
+                        || unknown_v6_protocol.contains(&(route.prefix, route.metric))
+                })
+        };
+        if ambiguous {
+            state.ambiguous_routes.insert(route.clone());
         }
     }
     Ok(())

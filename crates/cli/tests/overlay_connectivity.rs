@@ -938,15 +938,12 @@ fn route_ownership_ambiguous_legacy_ipv4_preserves_all_candidates() {
                 prefix,
             ],
         );
-        let add_legacy = |metric| {
-            router.exec(
-                "ip",
-                &[
-                    "route", "add", prefix, "dev", interface, "proto", "boot", "metric", metric,
-                ],
-            )
-        };
-        add_legacy("0");
+        router.exec(
+            "ip",
+            &[
+                "route", "add", prefix, "dev", interface, "proto", "boot", "metric", "0",
+            ],
+        );
         let context = OverlayContext::new(
             InterfaceName::new(interface).unwrap(),
             Some(NamespaceName::new(&router.0).unwrap()),
@@ -961,7 +958,13 @@ fn route_ownership_ambiguous_legacy_ipv4_preserves_all_candidates() {
             .routes
             .pop_first()
             .unwrap();
-        add_legacy("17");
+        router.exec(
+            "ip",
+            &[
+                "route", "add", prefix, "tos", "0x10", "dev", interface, "proto", "boot", "metric",
+                "17",
+            ],
+        );
         router.exec(
             "ip",
             &[

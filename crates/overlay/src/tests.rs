@@ -680,6 +680,47 @@ fn legacy_ipv4_wildcard_metric_keeps_the_broader_ambiguity_check() {
 }
 
 #[test]
+fn legacy_ipv4_wildcard_metric_counts_tos_and_nexthop_competitors() {
+    let desired = config(vec![]);
+    let prefix = "10.2.0.0/16".parse().unwrap();
+    let legacy = serde_json::json!({
+        "dst": "10.2.0.0/16", "dev": "vnet42", "scope": "link", "table": 42,
+        "protocol": "boot", "metric": 0
+    });
+    for competitor in [
+        serde_json::json!({"dev": "vnet42", "tos": "0x10"}),
+        serde_json::json!({"dev": "vnet42", "nhid": 7}),
+        serde_json::json!({"nexthops": [{"dev": "vnet42"}], "dscp": 4}),
+    ] {
+        let mut row = legacy.clone();
+        row["metric"] = 17.into();
+        row.as_object_mut().unwrap().remove("dev");
+        row.as_object_mut()
+            .unwrap()
+            .extend(competitor.as_object().unwrap().clone());
+        let mut backend = MockBackend::default();
+        crate::backend::inspect_routes(
+            &serde_json::json!([legacy, row]).to_string(),
+            &desired.context,
+            "0.0.0.0/0",
+            &[prefix].into(),
+            &mut backend.state,
+        )
+        .unwrap();
+        assert_eq!(backend.state.routes.len(), 1);
+        assert_eq!(
+            backend.state.ambiguous_routes, backend.state.routes,
+            "missed competitor {competitor}"
+        );
+        assert!(matches!(
+            reconcile(&mut backend, &desired),
+            Err(ReconcileError::AmbiguousRoute(found)) if found == prefix
+        ));
+        assert!(backend.operations.is_empty());
+    }
+}
+
+#[test]
 fn reconcile_is_idempotent_after_restart_inspection() {
     let desired = config(vec![peer("node", KEY_A, &["10.1.0.0/24"])]);
     let mut first = MockBackend::default();
