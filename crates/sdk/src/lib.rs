@@ -67,6 +67,31 @@ impl ApiClient {
         })
     }
 
+    /// List all desired networks with the revision of each returned document.
+    pub async fn list_networks(&self) -> Result<Vec<Revisioned<NetworkConfig>>, ApiError> {
+        let response = self.send(Method::GET, "/v1/networks").await?;
+        let payload: NetworkListPayload = self.decode(response).await?;
+        Ok(payload
+            .items
+            .into_iter()
+            .map(|item| Revisioned {
+                value: item.config,
+                revision: item.revision,
+            })
+            .collect())
+    }
+
+    /// Read the controller's desired, observed, and applied reconciliation state.
+    pub async fn network_status(&self, name: &str) -> Result<NetworkStatus, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!("/v1/networks/{}/status", path_segment(name)),
+            )
+            .await?;
+        self.decode(response).await
+    }
+
     /// Allocate an endpoint using optimistic concurrency via `If-Match`.
     pub async fn create_endpoint(
         &self,
@@ -160,6 +185,29 @@ use serde::Serialize;
 struct NetworkPayload {
     revision: i64,
     config: NetworkConfig,
+}
+
+#[derive(Deserialize)]
+struct NetworkListPayload {
+    items: Vec<NetworkListItem>,
+}
+
+#[derive(Deserialize)]
+struct NetworkListItem {
+    revision: i64,
+    config: NetworkConfig,
+}
+
+/// Reconciliation state returned by `GET /v1/networks/{name}/status`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkStatus {
+    pub network: String,
+    pub desired_revision: i64,
+    pub observed_revision: i64,
+    pub applied_revision: Option<i64>,
+    pub status: String,
+    pub error: Option<String>,
 }
 #[derive(Deserialize, Default)]
 struct ErrorEnvelope {

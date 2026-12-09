@@ -38,6 +38,14 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
 
     let current = client.get_network("blue").await.unwrap();
     assert_eq!(current.revision, 1);
+    let listed = client.list_networks().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].value.network.name, "blue");
+    assert_eq!(listed[0].revision, 1);
+    let status = client.network_status("blue").await.unwrap();
+    assert_eq!(status.desired_revision, 1);
+    assert_eq!(status.observed_revision, 0);
+    assert_eq!(status.status, "pending");
     let created = client
         .create_endpoint("blue", "app", "web", current.revision)
         .await
