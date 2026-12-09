@@ -8,7 +8,7 @@ pub use publication_lock::{PublicationGuard, PublicationLock};
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
-    extract::{DefaultBodyLimit, Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -175,6 +175,7 @@ impl RateLimiter {
 
 #[derive(Clone)]
 struct AccessState {
+    store: Store,
     token: ApiToken,
     additional_credentials: Arc<[AdminCredential]>,
     limiter: RateLimiter,
@@ -371,6 +372,9 @@ struct ApiState {
     authority_publication_lock: PublicationLock,
 }
 
+#[derive(Clone)]
+struct RequestId(String);
+
 impl ApiState {
     fn lock_publication(&self) -> Result<PublicationGuard<'_>, ProtocolError> {
         self.authority_publication_lock
@@ -514,6 +518,7 @@ fn build_router(
 ) -> Router {
     let mut api = Router::new()
         .route("/metrics", get(metrics))
+        .route("/v1/audit", get(audit_events))
         .route("/v1/networks", get(networks).post(apply_network))
         .route("/v1/networks/{name}", get(network).delete(delete_network))
         .route("/v1/networks/{name}/status", get(network_status))
@@ -574,6 +579,7 @@ fn build_router(
     let api = api
         .route_layer(middleware::from_fn_with_state(
             AccessState {
+                store: store.clone(),
                 token,
                 additional_credentials: additional_credentials.into(),
                 limiter: RateLimiter::new(limits),
@@ -612,6 +618,10 @@ async fn request_id(request: Request<Body>, next: Next) -> Response {
         }
         None => generated_request_id(),
     };
+    let mut request = request;
+    request.extensions_mut().insert(RequestId(
+        id.to_str().expect("valid request ID is ASCII").to_owned(),
+    ));
     let mut response = next.run(request).await;
     response.headers_mut().insert(X_REQUEST_ID.clone(), id);
     response
@@ -750,6 +760,56 @@ async fn scoped_write_networks(
 }
 
 async fn authorize_scoped_request(
+    access: &AccessState,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if limit_class(request.method(), request.uri().path()).is_none() {
+        return authorize_scoped_request_inner(access, request, next).await;
+    }
+    let supplied = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .map(HeaderValue::as_bytes)
+        .unwrap_or_default();
+    let actor_fingerprint = format!("{:x}", Sha256::digest(supplied));
+    let request_id = request
+        .extensions()
+        .get::<RequestId>()
+        .map(|value| value.0.as_str())
+        .unwrap_or("missing-request-id");
+    let event_id = match access.store.record_audit_start(
+        unix_time_seconds().unwrap_or_default(),
+        request_id,
+        &actor_fingerprint,
+        request.method().as_str(),
+        request.uri().path(),
+    ) {
+        Ok(id) => id,
+        Err(_) => {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error":{"code":"audit_unavailable","message":"could not persist the management audit event"}})),
+            )
+                .into_response();
+        }
+    };
+    let response = authorize_scoped_request_inner(access, request, next).await;
+    if access
+        .store
+        .complete_audit_event(
+            event_id,
+            unix_time_seconds().unwrap_or_default(),
+            response.status().as_u16(),
+        )
+        .is_err()
+    {
+        eprintln!("vnetd could not complete management audit event {event_id}");
+    }
+    response
+}
+
+async fn authorize_scoped_request_inner(
     access: &AccessState,
     request: Request<Body>,
     next: Next,
@@ -1052,6 +1112,39 @@ async fn metrics(State(s): State<ApiState>) -> Result<Response, ApiError> {
         output,
     )
         .into_response())
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AuditQuery {
+    before_id: Option<i64>,
+    limit: Option<usize>,
+}
+
+async fn audit_events(
+    State(s): State<ApiState>,
+    Query(query): Query<AuditQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) || query.before_id.is_some_and(|id| id <= 0) {
+        return Err(ProtocolError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_audit_query",
+            message: "audit limit must be 1-200 and before_id must be positive",
+        }
+        .into());
+    }
+    let mut items = s.store.audit_events(query.before_id, limit + 1)?;
+    let next_cursor = if items.len() > limit {
+        let cursor = items.get(limit - 1).map(|event| event.id);
+        items.truncate(limit);
+        cursor
+    } else {
+        None
+    };
+    Ok(Json(
+        serde_json::json!({"items":items,"nextCursor":next_cursor}),
+    ))
 }
 
 fn prometheus_escape_label(value: &str) -> String {
@@ -2571,6 +2664,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(write_only.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn authenticated_mutations_are_durably_audited_without_storing_tokens() {
+        let app = router(Store::in_memory().unwrap(), ApiToken::new(TOKEN).unwrap());
+        let mutation = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/networks")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .header(&X_REQUEST_ID, "audit-create-network")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mutation.status(), StatusCode::ACCEPTED);
+
+        let response = app
+            .oneshot(
+                Request::get("/v1/audit?limit=10")
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let events: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(events["items"].as_array().unwrap().len(), 1);
+        let event = &events["items"][0];
+        assert_eq!(event["requestId"], "audit-create-network");
+        assert_eq!(event["method"], "POST");
+        assert_eq!(event["target"], "/v1/networks");
+        assert_eq!(event["responseStatus"], StatusCode::ACCEPTED.as_u16());
+        assert_ne!(event["actorFingerprint"], TOKEN);
+        assert!(event["completedAt"].as_i64().is_some());
     }
 
     #[tokio::test]

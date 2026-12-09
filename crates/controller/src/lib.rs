@@ -188,6 +188,22 @@ pub struct NodeAuthorityStatus {
     pub last_report: Option<(AgentStatusReport, i64)>,
 }
 
+/// A bounded, durable record of an authenticated management API mutation.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEvent {
+    pub id: i64,
+    pub occurred_at: i64,
+    pub completed_at: Option<i64>,
+    pub request_id: String,
+    pub actor_fingerprint: String,
+    pub method: String,
+    pub target: String,
+    pub response_status: Option<u16>,
+}
+
+const MAX_AUDIT_EVENTS: i64 = 10_000;
+
 pub const MAX_AUTHORITY_LEASE_SECONDS: u32 = 24 * 60 * 60;
 pub const AUTHORITY_GRANTS_PER_ASSIGNMENT: i64 = 256;
 
@@ -237,7 +253,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0), PRIMARY KEY(node,network));
             CREATE TABLE IF NOT EXISTS authority_snapshots(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, controller TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(node,network,revision));
             CREATE TABLE IF NOT EXISTS authority_grants(grant_id INTEGER PRIMARY KEY, challenge TEXT NOT NULL, node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, issued_at INTEGER NOT NULL, UNIQUE(node,network,challenge), FOREIGN KEY(node,network,revision) REFERENCES authority_snapshots(node,network,revision));
-            CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);")?;
+            CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);
+            CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL, completed_at INTEGER, request_id TEXT NOT NULL, actor_fingerprint TEXT NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, response_status INTEGER);")?;
         let has_generation: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('authority_assignments') WHERE name='generation')",
             [],
@@ -608,6 +625,104 @@ impl Store {
              GROUP BY freshness,status ORDER BY freshness,status",
         )?;
         let rows = stmt.query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Persist the start of an authenticated administrator mutation before it runs.
+    pub fn record_audit_start(
+        &self,
+        occurred_at: i64,
+        request_id: &str,
+        actor_fingerprint: &str,
+        method: &str,
+        target: &str,
+    ) -> Result<i64, StoreError> {
+        if occurred_at <= 0
+            || request_id.is_empty()
+            || request_id.len() > 128
+            || actor_fingerprint.len() != 64
+            || !actor_fingerprint
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            || method.len() > 16
+            || !method.bytes().all(|byte| byte.is_ascii_uppercase())
+            || target.is_empty()
+            || !target.starts_with("/v1/")
+            || target.len() > 1024
+        {
+            return Err(StoreError::Stored("invalid audit event".into()));
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO audit_events(occurred_at,request_id,actor_fingerprint,method,target)
+             VALUES(?1,?2,?3,?4,?5)",
+            params![occurred_at, request_id, actor_fingerprint, method, target],
+        )?;
+        let id = tx.last_insert_rowid();
+        let cutoff: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM audit_events ORDER BY id DESC LIMIT 1 OFFSET ?1",
+                [MAX_AUDIT_EVENTS - 1],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(cutoff) = cutoff {
+            tx.execute("DELETE FROM audit_events WHERE id<?1", [cutoff])?;
+        }
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Complete an audit event with the final HTTP status after request handling.
+    pub fn complete_audit_event(
+        &self,
+        id: i64,
+        completed_at: i64,
+        response_status: u16,
+    ) -> Result<(), StoreError> {
+        if id <= 0 || completed_at <= 0 || !(100..=599).contains(&response_status) {
+            return Err(StoreError::Stored("invalid audit completion".into()));
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let changed = guard.execute(
+            "UPDATE audit_events SET completed_at=?2,response_status=?3
+             WHERE id=?1 AND completed_at IS NULL",
+            params![id, completed_at, response_status],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::NotFound(format!("audit event {id}")));
+        }
+        Ok(())
+    }
+
+    /// Read newest audit entries first, optionally continuing before a previous ID.
+    pub fn audit_events(
+        &self,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<AuditEvent>, StoreError> {
+        if before_id.is_some_and(|id| id <= 0) || !(1..=201).contains(&limit) {
+            return Err(StoreError::Stored("invalid audit query".into()));
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status
+             FROM audit_events WHERE (?1 IS NULL OR id<?1) ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![before_id, limit as i64], |row| {
+            Ok(AuditEvent {
+                id: row.get(0)?,
+                occurred_at: row.get(1)?,
+                completed_at: row.get(2)?,
+                request_id: row.get(3)?,
+                actor_fingerprint: row.get(4)?,
+                method: row.get(5)?,
+                target: row.get(6)?,
+                response_status: row.get(7)?,
+            })
+        })?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
@@ -1979,6 +2094,40 @@ mod tests {
         }
         fs::remove_file(&path).unwrap();
         assert!(Store::open_existing(&path).is_err());
+    }
+
+    #[test]
+    fn audit_events_survive_database_reopen_and_page_by_id() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("vnet-audit-{}-{suffix}.sqlite", std::process::id()));
+        let store = Store::open(&path).unwrap();
+        let actor = "a".repeat(64);
+        let first = store
+            .record_audit_start(100, "request-one", &actor, "POST", "/v1/networks")
+            .unwrap();
+        store.complete_audit_event(first, 101, 202).unwrap();
+        let second = store
+            .record_audit_start(102, "request-two", &actor, "DELETE", "/v1/networks/blue")
+            .unwrap();
+        store.complete_audit_event(second, 103, 204).unwrap();
+        drop(store);
+
+        let reopened = Store::open(&path).unwrap();
+        let newest = reopened.audit_events(None, 1).unwrap();
+        assert_eq!(newest[0].id, second);
+        assert_eq!(newest[0].response_status, Some(204));
+        let older = reopened.audit_events(Some(newest[0].id), 1).unwrap();
+        assert_eq!(older[0].id, first);
+        assert_eq!(older[0].request_id, "request-one");
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[cfg(unix)]

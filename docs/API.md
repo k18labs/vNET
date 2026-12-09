@@ -99,6 +99,8 @@ The Rust SDK exposes keyed variants for network and endpoint create/delete, peer
 
 The current replay cache is process-local, holds up to 1,024 entries, and is cleared when `vnetd` restarts. Separate daemon processes do not share it. When full, new keyed mutations receive `503 idempotency_capacity_exceeded` until entries expire. Use one authoritative daemon process when relying on replay behavior; `If-Match` remains the concurrency safeguard across processes.
 
+Authenticated, authorized management mutation attempts are recorded durably before their handler runs. Each event contains the request ID, a SHA-256 fingerprint of the bearer credential, HTTP method, path, start time and final status. Request bodies and bearer tokens are never stored. Idempotent replays are recorded as separate attempts with their fresh request IDs. The `/v1/audit` route requires `read` scope and accepts `limit` (1–200, default 50) and `before_id` pagination parameters; `nextCursor` is the ID to pass as `before_id` for the preceding page. The database retains the newest 10,000 events. An event without a completion time means handling did not record a final response, for example because the daemon stopped during the request. Invalid credentials and scope denials are not included. This trail covers management API mutations; CLI changes and per-packet policy decisions are not recorded here.
+
 For scoped credentials, the API requires `read` for non-identity reads, either global `network_write` or a matching network-scoped write permission for network, endpoint, and peering writes, and `identity_admin` for every `/v1/identity/*` route. Network creation takes its scope from `network.name` in the bounded JSON request body. Peering writes require permission for both named networks.
 
 Authenticated mutations use process-local fixed-window limits shared by all clients of this loopback daemon. Ordinary `POST`, `PUT`, `PATCH`, and `DELETE` requests are limited to 120 requests per 60 seconds. Enrollment-token issuance and consumption (`POST /v1/identity/enrollments` and `POST /v1/identity/enroll`) share a stricter bucket of 10 requests per 60 seconds and do not consume the ordinary bucket. Limits reset when `vnetd` restarts and are not coordinated across processes. `GET` and health requests are not limited. A rejected request returns `429`, the stable error code `rate_limit_exceeded`, and a `Retry-After` header containing whole seconds.
@@ -108,6 +110,7 @@ Authenticated mutations use process-local fixed-window limits shared by all clie
 | Method | Path | Result |
 |---|---|---|
 | `GET` | `/metrics` | Authenticated Prometheus text snapshot of desired networks/endpoints, network revisions, and reconciliation states; requires `read` scope |
+| `GET` | `/v1/audit` | Read the newest-first durable management mutation audit events; requires `read` scope |
 | `GET` | `/v1/networks` | Desired network definitions and revisions |
 | `POST` | `/v1/networks` | Create or update a JSON network document; updates require `If-Match`; accepts optional `Idempotency-Key`; returns `202` and an ETag |
 | `GET` | `/v1/networks/{name}` | One desired network and its revision, with an ETag |
@@ -162,7 +165,7 @@ vnet expose remove production --external-address 198.51.100.10 --port 8443 --pro
 
 Removing the last ingress rule from an ingress-only gateway removes that gateway configuration. If egress rules remain, the gateway stays enabled with those rules.
 
-The `vnet-sdk` Rust crate provides an authenticated async API client for Prometheus metrics, listing and reading networks, reading reconciliation status, desired policy and route intent, listing authorized nodes and peerings, applying and deleting networks, listing/creating/deleting endpoints, approving/revoking peering, and the documented administrator identity and agent-credential routes. Mutations use revision preconditions where the API requires them; the client preserves returned revisions and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. One-time enrollment tokens are redacted from the SDK type's debug output.
+The `vnet-sdk` Rust crate provides an authenticated async API client for Prometheus metrics, audit event pagination, listing and reading networks, reading reconciliation status, desired policy and route intent, listing authorized nodes and peerings, applying and deleting networks, listing/creating/deleting endpoints, approving/revoking peering, and the documented administrator identity and agent-credential routes. Mutations use revision preconditions where the API requires them; the client preserves returned revisions and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. One-time enrollment tokens are redacted from the SDK type's debug output.
 
 ## Example
 

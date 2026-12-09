@@ -14,6 +14,28 @@ pub struct Revisioned<T> {
     pub revision: i64,
 }
 
+/// One persisted record of an authenticated management mutation.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditEvent {
+    pub id: i64,
+    pub occurred_at: i64,
+    pub completed_at: Option<i64>,
+    pub request_id: String,
+    pub actor_fingerprint: String,
+    pub method: String,
+    pub target: String,
+    pub response_status: Option<u16>,
+}
+
+/// A page of newest-first audit events and the cursor for the preceding page.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditPage {
+    pub items: Vec<AuditEvent>,
+    pub next_cursor: Option<i64>,
+}
+
 /// Authenticated v1 management API client. Requests are never retried automatically.
 #[derive(Clone)]
 pub struct ApiClient {
@@ -69,6 +91,26 @@ impl ApiClient {
             .text()
             .await
             .map_err(ApiError::decode)
+    }
+
+    /// Read the durable management audit trail, newest events first.
+    pub async fn audit_events(
+        &self,
+        before_id: Option<i64>,
+        limit: Option<u16>,
+    ) -> Result<AuditPage, ApiError> {
+        let limit = limit.unwrap_or(50);
+        if !(1..=200).contains(&limit) || before_id.is_some_and(|id| id <= 0) {
+            return Err(ApiError::invalid_client(
+                "audit limit must be 1-200 and before_id must be positive",
+            ));
+        }
+        let mut path = format!("/v1/audit?limit={limit}");
+        if let Some(before_id) = before_id {
+            path.push_str(&format!("&before_id={before_id}"));
+        }
+        let response = self.send(Method::GET, &path).await?;
+        self.decode(response).await
     }
 
     /// Fetch a desired network and its current revision.
