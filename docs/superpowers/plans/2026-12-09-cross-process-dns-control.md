@@ -17,7 +17,7 @@
 - The project license is Apache-2.0.
 - There is one DNS listener per network router namespace; never start a second owner when an existing owner does not respond.
 - Registry replacement must be validated and acknowledged before forwarding is enabled.
-- Malformed, oversized, wrong-network, untrusted, or timed-out requests fail closed and preserve the previous registry.
+- Malformed, oversized, wrong-network, and untrusted requests fail closed without changing the previous registry. An owner rejection also preserves it. A timeout fails closed but may have an indeterminate application outcome; the next reconcile resends the complete idempotent snapshot.
 - Runtime sockets and locks live in a root-owned directory with restrictive permissions and safe stale-socket handling.
 - Preserve existing UDP/TCP A/AAAA, no-forwarding, network-scope, and query-limit behavior.
 
@@ -29,7 +29,7 @@
 - A stop request removes the listener owned by another process; repeated stop remains safe.
 - Owner crash leaves a safely recoverable stale socket; an active but unresponsive owner is never replaced blindly.
 - DNS validation and the complete registry build happen before dataplane mutation.
-- Any control-channel error keeps router forwarding disabled and leaves the previous registry intact.
+- A rejected control-channel update keeps forwarding disabled and leaves the previous registry intact. A timed-out request keeps forwarding disabled; the owner may already have applied it, and a later full replacement converges state.
 
 ## File Structure
 
@@ -76,7 +76,7 @@
 
 - [ ] Add a multi-process privileged regression: child process starts the owner, parent process replaces records and receives acknowledgment, DNS queries observe the replacement, then parent stops the owner and verifies the child exits.
 - [ ] Add simultaneous startup coverage or a deterministic lock-serialized equivalent proving only one listener binds.
-- [ ] Verify an owner timeout or rejected update keeps forwarding off and never starts a second listener.
+- [ ] Verify an owner timeout or rejected update keeps forwarding off and never starts a second listener; verify a later complete replacement converges after an indeterminate timeout.
 - [ ] Run focused DNS/dataplane tests, all workspace tests, privileged integrations, formatting and Clippy.
 - [ ] Update implementation status and commit as `fix(dataplane): coordinate DNS updates across processes`.
 

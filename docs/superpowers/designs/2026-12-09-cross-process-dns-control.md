@@ -24,14 +24,14 @@ The Unix socket is the recommended design because an acknowledged update can fit
 - Apply a registry replacement under the existing registry write lock and acknowledge the request ID only after the replacement is visible to DNS queries. Reconciliation waits for that acknowledgment before enabling forwarding.
 - A stop request removes the server instance and socket in the owner process, then acknowledges completion. A local owner uses the same update/stop behavior without IPC. If the owner exits, its listener and socket disappear; the next reconciler may acquire the startup lock and become owner.
 - Serialize owner discovery/startup with a root-owned per-network lock. On connection failure, remove a stale socket only after verifying its file type and trusted parent, then recheck ownership while holding the lock before starting a listener.
-- Malformed messages, mismatched network names, untrusted sockets, timeouts, and rejected registry updates fail the reconcile. They never trigger a second DNS bind. The router remains forwarding-disabled on such a failed dataplane update.
+- Malformed messages, mismatched network names, untrusted sockets, and rejected registry updates fail the reconcile without changing the live registry. They never trigger a second DNS bind. A timeout has an indeterminate result because the owner may have applied the complete replacement before its acknowledgment was lost; the caller still leaves forwarding disabled, and the next reconcile resends the full idempotent snapshot.
 - DNS-disabled revisions send a stop request and remove endpoint resolver files. The owner reports stop completion before the dataplane operation continues.
 - Validate and build the desired DNS registry before namespace, firewall, link, or forwarding changes. Reuse the validated registry request for both local updates and remote IPC.
 
 ## Acceptance
 
 - A running agent owns port 53; a separate CLI reconcile updates endpoint records through the socket and receives an acknowledgment without creating a second listener.
-- A CLI update whose owner rejects the registry or times out leaves forwarding disabled and keeps the previous registry intact.
+- A CLI update whose owner rejects the registry preserves the previous registry. A timeout leaves forwarding disabled; the result may be indeterminate, and a later full replacement converges the live owner.
 - A DNS-disabled revision stops the server owned by another process and removes endpoint resolver configuration.
 - Simultaneous startup attempts produce one listener owner; the other process sends it an update.
 - Stale sockets after owner termination are recovered only after trusted-path checks.
