@@ -2608,6 +2608,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_idempotent_writes_apply_only_once() {
+        let store = Store::in_memory().unwrap();
+        let app = router(store.clone(), ApiToken::new(TOKEN).unwrap());
+        let request = || {
+            authorized(Request::post("/v1/networks"))
+                .header("Idempotency-Key", "concurrent-create-production")
+                .body(Body::from(network_body()))
+                .unwrap()
+        };
+
+        let (first, second) = tokio::join!(
+            app.clone().oneshot(request()),
+            app.clone().oneshot(request()),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+        assert_eq!(second.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            first.headers().get(header::ETAG).unwrap(),
+            second.headers().get(header::ETAG).unwrap()
+        );
+        assert_eq!(store.networks().unwrap().len(), 1);
+        assert_eq!(store.networks().unwrap()[0].1, 1);
+    }
+
+    #[tokio::test]
     async fn idempotency_keys_are_limited_to_authenticated_mutations() {
         let app = test_router();
         let invalid_key = app
