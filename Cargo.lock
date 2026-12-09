@@ -1750,6 +1750,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "toml",
+ "vnet-agent",
  "vnet-api",
  "vnet-controller",
  "vnet-core",
@@ -1775,6 +1776,7 @@ version = "0.1.0"
 dependencies = [
  "ipnet",
  "serde",
+ "sha2",
  "thiserror",
 ]
 
@@ -1786,7 +1788,6 @@ dependencies = [
  "libc",
  "serde",
  "serde_json",
- "sha2",
  "signal-hook",
  "thiserror",
  "tokio",

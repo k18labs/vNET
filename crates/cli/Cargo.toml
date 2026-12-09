@@ -36,6 +36,7 @@ libc = "0.2"
 vnet-overlay = { path = "../overlay" }
 
 [dev-dependencies]
+vnet-agent = { path = "../agent" }
 rcgen = { version = "=0.14.7", features = ["ring"] }
 # Keep rcgen's certificate-test dependency graph at the patched release.
 time = "=0.3.47"

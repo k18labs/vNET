@@ -68,12 +68,14 @@ pub struct DnsControlRequest {
 )]
 pub enum DnsControlOperation {
     Replace(RegistrySnapshot),
+    Probe,
     Stop,
 }
 
 #[derive(Debug)]
 pub enum ValidatedDnsControlOperation {
     Replace(Registry),
+    Probe,
     Stop,
 }
 
@@ -92,6 +94,7 @@ impl DnsControlRequest {
                     Registry::from_snapshot(snapshot)?,
                 ))
             }
+            DnsControlOperation::Probe => Ok(ValidatedDnsControlOperation::Probe),
             DnsControlOperation::Stop => Ok(ValidatedDnsControlOperation::Stop),
         }
     }
@@ -110,6 +113,7 @@ pub struct DnsControlResponse {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DnsControlResult {
     Applied,
+    Ready,
     Stopped,
     Rejected { message: String },
 }
@@ -125,6 +129,7 @@ impl DnsControlResponse {
         }
         match (&request.operation, &self.result) {
             (DnsControlOperation::Replace(_), DnsControlResult::Applied)
+            | (DnsControlOperation::Probe, DnsControlResult::Ready)
             | (DnsControlOperation::Stop, DnsControlResult::Stopped)
             | (_, DnsControlResult::Rejected { .. }) => Ok(()),
             _ => Err(DnsControlError::UnexpectedResult),

@@ -700,7 +700,9 @@ impl axum::response::IntoResponse for ApiError {
             | StoreError::EndpointNotFound { .. }
             | StoreError::SubnetNotFound { .. } => StatusCode::NOT_FOUND,
             StoreError::EndpointExists(_)
+            | StoreError::EndpointDeletionPending(_)
             | StoreError::Exhausted(_)
+            | StoreError::TransitSlotsExhausted(_)
             | StoreError::DeletionPending(_)
             | StoreError::NetworkInUse(_) => StatusCode::CONFLICT,
             StoreError::Validation(_) => StatusCode::BAD_REQUEST,

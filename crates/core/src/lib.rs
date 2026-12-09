@@ -7,6 +7,28 @@ use thiserror::Error;
 
 pub const API_VERSION: &str = "v1";
 
+/// Stable hash used for local namespace/link names and transit addresses.
+pub fn dataplane_hash(parts: &[&str]) -> u64 {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    u64::from_be_bytes(
+        hash.finalize()[..8]
+            .try_into()
+            .expect("fixed digest length"),
+    )
+}
+
+/// Number of distinct /31 point-to-point links in the router's 169.254.0.0/16.
+pub const IPV4_TRANSIT_SLOTS: u16 = 32_768;
+
+pub fn ipv4_transit_slot(endpoint_id: &str) -> u16 {
+    (dataplane_hash(&[endpoint_id]) % u64::from(IPV4_TRANSIT_SLOTS)) as u16
+}
+
 #[derive(Debug, Error)]
 pub enum ValidationError {
     #[error(

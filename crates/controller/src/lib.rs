@@ -27,8 +27,12 @@ pub enum StoreError {
     NetworkInUse(String),
     #[error("subnet `{subnet}` was not found in network `{network}`")]
     SubnetNotFound { network: String, subnet: String },
+    #[error("network `{0}` has no free IPv4 transit slots")]
+    TransitSlotsExhausted(String),
     #[error("subnet `{0}` has no free addresses")]
     Exhausted(String),
+    #[error("endpoint `{0}` is pending dataplane deletion")]
+    EndpointDeletionPending(String),
     #[error("endpoint `{0}` already exists")]
     EndpointExists(String),
     #[error("endpoint `{name}` was not found in network `{network}`")]
@@ -205,6 +209,13 @@ impl Store {
                 }
             }
         }
+        if old.is_none() {
+            // A reused name starts a new incarnation at revision one.
+            tx.execute(
+                "DELETE FROM reconciliation_status WHERE network=?1",
+                [&config.network.name],
+            )?;
+        }
         let revision = old.unwrap_or(0) + 1;
         tx.execute("INSERT INTO networks(name,revision,config) VALUES(?1,?2,?3) ON CONFLICT(name) DO UPDATE SET revision=excluded.revision,config=excluded.config,updated_at=CURRENT_TIMESTAMP", params![config.network.name, revision, encoded])?;
         tx.commit()?;
@@ -257,7 +268,7 @@ impl Store {
         subnet_name: &str,
         name: &str,
     ) -> Result<Endpoint, StoreError> {
-        self.create_endpoint_inner(network, subnet_name, name, None)
+        self.create_endpoint_inner(network, subnet_name, name, None, random_endpoint_id)
     }
 
     /// Creates an endpoint only if the owning network still has `expected_revision`.
@@ -268,7 +279,13 @@ impl Store {
         name: &str,
         expected_revision: i64,
     ) -> Result<Endpoint, StoreError> {
-        self.create_endpoint_inner(network, subnet_name, name, Some(expected_revision))
+        self.create_endpoint_inner(
+            network,
+            subnet_name,
+            name,
+            Some(expected_revision),
+            random_endpoint_id,
+        )
     }
 
     fn create_endpoint_inner(
@@ -277,6 +294,7 @@ impl Store {
         subnet_name: &str,
         name: &str,
         expected_revision: Option<i64>,
+        mut next_id: impl FnMut(&Connection) -> Result<String, StoreError>,
     ) -> Result<Endpoint, StoreError> {
         vnet_core::validate_name(name)?;
         let mut guard = self.0.lock().expect("database mutex poisoned");
@@ -311,6 +329,9 @@ impl Store {
         if existing.is_some() {
             return Err(StoreError::EndpointExists(name.into()));
         }
+        if pending_endpoint(&tx, network, name)?.is_some() {
+            return Err(StoreError::EndpointDeletionPending(name.to_owned()));
+        }
         let mut used = std::collections::HashSet::new();
         let mut stmt =
             tx.prepare("SELECT address FROM endpoints WHERE network=?1 AND subnet=?2")?;
@@ -324,7 +345,13 @@ impl Store {
             .skip(1)
             .find(|ip| !used.contains(ip))
             .ok_or_else(|| StoreError::Exhausted(subnet_name.into()))?;
-        let id = format!("n{}:{}e{}:{}", network.len(), network, name.len(), name);
+        // A fresh identity also distinguishes workloads that reuse a deleted name.
+        let id = if address.is_ipv4() {
+            let used_slots = used_ipv4_transit_slots(&tx, network)?;
+            select_ipv4_endpoint_id(network, &used_slots, || next_id(&tx))?
+        } else {
+            next_id(&tx)?
+        };
         tx.execute(
             "INSERT INTO endpoints(id,network,subnet,name,address) VALUES(?1,?2,?3,?4,?5)",
             params![id, network, subnet_name, name, address.to_string()],
@@ -363,7 +390,16 @@ impl Store {
     }
 
     pub fn remove_endpoint(&self, network: &str, name: &str) -> Result<Endpoint, StoreError> {
-        self.remove_endpoint_inner(network, name, None)
+        self.remove_endpoint_inner(network, name, None, false)
+    }
+
+    /// Retry a pending teardown using its persisted endpoint snapshot.
+    pub fn request_endpoint_removal(
+        &self,
+        network: &str,
+        name: &str,
+    ) -> Result<Endpoint, StoreError> {
+        self.remove_endpoint_inner(network, name, None, true)
     }
 
     pub fn remove_endpoint_if_revision(
@@ -372,7 +408,7 @@ impl Store {
         name: &str,
         expected_revision: i64,
     ) -> Result<Endpoint, StoreError> {
-        self.remove_endpoint_inner(network, name, Some(expected_revision))
+        self.remove_endpoint_inner(network, name, Some(expected_revision), false)
     }
 
     fn remove_endpoint_inner(
@@ -380,9 +416,45 @@ impl Store {
         network: &str,
         name: &str,
         expected_revision: Option<i64>,
+        resume_pending: bool,
     ) -> Result<Endpoint, StoreError> {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let endpoint =
+            Self::remove_endpoint_tx(&tx, network, name, expected_revision, resume_pending)?;
+        tx.commit()?;
+        Ok(endpoint)
+    }
+
+    /// Remove only this particular allocation. A replacement using the old
+    /// network/name is never included in an earlier workload's cleanup.
+    pub fn request_removal_if_incarnation(&self, endpoint: &Endpoint) -> Result<bool, StoreError> {
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current: Option<String> = tx
+            .query_row(
+                "SELECT id FROM endpoints WHERE network=?1 AND name=?2",
+                params![endpoint.network, endpoint.name],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if current.as_deref() == Some(&endpoint.id) {
+            Self::remove_endpoint_tx(&tx, &endpoint.network, &endpoint.name, None, false)?;
+            tx.commit()?;
+            return Ok(true);
+        }
+        Ok(current.is_none()
+            && pending_endpoint(&tx, &endpoint.network, &endpoint.name)?
+                .is_some_and(|removed| removed.id == endpoint.id))
+    }
+
+    fn remove_endpoint_tx(
+        tx: &rusqlite::Transaction<'_>,
+        network: &str,
+        name: &str,
+        expected_revision: Option<i64>,
+        resume_pending: bool,
+    ) -> Result<Endpoint, StoreError> {
         let current: Option<i64> = tx
             .query_row(
                 "SELECT revision FROM networks WHERE name=?1",
@@ -400,6 +472,9 @@ impl Store {
             )
             .optional()?;
         let Some((id, subnet, name, address)) = raw else {
+            if resume_pending && let Some(removed) = pending_endpoint(tx, network, name)? {
+                return Ok(removed);
+            }
             return Err(StoreError::EndpointNotFound {
                 network: network.into(),
                 name: name.into(),
@@ -427,12 +502,11 @@ impl Store {
             "DELETE FROM endpoints WHERE network=?1 AND name=?2",
             params![network, endpoint.name],
         )?;
-        tx.commit()?;
         Ok(endpoint)
     }
 
     pub fn remove_network(&self, network: &str) -> Result<(), StoreError> {
-        self.remove_network_inner(network, None)
+        self.remove_network_inner(network, None, false).map(drop)
     }
 
     pub fn remove_network_if_revision(
@@ -440,14 +514,22 @@ impl Store {
         network: &str,
         expected_revision: i64,
     ) -> Result<(), StoreError> {
-        self.remove_network_inner(network, Some(expected_revision))
+        self.remove_network_inner(network, Some(expected_revision), false)
+            .map(drop)
+    }
+
+    /// Persist deletion before touching the dataplane. A retry receives the same
+    /// endpoint snapshot until the agent acknowledges this removal.
+    pub fn request_network_removal(&self, network: &str) -> Result<RemovedState, StoreError> {
+        self.remove_network_inner(network, None, true)
     }
 
     fn remove_network_inner(
         &self,
         network: &str,
         expected_revision: Option<i64>,
-    ) -> Result<(), StoreError> {
+        resume_pending: bool,
+    ) -> Result<RemovedState, StoreError> {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let revision: Option<i64> = tx
@@ -457,13 +539,41 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        let revision = revision.ok_or_else(|| StoreError::NotFound(network.into()))?;
+        let Some(revision) = revision else {
+            if resume_pending
+                && let Some((revision, encoded)) = tx
+                    .query_row(
+                        "SELECT revision,endpoints FROM removed_networks WHERE name=?1",
+                        [network],
+                        |row| Ok((row.get(0)?, row.get::<_, String>(1)?)),
+                    )
+                    .optional()?
+            {
+                return Ok(RemovedState {
+                    name: network.into(),
+                    revision,
+                    endpoints: serde_json::from_str(&encoded)
+                        .map_err(|e| StoreError::Stored(e.to_string()))?,
+                });
+            }
+            return Err(StoreError::NotFound(network.into()));
+        };
         check_revision(network, revision - 1, expected_revision)?;
         let mut endpoints = Vec::new();
         {
             let mut stmt = tx.prepare("SELECT id,network,subnet,name,address FROM endpoints WHERE network=?1 ORDER BY name")?;
             for row in stmt.query_map([network], map_endpoint)? {
                 endpoints.push(row?);
+            }
+        }
+        {
+            // Include endpoint teardowns still awaiting acknowledgment.
+            let mut stmt =
+                tx.prepare("SELECT endpoint FROM removed_endpoints WHERE network=?1 ORDER BY id")?;
+            for row in stmt.query_map([network], |row| row.get::<_, String>(0))? {
+                endpoints.push(
+                    serde_json::from_str(&row?).map_err(|e| StoreError::Stored(e.to_string()))?,
+                );
             }
         }
         let encoded =
@@ -475,66 +585,55 @@ impl Store {
         tx.execute("DELETE FROM removed_endpoints WHERE network=?1", [network])?;
         tx.execute("DELETE FROM networks WHERE name=?1", [network])?;
         tx.commit()?;
-        Ok(())
+        Ok(RemovedState {
+            name: network.into(),
+            revision,
+            endpoints,
+        })
+    }
+
+    pub fn desired_network_names(&self) -> Result<Vec<String>, StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        desired_names(&guard)
+    }
+
+    /// A single SQLite read transaction keeps config, endpoints and tombstones at one revision.
+    pub fn desired_state(&self, network: &str) -> Result<Option<DesiredState>, StoreError> {
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction()?;
+        let state = read_desired(&tx, network)?;
+        tx.commit()?;
+        Ok(state)
     }
 
     pub fn desired_states(&self) -> Result<Vec<DesiredState>, StoreError> {
-        let guard = self.0.lock().expect("database mutex poisoned");
-        let networks = {
-            let mut stmt =
-                guard.prepare("SELECT name,revision,config FROM networks ORDER BY name")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, String>(2)?,
-                ))
-            })?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction()?;
         let mut states = Vec::new();
-        for (name, revision, encoded) in networks {
-            let config =
-                serde_json::from_str(&encoded).map_err(|e| StoreError::Stored(e.to_string()))?;
-            let mut endpoints = Vec::new();
-            let mut stmt = guard.prepare("SELECT id,network,subnet,name,address FROM endpoints WHERE network=?1 ORDER BY name")?;
-            for row in stmt.query_map([&name], map_endpoint)? {
-                endpoints.push(row?);
+        for network in desired_names(&tx)? {
+            if let Some(state) = read_desired(&tx, &network)? {
+                states.push(state);
             }
-            let mut removed_endpoints = Vec::new();
-            let mut stmt = guard.prepare("SELECT endpoint FROM removed_endpoints WHERE network=?1 AND revision<=?2 ORDER BY id")?;
-            for row in stmt.query_map(params![&name, revision], |row| row.get::<_, String>(0))? {
-                removed_endpoints.push(
-                    serde_json::from_str(&row?).map_err(|e| StoreError::Stored(e.to_string()))?,
-                );
-            }
-            states.push(DesiredState::Present(Box::new(PresentState {
-                name,
-                revision,
-                config,
-                endpoints,
-                removed_endpoints,
-            })));
         }
-        let mut stmt =
-            guard.prepare("SELECT name,revision,endpoints FROM removed_networks ORDER BY name")?;
-        for row in stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })? {
-            let (name, revision, encoded) = row?;
-            states.push(DesiredState::Removed(RemovedState {
-                name,
-                revision,
-                endpoints: serde_json::from_str(&encoded)
-                    .map_err(|e| StoreError::Stored(e.to_string()))?,
-            }));
-        }
-        states.sort_by(|a, b| a.name().cmp(b.name()));
+        tx.commit()?;
         Ok(states)
+    }
+
+    /// Record a lock acquisition failure against the revision still pending at
+    /// the time of the write. An already-acknowledged deletion has no row.
+    pub fn record_writer_failure(&self, network: &str, error: &str) -> Result<(), StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        guard.execute(
+            "INSERT INTO reconciliation_status(network,desired_revision,observed_revision,status,error)
+             SELECT name,revision,revision,'error',?2 FROM (
+                SELECT name,revision FROM networks WHERE name=?1 UNION ALL
+                SELECT name,revision FROM removed_networks WHERE name=?1
+             ) WHERE true ON CONFLICT(network) DO UPDATE SET
+                desired_revision=excluded.desired_revision, observed_revision=excluded.observed_revision,
+                status=excluded.status, error=excluded.error, updated_at=CURRENT_TIMESTAMP",
+            params![network,error],
+        )?;
+        Ok(())
     }
 
     pub fn record_reconciliation(
@@ -595,6 +694,128 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+fn random_endpoint_id(conn: &Connection) -> Result<String, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT lower(hex(randomblob(16)))")?
+        .query_row([], |r| r.get(0))?)
+}
+
+fn used_ipv4_transit_slots(
+    conn: &Connection,
+    network: &str,
+) -> Result<std::collections::HashSet<u16>, StoreError> {
+    // Namespace-local slots are shared across all subnets. Obsolete links may
+    // keep their slots until their endpoint tombstones have been acknowledged.
+    let mut stmt = conn.prepare(
+        "SELECT id,address FROM endpoints WHERE network=?1
+         UNION ALL SELECT json_extract(endpoint,'$.id'),json_extract(endpoint,'$.address')
+         FROM removed_endpoints WHERE network=?1",
+    )?;
+    let mut slots = std::collections::HashSet::new();
+    for row in stmt.query_map([network], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (id, address) = row?;
+        if IpAddr::from_str(&address)
+            .map_err(|e| StoreError::Stored(e.to_string()))?
+            .is_ipv4()
+        {
+            slots.insert(vnet_core::ipv4_transit_slot(&id));
+        }
+    }
+    Ok(slots)
+}
+
+fn select_ipv4_endpoint_id(
+    network: &str,
+    used: &std::collections::HashSet<u16>,
+    mut next: impl FnMut() -> Result<String, StoreError>,
+) -> Result<String, StoreError> {
+    if used.len() == usize::from(vnet_core::IPV4_TRANSIT_SLOTS) {
+        return Err(StoreError::TransitSlotsExhausted(network.to_owned()));
+    }
+    loop {
+        let id = next()?;
+        if !used.contains(&vnet_core::ipv4_transit_slot(&id)) {
+            return Ok(id);
+        }
+    }
+}
+
+fn pending_endpoint(
+    conn: &Connection,
+    network: &str,
+    name: &str,
+) -> Result<Option<Endpoint>, StoreError> {
+    let encoded = conn.query_row("SELECT endpoint FROM removed_endpoints WHERE network=?1 AND json_extract(endpoint,'$.name')=?2",
+        params![network,name], |r| r.get::<_,String>(0)).optional()?;
+    encoded
+        .map(|raw| serde_json::from_str(&raw).map_err(|e| StoreError::Stored(e.to_string())))
+        .transpose()
+}
+
+fn desired_names(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM networks UNION SELECT name FROM removed_networks ORDER BY name",
+    )?;
+    Ok(stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<_, _>>()?)
+}
+
+fn read_desired(conn: &Connection, network: &str) -> Result<Option<DesiredState>, StoreError> {
+    let present = conn
+        .query_row(
+            "SELECT revision, config FROM networks WHERE name=?1",
+            [network],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((revision, config)) = present {
+        let config =
+            serde_json::from_str(&config).map_err(|e| StoreError::Stored(e.to_string()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id,network,subnet,name,address FROM endpoints WHERE network=?1 ORDER BY name",
+        )?;
+        let endpoints = stmt
+            .query_map([network], map_endpoint)?
+            .collect::<Result<_, _>>()?;
+        let mut stmt = conn.prepare(
+            "SELECT endpoint FROM removed_endpoints WHERE network=?1 AND revision<=?2 ORDER BY id",
+        )?;
+        let mut removed_endpoints = Vec::new();
+        for row in stmt.query_map(params![network, revision], |row| row.get::<_, String>(0))? {
+            removed_endpoints
+                .push(serde_json::from_str(&row?).map_err(|e| StoreError::Stored(e.to_string()))?);
+        }
+        return Ok(Some(DesiredState::Present(Box::new(PresentState {
+            name: network.into(),
+            revision,
+            config,
+            endpoints,
+            removed_endpoints,
+        }))));
+    }
+    let removed = conn
+        .query_row(
+            "SELECT revision,endpoints FROM removed_networks WHERE name=?1",
+            [network],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    removed
+        .map(|(revision, encoded)| {
+            let endpoints =
+                serde_json::from_str(&encoded).map_err(|e| StoreError::Stored(e.to_string()))?;
+            Ok(DesiredState::Removed(RemovedState {
+                name: network.into(),
+                revision,
+                endpoints,
+            }))
+        })
+        .transpose()
 }
 
 #[cfg(unix)]
@@ -747,6 +968,119 @@ mod tests {
     }
 
     #[test]
+    fn retries_tombstone_from_an_existing_deterministic_endpoint_id() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .create_endpoint("production", "frontend", "worker")
+            .unwrap();
+        let legacy = "n10:productione6:worker";
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE endpoints SET id=?1 WHERE network='production' AND name='worker'",
+                [legacy],
+            )
+            .unwrap();
+        store.remove_endpoint("production", "worker").unwrap();
+        assert_eq!(
+            store
+                .request_endpoint_removal("production", "worker")
+                .unwrap()
+                .id,
+            legacy
+        );
+    }
+
+    #[test]
+    fn endpoint_creation_retries_slots_of_live_and_pending_legacy_ids() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let live = "n10:productione4:live";
+        let pending = "n10:productione7:pending";
+        store
+            .create_endpoint_inner("production", "frontend", "live", None, |_| Ok(live.into()))
+            .unwrap();
+        store
+            .create_endpoint_inner("production", "frontend", "pending", None, |_| {
+                Ok(pending.into())
+            })
+            .unwrap();
+        store.remove_endpoint("production", "pending").unwrap();
+
+        let hit_live = "0000000000000000000000000000a96a";
+        let hit_pending = "00000000000000000000000000010803";
+        let free = "ffffffffffffffffffffffffffffffff";
+        assert_eq!(vnet_core::ipv4_transit_slot(live), 32164);
+        assert_eq!(
+            vnet_core::ipv4_transit_slot(hit_live),
+            vnet_core::ipv4_transit_slot(live)
+        );
+        assert_eq!(
+            vnet_core::ipv4_transit_slot(hit_pending),
+            vnet_core::ipv4_transit_slot(pending)
+        );
+        let mut candidates = [hit_live, hit_pending, free].into_iter();
+        let allocated = store
+            .create_endpoint_inner("production", "frontend", "new", None, |_| {
+                Ok(candidates.next().unwrap().into())
+            })
+            .unwrap();
+        assert_eq!(allocated.id, free);
+        let Some(DesiredState::Present(state)) = store.desired_state("production").unwrap() else {
+            panic!("missing network")
+        };
+        let slots: std::collections::HashSet<_> = state
+            .endpoints
+            .iter()
+            .chain(&state.removed_endpoints)
+            .map(|endpoint| vnet_core::ipv4_transit_slot(&endpoint.id))
+            .collect();
+        assert_eq!(slots.len(), 3);
+    }
+
+    #[test]
+    fn exhausted_ipv4_slots_fail_before_random_id_generation() {
+        let used = (0..vnet_core::IPV4_TRANSIT_SLOTS).collect();
+        assert!(
+            matches!(select_ipv4_endpoint_id("full", &used, || panic!("no free slots")),
+            Err(StoreError::TransitSlotsExhausted(network)) if network == "full")
+        );
+    }
+
+    #[test]
+    fn obsolete_incarnation_cannot_remove_replacement_and_pending_name_is_reserved() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let old = store
+            .create_endpoint("production", "frontend", "worker")
+            .unwrap();
+        assert!(store.request_removal_if_incarnation(&old).unwrap());
+        assert!(matches!(
+            store.create_endpoint("production", "frontend", "worker"),
+            Err(StoreError::EndpointDeletionPending(_))
+        ));
+        assert_eq!(
+            store
+                .request_endpoint_removal("production", "worker")
+                .unwrap()
+                .id,
+            old.id
+        );
+        store
+            .acknowledge_present("production", store.get_network("production").unwrap().0)
+            .unwrap();
+        let new = store
+            .create_endpoint("production", "frontend", "worker")
+            .unwrap();
+        assert_ne!(new.id, old.id);
+        assert!(!store.request_removal_if_incarnation(&old).unwrap());
+        assert_eq!(store.endpoints(Some("production")).unwrap()[0].id, new.id);
+    }
+
+    #[test]
     fn duplicate_endpoint_names_are_rejected() {
         let store = Store::in_memory().unwrap();
         store.apply(&config()).unwrap();
@@ -776,6 +1110,21 @@ mod tests {
         assert_eq!(state.revision, 3);
         assert_eq!(state.removed_endpoints.len(), 1);
         assert_eq!(state.removed_endpoints[0].id, removed.id);
+    }
+
+    #[test]
+    fn retry_network_removal_preserves_pending_endpoint_cleanup() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let endpoint = store
+            .create_endpoint("production", "frontend", "worker")
+            .unwrap();
+        store.remove_endpoint("production", "worker").unwrap();
+        let initial = store.request_network_removal("production").unwrap();
+        let retried = store.request_network_removal("production").unwrap();
+        assert_eq!(initial.revision, retried.revision);
+        assert_eq!(retried.endpoints.len(), 1);
+        assert_eq!(retried.endpoints[0].id, endpoint.id);
     }
 
     #[test]

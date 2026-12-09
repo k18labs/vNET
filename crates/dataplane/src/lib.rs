@@ -56,16 +56,125 @@ pub enum DataplaneError {
     },
 }
 
+/// Serializes one network's desired-state snapshot, dataplane mutation and acknowledgment.
+pub struct NetworkWriter<'a> {
+    network: &'a str,
+    #[cfg(target_os = "linux")]
+    _lock: std::fs::File,
+}
+
+impl<'a> NetworkWriter<'a> {
+    pub fn acquire(network: &'a str) -> Result<Self, DataplaneError> {
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Self {
+                network,
+                _lock: linux::network_writer_lock(network)?,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = network;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    fn check_scope(&self, network: &str) -> Result<(), DataplaneError> {
+        if self.network != network {
+            return Err(DataplaneError::InvalidEndpoint(network.to_owned()));
+        }
+        Ok(())
+    }
+
+    pub fn reconcile(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<(), DataplaneError> {
+        self.reconcile_with_removals(config, endpoints, &[])
+    }
+
+    /// Quarantine forwarding before removing obsolete interfaces, then activate
+    /// policy and DNS for the remaining endpoints.
+    pub fn reconcile_with_removals(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        removed: &[Endpoint],
+    ) -> Result<(), DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        for endpoint in removed {
+            self.check_scope(&endpoint.network)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::reconcile_held(config, endpoints, removed)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    /// Consume the writer and release it after the child attests namespace
+    /// entry. The workload itself runs without holding a network lock.
+    pub fn run(self, endpoint: &Endpoint, command: &[String]) -> Result<i32, DataplaneError> {
+        self.check_scope(&endpoint.network)?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::run_held(self, endpoint, command)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = command;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    pub fn dns_ready(&self, config: &NetworkConfig) -> Result<bool, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::dns_ready(config)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    pub fn remove_endpoint(&self, endpoint: &Endpoint) -> Result<(), DataplaneError> {
+        self.check_scope(&endpoint.network)?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::remove_endpoint_locked(endpoint)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    pub fn remove_network(&self, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::remove_network_locked(self.network, endpoints)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[path = "."]
 mod linux {
-    #[allow(
-        dead_code,
-        reason = "The DNS owner lifecycle consumes this transport in the following change"
-    )]
     mod dns_control;
+    mod dns_owner;
     use super::*;
-    use sha2::{Digest, Sha256};
     use std::{
         env, fs,
         io::{self, Write},
@@ -73,25 +182,10 @@ mod linux {
         os::fd::AsRawFd,
         process::{Output, Stdio},
         str::FromStr,
-        sync::{Arc, Mutex, OnceLock, RwLock, mpsc},
-        thread,
-        time::Duration,
     };
+    use vnet_core::dataplane_hash as hash;
     use vnet_core::{PolicyAction, Protocol, address_in_subnet};
-    use vnet_dns::{AuthoritativeServer, EndpointRecord, ForwardingPolicy, Fqdn, Registry};
-
-    struct DnsInstance {
-        registry: Arc<RwLock<Registry>>,
-        stop: mpsc::Sender<()>,
-        thread: thread::JoinHandle<()>,
-    }
-
-    static DNS_INSTANCES: OnceLock<Mutex<std::collections::HashMap<String, DnsInstance>>> =
-        OnceLock::new();
-
-    fn dns_instances() -> &'static Mutex<std::collections::HashMap<String, DnsInstance>> {
-        DNS_INSTANCES.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-    }
+    use vnet_dns::{DnsEndpointSnapshot, REGISTRY_SNAPSHOT_VERSION, RegistrySnapshot};
 
     fn capability_mask(status: &str) -> Option<u64> {
         status
@@ -136,6 +230,18 @@ mod linux {
             }),
         });
 
+        let peer_pidfd = dns_control::probe_peer_pidfd();
+        checks.push(Diagnostic {
+            component: "SO_PEERPIDFD",
+            available: peer_pidfd.is_ok(),
+            detail: match peer_pidfd {
+                Ok(()) => "available for cross-process DNS peer verification".into(),
+                Err(error) => format!(
+                    "cross-process DNS requires Linux 6.5 or a compatible backport: {error}"
+                ),
+            },
+        });
+
         let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
         let mask = capability_mask(&status);
         for (name, capability, purpose) in [
@@ -162,15 +268,6 @@ mod linux {
                 .to_owned(),
         });
         checks
-    }
-
-    fn hash(parts: &[&str]) -> u64 {
-        let mut h = Sha256::new();
-        for part in parts {
-            h.update((part.len() as u64).to_be_bytes());
-            h.update(part.as_bytes());
-        }
-        u64::from_be_bytes(h.finalize()[..8].try_into().expect("fixed digest length"))
     }
 
     /// Returns the stable name of the Linux router namespace for a network.
@@ -225,142 +322,54 @@ mod linux {
         Ok(())
     }
 
-    fn stop_dns(network: &str) {
-        let instance = dns_instances()
-            .lock()
-            .expect("DNS instance mutex poisoned")
-            .remove(network);
-        if let Some(instance) = instance {
-            let _ = instance.stop.send(());
-            let _ = instance.thread.join();
-        }
-    }
-
     fn dns_registry(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         dns: &vnet_core::DnsSpec,
-    ) -> Result<Registry, DataplaneError> {
+    ) -> Result<dns_owner::Replacement, DataplaneError> {
         let domain = dns.domain.trim_end_matches('.');
-        let zone = Fqdn::parse(format!("{domain}."))
-            .map_err(|error| DataplaneError::Dns(error.to_string()))?;
-        let mut registry = Registry::new();
-        registry
-            .add_network(&config.network.name, zone, ForwardingPolicy::Disabled)
-            .map_err(|error| DataplaneError::Dns(error.to_string()))?;
-        for endpoint in endpoints {
-            let name = Fqdn::parse(format!("{}.{domain}.", endpoint.name))
-                .map_err(|error| DataplaneError::Dns(error.to_string()))?;
-            let record = EndpointRecord::new(&endpoint.id, name, [endpoint.address])
-                .map_err(|error| DataplaneError::Dns(error.to_string()))?;
-            registry
-                .add_endpoint(&config.network.name, record)
-                .map_err(|error| DataplaneError::Dns(error.to_string()))?;
-        }
-        Ok(registry)
+        dns_owner::Replacement::new(RegistrySnapshot {
+            version: REGISTRY_SNAPSHOT_VERSION,
+            network: config.network.name.clone(),
+            zone: format!("{domain}."),
+            endpoints: endpoints
+                .iter()
+                .map(|endpoint| DnsEndpointSnapshot {
+                    endpoint_id: endpoint.id.clone(),
+                    name: format!("{}.{domain}.", endpoint.name),
+                    addresses: vec![endpoint.address],
+                })
+                .collect(),
+        })
     }
 
-    fn start_dns_thread(
-        router: String,
-        network: String,
-        bind: SocketAddr,
-        registry: Arc<RwLock<Registry>>,
-    ) -> Result<DnsInstance, DataplaneError> {
-        let (stop_tx, stop_rx) = mpsc::channel();
-        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let thread_registry = Arc::clone(&registry);
-        let thread = thread::Builder::new()
-            .name(format!("vnet-dns-{network}"))
-            .spawn(move || {
-                let result = (|| -> Result<(), String> {
-                    let namespace = fs::File::open(format!("/var/run/netns/{router}"))
-                        .map_err(|error| error.to_string())?;
-                    // SAFETY: this is a dedicated OS thread created solely for this
-                    // network's DNS server; it never returns to a shared Tokio pool.
-                    if unsafe { libc::setns(namespace.as_raw_fd(), libc::CLONE_NEWNET) } != 0 {
-                        return Err(io::Error::last_os_error().to_string());
-                    }
-                    let runtime = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|error| error.to_string())?;
-                    let started = ready_tx.clone();
-                    runtime.block_on(async move {
-                        let server = AuthoritativeServer::bind(bind, thread_registry, network)
-                            .await
-                            .map_err(|error| error.to_string())?;
-                        let _ = started.send(Ok(()));
-                        loop {
-                            match stop_rx.try_recv() {
-                                Ok(()) | Err(mpsc::TryRecvError::Disconnected) => break,
-                                Err(mpsc::TryRecvError::Empty) => {
-                                    tokio::time::sleep(Duration::from_millis(50)).await;
-                                }
-                            }
-                        }
-                        server.shutdown().await;
-                        Ok(())
-                    })
-                })();
-                if let Err(error) = result {
-                    let _ = ready_tx.send(Err(error));
-                }
-            })
-            .map_err(|error| DataplaneError::Dns(error.to_string()))?;
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(DnsInstance {
-                registry,
-                stop: stop_tx,
-                thread,
-            }),
-            Ok(Err(error)) => {
-                let _ = thread.join();
-                Err(DataplaneError::Dns(error))
-            }
-            Err(error) => {
-                let _ = stop_tx.send(());
-                let _ = thread.join();
-                Err(DataplaneError::Dns(format!(
-                    "DNS startup timed out: {error}"
-                )))
-            }
+    fn dns_bind(config: &NetworkConfig) -> SocketAddr {
+        match config.network.cidr.addr() {
+            IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53),
+            IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 53),
         }
+    }
+
+    pub(super) fn dns_ready(config: &NetworkConfig) -> Result<bool, DataplaneError> {
+        dns_owner::ready(&config.network.name, dns_bind(config))
     }
 
     fn reconcile_dns(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         router: &str,
-        registry: Option<Registry>,
+        registry: Option<dns_owner::Replacement>,
     ) -> Result<(), DataplaneError> {
+        let network = &config.network.name;
         let Some(registry) = registry else {
-            stop_dns(&config.network.name);
+            dns_owner::stop(network)?;
             for endpoint in endpoints {
                 remove_resolver(endpoint)?;
             }
             return Ok(());
         };
-        let mut instances = dns_instances().lock().expect("DNS instance mutex poisoned");
-        if let Some(instance) = instances.get(&config.network.name) {
-            *instance
-                .registry
-                .write()
-                .map_err(|_| DataplaneError::Dns("registry lock poisoned".into()))? = registry;
-        } else {
-            let registry = Arc::new(RwLock::new(registry));
-            let bind = match config.network.cidr.addr() {
-                IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 53),
-                IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 53),
-            };
-            let instance = start_dns_thread(
-                router.into(),
-                config.network.name.clone(),
-                bind,
-                Arc::clone(&registry),
-            )?;
-            instances.insert(config.network.name.clone(), instance);
-        }
-        drop(instances);
+        let bind = dns_bind(config);
+        dns_owner::replace(network, router, bind, registry)?;
         for endpoint in endpoints {
             let (resolver, _, _) = transit_pair(endpoint)?;
             let path = resolver_path(endpoint);
@@ -522,13 +531,12 @@ mod linux {
     }
 
     fn transit_pair(endpoint: &Endpoint) -> Result<(IpAddr, IpAddr, u8), DataplaneError> {
-        let slot = hash(&[&endpoint.id]);
         match endpoint.address {
             IpAddr::V4(_) => {
                 // 169.254.0.0/16 is isolated inside each router namespace. Use
                 // one stable /31 per endpoint so deleting peers never renumbers.
                 let base = u32::from(std::net::Ipv4Addr::new(169, 254, 0, 0));
-                let offset = ((slot % 32768) * 2) as u32;
+                let offset = u32::from(vnet_core::ipv4_transit_slot(&endpoint.id)) * 2;
                 let router = IpAddr::V4((base + offset + 1).into());
                 let peer = IpAddr::V4((base + offset).into());
                 Ok((router, peer, 31))
@@ -539,7 +547,7 @@ mod linux {
                     std::net::Ipv6Addr::from_str("fd42:6b18:0:ffff::")
                         .expect("constant IPv6 address"),
                 );
-                let offset = u128::from(slot) * 2;
+                let offset = u128::from(hash(&[&endpoint.id])) * 2;
                 let router = IpAddr::V6((base + offset).into());
                 let peer = IpAddr::V6((base + offset + 1).into());
                 Ok((router, peer, 127))
@@ -924,20 +932,47 @@ mod linux {
         }
     }
 
-    pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
+    fn prepare(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<Option<dns_owner::Replacement>, DataplaneError> {
         vnet_core::validate_config(config)
             .map_err(|e| DataplaneError::InvalidEndpoint(e.to_string()))?;
         validate_endpoints(config, endpoints)?;
-        let registry = config
+        config
             .dns
             .as_ref()
             .filter(|dns| dns.enabled)
             .map(|dns| dns_registry(config, endpoints, dns))
-            .transpose()?;
+            .transpose()
+    }
+
+    pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
+        let registry = prepare(config, endpoints)?;
         let _lock = network_writer_lock(&config.network.name)?;
+        reconcile_locked(config, endpoints, &[], registry)
+    }
+
+    pub(super) fn reconcile_held(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        removed: &[Endpoint],
+    ) -> Result<(), DataplaneError> {
+        reconcile_locked(config, endpoints, removed, prepare(config, endpoints)?)
+    }
+
+    fn reconcile_locked(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        removed: &[Endpoint],
+        registry: Option<dns_owner::Replacement>,
+    ) -> Result<(), DataplaneError> {
         let router = router_namespace_name(&config.network.name);
         ensure_namespace(&router)?;
         disable_forwarding(&router)?;
+        for endpoint in removed {
+            remove_endpoint_locked(endpoint)?;
+        }
         firewall(config, endpoints, &router)?;
         for endpoint in endpoints {
             ensure_namespace(&endpoint_name(endpoint))?;
@@ -962,31 +997,64 @@ mod linux {
         remove_endpoint_locked(endpoint)
     }
 
-    fn remove_endpoint_locked(endpoint: &Endpoint) -> Result<(), DataplaneError> {
+    pub(super) fn remove_endpoint_locked(endpoint: &Endpoint) -> Result<(), DataplaneError> {
         remove_resolver(endpoint)?;
         let ns = endpoint_name(endpoint);
-        if ns_exists(&ns) {
+        let mounts = std::path::Path::new("/run/netns");
+        if mounts.join(&ns).try_exists()? {
             checked("ip", &["netns", "del", &ns])?;
         }
         let router = router_namespace_name(&endpoint.network);
-        let rif = router_if(endpoint);
-        if ns_exists(&router) {
-            remove_link(Some(&router), &rif)?;
+        if mounts.join(&router).try_exists()? {
+            // A workload may still pin the deleted endpoint namespace. Query
+            // the full link list so an inventory error cannot look like absence.
+            let rif = router_if(endpoint);
+            let present = || -> Result<bool, DataplaneError> {
+                #[derive(serde::Deserialize)]
+                struct Link {
+                    ifname: String,
+                }
+                let inventory = checked("ip", &["-j", "-n", &router, "link", "show"])?;
+                let links: Vec<Link> = serde_json::from_slice(&inventory.stdout).map_err(|e| {
+                    DataplaneError::InvalidEndpoint(format!(
+                        "cannot inspect interfaces in {router}: {e}"
+                    ))
+                })?;
+                Ok(links.iter().any(|link| link.ifname == rif))
+            };
+            if present()?
+                && let Err(error) = checked("ip", &["-n", &router, "link", "del", "dev", &rif])
+                && present()?
+            {
+                return Err(error);
+            }
         }
         Ok(())
     }
 
     pub fn remove_network(network: &str, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
-        let _lock = network_writer_lock(network)?;
+        NetworkWriter::acquire(network)?.remove_network(endpoints)
+    }
+
+    pub(super) fn remove_network_locked(
+        network: &str,
+        endpoints: &[Endpoint],
+    ) -> Result<(), DataplaneError> {
         if let Some(foreign) = endpoints.iter().find(|e| e.network != network) {
             return Err(DataplaneError::InvalidEndpoint(foreign.name.clone()));
         }
-        stop_dns(network);
+        let router = router_namespace_name(network);
+        let router_exists = std::path::Path::new("/run/netns")
+            .join(&router)
+            .try_exists()?;
+        if router_exists {
+            disable_forwarding(&router)?;
+        }
+        dns_owner::stop(network)?;
         for endpoint in endpoints {
             remove_endpoint_locked(endpoint)?;
         }
-        let router = router_namespace_name(network);
-        if ns_exists(&router) {
+        if router_exists {
             checked("ip", &["netns", "del", &router])?;
         }
         Ok(())
@@ -997,6 +1065,14 @@ mod linux {
     }
 
     pub fn run_in_endpoint(endpoint: &Endpoint, command: &[String]) -> Result<i32, DataplaneError> {
+        NetworkWriter::acquire(&endpoint.network)?.run(endpoint, command)
+    }
+
+    pub(super) fn run_held(
+        writer: NetworkWriter<'_>,
+        endpoint: &Endpoint,
+        command: &[String],
+    ) -> Result<i32, DataplaneError> {
         use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
         use signal_hook::iterator::Signals;
         use std::{
@@ -1009,7 +1085,16 @@ mod linux {
                 "missing workload command".into(),
             ));
         }
+        use std::{
+            io::Read,
+            os::unix::{fs::MetadataExt, net::UnixStream},
+            time::Duration,
+        };
         let ns = endpoint_name(endpoint);
+        let namespace = fs::File::open(std::path::Path::new("/run/netns").join(&ns))?;
+        let (mut parent, child_ready) = UnixStream::pair()?;
+        parent.set_read_timeout(Some(Duration::from_secs(5)))?;
+        parent.set_write_timeout(Some(Duration::from_secs(5)))?;
         let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP, SIGQUIT]).map_err(|e| {
             DataplaneError::Command {
                 program: "signal handler".into(),
@@ -1029,6 +1114,12 @@ mod linux {
             "--inh-caps=-all",
             "--ambient-caps=-all",
             "--no-new-privs",
+            "/bin/sh",
+            "-c",
+            r#"printf R >&3 && IFS= read -r ack <&3 && [ "$ack" = entered ] || exit 125
+exec 3>&-
+exec "$@""#,
+            "vnet-launch",
         ]);
         process.args(command);
         // Keep interactive workloads in the caller's foreground group so they
@@ -1036,6 +1127,22 @@ mod linux {
         // own process group so shutdown signals also reach child processes.
         if !std::io::stdin().is_terminal() {
             process.process_group(0);
+        }
+        let ready_fd = child_ready.as_raw_fd();
+        // SAFETY: only async-signal-safe descriptor operations run between
+        // fork and exec. The parent keeps child_ready open through spawn.
+        unsafe {
+            process.pre_exec(move || {
+                let result = if ready_fd == 3 {
+                    libc::fcntl(3, libc::F_SETFD, 0)
+                } else {
+                    libc::dup2(ready_fd, 3)
+                };
+                if result == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
         }
         let mut child = process.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -1049,6 +1156,36 @@ mod linux {
                 }
             }
         })?;
+        drop(child_ready);
+        // The wrapper blocks inside the capability-dropped child while we
+        // compare its namespace with the file pinned before spawn. Only then
+        // may it exec the user's argv and the network writer be released.
+        let entered = (|| -> io::Result<()> {
+            let mut mark = [0; 1];
+            parent.read_exact(&mut mark)?;
+            let actual = fs::metadata(format!("/proc/{}/ns/net", child.id()))?;
+            let expected = namespace.metadata()?;
+            if mark != *b"R" || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino()) {
+                return Err(io::Error::other(
+                    "workload did not enter the pinned endpoint namespace",
+                ));
+            }
+            parent.write_all(b"entered\n")
+        })();
+        if let Err(error) = entered {
+            drop(parent);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(DataplaneError::Command {
+                program: "ip netns exec".into(),
+                arguments: ns,
+                code: None,
+                stderr: format!("namespace entry handshake failed: {error}"),
+            });
+        }
+        drop(parent);
+        drop(namespace);
+        drop(writer);
         let child_pid = child.id() as libc::pid_t;
         let group_signals = !std::io::stdin().is_terminal();
         let signal_thread = std::thread::spawn(move || {
@@ -1076,6 +1213,7 @@ mod linux {
 
     #[cfg(test)]
     mod tests {
+        mod dns_process;
         use super::*;
         use ipnet::IpNet;
         use std::{net::IpAddr, str::FromStr};

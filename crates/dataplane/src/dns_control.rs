@@ -55,6 +55,21 @@ impl From<&fs::Metadata> for Identity {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ListenerScope {
+    namespace: Identity,
+    family: u8,
+}
+
+impl ListenerScope {
+    pub(super) fn new(namespace: Identity, bind: std::net::SocketAddr) -> Self {
+        Self {
+            namespace,
+            family: if bind.is_ipv4() { 4 } else { 6 },
+        }
+    }
+}
+
 pub(super) enum Owner {
     Missing,
     Stale(Identity),
@@ -64,7 +79,6 @@ pub(super) enum Owner {
 
 /// An authenticated live owner left in a prior namespace can only be stopped.
 pub(super) struct PreviousOwner {
-    pub(super) namespace: Identity,
     stream: UnixStream,
 }
 
@@ -87,20 +101,20 @@ impl PreviousOwner {
 pub(super) struct ControlEndpoint {
     path: PathBuf,
     uid: u32,
-    scope: Option<Identity>,
+    scope: Option<ListenerScope>,
     host: Identity,
 }
 
 impl ControlEndpoint {
     /// Construct under the router writer lock, after creating the router namespace.
-    pub(super) fn for_network(network: &str) -> io::Result<Self> {
+    pub(super) fn for_network(network: &str, bind: std::net::SocketAddr) -> io::Result<Self> {
         let name = crate::linux::router_namespace_name(network);
         let scope = Identity::from(&fs::metadata(Path::new("/run/netns").join(&name))?);
         Self::new(
             Path::new(RUNTIME),
             &name,
             0,
-            Some(scope),
+            Some(ListenerScope::new(scope, bind)),
             Identity::from(&fs::metadata("/proc/1/ns/net")?),
         )
     }
@@ -121,12 +135,15 @@ impl ControlEndpoint {
     }
 
     #[cfg(test)]
-    fn in_directory(directory: &Path, name: &str, uid: u32) -> io::Result<Self> {
+    pub(super) fn in_directory(directory: &Path, name: &str, uid: u32) -> io::Result<Self> {
         Self::new(
             directory,
             name,
             uid,
-            Some(Identity::from(&fs::metadata("/proc/thread-self/ns/net")?)),
+            Some(ListenerScope {
+                namespace: Identity::from(&fs::metadata("/proc/thread-self/ns/net")?),
+                family: 4,
+            }),
             Identity::from(&fs::metadata("/proc/self/ns/net")?),
         )
     }
@@ -135,7 +152,7 @@ impl ControlEndpoint {
         directory: &Path,
         hashed_name: &str,
         uid: u32,
-        scope: Option<Identity>,
+        scope: Option<ListenerScope>,
         host: Identity,
     ) -> io::Result<Self> {
         match fs::DirBuilder::new().mode(0o700).create(directory) {
@@ -163,6 +180,14 @@ impl ControlEndpoint {
         Ok(())
     }
 
+    pub(super) fn matches_owner(&self, scope: ListenerScope, socket: Identity) -> io::Result<bool> {
+        let node = self.owned_socket()?;
+        if Identity::from(&node) != socket || node.mode() & 0o7777 != 0o600 {
+            return Err(io::Error::other("DNS control socket changed"));
+        }
+        Ok(self.scope == Some(scope))
+    }
+
     fn owned_socket(&self) -> io::Result<fs::Metadata> {
         let st = fs::symlink_metadata(&self.path)?;
         if !st.file_type().is_socket() || st.uid() != self.uid {
@@ -177,7 +202,9 @@ impl ControlEndpoint {
     /// Bind on the dedicated DNS thread after setns, while startup is serialized.
     pub(super) fn bind(&self) -> Result<(UnixListener, Identity), ControlError> {
         self.check_directory()?;
-        if self.scope != Some(Identity::from(&fs::metadata("/proc/thread-self/ns/net")?)) {
+        if self.scope.map(|scope| scope.namespace)
+            != Some(Identity::from(&fs::metadata("/proc/thread-self/ns/net")?))
+        {
             return Err(ControlError::NamespaceMismatch);
         }
         let listener = UnixListener::bind(&self.path)?;
@@ -197,7 +224,16 @@ impl ControlEndpoint {
             return Err(denied());
         }
         let pid = cred.pid().filter(|p| *p > 0).ok_or_else(denied)?;
-        let peer = peer_pidfd(stream)?;
+        let peer = peer_pidfd(stream).map_err(|error| {
+            if error.raw_os_error() == Some(libc::ENOPROTOOPT) {
+                io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "cross-process DNS requires SO_PEERPIDFD",
+                )
+            } else {
+                error
+            }
+        })?;
         // A DNS thread is pinned to the router. Its process leader and all
         // management clients belong to the host network namespace.
         let net = fs::metadata(format!("/proc/{pid}/ns/net"))?;
@@ -230,8 +266,9 @@ impl ControlEndpoint {
         self.check_peer(stream)?;
         let scope = self.scope.ok_or(ControlError::NamespaceMismatch)?;
         timeout(DEADLINE, async {
-            stream.write_u64(scope.device).await?;
-            stream.write_u64(scope.inode).await
+            stream.write_u64(scope.namespace.device).await?;
+            stream.write_u64(scope.namespace.inode).await?;
+            stream.write_u8(scope.family).await
         })
         .await
         .map_err(|_| ControlError::Timeout)??;
@@ -288,7 +325,12 @@ impl ControlEndpoint {
     }
 }
 
-fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
+pub(super) fn probe_peer_pidfd() -> io::Result<()> {
+    let (stream, _peer) = std::os::unix::net::UnixStream::pair()?;
+    peer_pidfd(&stream).map(drop)
+}
+
+fn peer_pidfd(stream: &impl AsRawFd) -> io::Result<OwnedFd> {
     let mut raw = -1;
     let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: raw and size point to initialized, writable values with the
@@ -309,21 +351,30 @@ fn peer_pidfd(stream: &UnixStream) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
-async fn read_scope(stream: &mut UnixStream) -> io::Result<Identity> {
-    Ok(Identity {
+async fn read_scope(stream: &mut UnixStream) -> io::Result<ListenerScope> {
+    let namespace = Identity {
         device: stream.read_u64().await?,
         inode: stream.read_u64().await?,
-    })
+    };
+    let family = stream.read_u8().await?;
+    if !matches!(family, 4 | 6) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid DNS listener family",
+        ));
+    }
+    Ok(ListenerScope { namespace, family })
 }
 
-fn classify_owner(stream: UnixStream, expected: Option<Identity>, actual: Identity) -> Owner {
+fn classify_owner(
+    stream: UnixStream,
+    expected: Option<ListenerScope>,
+    actual: ListenerScope,
+) -> Owner {
     if Some(actual) == expected {
         Owner::Connected(stream)
     } else {
-        Owner::Previous(PreviousOwner {
-            namespace: actual,
-            stream,
-        })
+        Owner::Previous(PreviousOwner { stream })
     }
 }
 
@@ -361,6 +412,11 @@ impl io::Write for BoundedBody {
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
+}
+
+pub(super) fn validate_frame_size(message: &DnsControlRequest) -> Result<(), ControlError> {
+    serde_json::to_writer(BoundedBody(Vec::new()), message)?;
+    Ok(())
 }
 
 async fn write_frame<T: Serialize>(

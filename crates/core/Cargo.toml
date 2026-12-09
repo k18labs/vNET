@@ -8,5 +8,6 @@ rust-version.workspace = true
 
 [dependencies]
 ipnet.workspace = true
+sha2 = "0.10"
 serde.workspace = true
 thiserror.workspace = true

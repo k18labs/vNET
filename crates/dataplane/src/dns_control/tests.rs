@@ -231,24 +231,21 @@ async fn previous_owner_receives_only_an_acknowledged_stop() {
     let (mut client, mut owner) = UnixStream::pair().unwrap();
     owner.write_u64(11).await.unwrap();
     owner.write_u64(12).await.unwrap();
+    owner.write_u8(4).await.unwrap();
     let actual = read_scope(&mut client).await.unwrap();
     let Owner::Previous(previous) = classify_owner(
         client,
-        Some(Identity {
-            device: 11,
-            inode: 13,
+        Some(ListenerScope {
+            namespace: Identity {
+                device: 11,
+                inode: 13,
+            },
+            family: 4,
         }),
         actual,
     ) else {
         panic!("wrong namespace was accepted")
     };
-    assert_eq!(
-        previous.namespace,
-        Identity {
-            device: 11,
-            inode: 12
-        }
-    );
     let serve = async {
         let (request, op) = receive(&mut owner, "blue").await.unwrap();
         assert!(matches!(op, ValidatedDnsControlOperation::Stop));
@@ -279,9 +276,12 @@ async fn peer_with_right_uid_and_wrong_management_namespace_is_denied() {
     let endpoint = ControlEndpoint {
         path: PathBuf::from("unused"),
         uid: peer_uid,
-        scope: Some(Identity {
-            device: 1,
-            inode: 2,
+        scope: Some(ListenerScope {
+            namespace: Identity {
+                device: 1,
+                inode: 2,
+            },
+            family: 4,
         }),
         host: Identity {
             device: 0,

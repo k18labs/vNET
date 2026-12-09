@@ -280,10 +280,100 @@ fn require_linux() -> Result<()> {
 }
 
 fn reconcile(store: &Store, network: &str) -> Result<()> {
-    let (_, config) = store.get_network(network)?;
-    let endpoints = store.endpoints(Some(network))?;
-    vnet_dataplane::reconcile(&config, &endpoints)?;
+    let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
+    reconcile_held(store, network, &writer)
+}
+
+fn reconcile_held(
+    store: &Store,
+    network: &str,
+    writer: &vnet_dataplane::NetworkWriter<'_>,
+) -> Result<()> {
+    let Some(vnet_controller::DesiredState::Present(desired)) = store.desired_state(network)?
+    else {
+        anyhow::bail!("network `{network}` is no longer present");
+    };
+    if let Err(error) = writer.reconcile_with_removals(
+        &desired.config,
+        &desired.endpoints,
+        &desired.removed_endpoints,
+    ) {
+        let applied = store
+            .reconciliation_status(network)?
+            .and_then(|s| s.applied_revision);
+        store.record_reconciliation(
+            network,
+            desired.revision,
+            desired.revision,
+            applied,
+            "error",
+            Some(&error.to_string()),
+        )?;
+        return Err(error.into());
+    }
+    store.record_reconciliation(
+        network,
+        desired.revision,
+        desired.revision,
+        Some(desired.revision),
+        "applied",
+        None,
+    )?;
+    store.acknowledge_present(network, desired.revision)?;
     Ok(())
+}
+
+fn create_endpoint(
+    store: &Store,
+    network: &str,
+    subnet: &str,
+    name: &str,
+) -> Result<vnet_core::Endpoint> {
+    let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
+    create_endpoint_held(store, network, subnet, name, &writer)
+}
+
+fn create_endpoint_held(
+    store: &Store,
+    network: &str,
+    subnet: &str,
+    name: &str,
+    writer: &vnet_dataplane::NetworkWriter<'_>,
+) -> Result<vnet_core::Endpoint> {
+    let endpoint = store.create_endpoint(network, subnet, name)?;
+    if let Err(error) = reconcile_held(store, network, writer) {
+        if let Err(rollback) = cleanup_incarnation(store, &endpoint, writer) {
+            return Err(error.context(format!("endpoint rollback failed: {rollback:#}")));
+        }
+        return Err(error);
+    }
+    Ok(endpoint)
+}
+
+fn cleanup_incarnation(
+    store: &Store,
+    endpoint: &vnet_core::Endpoint,
+    writer: &vnet_dataplane::NetworkWriter<'_>,
+) -> Result<()> {
+    if store.request_removal_if_incarnation(endpoint)? {
+        reconcile_held(store, &endpoint.network, writer)?;
+    }
+    Ok(())
+}
+
+fn remove_endpoint_held(
+    store: &Store,
+    network: &str,
+    name: &str,
+    writer: &vnet_dataplane::NetworkWriter<'_>,
+) -> Result<()> {
+    store.request_endpoint_removal(network, name)?;
+    reconcile_held(store, network, writer)
+}
+
+fn remove_endpoint(store: &Store, network: &str, name: &str) -> Result<()> {
+    let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
+    remove_endpoint_held(store, network, name, &writer)
 }
 
 fn read_config(path: &PathBuf) -> Result<NetworkConfig> {
@@ -331,11 +421,7 @@ fn main() -> Result<ExitCode> {
                 };
                 println!("[{state}] {}: {}", diagnostic.component, diagnostic.detail);
             }
-            let required_available = diagnostics
-                .iter()
-                .filter(|diagnostic| diagnostic.component != "wg")
-                .all(|diagnostic| diagnostic.available);
-            if !required_available {
+            if !local_network_available(&diagnostics) {
                 return Ok(ExitCode::FAILURE);
             }
         }
@@ -378,20 +464,21 @@ fn main() -> Result<ExitCode> {
         } => {
             require_linux()?;
             let store = Store::open(&cli.db)?;
-            let endpoint = store.create_endpoint(&network, &subnet, &name)?;
-            if let Err(error) = reconcile(&store, &network) {
-                let _ = vnet_dataplane::remove_endpoint(&endpoint);
-                let _ = store.remove_endpoint(&network, &name);
-                return Err(error);
+            let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
+            let endpoint = create_endpoint_held(&store, &network, &subnet, &name, &writer)?;
+            // API desired-state updates can commit while the writer is held.
+            // A generation cannot reappear after deletion.
+            if !store
+                .endpoints(Some(&network))?
+                .iter()
+                .any(|current| current.id == endpoint.id)
+            {
+                cleanup_incarnation(&store, &endpoint, &writer)?;
+                anyhow::bail!("endpoint was removed before workload launch");
             }
-            let result = vnet_dataplane::run_in_endpoint(&endpoint, &command);
-            let cleanup = (|| -> Result<()> {
-                vnet_dataplane::remove_endpoint(&endpoint)?;
-                store.remove_endpoint(&network, &name)?;
-                reconcile(&store, &network)?;
-                Ok(())
-            })();
-            cleanup?;
+            let result = writer.run(&endpoint, &command);
+            let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
+            cleanup_incarnation(&store, &endpoint, &writer)?;
             return Ok(ExitCode::from(result? as u8));
         }
         Command::Network {
@@ -399,9 +486,18 @@ fn main() -> Result<ExitCode> {
         } => {
             require_linux()?;
             let store = Store::open(&cli.db)?;
-            let endpoints = store.endpoints(Some(&name))?;
-            vnet_dataplane::remove_network(&name, &endpoints)?;
-            store.remove_network(&name)?;
+            let writer = vnet_dataplane::NetworkWriter::acquire(&name)?;
+            let removal = store.request_network_removal(&name)?;
+            writer.remove_network(&removal.endpoints)?;
+            store.record_reconciliation(
+                &name,
+                removal.revision,
+                removal.revision,
+                Some(removal.revision),
+                "removed",
+                None,
+            )?;
+            store.acknowledge_removed(&name, removal.revision)?;
             println!("removed network {name}");
         }
         Command::Endpoint { command } => {
@@ -413,28 +509,12 @@ fn main() -> Result<ExitCode> {
                     name,
                 } => {
                     require_linux()?;
-                    let endpoint = store.create_endpoint(&network, &subnet, &name)?;
-                    if let Err(error) = reconcile(&store, &network) {
-                        let _ = vnet_dataplane::remove_endpoint(&endpoint);
-                        let _ = store.remove_endpoint(&network, &name);
-                        return Err(error);
-                    }
+                    let endpoint = create_endpoint(&store, &network, &subnet, &name)?;
                     println!("{}", serde_json::to_string_pretty(&endpoint)?);
                 }
                 EndpointCommand::Delete { network, name } => {
                     require_linux()?;
-                    let endpoint = store
-                        .endpoints(Some(&network))?
-                        .into_iter()
-                        .find(|e| e.name == name)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "endpoint `{name}` was not found in network `{network}`"
-                            )
-                        })?;
-                    vnet_dataplane::remove_endpoint(&endpoint)?;
-                    store.remove_endpoint(&network, &name)?;
-                    reconcile(&store, &network)?;
+                    remove_endpoint(&store, &network, &name)?;
                     println!("removed {network}/{name}");
                 }
                 EndpointCommand::Namespace { network, name } => {
@@ -476,12 +556,32 @@ fn main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+fn local_network_available(checks: &[vnet_dataplane::Diagnostic]) -> bool {
+    checks
+        .iter()
+        .all(|check| check.available || matches!(check.component, "wg" | "SO_PEERPIDFD"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ipnet::IpNet;
     use std::str::FromStr;
     use vnet_core::{GatewaySpec, NetworkSpec, SubnetSpec};
+
+    #[test]
+    fn local_doctor_allows_missing_optional_kernel_features() {
+        let missing = |component| vnet_dataplane::Diagnostic {
+            component,
+            available: false,
+            detail: String::new(),
+        };
+        assert!(local_network_available(&[
+            missing("SO_PEERPIDFD"),
+            missing("wg")
+        ]));
+        assert!(!local_network_available(&[missing("CAP_NET_ADMIN")]));
+    }
 
     fn config(name: &str) -> NetworkConfig {
         NetworkConfig {
@@ -502,6 +602,105 @@ mod tests {
                 nat: false,
             }),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires root, iproute2 and nftables"]
+    fn guarded_cli_applies_api_endpoint_removals_and_records_failures() {
+        use std::process::Command;
+
+        struct Cleanup(String, Vec<vnet_core::Endpoint>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = vnet_dataplane::remove_network(&self.0, &self.1);
+            }
+        }
+        struct Obstruction(PathBuf);
+        impl Obstruction {
+            fn create(path: PathBuf) -> Self {
+                fs::File::create_new(&path).unwrap();
+                Self(path)
+            }
+        }
+        impl Drop for Obstruction {
+            fn drop(&mut self) {
+                let _ = fs::remove_file(&self.0);
+            }
+        }
+
+        let network = format!("cli-endpoint-race-{}", std::process::id());
+        let mut cleanup = Cleanup(network.clone(), Vec::new());
+        let store = Store::in_memory().unwrap();
+        store.apply(&config(&network)).unwrap();
+        let endpoint = create_endpoint(&store, &network, "app", "worker").unwrap();
+        cleanup.1.push(endpoint.clone());
+        let endpoint_ns = vnet_dataplane::endpoint_namespace(&endpoint);
+        let endpoint_mount = Path::new("/run/netns").join(&endpoint_ns);
+        let router = vnet_dataplane::router_namespace_name(&network);
+        assert!(endpoint_mount.exists());
+        let forwarding = || {
+            let output = Command::new("ip")
+                .args([
+                    "netns",
+                    "exec",
+                    &router,
+                    "sysctl",
+                    "-n",
+                    "net.ipv4.ip_forward",
+                    "net.ipv6.conf.all.forwarding",
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let status = || store.reconciliation_status(&network).unwrap().unwrap();
+
+        // Use the HTTP API's conditional desired-state operation with no agent tick.
+        let previous = status().applied_revision.unwrap();
+        store
+            .remove_endpoint_if_revision(&network, "worker", previous)
+            .unwrap();
+        fs::create_dir_all("/etc/netns").unwrap();
+        let obstruction = Obstruction::create(Path::new("/etc/netns").join(&endpoint_ns));
+        assert!(reconcile(&store, &network).is_err());
+        assert_eq!(forwarding(), "0\n0\n");
+        assert_eq!(status().status, "error");
+        assert_eq!(status().applied_revision, Some(previous));
+        assert_eq!(status().observed_revision, previous + 1);
+        let Some(vnet_controller::DesiredState::Present(pending)) =
+            store.desired_state(&network).unwrap()
+        else {
+            panic!("missing desired state");
+        };
+        assert_eq!(pending.removed_endpoints.len(), 1);
+        drop(obstruction);
+
+        // A direct delete retry consumes the persisted tombstone and restores forwarding.
+        remove_endpoint(&store, &network, "worker").unwrap();
+        assert!(!endpoint_mount.exists());
+        assert_eq!(forwarding(), "1\n1\n");
+        let Some(vnet_controller::DesiredState::Present(applied)) =
+            store.desired_state(&network).unwrap()
+        else {
+            panic!("missing desired state");
+        };
+        assert!(applied.removed_endpoints.is_empty());
+        assert_eq!(status().applied_revision, Some(applied.revision));
+
+        // A control failure at an already-applied revision must invalidate its success status.
+        let socket = Path::new("/run/vnet-dns-control").join(format!("{router}.sock"));
+        let obstruction = Obstruction::create(socket);
+        assert!(reconcile(&store, &network).is_err());
+        assert_eq!(forwarding(), "0\n0\n");
+        assert_eq!(status().status, "error");
+        assert_eq!(status().observed_revision, applied.revision);
+        assert_eq!(status().applied_revision, Some(applied.revision));
+        drop(obstruction);
+        reconcile(&store, &network).unwrap();
+        assert_eq!(status().status, "applied");
+        assert!(status().error.is_none());
     }
 
     #[test]
