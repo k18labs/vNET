@@ -171,3 +171,48 @@ async fn client_replays_an_idempotent_endpoint_allocation() {
     assert_eq!(store.networks().unwrap()[0].1, created.revision);
     server.abort();
 }
+
+#[tokio::test]
+async fn client_replays_idempotent_endpoint_and_network_deletions() {
+    let store = vnet_controller::Store::in_memory().unwrap();
+    store.apply(&config()).unwrap();
+    let token = "sdk-delete-idempotency-token-0123456789";
+    let app = vnet_api::router(store.clone(), vnet_api::ApiToken::new(token).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = ApiClient::new(format!("http://{address}"), token).unwrap();
+    let endpoint = client
+        .create_endpoint_idempotent("blue", "app", "web", 1, "create-web-for-delete")
+        .await
+        .unwrap();
+
+    let removed = client
+        .delete_endpoint_idempotent("blue", "web", endpoint.revision, "delete-web-01")
+        .await
+        .unwrap();
+    let endpoint_replay = client
+        .delete_endpoint_idempotent("blue", "web", endpoint.revision, "delete-web-01")
+        .await
+        .unwrap();
+    assert_eq!(removed, endpoint_replay);
+    assert_eq!(store.networks().unwrap()[0].1, removed.revision);
+
+    let deleted = client
+        .delete_network_idempotent("blue", removed.revision, "delete-blue-01")
+        .await
+        .unwrap();
+    let network_replay = client
+        .delete_network_idempotent("blue", removed.revision, "delete-blue-01")
+        .await
+        .unwrap();
+    assert_eq!(deleted, network_replay);
+    assert_eq!(deleted.status, "deleting");
+    assert!(matches!(
+        store.desired_state("blue").unwrap(),
+        Some(vnet_controller::DesiredState::Removed(_))
+    ));
+    server.abort();
+}

@@ -270,7 +270,30 @@ impl ApiClient {
         endpoint: &str,
         expected_revision: i64,
     ) -> Result<Revisioned<DeletedEndpoint>, ApiError> {
-        let response = self
+        self.delete_endpoint_inner(network, endpoint, expected_revision, None)
+            .await
+    }
+
+    /// Delete an endpoint with a caller-supplied idempotency key.
+    pub async fn delete_endpoint_idempotent(
+        &self,
+        network: &str,
+        endpoint: &str,
+        expected_revision: i64,
+        idempotency_key: &str,
+    ) -> Result<Revisioned<DeletedEndpoint>, ApiError> {
+        self.delete_endpoint_inner(network, endpoint, expected_revision, Some(idempotency_key))
+            .await
+    }
+
+    async fn delete_endpoint_inner(
+        &self,
+        network: &str,
+        endpoint: &str,
+        expected_revision: i64,
+        idempotency_key: Option<&str>,
+    ) -> Result<Revisioned<DeletedEndpoint>, ApiError> {
+        let mut request = self
             .client
             .request(
                 Method::DELETE,
@@ -282,10 +305,11 @@ impl ApiClient {
                 ),
             )
             .bearer_auth(&self.token)
-            .header(header::IF_MATCH, expected_revision)
-            .send()
-            .await
-            .map_err(ApiError::transport)?;
+            .header(header::IF_MATCH, expected_revision);
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let response = request.send().await.map_err(ApiError::transport)?;
         let response = self.ensure_success(response).await?;
         let revision = response_revision(&response)?;
         let value = self.decode(response).await?;
@@ -298,17 +322,39 @@ impl ApiClient {
         network: &str,
         expected_revision: i64,
     ) -> Result<DeletedNetwork, ApiError> {
-        let response = self
+        self.delete_network_inner(network, expected_revision, None)
+            .await
+    }
+
+    /// Delete a network with a caller-supplied idempotency key.
+    pub async fn delete_network_idempotent(
+        &self,
+        network: &str,
+        expected_revision: i64,
+        idempotency_key: &str,
+    ) -> Result<DeletedNetwork, ApiError> {
+        self.delete_network_inner(network, expected_revision, Some(idempotency_key))
+            .await
+    }
+
+    async fn delete_network_inner(
+        &self,
+        network: &str,
+        expected_revision: i64,
+        idempotency_key: Option<&str>,
+    ) -> Result<DeletedNetwork, ApiError> {
+        let mut request = self
             .client
             .request(
                 Method::DELETE,
                 format!("{}/v1/networks/{}", self.base_url, path_segment(network)),
             )
             .bearer_auth(&self.token)
-            .header(header::IF_MATCH, expected_revision)
-            .send()
-            .await
-            .map_err(ApiError::transport)?;
+            .header(header::IF_MATCH, expected_revision);
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let response = request.send().await.map_err(ApiError::transport)?;
         self.decode(response).await
     }
 
