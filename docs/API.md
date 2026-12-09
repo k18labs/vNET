@@ -77,7 +77,7 @@ Endpoint unassignment records cleanup in the same transaction as the assignment 
 
 Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence.
 
-The `vnet-sdk` Rust crate provides an authenticated async API client for listing and reading networks, reading reconciliation status, and creating endpoints with revision preconditions. It returns typed core models, preserves response revisions, and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. Coverage of network writes, endpoint removal and identity routes is still pending.
+The `vnet-sdk` Rust crate provides an authenticated async API client for listing and reading networks, reading reconciliation status, applying network definitions, and creating endpoints with revision preconditions. It returns typed core models, preserves response revisions, and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. Coverage of network removal, endpoint listing/removal and identity routes is still pending.
 
 ## Example
 

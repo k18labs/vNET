@@ -52,6 +52,12 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
         .unwrap();
     assert_eq!(created.value.network, "blue");
     assert_eq!(created.revision, 2);
+    let updated = client
+        .apply_network(&config(), Some(created.revision))
+        .await
+        .unwrap();
+    assert_eq!(updated.value.network, "blue");
+    assert_eq!(updated.revision, 3);
 
     let stale = client
         .create_endpoint("blue", "app", "database", current.revision)

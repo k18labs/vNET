@@ -4,7 +4,7 @@ use reqwest::{Method, Response, StatusCode, header};
 use serde::Deserialize;
 use std::{fmt, time::Duration};
 use thiserror::Error;
-use vnet_core::{Endpoint, NetworkConfig};
+use vnet_core::{ApplyResult, Endpoint, NetworkConfig};
 
 /// A value returned with the desired-state revision observed by the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +92,29 @@ impl ApiClient {
         self.decode(response).await
     }
 
+    /// Create or update a network definition. Supply its current revision when updating.
+    pub async fn apply_network(
+        &self,
+        config: &NetworkConfig,
+        expected_revision: Option<i64>,
+    ) -> Result<Revisioned<ApplyResult>, ApiError> {
+        let mut request = self
+            .client
+            .request(Method::POST, format!("{}/v1/networks", self.base_url))
+            .bearer_auth(&self.token)
+            .json(config);
+        if let Some(revision) = expected_revision {
+            request = request.header(header::IF_MATCH, revision);
+        }
+        let response = request.send().await.map_err(ApiError::transport)?;
+        let revision = response_revision(&response)?;
+        let result = self.decode(response).await?;
+        Ok(Revisioned {
+            value: result,
+            revision,
+        })
+    }
+
     /// Allocate an endpoint using optimistic concurrency via `If-Match`.
     pub async fn create_endpoint(
         &self,
@@ -116,12 +139,7 @@ impl ApiClient {
             .send()
             .await
             .map_err(ApiError::transport)?;
-        let revision = response
-            .headers()
-            .get(header::ETAG)
-            .and_then(|value| value.to_str().ok())
-            .and_then(parse_etag)
-            .ok_or_else(|| ApiError::protocol("response is missing a valid revision ETag"))?;
+        let revision = response_revision(&response)?;
         let endpoint = self.decode(response).await?;
         Ok(Revisioned {
             value: endpoint,
@@ -226,6 +244,15 @@ fn parse_etag(value: &str) -> Option<i64> {
         .parse()
         .ok()
         .filter(|revision| *revision >= 0)
+}
+
+fn response_revision(response: &Response) -> Result<i64, ApiError> {
+    response
+        .headers()
+        .get(header::ETAG)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_etag)
+        .ok_or_else(|| ApiError::protocol("response is missing a valid revision ETag"))
 }
 
 fn path_segment(value: &str) -> String {
