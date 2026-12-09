@@ -165,8 +165,10 @@ fn context(cfg: &RemoteAgentConfig) -> Result<OverlayContext, Error> {
 
 fn overlay_config(
     cfg: &RemoteAgentConfig,
+    network_config: &NetworkConfig,
     local: LocalNode,
-    peers: Vec<Peer>,
+    mut peers: Vec<Peer>,
+    direct_peers: &[super::DirectPeer],
 ) -> Result<OverlayConfig, Error> {
     let key = private_key(&cfg.wireguard_private_key)?;
     if local.identity != cfg.node
@@ -177,6 +179,82 @@ fn overlay_config(
         return Err(Error::Authority(
             "local WireGuard identity does not match the snapshot".into(),
         ));
+    }
+    let mut direct_networks = std::collections::BTreeSet::new();
+    let mut direct_prefixes = Vec::new();
+    for direct in direct_peers {
+        if direct.network == cfg.network
+            || direct.cidr.trunc() != direct.cidr
+            || !direct_networks.insert(direct.network.as_str())
+            || direct.subnets.is_empty()
+        {
+            return Err(Error::Authority("invalid direct peering snapshot".into()));
+        }
+        vnet_core::validate_name(&direct.network).map_err(|e| Error::Authority(e.to_string()))?;
+        for subnet in &direct.subnets {
+            vnet_core::validate_name(&subnet.name).map_err(|e| Error::Authority(e.to_string()))?;
+            if subnet.cidr.trunc() != subnet.cidr
+                || !direct.cidr.contains(&subnet.cidr.network())
+                || !direct.cidr.contains(&subnet.cidr.broadcast())
+                || network_config
+                    .subnets
+                    .iter()
+                    .any(|local| cidrs_overlap(local.cidr, subnet.cidr))
+                || direct_prefixes
+                    .iter()
+                    .any(|prefix| cidrs_overlap(*prefix, subnet.cidr))
+            {
+                return Err(Error::Authority(
+                    "direct peer subnets are invalid or overlap another network".into(),
+                ));
+            }
+            direct_prefixes.push(subnet.cidr);
+        }
+        for policy in &direct.policies {
+            if !((policy.source_network == cfg.network
+                && policy.destination_network == direct.network)
+                || (policy.destination_network == cfg.network
+                    && policy.source_network == direct.network))
+            {
+                return Err(Error::Authority(
+                    "peering policy references a network outside this direct peering".into(),
+                ));
+            }
+            let subnet_exists = |network: &str, name: &str| {
+                if network == cfg.network {
+                    network_config
+                        .subnets
+                        .iter()
+                        .any(|subnet| subnet.name == name)
+                } else {
+                    direct.subnets.iter().any(|subnet| subnet.name == name)
+                }
+            };
+            if !subnet_exists(&policy.source_network, &policy.source_subnet)
+                || !subnet_exists(&policy.destination_network, &policy.destination_subnet)
+            {
+                return Err(Error::Authority(
+                    "peering policy references an unknown subnet".into(),
+                ));
+            }
+        }
+        for mut peer in direct.nodes.clone() {
+            if peer.allowed_prefixes.is_empty()
+                || peer.endpoint.is_some_and(|e| e.port() == 0)
+                || peer.allowed_prefixes.iter().any(|prefix| {
+                    !direct.subnets.iter().any(|subnet| {
+                        subnet.cidr.contains(&prefix.network())
+                            && subnet.cidr.contains(&prefix.broadcast())
+                    })
+                })
+            {
+                return Err(Error::Authority(
+                    "direct peer node has invalid or out-of-network prefixes".into(),
+                ));
+            }
+            peer.identity = format!("{}::{}", direct.network, peer.identity);
+            peers.push(peer);
+        }
     }
     let mut desired = Vec::with_capacity(peers.len());
     for peer in peers {
@@ -208,6 +286,18 @@ fn overlay_config(
     )
 }
 
+fn cidrs_overlap(left: ipnet::IpNet, right: ipnet::IpNet) -> bool {
+    match (left, right) {
+        (ipnet::IpNet::V4(a), ipnet::IpNet::V4(b)) => {
+            a.contains(&b.network()) || b.contains(&a.network())
+        }
+        (ipnet::IpNet::V6(a), ipnet::IpNet::V6(b)) => {
+            a.contains(&b.network()) || b.contains(&a.network())
+        }
+        _ => false,
+    }
+}
+
 #[derive(Default, Debug)]
 pub(super) struct Session {
     pub(super) applied_revision: Option<i64>,
@@ -231,6 +321,7 @@ pub(super) trait RouterWriter {
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         removed: &[Endpoint],
+        direct_peers: &[super::DirectPeer],
     ) -> Result<(), Error>;
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error>;
     fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error>;
@@ -273,8 +364,17 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         removed: &[Endpoint],
+        direct_peers: &[super::DirectPeer],
     ) -> Result<(), Error> {
-        Ok(self.reconcile_with_removals(config, endpoints, removed)?)
+        let peers = direct_peers
+            .iter()
+            .map(|peer| vnet_core::PeeringNetworkSpec {
+                network: peer.network.clone(),
+                subnets: peer.subnets.clone(),
+                policies: peer.policies.clone(),
+            })
+            .collect::<Vec<_>>();
+        Ok(self.reconcile_with_peering(config, endpoints, removed, &peers)?)
     }
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error> {
         vnet_overlay::reconcile(&mut LinuxBackend::new(), desired)
@@ -428,6 +528,7 @@ pub(super) fn apply(
             removed_endpoints,
             local_node,
             peers,
+            direct_peers,
         } if network_config.network.name == cfg.network
             && scoped_endpoints(cfg, &endpoints)
             && scoped_endpoints(cfg, &removed_endpoints) =>
@@ -439,7 +540,8 @@ pub(super) fn apply(
                 .map_err(|e| Error::InvalidSnapshot(e.to_string()))?;
             let node_network_config =
                 network_config_for_node(&network_config, &local_node.identity);
-            let desired = overlay_config(cfg, local_node, peers)?;
+            let desired =
+                overlay_config(cfg, &node_network_config, local_node, peers, &direct_peers)?;
             let dns_ready = || {
                 if lifetime == ProcessLifetime::OneShot
                     && network_config.dns.as_ref().is_some_and(|dns| dns.enabled)
@@ -485,7 +587,12 @@ pub(super) fn apply(
             session.policy_fingerprint = None;
             accepted.persist(&cfg.accepted_state)?;
             session.accepted = Some(accepted);
-            writer.policy(&node_network_config, &endpoints, &removed_endpoints)?;
+            writer.policy(
+                &node_network_config,
+                &endpoints,
+                &removed_endpoints,
+                &direct_peers,
+            )?;
             writer.overlay(&desired)?;
             let gate = writer.gate()?;
             if !gate.installed
@@ -537,6 +644,7 @@ mod gateway_projection_tests {
                 cidr: "10.0.1.0/24".parse().unwrap(),
             }],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: Some(GatewaySpec {
                 enabled: true,

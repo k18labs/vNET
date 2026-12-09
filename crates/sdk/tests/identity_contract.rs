@@ -19,6 +19,7 @@ fn config() -> NetworkConfig {
             cidr: ipnet::IpNet::from_str("10.20.1.0/24").unwrap(),
         }],
         policies: vec![],
+        peering_policies: vec![],
         dns: None,
         gateway: Some(GatewaySpec {
             enabled: false,

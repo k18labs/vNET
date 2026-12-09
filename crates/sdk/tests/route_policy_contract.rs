@@ -27,6 +27,7 @@ fn config() -> NetworkConfig {
             ports: vec![443],
             action: PolicyAction::Allow,
         }],
+        peering_policies: vec![],
         dns: None,
         gateway: Some(GatewaySpec {
             enabled: false,

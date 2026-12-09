@@ -46,6 +46,14 @@ pub enum StoreError {
     SelfPeering,
     #[error("network prefixes overlap and cannot be peered")]
     PeerPrefixOverlap,
+    #[error(
+        "peering policy in network `{network}` references missing subnet `{subnet}` in peer network `{peer}`"
+    )]
+    PeerSubnetNotFound {
+        network: String,
+        peer: String,
+        subnet: String,
+    },
     #[error("network peering between `{network}` and `{peer}` was not found")]
     PeeringNotFound { network: String, peer: String },
     #[error("a revision precondition is required for network `{0}`")]
@@ -1007,6 +1015,8 @@ impl Store {
         }) {
             return Err(StoreError::PeerPrefixOverlap);
         }
+        validate_peer_policy_subnets(&local, &remote)?;
+        validate_peer_policy_subnets(&remote, &local)?;
         let (a, b, local_is_a) = ordered_pair(network, peer);
         tx.execute(
             "INSERT INTO network_peerings(network_a,network_b,approved_a,approved_b) VALUES(?1,?2,?3,?4) ON CONFLICT(network_a,network_b) DO UPDATE SET approved_a=CASE WHEN ?5 THEN 1 ELSE network_peerings.approved_a END, approved_b=CASE WHEN ?5 THEN network_peerings.approved_b ELSE 1 END",
@@ -1869,6 +1879,34 @@ fn ensure_network_peer_prefixes(
         }) {
             return Err(StoreError::PeerPrefixOverlap);
         }
+        validate_peer_policy_subnets(config, &other)?;
+    }
+    Ok(())
+}
+
+fn validate_peer_policy_subnets(
+    local: &NetworkConfig,
+    peer: &NetworkConfig,
+) -> Result<(), StoreError> {
+    for policy in &local.peering_policies {
+        let (policy_peer, peer_subnet) = if policy.source_network == peer.network.name {
+            (&policy.source_network, &policy.source_subnet)
+        } else if policy.destination_network == peer.network.name {
+            (&policy.destination_network, &policy.destination_subnet)
+        } else {
+            continue;
+        };
+        if !peer
+            .subnets
+            .iter()
+            .any(|subnet| subnet.name == *peer_subnet)
+        {
+            return Err(StoreError::PeerSubnetNotFound {
+                network: local.network.name.clone(),
+                peer: policy_peer.clone(),
+                subnet: peer_subnet.clone(),
+            });
+        }
     }
     Ok(())
 }
@@ -1972,6 +2010,7 @@ mod tests {
                 cidr: IpNet::from_str("10.100.1.0/24").unwrap(),
             }],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: None,
         }
@@ -2067,6 +2106,34 @@ mod tests {
         ));
         changed.subnets[0].cidr = "10.100.1.0/24".parse().unwrap();
         assert!(store.apply_if_revision(&changed, Some(1)).is_ok());
+    }
+
+    #[test]
+    fn network_peering_rejects_policy_references_to_missing_peer_subnets() {
+        let store = Store::in_memory().unwrap();
+        let mut production = config();
+        production.peering_policies = vec![vnet_core::PeeringPolicySpec {
+            name: "frontend-to-database".into(),
+            source_network: "production".into(),
+            source_subnet: "frontend".into(),
+            destination_network: "analytics".into(),
+            destination_subnet: "missing".into(),
+            protocol: vnet_core::Protocol::Tcp,
+            ports: vec![5432],
+            action: vnet_core::PolicyAction::Allow,
+        }];
+        store.apply(&production).unwrap();
+        store
+            .apply(&second_config(
+                "analytics",
+                "10.200.0.0/16",
+                "10.200.1.0/24",
+            ))
+            .unwrap();
+        assert!(matches!(
+            store.approve_network_peering("production", "analytics"),
+            Err(StoreError::PeerSubnetNotFound { .. })
+        ));
     }
 
     fn publish_current(

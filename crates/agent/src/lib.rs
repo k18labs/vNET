@@ -408,6 +408,7 @@ mod tests {
                 cidr: IpNet::from_str("10.100.1.0/24").unwrap(),
             }],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: None,
         }

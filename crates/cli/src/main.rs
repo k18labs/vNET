@@ -372,15 +372,29 @@ impl AuthorityPublisher {
             .lock
             .acquire()
             .context("failed to acquire controller publication lock")?;
-        let generations = self
-            .identity
-            .as_ref()
-            .map(|identity| vnet_api::authority::mark_network_dirty(store, identity, network))
-            .transpose()?;
+        let networks = Self::peered_networks(store, &[network.to_owned()])?;
+        let mut generations = std::collections::BTreeMap::new();
+        if let Some(identity) = &self.identity {
+            for network in &networks {
+                generations.insert(
+                    network.clone(),
+                    vnet_api::authority::mark_network_dirty(store, identity, network)?,
+                );
+            }
+        }
         let result = operation();
-        if let (Some(identity), Some(generations)) = (&self.identity, generations) {
-            vnet_api::authority::publish_network(store, identity, network, &generations)
-                .context("failed to publish CLI network mutation")?;
+        if let Some(identity) = &self.identity {
+            for network in &networks {
+                if let Some(network_generations) = generations.get(network) {
+                    vnet_api::authority::publish_network(
+                        store,
+                        identity,
+                        network,
+                        network_generations,
+                    )
+                    .context("failed to publish CLI network mutation")?;
+                }
+            }
         }
         result
     }
@@ -395,9 +409,7 @@ impl AuthorityPublisher {
             .lock
             .acquire()
             .context("failed to acquire controller publication lock")?;
-        let mut networks = networks.to_vec();
-        networks.sort();
-        networks.dedup();
+        let networks = Self::peered_networks(store, networks)?;
         let mut generations = std::collections::BTreeMap::new();
         if let Some(identity) = &self.identity {
             for network in &networks {
@@ -434,15 +446,18 @@ impl AuthorityPublisher {
             .lock
             .acquire()
             .context("failed to acquire controller publication lock")?;
+        let networks = Self::peered_networks(store, &[network.to_owned()])?;
         let result = operation();
         if let Some(identity) = &self.identity {
-            let generations = store
-                .authority_assignments(Some(network))?
-                .into_iter()
-                .map(|assignment| (assignment.node, assignment.generation))
-                .collect();
-            vnet_api::authority::publish_network(store, identity, network, &generations)
-                .context("failed to publish CLI network removal")?;
+            for network in &networks {
+                let generations = store
+                    .authority_assignments(Some(network))?
+                    .into_iter()
+                    .map(|assignment| (assignment.node, assignment.generation))
+                    .collect();
+                vnet_api::authority::publish_network(store, identity, network, &generations)
+                    .context("failed to publish CLI network removal")?;
+            }
         }
         result
     }
@@ -457,7 +472,7 @@ impl AuthorityPublisher {
             .lock
             .acquire()
             .context("failed to acquire controller publication lock")?;
-        let networks = network_lookup()?;
+        let networks = Self::peered_networks(store, &network_lookup()?)?;
         let mut generations = std::collections::BTreeMap::new();
         if let Some(identity) = &self.identity {
             for network in &networks {
@@ -482,6 +497,23 @@ impl AuthorityPublisher {
             }
         }
         result
+    }
+
+    fn peered_networks(store: &Store, networks: &[String]) -> Result<Vec<String>> {
+        let mut expanded = std::collections::BTreeSet::new();
+        for network in networks {
+            expanded.insert(network.clone());
+            match store.network_peerings(network) {
+                Ok(peerings) => {
+                    for peering in peerings.into_iter().filter(|p| p.active) {
+                        expanded.insert(peering.peer);
+                    }
+                }
+                Err(vnet_controller::StoreError::NotFound(_)) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(expanded.into_iter().collect())
     }
 }
 #[derive(Subcommand)]
@@ -1329,14 +1361,14 @@ fn main() -> Result<ExitCode> {
             require_state_database(&cli.db)?;
             let store = Store::open(&cli.db)
                 .with_context(|| format!("open state database `{}`", cli.db.display()))?;
-            let publisher = AuthorityPublisher::for_store(
-                &cli.db,
-                &identity_db,
-                &store,
-                cli.publication_lock_gid,
-            )?;
             match command {
                 PeerCommand::Approve { network, peer } => {
+                    let publisher = AuthorityPublisher::for_store(
+                        &cli.db,
+                        &identity_db,
+                        &store,
+                        cli.publication_lock_gid,
+                    )?;
                     let result = publisher.mutate_networks(
                         &store,
                         &[network.clone(), peer.clone()],
@@ -1351,6 +1383,12 @@ fn main() -> Result<ExitCode> {
                     );
                 }
                 PeerCommand::Revoke { network, peer } => {
+                    let publisher = AuthorityPublisher::for_store(
+                        &cli.db,
+                        &identity_db,
+                        &store,
+                        cli.publication_lock_gid,
+                    )?;
                     publisher.mutate_networks(&store, &[network.clone(), peer.clone()], || {
                         Ok(store.revoke_network_peering(&network, &peer)?)
                     })?;
@@ -1720,6 +1758,7 @@ mod tests {
                 cidr: IpNet::from_str("10.0.1.0/24").unwrap(),
             }],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: Some(GatewaySpec {
                 enabled: false,

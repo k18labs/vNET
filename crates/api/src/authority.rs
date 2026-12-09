@@ -116,6 +116,7 @@ pub fn publish_network(
                 &retire_on_node,
                 &local_peer,
                 &active_peers,
+                &direct_peers_for_network(store, identity, network, config)?,
             )?,
             None => withdrawn_payload(&retire_on_node)?,
         };
@@ -173,6 +174,7 @@ fn present_payload(
     removed_endpoints: &[Endpoint],
     local_peer: &AuthorizedPeer,
     all_peers: &[AuthorizedPeer],
+    direct_peers: &[serde_json::Value],
 ) -> Result<serde_json::Value, AuthorityError> {
     let network_config = serde_json::to_value(config)
         .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
@@ -206,7 +208,89 @@ fn present_payload(
         "removedEndpoints": removed_endpoints,
         "localNode": local_node,
         "peers": peers,
+        "directPeers": direct_peers,
     }))
+}
+
+fn direct_peers_for_network(
+    store: &Store,
+    identity: &IdentityStore,
+    network: &str,
+    local_config: &NetworkConfig,
+) -> Result<Vec<serde_json::Value>, AuthorityError> {
+    let configs = store
+        .networks()?
+        .into_iter()
+        .map(|(name, _, config)| (name, config))
+        .collect::<BTreeMap<_, _>>();
+    let mut direct = Vec::new();
+    for peering in store
+        .network_peerings(network)?
+        .into_iter()
+        .filter(|p| p.active)
+    {
+        let Some(peer_config) = configs.get(&peering.peer) else {
+            continue;
+        };
+        let nodes = identity
+            .authorized_peers(&peering.peer)?
+            .into_iter()
+            .filter_map(|peer| {
+                let prefixes = peer
+                    .allowed_prefixes
+                    .iter()
+                    .flat_map(|allowed| {
+                        peer_config.subnets.iter().filter_map(move |subnet| {
+                            if allowed.contains(&subnet.cidr.network())
+                                && allowed.contains(&subnet.cidr.broadcast())
+                            {
+                                Some(subnet.cidr)
+                            } else if subnet.cidr.contains(&allowed.network())
+                                && subnet.cidr.contains(&allowed.broadcast())
+                            {
+                                Some(*allowed)
+                            } else {
+                                None
+                            }
+                        })
+                    })
+                    .collect::<BTreeSet<_>>();
+                if prefixes.is_empty() {
+                    return None;
+                }
+                Some(serde_json::json!({
+                    "identity": peer.identity,
+                    "tunnelPublicKey": peer.tunnel_public_key,
+                    "endpoint": peer.endpoint,
+                    "allowedPrefixes": prefixes,
+                }))
+            })
+            .collect::<Vec<_>>();
+        let policies = peer_config
+            .peering_policies
+            .iter()
+            .filter(|policy| {
+                (policy.source_network == network && policy.destination_network == peering.peer)
+                    || (policy.destination_network == network
+                        && policy.source_network == peering.peer)
+            })
+            .collect::<Vec<_>>();
+        direct.push(serde_json::json!({
+            "network": peering.peer,
+            "cidr": peer_config.network.cidr,
+            "subnets": peer_config.subnets,
+            "policies": policies,
+            "nodes": nodes,
+        }));
+    }
+    // Keep an explicit local config argument so callers cannot accidentally publish
+    // peer data for a network other than the one represented by this snapshot.
+    if local_config.network.name != network {
+        return Err(AuthorityError::Serialization(
+            "direct peer snapshot network does not match local configuration".into(),
+        ));
+    }
+    Ok(direct)
 }
 
 fn withdrawn_payload(endpoints: &[Endpoint]) -> Result<serde_json::Value, AuthorityError> {
@@ -223,6 +307,8 @@ mod tests {
 
     const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
     const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    const KEY_C: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    const KEY_D: &str = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=";
 
     fn config() -> NetworkConfig {
         NetworkConfig {
@@ -237,14 +323,19 @@ mod tests {
                 cidr: IpNet::from_str("10.0.1.0/24").unwrap(),
             }],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: None,
         }
     }
 
     fn add_member(identity: &IdentityStore, node: &str, key: &str, prefix: &str) {
+        add_member_in(identity, "blue", node, key, prefix);
+    }
+
+    fn add_member_in(identity: &IdentityStore, network: &str, node: &str, key: &str, prefix: &str) {
         let enrollment = identity
-            .issue_enrollment("blue", node, &[prefix.parse().unwrap()], 200)
+            .issue_enrollment(network, node, &[prefix.parse().unwrap()], 200)
             .unwrap();
         identity.enroll(&enrollment.secret, key, 100).unwrap();
     }
@@ -291,6 +382,105 @@ mod tests {
         assert_eq!(payload["localNode"]["identity"], "node-b");
         assert_eq!(payload["endpoints"].as_array().unwrap().len(), 0);
         assert_eq!(payload["peers"][0]["identity"], "node-a");
+    }
+
+    #[test]
+    fn direct_peer_snapshot_is_bilateral_and_never_transitive() {
+        let (store, identity) = stores();
+        let green = NetworkConfig {
+            network: vnet_core::NetworkSpec {
+                name: "green".into(),
+                cidr: "10.2.0.0/16".parse().unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![vnet_core::SubnetSpec {
+                name: "database".into(),
+                cidr: "10.2.1.0/24".parse().unwrap(),
+            }],
+            policies: vec![],
+            peering_policies: vec![],
+            dns: None,
+            gateway: None,
+        };
+        store.apply(&green).unwrap();
+        let red = NetworkConfig {
+            network: vnet_core::NetworkSpec {
+                name: "red".into(),
+                cidr: "10.3.0.0/16".parse().unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![vnet_core::SubnetSpec {
+                name: "metrics".into(),
+                cidr: "10.3.1.0/24".parse().unwrap(),
+            }],
+            policies: vec![],
+            peering_policies: vec![],
+            dns: None,
+            gateway: None,
+        };
+        store.apply(&red).unwrap();
+        add_member_in(&identity, "green", "green-node", KEY_C, "10.2.1.0/24");
+        add_member_in(&identity, "red", "red-node", KEY_D, "10.3.1.0/24");
+        store.approve_network_peering("green", "red").unwrap();
+        store.approve_network_peering("red", "green").unwrap();
+        store.approve_network_peering("blue", "green").unwrap();
+
+        let generations = mark_network_dirty(&store, &identity, "blue").unwrap();
+        publish_network(&store, &identity, "blue", &generations).unwrap();
+        let pending: serde_json::Value = serde_json::from_str(
+            &store
+                .current_authority("node-a", "blue")
+                .unwrap()
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(pending["directPeers"], serde_json::json!([]));
+
+        store.approve_network_peering("green", "blue").unwrap();
+        let generations = mark_network_dirty(&store, &identity, "blue").unwrap();
+        publish_network(&store, &identity, "blue", &generations).unwrap();
+        let active: serde_json::Value = serde_json::from_str(
+            &store
+                .current_authority("node-a", "blue")
+                .unwrap()
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(active["directPeers"][0]["network"], "green");
+        assert_eq!(
+            active["directPeers"][0]["nodes"][0]["identity"],
+            "green-node"
+        );
+        assert_eq!(
+            active["directPeers"][0]["nodes"][0]["allowedPrefixes"][0],
+            "10.2.1.0/24"
+        );
+        assert_eq!(active["directPeers"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            active["directPeers"][0]["nodes"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(
+            crate::peered_networks(&store, &["blue".into()]).unwrap(),
+            vec!["blue", "green"]
+        );
+
+        store.revoke_network_peering("blue", "green").unwrap();
+        let generations = mark_network_dirty(&store, &identity, "blue").unwrap();
+        publish_network(&store, &identity, "blue", &generations).unwrap();
+        let revoked: serde_json::Value = serde_json::from_str(
+            &store
+                .current_authority("node-a", "blue")
+                .unwrap()
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(revoked["directPeers"], serde_json::json!([]));
     }
 
     #[test]

@@ -53,6 +53,10 @@ pub enum ValidationError {
     DuplicateSubnet(String),
     #[error("duplicate policy name `{0}`")]
     DuplicatePolicy(String),
+    #[error("duplicate peering policy name `{0}`")]
+    DuplicatePeeringPolicy(String),
+    #[error("peering policy `{0}` must connect this network to one different network")]
+    InvalidPeeringPolicyNetworks(String),
     #[error("duplicate gateway egress rule `{0}`")]
     DuplicateEgressRule(String),
     #[error("invalid gateway configuration: {0}")]
@@ -74,6 +78,7 @@ pub struct NetworkConfig {
     pub network: NetworkSpec,
     pub subnets: Vec<SubnetSpec>,
     pub policies: Vec<PolicySpec>,
+    pub peering_policies: Vec<PeeringPolicySpec>,
     pub dns: Option<DnsSpec>,
     pub gateway: Option<GatewaySpec>,
 }
@@ -91,6 +96,8 @@ struct NetworkConfigDocument {
     #[serde(default)]
     policies: Vec<PolicySpec>,
     #[serde(default)]
+    peering_policies: Vec<PeeringPolicySpec>,
+    #[serde(default)]
     dns: Option<DnsSpec>,
     #[serde(default)]
     gateway: Option<GatewaySpec>,
@@ -106,6 +113,7 @@ impl Serialize for NetworkConfig {
             network: self.network.clone(),
             subnets: self.subnets.clone(),
             policies: self.policies.clone(),
+            peering_policies: self.peering_policies.clone(),
             dns: self.dns.clone(),
             gateway: self.gateway.clone(),
         }
@@ -129,6 +137,7 @@ impl<'de> Deserialize<'de> for NetworkConfig {
             network: document.network,
             subnets: document.subnets,
             policies: document.policies,
+            peering_policies: document.peering_policies,
             dns: document.dns,
             gateway: document.gateway,
         })
@@ -162,7 +171,7 @@ pub enum Protocol {
     Any,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyAction {
     Allow,
@@ -179,6 +188,30 @@ pub struct PolicySpec {
     #[serde(default)]
     pub ports: Vec<u16>,
     pub action: PolicyAction,
+}
+
+/// A directional rule between a subnet in this network and one directly
+/// peered network. Exactly one endpoint network must match the local network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeeringPolicySpec {
+    pub name: String,
+    pub source_network: String,
+    pub source_subnet: String,
+    pub destination_network: String,
+    pub destination_subnet: String,
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    pub action: PolicyAction,
+}
+
+/// The policy-relevant portion of a directly connected network snapshot.
+#[derive(Debug, Clone)]
+pub struct PeeringNetworkSpec {
+    pub network: String,
+    pub subnets: Vec<SubnetSpec>,
+    pub policies: Vec<PeeringPolicySpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,6 +360,46 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
             if !names.contains(endpoint.as_str()) {
                 return Err(ValidationError::UnknownSubnet(endpoint.clone()));
             }
+        }
+        match policy.protocol {
+            Protocol::Tcp | Protocol::Udp if policy.ports.is_empty() => {
+                return Err(ValidationError::EmptyPorts(policy.name.clone()));
+            }
+            Protocol::Icmp | Protocol::Any if !policy.ports.is_empty() => {
+                return Err(ValidationError::InvalidPort(policy.name.clone()));
+            }
+            _ => {}
+        }
+        if policy.ports.contains(&0) {
+            return Err(ValidationError::InvalidPort(policy.name.clone()));
+        }
+    }
+    let mut peering_policy_names = HashSet::new();
+    for policy in &config.peering_policies {
+        validate_name(&policy.name)?;
+        validate_name(&policy.source_network)?;
+        validate_name(&policy.source_subnet)?;
+        validate_name(&policy.destination_network)?;
+        validate_name(&policy.destination_subnet)?;
+        if !peering_policy_names.insert(policy.name.as_str()) {
+            return Err(ValidationError::DuplicatePeeringPolicy(policy.name.clone()));
+        }
+        let source_is_local = policy.source_network == config.network.name;
+        let destination_is_local = policy.destination_network == config.network.name;
+        if source_is_local == destination_is_local
+            || policy.source_network == policy.destination_network
+        {
+            return Err(ValidationError::InvalidPeeringPolicyNetworks(
+                policy.name.clone(),
+            ));
+        }
+        let local_subnet = if source_is_local {
+            &policy.source_subnet
+        } else {
+            &policy.destination_subnet
+        };
+        if !names.contains(local_subnet.as_str()) {
+            return Err(ValidationError::UnknownSubnet(local_subnet.clone()));
         }
         match policy.protocol {
             Protocol::Tcp | Protocol::Udp if policy.ports.is_empty() => {
@@ -556,6 +629,7 @@ mod tests {
                 },
             ],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: None,
         }
@@ -594,6 +668,7 @@ mod tests {
 
         let serialized = serde_json::to_value(parsed).unwrap();
         assert_eq!(serialized["schema_version"], CONFIG_SCHEMA_VERSION);
+        assert_eq!(serialized["peering_policies"], serde_json::json!([]));
     }
 
     #[test]
@@ -694,6 +769,114 @@ mod tests {
         assert!(matches!(
             validate_config(&c),
             Err(ValidationError::DuplicatePolicy(_))
+        ));
+    }
+
+    fn peering_policy() -> PeeringPolicySpec {
+        PeeringPolicySpec {
+            name: "frontend-to-analytics".into(),
+            source_network: "production".into(),
+            source_subnet: "frontend".into(),
+            destination_network: "analytics".into(),
+            destination_subnet: "database".into(),
+            protocol: Protocol::Tcp,
+            ports: vec![5432],
+            action: PolicyAction::Allow,
+        }
+    }
+
+    #[test]
+    fn validates_direct_peering_policy_with_one_local_network() {
+        let mut c = config();
+        c.peering_policies = vec![peering_policy()];
+        assert!(validate_config(&c).is_ok());
+
+        let mut reversed = peering_policy();
+        reversed.source_network = "analytics".into();
+        reversed.source_subnet = "database".into();
+        reversed.destination_network = "production".into();
+        reversed.destination_subnet = "frontend".into();
+        c.peering_policies = vec![reversed];
+        assert!(validate_config(&c).is_ok());
+    }
+
+    #[test]
+    fn rejects_invalid_peering_policy_networks_and_local_subnets() {
+        let mut c = config();
+        let mut policy = peering_policy();
+        policy.source_network = "analytics".into();
+        assert!(matches!(
+            validate_config(&NetworkConfig {
+                peering_policies: vec![policy],
+                ..c.clone()
+            }),
+            Err(ValidationError::InvalidPeeringPolicyNetworks(_))
+        ));
+
+        let mut policy = peering_policy();
+        policy.destination_network = "production".into();
+        assert!(matches!(
+            validate_config(&NetworkConfig {
+                peering_policies: vec![policy],
+                ..c.clone()
+            }),
+            Err(ValidationError::InvalidPeeringPolicyNetworks(_))
+        ));
+
+        let mut policy = peering_policy();
+        policy.source_subnet = "missing".into();
+        c.peering_policies = vec![policy];
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::UnknownSubnet(name)) if name == "missing"
+        ));
+    }
+
+    #[test]
+    fn rejects_invalid_peering_policy_protocol_ports_names_and_duplicates() {
+        let mut c = config();
+        let mut policy = peering_policy();
+        policy.name = "Invalid_Name".into();
+        c.peering_policies = vec![policy];
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidName(_))
+        ));
+
+        let mut policy = peering_policy();
+        policy.ports.clear();
+        c.peering_policies = vec![policy];
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::EmptyPorts(_))
+        ));
+
+        let mut policy = peering_policy();
+        policy.ports = vec![0];
+        c.peering_policies = vec![policy];
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidPort(_))
+        ));
+
+        let mut policy = peering_policy();
+        policy.protocol = Protocol::Icmp;
+        policy.ports.clear();
+        c.peering_policies = vec![policy.clone()];
+        assert!(validate_config(&c).is_ok());
+        policy.name = "another-rule".into();
+        policy.ports = vec![7];
+        c.peering_policies = vec![policy];
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidPort(_))
+        ));
+
+        let policy = peering_policy();
+        c.peering_policies = vec![policy.clone(), policy];
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::DuplicatePeeringPolicy(_))
         ));
     }
 

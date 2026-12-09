@@ -98,6 +98,7 @@ fn run_pins_namespace_preserves_replacement_and_agent_recovers_dns_owner() {
             cidr: "10.217.1.0/24".parse().unwrap(),
         }],
         policies: vec![],
+        peering_policies: vec![],
         dns: Some(DnsSpec {
             enabled: true,
             domain: "test.internal".into(),

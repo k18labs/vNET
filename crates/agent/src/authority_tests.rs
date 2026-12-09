@@ -133,6 +133,7 @@ impl RouterWriter for Router {
         _: &NetworkConfig,
         _: &[Endpoint],
         _: &[Endpoint],
+        _: &[DirectPeer],
     ) -> Result<(), RemoteAgentError> {
         self.step("policy")
     }

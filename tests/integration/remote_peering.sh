@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+# Same-kernel two-host emulation for direct network peering. Host network,
+# router, workload, and mount views are isolated, but WireGuard shares one
+# physical kernel. This does not replace physical multi-host acceptance.
+set -euo pipefail
+
+[[ "$(id -u)" == 0 ]] || { echo "run as root; this creates network and mount namespaces" >&2; exit 2; }
+if [[ "${VNET_REMOTE_NS_REEXEC:-}" != 1 ]]; then
+  command -v unshare >/dev/null || { echo "missing prerequisite: unshare" >&2; exit 2; }
+  unshare --mount --propagation private env VNET_REMOTE_NS_REEXEC=1 bash "$0" "$@"
+  exit $?
+fi
+
+for cmd in ip nsenter mount curl openssl python3 wg nft conntrack sha256sum; do
+  command -v "$cmd" >/dev/null || { echo "missing prerequisite: $cmd" >&2; exit 2; }
+done
+probe="$(mktemp -d)"
+mkdir "$probe/overlay" "$probe/target"
+printf 'parent\n' >"$probe/target/check"
+if ! unshare --mount --propagation private bash -c 'mount --bind "$1/overlay" "$1/target" && printf child >"$1/target/check"' _ "$probe"; then
+  rm -rf "$probe"
+  echo "unshare -m/private bind mount probe failed" >&2
+  exit 2
+fi
+if [[ "$(cat "$probe/target/check")" != parent ]]; then
+  rm -rf "$probe"
+  echo "mount changes leaked outside the private mount namespace" >&2
+  exit 2
+fi
+rm -rf "$probe"
+target_dir="${VNET_TARGET_DIR:-target}"
+target_bin_dir="$target_dir/debug"
+[[ "$target_bin_dir" == /* ]] || target_bin_dir="${PWD}/${target_bin_dir}"
+for exe in "$target_bin_dir"/vnetd "$target_bin_dir"/vnet-agent; do
+  [[ -x "$exe" ]] || { echo "missing $exe (build vnetd and vnet-agent first)" >&2; exit 2; }
+done
+
+echo "Running same-kernel direct-peering emulation; physical multi-host acceptance remains separate."
+mount --make-rprivate /
+umask 077
+tmp="$(mktemp -d)"
+tag="vrp$$"
+bridge="br${tag:0:10}"
+host_a="a${tag:0:10}"
+host_b="b${tag:0:10}"
+worker_a=""
+worker_b=""
+daemon_pid=""
+agent_a=""
+agent_b=""
+http_pid=""
+http_pid_a=""
+cleanup() {
+  local result=$?
+  set +e
+  if (( result != 0 )); then
+    for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log; do
+      if [[ -f "$log" ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
+    done
+    for worker in "$worker_a" "$worker_b"; do
+      if [[ -n "$worker" ]]; then
+        echo "--- namespace diagnostics for worker $worker ---" >&2
+        nsenter -t "$worker" -m -- ip netns list >&2
+        while read -r namespace _; do
+          [[ "$namespace" == vnet-r-* ]] || continue
+          nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -br addr >&2
+          nsenter -t "$worker" -m -- ip netns exec "$namespace" ip route >&2
+          nsenter -t "$worker" -m -- ip netns exec "$namespace" wg show >&2
+          nsenter -t "$worker" -m -- ip netns exec "$namespace" nft list table inet vnet_lease >&2
+        done < <(nsenter -t "$worker" -m -- ip netns list)
+      fi
+    done
+    echo "Preserving failed run data in $tmp" >&2
+  fi
+  for p in "$http_pid" "$http_pid_a" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+    [[ -n "$p" ]] && kill "$p" 2>/dev/null
+  done
+  for p in "$http_pid" "$http_pid_a" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+    [[ -n "$p" ]] && wait "$p" 2>/dev/null
+  done
+  ip netns del "$host_a" 2>/dev/null
+  ip netns del "$host_b" 2>/dev/null
+  ip link del "$bridge" 2>/dev/null
+  (( result == 0 )) && rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+mkdir -p "$tmp"/{host-a,host-b,run-a,run-b,netns-a,netns-b,vnet-a,vnet-b,dns-a,dns-b,etc-a,etc-b,routers-a,routers-b}
+ip link add "$bridge" type bridge
+ip addr add 198.18.78.254/24 dev "$bridge"
+ip addr add 198.18.78.1/32 dev "$bridge"
+ip addr add 198.18.78.2/32 dev "$bridge"
+ip link set "$bridge" up
+ip netns add "$host_a"; ip netns add "$host_b"
+ip link add "va${tag:0:8}" type veth peer name "vha${tag:0:8}"
+ip link set "vha${tag:0:8}" netns "$host_a"
+ip link set "va${tag:0:8}" master "$bridge"; ip link set "va${tag:0:8}" up
+ip -n "$host_a" link set lo up
+ip -n "$host_a" link set "vha${tag:0:8}" name underlay
+ip -n "$host_a" addr add 198.18.78.11/24 dev underlay; ip -n "$host_a" link set underlay up
+ip link add "vb${tag:0:8}" type veth peer name "vhb${tag:0:8}"
+ip link set "vhb${tag:0:8}" netns "$host_b"
+ip link set "vb${tag:0:8}" master "$bridge"; ip link set "vb${tag:0:8}" up
+ip -n "$host_b" link set lo up
+ip -n "$host_b" link set "vhb${tag:0:8}" name underlay
+ip -n "$host_b" addr add 198.18.78.12/24 dev underlay; ip -n "$host_b" link set underlay up
+
+start_worker() {
+  local ns="$1" pidfile="$2" runtime="$3"
+  ip netns exec "$ns" unshare --mount --propagation private bash -c '
+    set -eu; mount --make-rprivate /
+    for spec in "/run/netns:$1/netns" "/run/vnet-writers:$1/vnet" "/run/vnet-overlay-owners:$1/vnet" "/run/vnet-dns-control:$1/dns" "/etc/netns:$1/etc" "/var/lib/vnet/remote-routers:$1/routers"; do
+      dest=${spec%%:*}; src=${spec#*:}; mkdir -p "$dest" "$src"; mount --bind "$src" "$dest"
+    done
+    echo $$ >"$2"; exec sleep infinity
+  ' _ "$runtime" "$pidfile" >"$pidfile.log" 2>&1 &
+  local p=$!
+  for _ in $(seq 1 100); do [[ -s "$pidfile" ]] && { cat "$pidfile"; return; }; sleep .05; done
+  echo "host namespace worker failed to start" >&2; return 1
+}
+worker_a="$(start_worker "$host_a" "$tmp/worker-a.pid" "$tmp/run-a")"
+worker_b="$(start_worker "$host_b" "$tmp/worker-b.pid" "$tmp/run-b")"
+
+make_cert() {
+  local name="$1" eku="$2" san="$3"
+  openssl req -new -newkey rsa:2048 -nodes -keyout "$tmp/$name.key" -out "$tmp/$name.csr" -subj "/CN=$name" >/dev/null 2>&1
+  printf 'basicConstraints=CA:FALSE\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=%s\n%s\n' "$eku" "$san" >"$tmp/$name.ext"
+  openssl x509 -req -in "$tmp/$name.csr" -CA "$tmp/ca.crt" -CAkey "$tmp/ca.key" -CAcreateserial -out "$tmp/$name.crt" -days 2 -sha256 -extfile "$tmp/$name.ext" >/dev/null 2>&1
+  chmod 600 "$tmp/$name.key"
+}
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$tmp/ca.key" -out "$tmp/ca.crt" -days 2 -sha256 -subj /CN=vnet-peering-test-ca -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign >/dev/null 2>&1
+chmod 600 "$tmp/ca.key"
+make_cert server serverAuth 'subjectAltName=IP:198.18.78.254'
+make_cert admin clientAuth ''
+make_cert peer-a clientAuth ''
+make_cert peer-b clientAuth ''
+wg genkey >"$tmp/a.wg.key"; wg pubkey <"$tmp/a.wg.key" >"$tmp/a.wg.pub"
+wg genkey >"$tmp/b.wg.key"; wg pubkey <"$tmp/b.wg.key" >"$tmp/b.wg.pub"
+chmod 600 "$tmp"/*.wg.key
+token="0123456789abcdef0123456789abcdef"; printf '%s\n' "$token" >"$tmp/token"; chmod 600 "$tmp/token"
+nsrun() { nsenter -t "$1" -m -n -- "${@:2}"; }
+daemon_args=(--db "$tmp/control.db" --identity-db "$tmp/identity.db" --listen 198.18.78.254:18788 --tls-cert "$tmp/server.crt" --tls-key "$tmp/server.key" --client-ca "$tmp/ca.crt" --api-token-file "$tmp/token" --agent-controller-id peer-emulated --agent-lease-seconds 12)
+"$target_bin_dir/vnetd" "${daemon_args[@]}" >"$tmp/vnetd.log" 2>&1 & daemon_pid=$!
+admin=(curl -sS --cacert "$tmp/ca.crt" --cert "$tmp/admin.crt" --key "$tmp/admin.key" -H "Authorization: Bearer $token")
+for _ in $(seq 1 100); do "${admin[@]}" https://198.18.78.254:18788/healthz >/dev/null 2>&1 && break; sleep .1; done
+"${admin[@]}" -fsS https://198.18.78.254:18788/healthz >/dev/null
+
+suffix="$$"
+net_a="pea$suffix"
+net_b="peb$suffix"
+cat >"$tmp/network-a.json" <<EOF
+{"network":{"name":"$net_a","cidr":"10.90.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"frontend","cidr":"10.90.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081],"action":"allow"}]}
+EOF
+cat >"$tmp/network-b.json" <<EOF
+{"network":{"name":"$net_b","cidr":"10.91.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"database","cidr":"10.91.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081],"action":"allow"}]}
+EOF
+headers="$tmp/headers"
+"${admin[@]}" -fsS -D "$headers" -o /dev/null -H 'Content-Type: application/json' -d @"$tmp/network-a.json" "https://198.18.78.254:18788/v1/networks"
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | tail -1)"
+"${admin[@]}" -fsS -D "$headers" -o /dev/null -H 'Content-Type: application/json' -d @"$tmp/network-b.json" "https://198.18.78.254:18788/v1/networks"
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | tail -1)"
+"${admin[@]}" -fsS -D "$tmp/endpoint-a.h" -H "If-Match: $rev_a" -H 'Content-Type: application/json' -d '{"subnet":"frontend","name":"frontend"}' "https://198.18.78.254:18788/v1/networks/$net_a/endpoints" >"$tmp/endpoint-a.json"
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-a.h" | tail -1)"
+addr_a="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-a.json")"
+id_a="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-a.json")"
+# Endpoint requests return an ETag; retain each network's revision separately.
+"${admin[@]}" -fsS -D "$tmp/endpoint-b.h" -H "If-Match: $rev_b" -H 'Content-Type: application/json' -d '{"subnet":"database","name":"database"}' "https://198.18.78.254:18788/v1/networks/$net_b/endpoints" >"$tmp/endpoint-b.json"
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b.h" | tail -1)"
+addr_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b.json")"
+id_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b.json")"
+
+enroll_peer() {
+  local network="$1" identity="$2" pub="$3" address="$4"
+  local issued secret
+  issued="$("${admin[@]}" -fsS -H 'Content-Type: application/json' -d "{\"network\":\"$network\",\"identity\":\"$identity\",\"prefixes\":[\"$address/32\"],\"expiresInSeconds\":300}" https://198.18.78.254:18788/v1/identity/enrollments)"
+  secret="$(python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])' <<<"$issued")"
+  "${admin[@]}" -fsS -H 'Content-Type: application/json' -d "{\"token\":\"$secret\",\"tunnelPublicKey\":\"$pub\"}" https://198.18.78.254:18788/v1/identity/enroll >/dev/null
+}
+enroll_peer "$net_a" peer-a "$(cat "$tmp/a.wg.pub")" "$addr_a"
+enroll_peer "$net_b" peer-b "$(cat "$tmp/b.wg.pub")" "$addr_b"
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d '{"network":"'"$net_a"'","endpoint":"198.18.78.1:51830"}' https://198.18.78.254:18788/v1/identity/nodes/peer-a/endpoint >/dev/null
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d '{"network":"'"$net_b"'","endpoint":"198.18.78.2:51831"}' https://198.18.78.254:18788/v1/identity/nodes/peer-b/endpoint >/dev/null
+for item in "peer-a:$net_a:peer-a.crt" "peer-b:$net_b:peer-b.crt"; do
+  IFS=: read -r identity network certificate <<<"$item"
+  fingerprint="$(openssl x509 -in "$tmp/$certificate" -outform DER | sha256sum | cut -d' ' -f1)"
+  "${admin[@]}" -fsS -H 'Content-Type: application/json' -d "{\"network\":\"$network\",\"identity\":\"$identity\",\"fingerprint\":\"$fingerprint\"}" https://198.18.78.254:18788/v1/identity/agent-credentials >/dev/null
+done
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_a\"]}" "https://198.18.78.254:18788/v1/identity/networks/$net_a/nodes/peer-a/endpoints" >/dev/null
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_b\"]}" "https://198.18.78.254:18788/v1/identity/networks/$net_b/nodes/peer-b/endpoints" >/dev/null
+
+start_peer_agent() {
+  local node="$1" network="$2" worker="$3" key="$4" tunnel="$5" port="$6" pidvar="$7"
+  nsenter -t "$worker" -m -- "$target_bin_dir/vnet-agent" \
+    --interval-ms 500 --remote-controller-url https://198.18.78.254:18788 --remote-controller-id peer-emulated \
+    --remote-node "$node" --remote-network "$network" --remote-ca-certificate "$tmp/ca.crt" \
+    --remote-client-certificate "$tmp/$node.crt" --remote-client-private-key "$tmp/$node.key" \
+    --remote-wireguard-private-key "$key" --remote-tunnel-address "$tunnel/32" --remote-listen-port "$port" \
+    --remote-accepted-state "$tmp/$node.accepted" --remote-max-lease-seconds 12 \
+    >"$tmp/agent-${node#peer-}.log" 2>&1 &
+  printf -v "$pidvar" '%s' "$!"
+}
+peer_status() { "${admin[@]}" -fsS "https://198.18.78.254:18788/v1/identity/networks/$2/nodes/$1/status"; }
+wait_peer_applied() {
+  local node="$1" network="$2"
+  for _ in $(seq 1 100); do
+    if peer_status "$node" "$network" | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if x["freshness"]=="recent" and not x["publicationPending"] and r.get("status")=="applied" and r.get("appliedRevision")==x["desiredRevision"] else 1)' 2>/dev/null; then return; fi
+    sleep .2
+  done
+  echo "$node did not report applied state for $network" >&2; return 1
+}
+start_peer_agent peer-a "$net_a" "$worker_a" "$tmp/a.wg.key" 172.31.2.1 51830 agent_a
+wait_peer_applied peer-a "$net_a"
+start_peer_agent peer-b "$net_b" "$worker_b" "$tmp/b.wg.key" 172.31.2.2 51831 agent_b
+wait_peer_applied peer-b "$net_b"
+
+find_epns() {
+  local worker="$1" wanted="$2"
+  nsrun "$worker" ip netns list | awk '{print $1}' | while read -r ns; do
+    if nsrun "$worker" ip -n "$ns" -o -4 addr show dev eth0 2>/dev/null | grep -q " $wanted/"; then echo "$ns"; return; fi
+  done
+}
+epns_a="$(find_epns "$worker_a" "$addr_a")"
+epns_b="$(find_epns "$worker_b" "$addr_b")"
+[[ -n "$epns_a" && -n "$epns_b" ]] || { echo "direct-peering workload namespaces were not created" >&2; exit 1; }
+nsrun "$worker_b" ip netns exec "$epns_b" python3 -u -m http.server 18081 --bind "$addr_b" >"$tmp/http.log" 2>&1 & http_pid=$!
+nsrun "$worker_a" ip netns exec "$epns_a" python3 -u -m http.server 18082 --bind "$addr_a" >"$tmp/http-a.log" 2>&1 & http_pid_a=$!
+for _ in $(seq 1 60); do nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1 && break; sleep .1; done
+for _ in $(seq 1 60); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_a:18082/" >/dev/null 2>&1 && break; sleep .1; done
+
+# One approval is only pending; both snapshots must remain without peer routes.
+"${admin[@]}" -fsS -X POST "https://198.18.78.254:18788/v1/networks/$net_a/peers/$net_b" >/dev/null
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+if nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show | grep -q 'proto 243.*metric 4243'; then
+  echo "pending peering installed a workload route" >&2; exit 1
+fi
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1; then
+  echo "pending peering passed workload traffic" >&2; exit 1
+fi
+
+# The second side approves. Each endpoint receives the direct remote subnet
+# route, and each router applies its own copy of the matching policy.
+"${admin[@]}" -fsS -X POST "https://198.18.78.254:18788/v1/networks/$net_b/peers/$net_a" >/dev/null
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+if ! nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show | grep -q '10.91.1.0/24.*proto 243.*metric 4243'; then
+  echo "approved peering did not install the workload route; actual routes:" >&2
+  nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show >&2
+  exit 1
+fi
+nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18081/" >/dev/null
+if nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$addr_a:18082/" >/dev/null 2>&1; then
+  echo "one-way peering policy unexpectedly allowed reverse initiation" >&2; exit 1
+fi
+
+# A destination-side deny must take effect on both routers after publication.
+python3 - "$tmp/network-b.json" <<'PY'
+import json,sys
+p=sys.argv[1]; x=json.load(open(p)); x['peering_policies'][0]['action']='deny'; json.dump(x,open(p,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/net-b-deny.h" -o /dev/null -H "If-Match: $rev_b" -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/net-b-deny.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1; then
+  echo "destination-side deny did not block HTTP" >&2; exit 1
+fi
+
+# Restore the matched allow, then revoke the peering and check both traffic and
+# the endpoint route are withdrawn before accepting the final state.
+python3 - "$tmp/network-b.json" <<'PY'
+import json,sys
+p=sys.argv[1]; x=json.load(open(p)); x['peering_policies'][0]['action']='allow'; json.dump(x,open(p,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/net-b-allow.h" -o /dev/null -H "If-Match: $rev_b" -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/net-b-allow.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18081/" >/dev/null
+"${admin[@]}" -fsS -X DELETE "https://198.18.78.254:18788/v1/networks/$net_a/peers/$net_b" >/dev/null
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+if nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show | grep -q 'proto 243.*metric 4243'; then
+  echo "revoked peering left a workload route" >&2; exit 1
+fi
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1; then
+  echo "revoked peering passed workload traffic" >&2; exit 1
+fi
+
+echo "direct peering emulation passed (pending approval, remote route installation, bilateral policy, destination deny, and route revocation); physical multi-host acceptance remains pending"

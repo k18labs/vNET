@@ -564,7 +564,17 @@ impl Backend for LinuxBackend {
             "table",
             &context.route_table().to_string(),
         ]);
-        Self::checked(c)
+        Self::checked(c).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "route {} in table {} on {}: {error}",
+                    route.prefix,
+                    context.route_table(),
+                    context.interface().as_str()
+                ),
+            )
+        })
     }
     fn remove_route(&mut self, context: &OverlayContext, route: &ObservedRoute) -> io::Result<()> {
         let receipt = ownership::verify(context)?;

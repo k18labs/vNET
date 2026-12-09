@@ -480,6 +480,8 @@ enum AuthorityPayload {
         #[serde(rename = "localNode")]
         local_node: LocalNode,
         peers: Vec<Peer>,
+        #[serde(default, rename = "directPeers")]
+        direct_peers: Vec<DirectPeer>,
     },
     Withdrawn {
         #[serde(rename = "schemaVersion")]
@@ -498,13 +500,23 @@ struct LocalNode {
     allowed_prefixes: Vec<ipnet::IpNet>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Peer {
     identity: String,
     tunnel_public_key: String,
     endpoint: Option<std::net::SocketAddr>,
     allowed_prefixes: Vec<ipnet::IpNet>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DirectPeer {
+    network: String,
+    cidr: ipnet::IpNet,
+    subnets: Vec<vnet_core::SubnetSpec>,
+    policies: Vec<vnet_core::PeeringPolicySpec>,
+    nodes: Vec<Peer>,
 }
 
 fn fresh_challenge() -> String {

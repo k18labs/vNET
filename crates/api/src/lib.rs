@@ -1020,14 +1020,26 @@ fn mutate_network_authority<T>(
     operation: impl FnOnce() -> Result<T, StoreError>,
 ) -> Result<T, ApiError> {
     let _authority_guard = state.lock_publication()?;
+    let networks = peered_networks(&state.store, &[network.to_owned()])?;
     let generations = if let Some(identity) = state.identity.as_ref() {
-        authority::mark_network_dirty(&state.store, identity, network)?
+        let mut generations = std::collections::BTreeMap::new();
+        for network in &networks {
+            generations.insert(
+                network.clone(),
+                authority::mark_network_dirty(&state.store, identity, network)?,
+            );
+        }
+        generations
     } else {
         std::collections::BTreeMap::new()
     };
     let result = operation();
     if let Some(identity) = state.identity.as_ref() {
-        authority::publish_network(&state.store, identity, network, &generations)?;
+        for network in &networks {
+            if let Some(network_generations) = generations.get(network) {
+                authority::publish_network(&state.store, identity, network, network_generations)?;
+            }
+        }
     }
     result.map_err(ApiError::from)
 }
@@ -1038,6 +1050,7 @@ fn mutate_networks_authority<T>(
     operation: impl FnOnce() -> Result<T, StoreError>,
 ) -> Result<T, ApiError> {
     let _authority_guard = state.lock_publication()?;
+    let networks = peered_networks(&state.store, networks)?;
     let mut networks = networks.to_vec();
     networks.sort();
     networks.dedup();
@@ -1067,10 +1080,13 @@ fn publish_after_store_mutation<T>(
     operation: impl FnOnce() -> Result<T, StoreError>,
 ) -> Result<T, ApiError> {
     let _authority_guard = state.lock_publication()?;
+    let networks = peered_networks(&state.store, &[network.to_owned()])?;
     let result = operation();
     if let Some(identity) = state.identity.as_ref() {
-        let generations = current_authority_generations(&state.store, network)?;
-        authority::publish_network(&state.store, identity, network, &generations)?;
+        for network in &networks {
+            let generations = current_authority_generations(&state.store, network)?;
+            authority::publish_network(&state.store, identity, network, &generations)?;
+        }
     }
     result.map_err(ApiError::from)
 }
@@ -1081,7 +1097,7 @@ fn mutate_identity_authority<T>(
     operation: impl FnOnce() -> Result<T, IdentityError>,
 ) -> Result<T, ApiError> {
     let _authority_guard = state.lock_publication()?;
-    let networks = network_lookup()?;
+    let networks = peered_networks(&state.store, &network_lookup()?)?;
     let mut generations = std::collections::BTreeMap::new();
     if let Some(identity) = state.identity.as_ref() {
         for network in &networks {
@@ -1100,6 +1116,23 @@ fn mutate_identity_authority<T>(
         }
     }
     result.map_err(ApiError::from)
+}
+
+fn peered_networks(store: &Store, networks: &[String]) -> Result<Vec<String>, ApiError> {
+    let mut expanded = std::collections::BTreeSet::new();
+    for network in networks {
+        expanded.insert(network.clone());
+        match store.network_peerings(network) {
+            Ok(peerings) => {
+                for peering in peerings.into_iter().filter(|p| p.active) {
+                    expanded.insert(peering.peer);
+                }
+            }
+            Err(StoreError::NotFound(_)) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(expanded.into_iter().collect())
 }
 
 async fn identity_peers(

@@ -619,6 +619,7 @@ mod linux {
                 },
                 subnets: vec![],
                 policies: vec![],
+                peering_policies: vec![],
                 dns: None,
                 gateway: None,
             }

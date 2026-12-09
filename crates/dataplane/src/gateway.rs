@@ -698,7 +698,7 @@ pub(super) fn ready(
     )?;
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| gateway_error(format!("cannot inspect firewall: {error}")))?;
-    let script = super::firewall_script(config, endpoints, Some(plan))?;
+    let script = super::firewall_script(config, endpoints, Some(plan), &[])?;
     Ok(rule_inventory_ready(&script, &value))
 }
 
@@ -734,6 +734,7 @@ mod tests {
                 },
             ],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: Some(GatewaySpec {
                 enabled: true,
@@ -866,7 +867,8 @@ mod tests {
         assert!(!ready("missing-router", &config, Some(&plan), &endpoints).unwrap());
         assert!(plan.ingress[0].endpoint.is_none());
         assert!(!plan.endpoint_authorized_family(&endpoints[0], true));
-        let script = super::super::firewall_script(&config, &endpoints[1..], Some(&plan)).unwrap();
+        let script =
+            super::super::firewall_script(&config, &endpoints[1..], Some(&plan), &[]).unwrap();
         assert!(!script.contains("dnat "));
 
         endpoints[0].network.clone_from(&config.network.name);
@@ -940,7 +942,8 @@ mod tests {
             });
         }
         let plan = build(&config, &endpoints).unwrap();
-        let script = super::super::firewall_script(&config, &endpoints, plan.as_ref()).unwrap();
+        let script =
+            super::super::firewall_script(&config, &endpoints, plan.as_ref(), &[]).unwrap();
         let positions = [
             "drop comment \"policy:reject\"",
             "ct status dnat",
@@ -958,7 +961,8 @@ mod tests {
         for (ipv4, protocol) in [(true, Protocol::Tcp), (false, Protocol::Udp)] {
             let (config, endpoints) = ingress_fixture(ipv4, protocol);
             let plan = build(&config, &endpoints).unwrap();
-            let script = super::super::firewall_script(&config, &endpoints, plan.as_ref()).unwrap();
+            let script =
+                super::super::firewall_script(&config, &endpoints, plan.as_ref(), &[]).unwrap();
             let output = super::super::checked_stdin(
                 "unshare",
                 &["-n", "sh", "-ec", "nft -f -; nft -j list table inet vnet"],
@@ -1478,6 +1482,7 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
                 cidr: "2001:db8:42:1::/64".parse().unwrap(),
             }],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: Some(GatewaySpec {
                 enabled: true,

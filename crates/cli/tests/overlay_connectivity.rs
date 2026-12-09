@@ -53,6 +53,7 @@ fn apply_network(db: &Path, network: &str) {
             },
             subnets: vec![],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: None,
         })

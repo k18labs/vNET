@@ -17,6 +17,7 @@ async fn client_lists_authorized_nodes_for_a_network() {
             },
             subnets: vec![],
             policies: vec![],
+            peering_policies: vec![],
             dns: None,
             gateway: None,
         })

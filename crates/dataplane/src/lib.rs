@@ -136,17 +136,29 @@ impl<'a> NetworkWriter<'a> {
         endpoints: &[Endpoint],
         removed: &[Endpoint],
     ) -> Result<(), DataplaneError> {
+        self.reconcile_with_peering(config, endpoints, removed, &[])
+    }
+
+    /// Reconcile local endpoint policy together with independently approved direct peers.
+    pub fn reconcile_with_peering(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        removed: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+    ) -> Result<(), DataplaneError> {
         self.check_scope(&config.network.name)?;
         for endpoint in removed {
             self.check_scope(&endpoint.network)?;
         }
         #[cfg(target_os = "linux")]
         {
-            linux::reconcile_held(config, endpoints, removed)
+            linux::reconcile_held(config, endpoints, removed, peers)
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = endpoints;
+            let _ = peers;
             Err(DataplaneError::Unsupported)
         }
     }
@@ -299,7 +311,7 @@ mod linux {
 
     pub fn doctor() -> Vec<Diagnostic> {
         let mut checks = Vec::new();
-        for command in ["ip", "sysctl", "nft", "setpriv"] {
+        for command in ["ip", "sysctl", "nft", "setpriv", "conntrack"] {
             match command_path(command) {
                 Some(path) => checks.push(Diagnostic {
                     component: command,
@@ -925,6 +937,63 @@ mod linux {
         Ok(())
     }
 
+    const PEERING_ROUTE_PROTOCOL: &str = "243";
+    const PEERING_ROUTE_METRIC: &str = "4243";
+
+    fn reconcile_peering_endpoint_routes(
+        endpoint: &Endpoint,
+        peers: &[vnet_core::PeeringNetworkSpec],
+    ) -> Result<(), DataplaneError> {
+        let namespace = endpoint_name(endpoint);
+        let (router_transit, _, _) = transit_pair(endpoint)?;
+        for family in ["-4", "-6"] {
+            checked(
+                "ip",
+                &[
+                    "-n",
+                    &namespace,
+                    family,
+                    "route",
+                    "flush",
+                    "proto",
+                    PEERING_ROUTE_PROTOCOL,
+                ],
+            )?;
+        }
+        for prefix in peers
+            .iter()
+            .flat_map(|peer| peer.subnets.iter().map(|s| s.cidr))
+        {
+            let family = if matches!(prefix, ipnet::IpNet::V4(_)) {
+                "-4"
+            } else {
+                "-6"
+            };
+            checked(
+                "ip",
+                &[
+                    "-n",
+                    &namespace,
+                    family,
+                    "route",
+                    "replace",
+                    &prefix.to_string(),
+                    "via",
+                    &router_transit.to_string(),
+                    "dev",
+                    "eth0",
+                    "src",
+                    &endpoint.address.to_string(),
+                    "proto",
+                    PEERING_ROUTE_PROTOCOL,
+                    "metric",
+                    PEERING_ROUTE_METRIC,
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
     fn nft_quote(value: &str) -> String {
         format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""))
     }
@@ -1062,6 +1131,182 @@ mod linux {
         }
     }
 
+    fn append_peering_policy_rules(
+        rules: &mut Vec<String>,
+        config: &NetworkConfig,
+        peers: &[vnet_core::PeeringNetworkSpec],
+        action: &PolicyAction,
+    ) {
+        for peer in peers {
+            let belongs_to_pair = |policy: &vnet_core::PeeringPolicySpec| {
+                (policy.source_network == config.network.name
+                    && policy.destination_network == peer.network)
+                    || (policy.destination_network == config.network.name
+                        && policy.source_network == peer.network)
+            };
+            let same_selector =
+                |left: &vnet_core::PeeringPolicySpec, right: &vnet_core::PeeringPolicySpec| {
+                    left.source_network == right.source_network
+                        && left.source_subnet == right.source_subnet
+                        && left.destination_network == right.destination_network
+                        && left.destination_subnet == right.destination_subnet
+                        && left.protocol == right.protocol
+                        && left.ports == right.ports
+                };
+            let local_policies = config
+                .peering_policies
+                .iter()
+                .filter(|policy| belongs_to_pair(policy))
+                .collect::<Vec<_>>();
+            let remote_policies = peer
+                .policies
+                .iter()
+                .filter(|policy| belongs_to_pair(policy))
+                .collect::<Vec<_>>();
+            let mut emitted = std::collections::BTreeSet::new();
+            for policy in local_policies.iter().chain(remote_policies.iter()) {
+                let has_local_allow = local_policies.iter().any(|candidate| {
+                    same_selector(candidate, policy)
+                        && matches!(candidate.action, PolicyAction::Allow)
+                });
+                let has_remote_allow = remote_policies.iter().any(|candidate| {
+                    same_selector(candidate, policy)
+                        && matches!(candidate.action, PolicyAction::Allow)
+                });
+                let has_deny =
+                    local_policies
+                        .iter()
+                        .chain(remote_policies.iter())
+                        .any(|candidate| {
+                            same_selector(candidate, policy)
+                                && matches!(candidate.action, PolicyAction::Deny)
+                        });
+                if matches!(action, PolicyAction::Deny) && !has_deny {
+                    continue;
+                }
+                if matches!(action, PolicyAction::Allow)
+                    && (!has_local_allow || !has_remote_allow || has_deny)
+                {
+                    continue;
+                }
+                let key = format!(
+                    "{}:{}:{}:{}:{:?}:{:?}:{:?}",
+                    policy.source_network,
+                    policy.source_subnet,
+                    policy.destination_network,
+                    policy.destination_subnet,
+                    policy.protocol,
+                    policy.ports,
+                    action
+                );
+                if !emitted.insert(key) {
+                    continue;
+                }
+                let lookup = |network: &str, subnet: &str| {
+                    if network == config.network.name {
+                        config.subnets.iter().find(|item| item.name == subnet)
+                    } else if network == peer.network {
+                        peer.subnets.iter().find(|item| item.name == subnet)
+                    } else {
+                        None
+                    }
+                };
+                let (Some(source), Some(destination)) = (
+                    lookup(&policy.source_network, &policy.source_subnet),
+                    lookup(&policy.destination_network, &policy.destination_subnet),
+                ) else {
+                    continue;
+                };
+                let v4 = matches!(source.cidr, ipnet::IpNet::V4(_));
+                if v4 != matches!(destination.cidr, ipnet::IpNet::V4(_)) {
+                    continue;
+                }
+                let family = if v4 { "ip" } else { "ip6" };
+                let (protocol_match, protocol_ct) = match policy.protocol {
+                    Protocol::Tcp => (Some("tcp"), Some("tcp")),
+                    Protocol::Udp => (Some("udp"), Some("udp")),
+                    Protocol::Icmp if v4 => (Some("ip protocol icmp"), Some("icmp")),
+                    Protocol::Icmp => (Some("meta l4proto ipv6-icmp"), Some("ipv6-icmp")),
+                    Protocol::Any => (None, None),
+                };
+                let mut selector = format!(
+                    "{family} saddr {} {family} daddr {}",
+                    source.cidr, destination.cidr
+                );
+                if let Some(proto) = protocol_match {
+                    selector.push_str(&format!(" {proto}"));
+                }
+                if !policy.ports.is_empty() {
+                    selector.push_str(&format!(
+                        " dport {{ {} }}",
+                        policy
+                            .ports
+                            .iter()
+                            .map(u16::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                let name = format!("peering:{}:{}", peer.network, policy.name);
+                if matches!(action, PolicyAction::Deny) {
+                    rules.push(format!(
+                        "add rule inet vnet forward {selector} counter drop comment {}",
+                        nft_quote(&name)
+                    ));
+                    continue;
+                }
+                rules.push(format!(
+                    "add rule inet vnet forward ct state new {selector} counter accept comment {}",
+                    nft_quote(&name)
+                ));
+                let mut established = format!(
+                    "ct state established ct direction original ct original {family} saddr {} ct original {family} daddr {}",
+                    source.cidr, destination.cidr
+                );
+                if let Some(proto) = protocol_ct {
+                    established.push_str(&format!(" ct original protocol {proto}"));
+                }
+                if !policy.ports.is_empty() {
+                    established.push_str(&format!(
+                        " ct original proto-dst {{ {} }}",
+                        policy
+                            .ports
+                            .iter()
+                            .map(u16::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                rules.push(format!(
+                    "add rule inet vnet forward {established} counter accept comment {}",
+                    nft_quote(&format!("{name}:established"))
+                ));
+                let mut response = format!(
+                    "ct state established ct direction reply ct original {family} saddr {} ct original {family} daddr {}",
+                    source.cidr, destination.cidr
+                );
+                if let Some(proto) = protocol_ct {
+                    response.push_str(&format!(" ct original protocol {proto}"));
+                }
+                if !policy.ports.is_empty() {
+                    response.push_str(&format!(
+                        " ct original proto-dst {{ {} }}",
+                        policy
+                            .ports
+                            .iter()
+                            .map(u16::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ));
+                }
+                rules.push(format!(
+                    "add rule inet vnet forward {response} counter accept comment {}",
+                    nft_quote(&format!("{name}:reply"))
+                ));
+            }
+        }
+    }
+
     const CLEAR_FORWARDING_GUARD: &str =
         "add table inet vnet_quarantine\ndelete table inet vnet_quarantine\n";
 
@@ -1070,8 +1315,9 @@ mod linux {
         endpoints: &[Endpoint],
         router: &str,
         gateway: Option<&gateway::GatewayPlan>,
+        peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<(), DataplaneError> {
-        let script = firewall_script(config, endpoints, gateway)?;
+        let script = firewall_script(config, endpoints, gateway, peers)?;
         checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], &script)?;
         Ok(())
     }
@@ -1080,6 +1326,7 @@ mod linux {
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         gateway: Option<&gateway::GatewayPlan>,
+        peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<String, DataplaneError> {
         // Rebuild the dedicated table in one nft transaction. Merely flushing
         // rules would preserve incorrect hooks and default policies after drift.
@@ -1125,6 +1372,7 @@ mod linux {
             }
             let mut rules = Vec::new();
             append_policy_rules(&mut rules, config, &action, state);
+            append_peering_policy_rules(&mut rules, config, peers, &action);
             for rule in rules {
                 script.push_str(&rule);
                 script.push('\n');
@@ -1242,21 +1490,29 @@ mod linux {
         let registry = prepare(config, endpoints)?;
         let _lock = network_writer_lock(&config.network.name)?;
         authority::ensure_local_allowed(&config.network.name)?;
-        reconcile_locked(config, endpoints, &[], registry)
+        reconcile_locked(config, endpoints, &[], &[], registry)
     }
 
     pub(super) fn reconcile_held(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         removed: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<(), DataplaneError> {
-        reconcile_locked(config, endpoints, removed, prepare(config, endpoints)?)
+        reconcile_locked(
+            config,
+            endpoints,
+            removed,
+            peers,
+            prepare(config, endpoints)?,
+        )
     }
 
     fn reconcile_locked(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         removed: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
         registry: Option<dns_owner::Replacement>,
     ) -> Result<(), DataplaneError> {
         let router = router_namespace_name(&config.network.name);
@@ -1269,10 +1525,11 @@ mod linux {
         for endpoint in removed {
             remove_endpoint_locked(endpoint)?;
         }
-        firewall(config, endpoints, &router, gateway.as_ref())?;
+        firewall(config, endpoints, &router, gateway.as_ref(), peers)?;
         for endpoint in endpoints {
             ensure_namespace(&endpoint_name(endpoint))?;
             ensure_link(endpoint, &router, config.network.cidr)?;
+            reconcile_peering_endpoint_routes(endpoint, peers)?;
         }
         gateway::reconcile_endpoint_routes(gateway.as_ref(), endpoints)?;
         reconcile_dns(config, endpoints, &router, registry)?;
@@ -1613,6 +1870,7 @@ exec "$@""#,
                     cidr: IpNet::from_str("10.211.1.0/24").unwrap(),
                 }],
                 policies: vec![],
+                peering_policies: vec![],
                 dns: None,
                 gateway: None,
             };
@@ -1709,12 +1967,63 @@ exec "$@""#,
                     action: PolicyAction::Deny,
                 },
             ];
-            let script = firewall_script(&config, &[], None).unwrap();
+            let script = firewall_script(&config, &[], None, &[]).unwrap();
             assert!(script.contains("counter accept comment \"policy:web\""));
             assert!(script.contains("counter accept comment \"policy:web:established\""));
             assert!(script.contains("counter accept comment \"policy:web:reply\""));
             assert!(script.contains("counter accept comment \"policy:web:related\""));
             assert!(script.contains("counter drop comment \"policy:blocked\""));
+        }
+
+        #[test]
+        fn peering_requires_both_networks_to_allow_and_deny_wins() {
+            let (mut local, _) = fixture("peer-policy-test".into());
+            local.network.name = "blue".into();
+            local.network.cidr = "10.0.0.0/16".parse().unwrap();
+            local.subnets[0].name = "frontend".into();
+            local.subnets[0].cidr = "10.0.1.0/24".parse().unwrap();
+            let allow = vnet_core::PeeringPolicySpec {
+                name: "frontend-to-database".into(),
+                source_network: "blue".into(),
+                source_subnet: "frontend".into(),
+                destination_network: "green".into(),
+                destination_subnet: "database".into(),
+                protocol: Protocol::Tcp,
+                ports: vec![5432],
+                action: PolicyAction::Allow,
+            };
+            local.peering_policies = vec![allow.clone()];
+            let peer_allow = allow.clone();
+            let peer = vnet_core::PeeringNetworkSpec {
+                network: "green".into(),
+                subnets: vec![vnet_core::SubnetSpec {
+                    name: "database".into(),
+                    cidr: "10.2.1.0/24".parse().unwrap(),
+                }],
+                policies: vec![peer_allow],
+            };
+            let script = firewall_script(&local, &[], None, std::slice::from_ref(&peer)).unwrap();
+            assert!(script.contains(
+                "tcp dport { 5432 } counter accept comment \"peering:green:frontend-to-database\""
+            ));
+
+            let mut no_peer_allow = peer.clone();
+            no_peer_allow.policies.clear();
+            let script = firewall_script(&local, &[], None, &[no_peer_allow]).unwrap();
+            assert!(!script.contains("peering:green:frontend-to-database\""));
+
+            let mut peer_deny = peer;
+            let mut deny = allow;
+            deny.name = "database-deny".into();
+            deny.action = PolicyAction::Deny;
+            peer_deny.policies.push(deny);
+            let script = firewall_script(&local, &[], None, &[peer_deny]).unwrap();
+            assert!(script.contains(
+                "tcp dport { 5432 } counter drop comment \"peering:green:frontend-to-database\""
+            ));
+            assert!(!script.contains(
+                "tcp dport { 5432 } counter accept comment \"peering:green:frontend-to-database\""
+            ));
         }
 
         fn forwarding(namespace: Option<&str>) -> String {

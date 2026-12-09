@@ -11,7 +11,7 @@ if [[ "${VNET_REMOTE_NS_REEXEC:-}" != 1 ]]; then
   exit $?
 fi
 
-for cmd in ip nsenter mount curl openssl python3 wg nft date sha256sum; do
+for cmd in ip nsenter mount curl openssl python3 wg nft conntrack date sha256sum; do
   command -v "$cmd" >/dev/null || { echo "missing prerequisite: $cmd" >&2; exit 2; }
 done
 probe="$(mktemp -d)"
