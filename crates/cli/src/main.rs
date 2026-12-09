@@ -385,6 +385,45 @@ impl AuthorityPublisher {
         result
     }
 
+    fn mutate_networks<T>(
+        &self,
+        store: &Store,
+        networks: &[String],
+        operation: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self
+            .lock
+            .acquire()
+            .context("failed to acquire controller publication lock")?;
+        let mut networks = networks.to_vec();
+        networks.sort();
+        networks.dedup();
+        let mut generations = std::collections::BTreeMap::new();
+        if let Some(identity) = &self.identity {
+            for network in &networks {
+                generations.insert(
+                    network.clone(),
+                    vnet_api::authority::mark_network_dirty(store, identity, network)?,
+                );
+            }
+        }
+        let result = operation();
+        if let Some(identity) = &self.identity {
+            for network in &networks {
+                if let Some(network_generations) = generations.get(network) {
+                    vnet_api::authority::publish_network(
+                        store,
+                        identity,
+                        network,
+                        network_generations,
+                    )
+                    .context("failed to publish CLI peering mutation")?;
+                }
+            }
+        }
+        result
+    }
+
     fn publish_after_network_mutation<T>(
         &self,
         store: &Store,
@@ -1290,9 +1329,19 @@ fn main() -> Result<ExitCode> {
             require_state_database(&cli.db)?;
             let store = Store::open(&cli.db)
                 .with_context(|| format!("open state database `{}`", cli.db.display()))?;
+            let publisher = AuthorityPublisher::for_store(
+                &cli.db,
+                &identity_db,
+                &store,
+                cli.publication_lock_gid,
+            )?;
             match command {
                 PeerCommand::Approve { network, peer } => {
-                    let result = store.approve_network_peering(&network, &peer)?;
+                    let result = publisher.mutate_networks(
+                        &store,
+                        &[network.clone(), peer.clone()],
+                        || Ok(store.approve_network_peering(&network, &peer)?),
+                    )?;
                     println!("{}", serde_json::to_string_pretty(&result)?);
                 }
                 PeerCommand::List { network } => {
@@ -1302,7 +1351,9 @@ fn main() -> Result<ExitCode> {
                     );
                 }
                 PeerCommand::Revoke { network, peer } => {
-                    store.revoke_network_peering(&network, &peer)?;
+                    publisher.mutate_networks(&store, &[network.clone(), peer.clone()], || {
+                        Ok(store.revoke_network_peering(&network, &peer)?)
+                    })?;
                     println!("revoked peering {network} <-> {peer}");
                 }
             }

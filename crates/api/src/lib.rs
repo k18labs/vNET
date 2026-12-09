@@ -579,7 +579,9 @@ async fn approve_network_peering(
     State(s): State<ApiState>,
     Path((name, peer)): Path<(String, String)>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let peering = s.store.approve_network_peering(&name, &peer)?;
+    let peering = mutate_networks_authority(&s, &[name.clone(), peer.clone()], || {
+        s.store.approve_network_peering(&name, &peer)
+    })?;
     Ok((
         if peering.active {
             StatusCode::OK
@@ -594,7 +596,9 @@ async fn revoke_network_peering(
     State(s): State<ApiState>,
     Path((name, peer)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
-    s.store.revoke_network_peering(&name, &peer)?;
+    mutate_networks_authority(&s, &[name.clone(), peer.clone()], || {
+        s.store.revoke_network_peering(&name, &peer)
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1024,6 +1028,35 @@ fn mutate_network_authority<T>(
     let result = operation();
     if let Some(identity) = state.identity.as_ref() {
         authority::publish_network(&state.store, identity, network, &generations)?;
+    }
+    result.map_err(ApiError::from)
+}
+
+fn mutate_networks_authority<T>(
+    state: &ApiState,
+    networks: &[String],
+    operation: impl FnOnce() -> Result<T, StoreError>,
+) -> Result<T, ApiError> {
+    let _authority_guard = state.lock_publication()?;
+    let mut networks = networks.to_vec();
+    networks.sort();
+    networks.dedup();
+    let mut generations = std::collections::BTreeMap::new();
+    if let Some(identity) = state.identity.as_ref() {
+        for network in &networks {
+            generations.insert(
+                network.clone(),
+                authority::mark_network_dirty(&state.store, identity, network)?,
+            );
+        }
+    }
+    let result = operation();
+    if let Some(identity) = state.identity.as_ref() {
+        for network in &networks {
+            if let Some(network_generations) = generations.get(network) {
+                authority::publish_network(&state.store, identity, network, network_generations)?;
+            }
+        }
     }
     result.map_err(ApiError::from)
 }
