@@ -51,6 +51,12 @@ pub enum IdentityError {
     NetworkRequired,
     #[error("existing node identity has a different tunnel public key")]
     IdentityKeyMismatch,
+    #[error("client certificate fingerprint must be 64 lowercase hexadecimal characters")]
+    InvalidCertificateFingerprint,
+    #[error("client certificate credential was not found")]
+    AgentCredentialNotFound,
+    #[error("client certificate credential did not match the expected current fingerprint")]
+    AgentCredentialMismatch,
     #[error("invalid stored identity data: {0}")]
     Stored(String),
 }
@@ -92,6 +98,14 @@ pub struct AuthorizedPeer {
     pub tunnel_public_key: String,
     pub endpoint: Option<SocketAddr>,
     pub allowed_prefixes: Vec<IpNet>,
+}
+
+/// A certificate fingerprint bound to one active node membership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentCredential {
+    pub fingerprint: String,
+    pub network: String,
+    pub identity: String,
 }
 
 impl IdentityStore {
@@ -269,11 +283,137 @@ impl IdentityStore {
 
     pub fn revoke(&self, identity: &str) -> Result<(), IdentityError> {
         validate_value(identity)?;
-        let guard = self.0.lock().expect("identity database mutex poisoned");
-        if guard.execute("UPDATE nodes SET active=0 WHERE identity=?1", [identity])? == 0 {
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE nodes SET active=0 WHERE identity=?1", [identity])? == 0 {
             return Err(IdentityError::NodeNotFound(identity.into()));
         }
+        tx.execute(
+            "UPDATE agent_credentials SET active=0 WHERE identity=?1",
+            [identity],
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Bind a SHA-256 leaf-certificate fingerprint to an active node membership.
+    /// The fingerprint is public identity data; the private key never enters this store.
+    pub fn provision_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+        fingerprint: &str,
+    ) -> Result<AgentCredential, IdentityError> {
+        validate_value(network)?;
+        validate_value(identity)?;
+        validate_certificate_fingerprint(fingerprint)?;
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships m JOIN nodes n USING(identity)
+             WHERE m.network=?1 AND m.identity=?2 AND n.active=1)",
+            params![network, identity],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Err(IdentityError::NodeNotFound(identity.into()));
+        }
+        tx.execute(
+            "INSERT INTO agent_credentials(fingerprint,network,identity,active)
+             VALUES(?1,?2,?3,1)",
+            params![fingerprint, network, identity],
+        )?;
+        tx.commit()?;
+        Ok(AgentCredential {
+            fingerprint: fingerprint.into(),
+            network: network.into(),
+            identity: identity.into(),
+        })
+    }
+
+    /// Replace the active certificate only when the expected current binding matches.
+    pub fn replace_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+        expected_fingerprint: &str,
+        new_fingerprint: &str,
+    ) -> Result<AgentCredential, IdentityError> {
+        validate_value(network)?;
+        validate_value(identity)?;
+        validate_certificate_fingerprint(expected_fingerprint)?;
+        validate_certificate_fingerprint(new_fingerprint)?;
+        if expected_fingerprint == new_fingerprint {
+            return Err(IdentityError::InvalidCertificateFingerprint);
+        }
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE agent_credentials SET active=0 WHERE fingerprint=?1 AND network=?2
+             AND identity=?3 AND active=1 AND EXISTS(
+                SELECT 1 FROM memberships m JOIN nodes n USING(identity)
+                WHERE m.network=?2 AND m.identity=?3 AND n.active=1)",
+            params![expected_fingerprint, network, identity],
+        )?;
+        if updated != 1 {
+            return Err(IdentityError::AgentCredentialMismatch);
+        }
+        tx.execute(
+            "INSERT INTO agent_credentials(fingerprint,network,identity,active)
+             VALUES(?1,?2,?3,1)",
+            params![new_fingerprint, network, identity],
+        )?;
+        tx.commit()?;
+        Ok(AgentCredential {
+            fingerprint: new_fingerprint.into(),
+            network: network.into(),
+            identity: identity.into(),
+        })
+    }
+
+    /// Revoke the active certificate for this exact membership.
+    pub fn revoke_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+    ) -> Result<(), IdentityError> {
+        validate_value(network)?;
+        validate_value(identity)?;
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        if guard.execute(
+            "UPDATE agent_credentials SET active=0 WHERE network=?1 AND identity=?2 AND active=1",
+            params![network, identity],
+        )? == 0
+        {
+            return Err(IdentityError::AgentCredentialNotFound);
+        }
+        Ok(())
+    }
+
+    /// Resolve the presented leaf-certificate fingerprint on every request.
+    /// Inactive credentials, revoked nodes and removed memberships never resolve.
+    pub fn agent_credential(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<AgentCredential>, IdentityError> {
+        validate_certificate_fingerprint(fingerprint)?;
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        Ok(guard
+            .query_row(
+                "SELECT c.fingerprint,c.network,c.identity FROM agent_credentials c
+                 JOIN memberships m ON m.network=c.network AND m.identity=c.identity
+                 JOIN nodes n ON n.identity=c.identity
+                 WHERE c.fingerprint=?1 AND c.active=1 AND n.active=1",
+                [fingerprint],
+                |row| {
+                    Ok(AgentCredential {
+                        fingerprint: row.get(0)?,
+                        network: row.get(1)?,
+                        identity: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Sets the public or private underlay address used to reach a node's WireGuard listener.
@@ -397,7 +537,7 @@ impl IdentityStore {
     }
 }
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 pub const LEGACY_NETWORK_SCOPE: &str = "__legacy__";
 
 fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
@@ -409,6 +549,13 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
         )));
     }
     if version == SCHEMA_VERSION {
+        return Ok(());
+    }
+
+    if version == 3 {
+        create_agent_credential_schema(&tx)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tx.commit()?;
         return Ok(());
     }
 
@@ -491,9 +638,24 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
          DROP TABLE prefixes_v2;
          DROP TABLE nodes_v2;"
     )?;
+    create_agent_credential_schema(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
+}
+
+fn create_agent_credential_schema(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(
+        "CREATE TABLE agent_credentials(
+            fingerprint TEXT PRIMARY KEY,
+            network TEXT NOT NULL,
+            identity TEXT NOT NULL,
+            active INTEGER NOT NULL CHECK(active IN(0,1)),
+            FOREIGN KEY(network,identity) REFERENCES memberships(network,identity)
+         );
+         CREATE UNIQUE INDEX one_active_agent_credential_per_membership
+            ON agent_credentials(network,identity) WHERE active=1;",
+    )
 }
 
 fn token_prefixes(tx: &Transaction<'_>, hash: &[u8; 32]) -> Result<Vec<IpNet>, IdentityError> {
@@ -602,6 +764,18 @@ fn validate_tunnel_key(value: &str) -> Result<(), IdentityError> {
     PublicKey::parse(value)
         .map(|_| ())
         .map_err(|_| IdentityError::InvalidValue)
+}
+
+fn validate_certificate_fingerprint(value: &str) -> Result<(), IdentityError> {
+    if value.len() != 64
+        || !value
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return Err(IdentityError::InvalidCertificateFingerprint);
+    }
+    Ok(())
 }
 
 fn parse_prefix(raw: &str) -> Result<IpNet, IdentityError> {
@@ -732,6 +906,101 @@ mod tests {
             Err(IdentityError::InvalidToken)
         ));
         assert!(store.authorized_peers("blue").unwrap().is_empty());
+    }
+
+    #[test]
+    fn agent_certificate_is_scoped_and_rechecked_after_replacement_or_revocation() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let credential = store
+            .provision_agent_credential("blue", "node-a", old)
+            .unwrap();
+        assert_eq!(credential.network, "blue");
+        assert_eq!(credential.identity, "node-a");
+        assert_eq!(store.agent_credential(old).unwrap(), Some(credential));
+
+        assert!(matches!(
+            store.provision_agent_credential("wrong-network", "node-a", new),
+            Err(IdentityError::NodeNotFound(_))
+        ));
+        assert!(matches!(
+            store.replace_agent_credential("wrong-network", "node-a", old, new),
+            Err(IdentityError::AgentCredentialMismatch)
+        ));
+
+        store
+            .replace_agent_credential("blue", "node-a", old, new)
+            .unwrap();
+        assert_eq!(store.agent_credential(old).unwrap(), None);
+        assert_eq!(
+            store.agent_credential(new).unwrap().unwrap().identity,
+            "node-a"
+        );
+        store.revoke("node-a").unwrap();
+        assert_eq!(store.agent_credential(new).unwrap(), None);
+        assert!(matches!(
+            store.provision_agent_credential(
+                "blue",
+                "node-a",
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            ),
+            Err(IdentityError::NodeNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn agent_certificate_fingerprint_validation_and_explicit_revocation() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        assert!(matches!(
+            store.provision_agent_credential("blue", "node-a", "not-a-fingerprint"),
+            Err(IdentityError::InvalidCertificateFingerprint)
+        ));
+        let fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        store
+            .provision_agent_credential("blue", "node-a", fingerprint)
+            .unwrap();
+        store.revoke_agent_credential("blue", "node-a").unwrap();
+        assert_eq!(store.agent_credential(fingerprint).unwrap(), None);
+        assert!(matches!(
+            store.revoke_agent_credential("blue", "node-a"),
+            Err(IdentityError::AgentCredentialNotFound)
+        ));
+    }
+
+    #[test]
+    fn schema_v3_migrates_agent_credential_bindings() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        {
+            let mut connection = store.0.lock().unwrap();
+            connection
+                .execute_batch(
+                    "DROP INDEX one_active_agent_credential_per_membership;
+                     DROP TABLE agent_credentials;
+                     PRAGMA user_version=3;",
+                )
+                .unwrap();
+            migrate(&mut connection).unwrap();
+            let version: i64 = connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 4);
+        }
+        let fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        store
+            .provision_agent_credential("blue", "node-a", fingerprint)
+            .unwrap();
+        assert_eq!(
+            store
+                .agent_credential(fingerprint)
+                .unwrap()
+                .unwrap()
+                .network,
+            "blue"
+        );
     }
 
     #[test]
