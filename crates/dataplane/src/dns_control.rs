@@ -87,7 +87,7 @@ impl PreviousOwner {
 pub(super) struct ControlEndpoint {
     path: PathBuf,
     uid: u32,
-    scope: Identity,
+    scope: Option<Identity>,
     host: Identity,
 }
 
@@ -100,9 +100,24 @@ impl ControlEndpoint {
             Path::new(RUNTIME),
             &name,
             0,
-            scope,
+            Some(scope),
             Identity::from(&fs::metadata("/proc/1/ns/net")?),
         )
+    }
+
+    /// Discover an owner for teardown even after its router mount disappeared.
+    /// Without the current namespace identity only a stop operation is available.
+    pub(super) fn for_stop(network: &str) -> io::Result<Self> {
+        Self::stop_in(
+            Path::new(RUNTIME),
+            &crate::linux::router_namespace_name(network),
+            0,
+            Identity::from(&fs::metadata("/proc/1/ns/net")?),
+        )
+    }
+
+    fn stop_in(directory: &Path, name: &str, uid: u32, host: Identity) -> io::Result<Self> {
+        Self::new(directory, name, uid, None, host)
     }
 
     #[cfg(test)]
@@ -111,7 +126,7 @@ impl ControlEndpoint {
             directory,
             name,
             uid,
-            Identity::from(&fs::metadata("/proc/thread-self/ns/net")?),
+            Some(Identity::from(&fs::metadata("/proc/thread-self/ns/net")?)),
             Identity::from(&fs::metadata("/proc/self/ns/net")?),
         )
     }
@@ -120,7 +135,7 @@ impl ControlEndpoint {
         directory: &Path,
         hashed_name: &str,
         uid: u32,
-        scope: Identity,
+        scope: Option<Identity>,
         host: Identity,
     ) -> io::Result<Self> {
         match fs::DirBuilder::new().mode(0o700).create(directory) {
@@ -148,26 +163,26 @@ impl ControlEndpoint {
         Ok(())
     }
 
-    fn socket_id(&self) -> io::Result<Identity> {
+    fn owned_socket(&self) -> io::Result<fs::Metadata> {
         let st = fs::symlink_metadata(&self.path)?;
-        if !st.file_type().is_socket() || st.uid() != self.uid || st.mode() & 0o7777 != 0o600 {
+        if !st.file_type().is_socket() || st.uid() != self.uid {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "untrusted DNS control socket",
             ));
         }
-        Ok(Identity::from(&st))
+        Ok(st)
     }
 
     /// Bind on the dedicated DNS thread after setns, while startup is serialized.
     pub(super) fn bind(&self) -> Result<(UnixListener, Identity), ControlError> {
         self.check_directory()?;
-        if self.scope != Identity::from(&fs::metadata("/proc/thread-self/ns/net")?) {
+        if self.scope != Some(Identity::from(&fs::metadata("/proc/thread-self/ns/net")?)) {
             return Err(ControlError::NamespaceMismatch);
         }
         let listener = UnixListener::bind(&self.path)?;
         fs::set_permissions(&self.path, fs::Permissions::from_mode(0o600))?;
-        Ok((listener, self.socket_id()?))
+        Ok((listener, Identity::from(&self.owned_socket()?)))
     }
 
     fn check_peer(&self, stream: &UnixStream) -> io::Result<()> {
@@ -213,9 +228,10 @@ impl ControlEndpoint {
     /// Send the namespace greeting before receiving the operation.
     async fn announce(&self, stream: &mut UnixStream) -> Result<(), ControlError> {
         self.check_peer(stream)?;
+        let scope = self.scope.ok_or(ControlError::NamespaceMismatch)?;
         timeout(DEADLINE, async {
-            stream.write_u64(self.scope.device).await?;
-            stream.write_u64(self.scope.inode).await
+            stream.write_u64(scope.device).await?;
+            stream.write_u64(scope.inode).await
         })
         .await
         .map_err(|_| ControlError::Timeout)??;
@@ -233,17 +249,26 @@ impl ControlEndpoint {
 
     pub(super) async fn connect(&self) -> Result<Owner, ControlError> {
         self.check_directory()?;
-        let identity = match self.socket_id() {
+        let node = match self.owned_socket() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Owner::Missing),
             other => other?,
         };
         timeout(DEADLINE, async {
             let mut stream = match UnixStream::connect(&self.path).await {
                 Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                    return Ok(Owner::Stale(identity));
+                    // The owner can die between bind and chmod. Only a refused
+                    // socket in the trusted directory may be retired in that state.
+                    return Ok(Owner::Stale(Identity::from(&node)));
                 }
                 other => other?,
             };
+            if node.mode() & 0o7777 != 0o600 {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "DNS control socket must have mode 0600",
+                )
+                .into());
+            }
             self.check_peer(&stream)?;
             let actual = read_scope(&mut stream).await?;
             Ok(classify_owner(stream, self.scope, actual))
@@ -256,7 +281,7 @@ impl ControlEndpoint {
     /// owner during acknowledged shutdown. A replacement inode stays intact.
     pub(super) fn unlink(&self, expected: Identity) -> io::Result<()> {
         self.check_directory()?;
-        if self.socket_id()? != expected {
+        if Identity::from(&self.owned_socket()?) != expected {
             return Err(io::Error::other("DNS control socket changed"));
         }
         fs::remove_file(&self.path)
@@ -291,8 +316,8 @@ async fn read_scope(stream: &mut UnixStream) -> io::Result<Identity> {
     })
 }
 
-fn classify_owner(stream: UnixStream, expected: Identity, actual: Identity) -> Owner {
-    if actual == expected {
+fn classify_owner(stream: UnixStream, expected: Option<Identity>, actual: Identity) -> Owner {
+    if Some(actual) == expected {
         Owner::Connected(stream)
     } else {
         Owner::Previous(PreviousOwner {

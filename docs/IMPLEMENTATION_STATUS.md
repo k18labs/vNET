@@ -64,7 +64,7 @@ Local WSL2 runs also confirmed those paths using Linux 6.18, `iproute2`, and `nf
 - `dns.enabled` serves network-scoped UDP/TCP A/AAAA records locally. Gateway/NAT fields and container/VM integration sections remain schema only.
 - The HTTP API can use mutual TLS on a non-loopback bind and still requires a bearer token. Client certificates are trusted through the configured CA; all API clients currently share administrator-level bearer permissions. Remote agent enrollment and control are not implemented.
 - The Rust dataplane invokes Linux `ip`, `sysctl`, and `nft` commands. It is not netlink based and has not had independent security review.
-- vNET network namespaces do not provide filesystem or process isolation. Workloads share the host filesystem view unless the operator supplies another isolation layer.
+- Workloads share the host filesystem and process view unless the operator supplies another isolation layer. A workload launched as UID 0 can change files writable by their root owner even after `vnet run` drops its Linux capabilities. Run untrusted workloads under a separate UID and restrict their filesystem access.
 - Private DNS serves UDP/TCP A/AAAA records only. It never forwards external names; out-of-zone queries are refused. EDNS response sizing and DNSSEC are not implemented.
 - DNS is an explicit router-local infrastructure exception: enabled networks allow endpoint interfaces to reach TCP/UDP port 53 on their own router namespace only.
 - DNS server threads and resolver files follow the process performing reconciliation. Run `vnet-agent` continuously when endpoints are managed with separate CLI/API commands; direct CLI `vnet run` keeps its DNS server only while the workload command runs.

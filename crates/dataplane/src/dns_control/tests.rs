@@ -147,6 +147,21 @@ async fn socket_directory_and_node_must_be_trusted() {
     assert!(endpoint.connect().await.is_err());
     fs::remove_file(&endpoint.path).unwrap();
     assert!(matches!(endpoint.connect().await.unwrap(), Owner::Missing));
+    // Simulate interruption between bind and chmod. A live listener with an
+    // unexpected mode is never an owner, but a refused socket can be retired.
+    let interrupted = UnixListener::bind(&endpoint.path).unwrap();
+    fs::set_permissions(&endpoint.path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(endpoint.connect().await.is_err());
+    assert!(endpoint.path.exists());
+    drop(interrupted);
+    let Owner::Stale(stale) = endpoint
+        .connect()
+        .await
+        .expect("interrupted bind blocks retry")
+    else {
+        panic!("interrupted bind was not identified")
+    };
+    endpoint.unlink(stale).unwrap();
     let (listener, owned) = endpoint.bind().unwrap();
     assert_eq!(
         endpoint.path.symlink_metadata().unwrap().mode() & 0o777,
@@ -171,12 +186,44 @@ async fn socket_directory_and_node_must_be_trusted() {
     fs::rename(&endpoint.path, &old_path).unwrap();
     let (live, replacement) = endpoint.bind().unwrap();
     assert!(endpoint.unlink(stale).is_err());
-    assert_eq!(endpoint.socket_id().unwrap(), replacement);
+    assert_eq!(
+        Identity::from(&endpoint.owned_socket().unwrap()),
+        replacement
+    );
     drop(live);
     endpoint.unlink(replacement).unwrap();
     fs::remove_file(old_path).unwrap();
     fs::remove_dir(&path).unwrap();
     fs::remove_dir(&base).unwrap();
+}
+
+#[tokio::test]
+async fn stop_discovery_requires_no_router_namespace() {
+    let path = std::env::temp_dir().join(format!("vnet-dns-stop-{}", std::process::id()));
+    let uid = fs::metadata("/proc/self").unwrap().uid();
+    let active = ControlEndpoint::in_directory(&path, "blue", uid).unwrap();
+    let (listener, id) = active.bind().unwrap();
+    let teardown = ControlEndpoint::stop_in(&path, "blue", uid, active.host).unwrap();
+    assert!(teardown.bind().is_err());
+    let serve = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let (req, op) = active.receive_request(&mut stream, "blue").await.unwrap();
+        assert!(matches!(op, ValidatedDnsControlOperation::Stop));
+        drop(listener);
+        active.unlink(id).unwrap();
+        respond(&mut stream, &req, DnsControlResult::Stopped)
+            .await
+            .unwrap();
+    };
+    let stop = async {
+        let Owner::Previous(old) = teardown.connect().await.unwrap() else {
+            panic!("expected stop-only connection")
+        };
+        old.stop("blue", 9).await.unwrap();
+        assert!(matches!(teardown.connect().await.unwrap(), Owner::Missing));
+    };
+    tokio::join!(serve, stop);
+    fs::remove_dir(path).unwrap();
 }
 
 #[tokio::test]
@@ -187,10 +234,10 @@ async fn previous_owner_receives_only_an_acknowledged_stop() {
     let actual = read_scope(&mut client).await.unwrap();
     let Owner::Previous(previous) = classify_owner(
         client,
-        Identity {
+        Some(Identity {
             device: 11,
             inode: 13,
-        },
+        }),
         actual,
     ) else {
         panic!("wrong namespace was accepted")
@@ -232,10 +279,10 @@ async fn peer_with_right_uid_and_wrong_management_namespace_is_denied() {
     let endpoint = ControlEndpoint {
         path: PathBuf::from("unused"),
         uid: peer_uid,
-        scope: Identity {
+        scope: Some(Identity {
             device: 1,
             inode: 2,
-        },
+        }),
         host: Identity {
             device: 0,
             inode: 0,
