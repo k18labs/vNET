@@ -2123,6 +2123,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "vnet-sdk"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "ipnet",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "vnet-api",
+ "vnet-controller",
+ "vnet-core",
+ "vnet-identity",
+]
+
+[[package]]
 name = "walkdir"
 version = "2.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

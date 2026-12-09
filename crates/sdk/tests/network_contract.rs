@@ -1,0 +1,55 @@
+use std::{net::SocketAddr, str::FromStr};
+use vnet_core::{GatewaySpec, NetworkConfig, NetworkSpec, SubnetSpec};
+use vnet_sdk::ApiClient;
+
+fn config() -> NetworkConfig {
+    NetworkConfig {
+        network: NetworkSpec {
+            name: "blue".into(),
+            cidr: ipnet::IpNet::from_str("10.20.0.0/16").unwrap(),
+            default_policy: "deny".into(),
+            encryption: "wireguard".into(),
+        },
+        subnets: vec![SubnetSpec {
+            name: "app".into(),
+            cidr: ipnet::IpNet::from_str("10.20.1.0/24").unwrap(),
+        }],
+        policies: vec![],
+        dns: None,
+        gateway: Some(GatewaySpec {
+            enabled: false,
+            nat: false,
+        }),
+    }
+}
+
+#[tokio::test]
+async fn client_preserves_revisions_and_decodes_stale_write_errors() {
+    let store = vnet_controller::Store::in_memory().unwrap();
+    store.apply(&config()).unwrap();
+    let token = "sdk-contract-token-0123456789abcdef";
+    let app = vnet_api::router(store, vnet_api::ApiToken::new(token).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address: SocketAddr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let client = ApiClient::new(format!("http://{address}"), token).unwrap();
+
+    let current = client.get_network("blue").await.unwrap();
+    assert_eq!(current.revision, 1);
+    let created = client
+        .create_endpoint("blue", "app", "web", current.revision)
+        .await
+        .unwrap();
+    assert_eq!(created.value.network, "blue");
+    assert_eq!(created.revision, 2);
+
+    let stale = client
+        .create_endpoint("blue", "app", "database", current.revision)
+        .await
+        .unwrap_err();
+    assert_eq!(stale.status().as_u16(), 412);
+    assert_eq!(stale.code(), Some("revision_mismatch"));
+    server.abort();
+}
