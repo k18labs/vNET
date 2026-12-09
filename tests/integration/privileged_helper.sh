@@ -183,7 +183,7 @@ fi
 
 operator_uid="$(id -u "$operator_user")"
 phase="start privileged helper"
-"$helper_bin" --database "$db" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" >"$tmp/helper.log" 2>&1 &
+( umask 0002; exec "$helper_bin" --database "$db" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >"$tmp/helper.log" 2>&1 &
 helper_pid=$!
 for _ in $(seq 1 100); do
   if [[ -S "$socket" && -e "$db.publication.lock" ]]; then break; fi
