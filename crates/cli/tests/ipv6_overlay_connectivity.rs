@@ -231,6 +231,7 @@ fn overlay_command(
     key_file: &Path,
     address: &str,
     port: u16,
+    mtu: u32,
     interface: Option<&str>,
 ) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vnet"));
@@ -247,7 +248,14 @@ fn overlay_command(
         ])
         .arg("--private-key-file")
         .arg(key_file)
-        .args(["--address", address, "--listen-port", &port.to_string()]);
+        .args([
+            "--address",
+            address,
+            "--listen-port",
+            &port.to_string(),
+            "--mtu",
+            &mtu.to_string(),
+        ]);
     if let Some(interface) = interface {
         command.args(["--interface", interface]);
     }
@@ -316,6 +324,7 @@ fn ipv6_workload_traffic_uses_encrypted_overlay_and_denies_reverse_initiation() 
         &left_key_file,
         "192.0.2.9/32",
         left_endpoint.port(),
+        1500,
         None,
     ));
     successful_output(&mut overlay_command(
@@ -325,6 +334,7 @@ fn ipv6_workload_traffic_uses_encrypted_overlay_and_denies_reverse_initiation() 
         &right_key_file,
         "192.0.2.10/32",
         right_endpoint.port(),
+        1500,
         Some(&suffix_interface),
     ));
 
@@ -352,6 +362,33 @@ fn ipv6_workload_traffic_uses_encrypted_overlay_and_denies_reverse_initiation() 
         right.diagnostics(&suffix_interface),
         run(Command::new("ip").args(["-n", &left_workload, "-6", "route", "show"])),
         run(Command::new("ip").args(["-n", &right_workload, "-6", "route", "show"])),
+    );
+    let near_mtu = Command::new("ip")
+        .args([
+            "netns",
+            "exec",
+            &left_workload,
+            "ping",
+            "-6",
+            "-M",
+            "do",
+            "-c",
+            "1",
+            "-W",
+            "2",
+            "-s",
+            "1452",
+            &right_address,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        near_mtu.status.success(),
+        "1500-byte non-fragmenting IPv6 packet failed:\n{}\n{}\nLEFT ROUTER:\n{}\nRIGHT ROUTER:\n{}",
+        String::from_utf8_lossy(&near_mtu.stdout),
+        String::from_utf8_lossy(&near_mtu.stderr),
+        left.diagnostics("vnet-wg0"),
+        right.diagnostics(&suffix_interface),
     );
     let left_transfer = left.exec("wg", &["show", "vnet-wg0", "transfer"]);
     assert!(
