@@ -1,0 +1,26 @@
+[Unit]
+Description=vNET control plane API
+After=network-online.target local-fs.target
+Wants=network-online.target
+RequiresMountsFor=/var/lib/vnet
+
+[Service]
+Type=simple
+User=vnet
+Group=vnet-operator
+UMask=0077
+EnvironmentFile=/etc/default/vnetd
+ExecStart=/usr/local/sbin/vnetd --db /var/lib/vnet/vnet.db --identity-db /var/lib/vnet/vnet.identity.db --publication-lock-gid ${VNET_OPERATOR_GID} --listen ${VNET_LISTEN} --api-token-file /etc/vnet/api.token $VNET_DAEMON_OPTIONS
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/vnet
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+
+[Install]
+WantedBy=multi-user.target

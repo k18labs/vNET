@@ -88,6 +88,8 @@ For locally managed routers, rerun reconciliation on each participating host aft
 
 See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage and current verification evidence.
 
+Linux systemd deployment templates and setup guidance are in [deploy](deploy/README.md). They provide a starting point for installing the controller, local agent, and optional privileged helper; signed distribution packages and production hardening remain future work.
+
 ## Security
 
 Read [SECURITY.md](SECURITY.md) before running the daemon. Encryption does not replace workload authorization. See [implementation status](docs/IMPLEMENTATION_STATUS.md) for limits and verification evidence.
