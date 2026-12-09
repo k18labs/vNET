@@ -262,6 +262,13 @@ ip netns exec "$router_ns" nft delete table inet vnet
 run_operator apply "$tmp/allowed.toml" >/dev/null
 ip netns exec "$router_ns" nft list table inet vnet >/dev/null
 
+phase="create endpoint through helper as allowlisted unprivileged operator"
+run_operator endpoint create "$network" workloads helper-endpoint >/dev/null
+run_operator endpoint list --network "$network" | python3 -c 'import json,sys; assert any(e["name"] == "helper-endpoint" for e in json.load(sys.stdin))'
+phase="delete endpoint through helper as allowlisted unprivileged operator"
+run_operator endpoint delete "$network" helper-endpoint >/dev/null
+run_operator endpoint list --network "$network" | python3 -c 'import json,sys; assert all(e["name"] != "helper-endpoint" for e in json.load(sys.stdin))'
+
 # Simulate a durable remote ownership claim. Local helper reconciliation must
 # reject it without making local dataplane changes; clear the marker before cleanup.
 phase="reject remote-owned network"
