@@ -219,6 +219,15 @@ fn reconcile_caps_wireguard_mtu_to_discovered_ipv6_underlay_path() {
     reconcile(&mut backend, &desired).unwrap();
 
     assert_eq!(backend.state.mtu, Some(1296));
+    assert!(is_applied(&mut backend, &desired).unwrap());
+
+    // Once the kernel route returns to the 1500-byte link MTU, reconciliation
+    // raises the tunnel MTU to the newly calculated safe value.
+    backend.underlay_mtu = Some(1500);
+    assert!(!is_applied(&mut backend, &desired).unwrap());
+    reconcile(&mut backend, &desired).unwrap();
+    assert_eq!(backend.state.mtu, Some(1408));
+    assert!(is_applied(&mut backend, &desired).unwrap());
 }
 
 #[test]
