@@ -317,19 +317,46 @@ wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18081/" >/dev/null
 
 # Keep one TCP flow active across revocation and record application-level echo
-# success, server receives, and conntrack state on both routers.
+# success, server receives, and conntrack state on both routers. Wait for the
+# server to be listening before starting the client so setup timing cannot
+# consume the active-flow assertion window.
+for _ in $(seq 1 60); do
+  if nsrun "$worker_b" ip netns exec "$epns_b" python3 - "$addr_b" 18083 <<'PY'
+import socket,sys
+s=socket.socket(); s.settimeout(.2)
+try: s.connect((sys.argv[1],int(sys.argv[2])))
+except OSError: raise SystemExit(1)
+finally: s.close()
+PY
+  then break; fi
+  sleep .1
+done
 nsrun "$worker_a" ip netns exec "$epns_a" python3 -u "$tmp/traffic_client.py" "$addr_b" 18083 "$tmp/traffic-client.csv" 12 \
   >"$tmp/traffic-client.log" 2>&1 & traffic_pid=$!
-sleep .75
-if ! python3 - "$tmp/traffic-client.csv" <<'PY'
+for _ in $(seq 1 60); do
+  if python3 - "$tmp/traffic-client.csv" <<'PY'
 import csv,sys
-with open(sys.argv[1]) as f:
-    count=sum(1 for row in csv.reader(f) if len(row)==3 and row[2]=='1')
+try:
+    with open(sys.argv[1]) as f:
+        count=sum(1 for row in csv.reader(f) if len(row)==3 and row[2]=='1')
+except FileNotFoundError:
+    count=0
 sys.exit(0 if count >= 5 else 1)
 PY
-then
-  echo "sustained echo flow did not establish before revocation" >&2; exit 1
-fi
+  then break; fi
+  sleep .1
+done
+python3 - "$tmp/traffic-client.csv" <<'PY'
+import csv,sys
+try:
+    with open(sys.argv[1]) as f:
+        count=sum(1 for row in csv.reader(f) if len(row)==3 and row[2]=='1')
+except FileNotFoundError:
+    count=0
+if count < 5:
+    print(f"sustained echo flow did not establish before revocation ({count} successful packets)",file=sys.stderr)
+    raise SystemExit(1)
+PY
 for _ in $(seq 1 40); do
   rows_a="$(conntrack_rows "$worker_a" "$router_ns_a")"
   rows_b="$(conntrack_rows "$worker_b" "$router_ns_b")"
