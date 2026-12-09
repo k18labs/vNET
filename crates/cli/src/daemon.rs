@@ -30,6 +30,9 @@ const MAX_TOKEN_FILE_BYTES: u64 = 4098;
 struct Args {
     #[arg(long, env = "VNET_DB", default_value = "vnet.db")]
     db: PathBuf,
+    /// Operator group GID shared by CLI, daemon, and local helper publication locks.
+    #[arg(long, env = "VNET_PUBLICATION_LOCK_GID")]
+    publication_lock_gid: Option<u32>,
     /// Separate node identity and enrollment database (defaults beside --db).
     #[arg(long, env = "VNET_IDENTITY_DB")]
     identity_db: Option<PathBuf>,
@@ -78,7 +81,7 @@ async fn main() -> Result<()> {
         .identity_db
         .unwrap_or_else(|| args.db.with_extension("identity.db"));
     let store = Store::open(&args.db)?;
-    let publication_lock = vnet_api::PublicationLock::new(publication_lock_path(&args.db)?);
+    let publication_lock = publication_lock(&args.db, args.publication_lock_gid)?;
     let identity = vnet_identity::IdentityStore::open(&identity_db).with_context(|| {
         format!(
             "failed to open identity database `{}`",
@@ -153,6 +156,21 @@ async fn main() -> Result<()> {
 fn publication_lock_path(database: &Path) -> Result<PathBuf> {
     vnet_api::PublicationLock::database_path(database)
         .context("failed to resolve controller publication lock path")
+}
+
+fn publication_lock(database: &Path, group_gid: Option<u32>) -> Result<vnet_api::PublicationLock> {
+    if let Some(gid) = group_gid {
+        #[cfg(unix)]
+        {
+            return vnet_api::PublicationLock::for_database_in_group(database, gid)
+                .context("failed to resolve operator-group publication lock");
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("operator-group publication locks are available on Unix only (GID {gid})");
+    }
+    Ok(vnet_api::PublicationLock::new(publication_lock_path(
+        database,
+    )?))
 }
 
 async fn attach_agent_certificate_fingerprint(mut request: Request<Body>, next: Next) -> Response {

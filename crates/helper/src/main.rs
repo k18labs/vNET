@@ -579,6 +579,9 @@ mod linux {
         let database = canonical_database(&args.database, args.socket_gid, &args.allowed_uids)?;
         let store = Store::open_existing(&database).map_err(|e| io::Error::other(e.to_string()))?;
         let publication = PublicationLock::for_database_in_group(&database, args.socket_gid)?;
+        // Create and validate the shared sidecar before unprivileged CLI writers
+        // can attempt their first mutation. Keep the lock file persistent.
+        drop(publication.acquire()?);
         let listener = prepare_socket(&args.socket, args.socket_gid)?;
         let service = Service { store, publication };
         for connection in listener.incoming() {

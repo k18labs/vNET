@@ -30,6 +30,7 @@ vnet-controller = { path = "../controller" }
 vnet-core = { path = "../core" }
 vnet-dataplane = { path = "../dataplane" }
 vnet-identity = { path = "../identity" }
+vnet-helper-protocol = { path = "../helper-protocol" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

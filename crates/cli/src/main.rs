@@ -10,11 +10,24 @@ use vnet_controller::Store;
 use vnet_core::{IngressRuleSpec, NetworkConfig, Protocol, validate_config};
 use vnet_identity::IdentityStore;
 
+mod helper_client;
+
 #[derive(Parser)]
 #[command(name = "vnet", version, about = "Manage self-hosted vNET networks")]
 struct Cli {
     #[arg(long, env = "VNET_DB", default_value = "vnet.db")]
     db: PathBuf,
+    /// Operator group GID shared by the helper, CLI, and daemon publication lock.
+    #[arg(long, global = true, env = "VNET_PUBLICATION_LOCK_GID")]
+    publication_lock_gid: Option<u32>,
+    /// Unix socket used by the root-owned local reconciliation helper.
+    #[arg(
+        long,
+        global = true,
+        env = "VNET_HELPER_SOCKET",
+        default_value = "/run/vnet-helper/helper.sock"
+    )]
+    helper_socket: PathBuf,
     #[arg(long, global = true, env = "VNET_IDENTITY_DB")]
     identity_db: Option<PathBuf>,
     #[command(subcommand)]
@@ -229,6 +242,20 @@ fn identity_database(cli: &Cli) -> PathBuf {
         .unwrap_or_else(|| cli.db.with_extension("identity.db"))
 }
 
+fn publication_lock(database: &Path, group_gid: Option<u32>) -> Result<vnet_api::PublicationLock> {
+    if let Some(gid) = group_gid {
+        #[cfg(unix)]
+        {
+            return vnet_api::PublicationLock::for_database_in_group(database, gid)
+                .context("failed to resolve operator-group publication lock");
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("operator-group publication locks are available on Unix only (GID {gid})");
+    }
+    vnet_api::PublicationLock::for_database(database)
+        .context("failed to resolve controller publication lock")
+}
+
 #[derive(Clone, Default)]
 struct AuthorityPublisher {
     lock: vnet_api::PublicationLock,
@@ -236,9 +263,13 @@ struct AuthorityPublisher {
 }
 
 impl AuthorityPublisher {
-    fn for_store(database: &Path, identity_database: &Path, store: &Store) -> Result<Self> {
-        let lock = vnet_api::PublicationLock::for_database(database)
-            .context("failed to resolve controller publication lock")?;
+    fn for_store(
+        database: &Path,
+        identity_database: &Path,
+        store: &Store,
+        group_gid: Option<u32>,
+    ) -> Result<Self> {
+        let lock = publication_lock(database, group_gid)?;
         let identity = store
             .authority_controller()?
             .map(|_| IdentityStore::open(identity_database))
@@ -252,10 +283,13 @@ impl AuthorityPublisher {
         Ok(Self { lock, identity })
     }
 
-    fn with_identity(database: &Path, identity: IdentityStore) -> Result<Self> {
+    fn with_identity(
+        database: &Path,
+        identity: IdentityStore,
+        group_gid: Option<u32>,
+    ) -> Result<Self> {
         Ok(Self {
-            lock: vnet_api::PublicationLock::for_database(database)
-                .context("failed to resolve controller publication lock")?,
+            lock: publication_lock(database, group_gid)?,
             identity: Some(identity),
         })
     }
@@ -574,9 +608,80 @@ fn require_linux() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn reconcile(store: &Store, network: &str) -> Result<()> {
     let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
     reconcile_held(store, network, &writer)
+}
+
+fn reconcile_local_with_helper(
+    store: &Store,
+    socket: &Path,
+    network: &str,
+    expected_revision: i64,
+    expected_status: vnet_helper_protocol::ReconcileStatus,
+) -> Result<()> {
+    let before = store.desired_state(network)?.ok_or_else(|| {
+        anyhow::anyhow!("network `{network}` disappeared before helper reconciliation")
+    })?;
+    anyhow::ensure!(
+        before.revision() == expected_revision,
+        "network `{network}` changed to revision {} before helper reconciliation (expected {expected_revision})",
+        before.revision()
+    );
+    match (&expected_status, &before) {
+        (
+            vnet_helper_protocol::ReconcileStatus::Applied,
+            vnet_controller::DesiredState::Present(_),
+        )
+        | (
+            vnet_helper_protocol::ReconcileStatus::Removed,
+            vnet_controller::DesiredState::Removed(_),
+        ) => {}
+        _ => {
+            anyhow::bail!("network `{network}` desired-state kind does not match helper operation")
+        }
+    }
+
+    helper_client::HelperClient::new(socket.to_path_buf()).reconcile(
+        network,
+        expected_revision,
+        expected_status.clone(),
+    )?;
+
+    match expected_status {
+        vnet_helper_protocol::ReconcileStatus::Applied => {
+            let after = store.desired_state(network)?.ok_or_else(|| {
+                anyhow::anyhow!("network `{network}` disappeared after helper acknowledgment")
+            })?;
+            anyhow::ensure!(
+                matches!(&after, vnet_controller::DesiredState::Present(_))
+                    && after.revision() == expected_revision,
+                "network `{network}` changed after helper acknowledgment"
+            );
+        }
+        vnet_helper_protocol::ReconcileStatus::Removed => {
+            anyhow::ensure!(
+                store.desired_state(network)?.is_none(),
+                "network `{network}` removal was not acknowledged by the helper"
+            );
+        }
+    }
+    let status = store
+        .reconciliation_status(network)?
+        .ok_or_else(|| anyhow::anyhow!("helper did not record reconciliation for `{network}`"))?;
+    anyhow::ensure!(
+        status.desired_revision == expected_revision
+            && status.observed_revision == expected_revision
+            && status.applied_revision == Some(expected_revision)
+            && status.status
+                == match expected_status {
+                    vnet_helper_protocol::ReconcileStatus::Applied => "applied",
+                    vnet_helper_protocol::ReconcileStatus::Removed => "removed",
+                },
+        "helper reconciliation status for `{network}` does not match revision {expected_revision}"
+    );
+    Ok(())
 }
 
 fn stored_network(store: &Store, network: &str) -> Result<(i64, NetworkConfig)> {
@@ -830,10 +935,23 @@ fn main() -> Result<ExitCode> {
             }
             require_linux()?;
             let store = Store::open(&cli.db)?;
-            let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+            let publisher = AuthorityPublisher::for_store(
+                &cli.db,
+                &identity_db,
+                &store,
+                cli.publication_lock_gid,
+            )?;
             let network = c.network.name.clone();
             let result = publisher.mutate_network(&store, &network, || Ok(store.apply(&c)?))?;
-            reconcile(&store, &result.network)?;
+            if publisher.identity.is_none() {
+                reconcile_local_with_helper(
+                    &store,
+                    &cli.helper_socket,
+                    &result.network,
+                    result.revision,
+                    vnet_helper_protocol::ReconcileStatus::Applied,
+                )?;
+            }
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Doctor => {
@@ -953,7 +1071,12 @@ fn main() -> Result<ExitCode> {
         } => {
             require_linux()?;
             let store = Store::open(&cli.db)?;
-            let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+            let publisher = AuthorityPublisher::for_store(
+                &cli.db,
+                &identity_db,
+                &store,
+                cli.publication_lock_gid,
+            )?;
             let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
             let endpoint =
                 create_endpoint_held(&store, &publisher, &network, &subnet, &name, &writer)?;
@@ -977,22 +1100,28 @@ fn main() -> Result<ExitCode> {
         } => {
             require_linux()?;
             let store = Store::open(&cli.db)?;
-            let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
-            let writer = vnet_dataplane::NetworkWriter::acquire(&name)?;
+            let publisher = AuthorityPublisher::for_store(
+                &cli.db,
+                &identity_db,
+                &store,
+                cli.publication_lock_gid,
+            )?;
+            let remote_authority = publisher.identity.is_some();
             let removal = publisher.publish_after_network_mutation(&store, &name, || {
                 Ok(store.request_network_removal(&name)?)
             })?;
-            writer.remove_network(&removal.endpoints)?;
-            store.record_reconciliation(
-                &name,
-                removal.revision,
-                removal.revision,
-                Some(removal.revision),
-                "removed",
-                None,
-            )?;
-            store.acknowledge_removed(&name, removal.revision)?;
-            println!("removed network {name}");
+            if remote_authority {
+                println!("published removal for network {name}");
+            } else {
+                reconcile_local_with_helper(
+                    &store,
+                    &cli.helper_socket,
+                    &name,
+                    removal.revision,
+                    vnet_helper_protocol::ReconcileStatus::Removed,
+                )?;
+                println!("removed network {name}");
+            }
         }
         Command::Endpoint { command } => {
             let store = Store::open(&cli.db)?;
@@ -1003,13 +1132,23 @@ fn main() -> Result<ExitCode> {
                     name,
                 } => {
                     require_linux()?;
-                    let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+                    let publisher = AuthorityPublisher::for_store(
+                        &cli.db,
+                        &identity_db,
+                        &store,
+                        cli.publication_lock_gid,
+                    )?;
                     let endpoint = create_endpoint(&store, &publisher, &network, &subnet, &name)?;
                     println!("{}", serde_json::to_string_pretty(&endpoint)?);
                 }
                 EndpointCommand::Delete { network, name } => {
                     require_linux()?;
-                    let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+                    let publisher = AuthorityPublisher::for_store(
+                        &cli.db,
+                        &identity_db,
+                        &store,
+                        cli.publication_lock_gid,
+                    )?;
                     remove_endpoint(&store, &publisher, &network, &name)?;
                     println!("removed {network}/{name}");
                 }
@@ -1051,7 +1190,12 @@ fn main() -> Result<ExitCode> {
                     target_port,
                     protocol,
                 } => {
-                    let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+                    let publisher = AuthorityPublisher::for_store(
+                        &cli.db,
+                        &identity_db,
+                        &store,
+                        cli.publication_lock_gid,
+                    )?;
                     let writer = exposure_writer(&store, &network)?;
                     mutate_exposure(&store, &publisher, &network, |config| {
                         let owner = configured_gateway_owner(config, &network)?.to_owned();
@@ -1085,7 +1229,12 @@ fn main() -> Result<ExitCode> {
                     port,
                     protocol,
                 } => {
-                    let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+                    let publisher = AuthorityPublisher::for_store(
+                        &cli.db,
+                        &identity_db,
+                        &store,
+                        cli.publication_lock_gid,
+                    )?;
                     let writer = exposure_writer(&store, &network)?;
                     mutate_exposure(&store, &publisher, &network, |config| {
                         remove_ingress_rule(config, &network, external_address, port, protocol)
@@ -1116,7 +1265,11 @@ fn main() -> Result<ExitCode> {
                     format!("open identity database `{}`", identity_db.display())
                 })?;
                 let store = Store::open(&cli.db)?;
-                let publisher = AuthorityPublisher::with_identity(&cli.db, identities.clone())?;
+                let publisher = AuthorityPublisher::with_identity(
+                    &cli.db,
+                    identities.clone(),
+                    cli.publication_lock_gid,
+                )?;
                 publisher.mutate_identity(
                     &store,
                     || match network.clone() {
@@ -1263,7 +1416,7 @@ mod tests {
         let identity_database = database.with_extension("identity.db");
         let store = Store::open(&database).unwrap();
         let publisher =
-            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+            AuthorityPublisher::for_store(&database, &identity_database, &store, None).unwrap();
         let result = mutate_exposure(&store, &publisher, "missing", |_| {
             panic!("the update closure must not run for an unavailable network")
         });
@@ -1291,7 +1444,7 @@ mod tests {
             .push(exposure_rule());
         store.apply(&initial).unwrap();
         let publisher =
-            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+            AuthorityPublisher::for_store(&database, &identity_database, &store, None).unwrap();
 
         assert_eq!(
             mutate_exposure(&store, &publisher, "remove", |config| {
@@ -1344,7 +1497,7 @@ mod tests {
         gateway.ingress.push(exposure_rule());
         store.apply(&initial).unwrap();
         let publisher =
-            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+            AuthorityPublisher::for_store(&database, &identity_database, &store, None).unwrap();
 
         assert_eq!(
             mutate_exposure(&store, &publisher, "final-ingress", |config| {
@@ -1416,7 +1569,7 @@ mod tests {
         let initial = valid_exposure_config("expose");
         store.apply(&initial).unwrap();
         let publisher =
-            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+            AuthorityPublisher::for_store(&database, &identity_database, &store, None).unwrap();
         let rule = exposure_rule();
         assert_eq!(
             mutate_exposure(&store, &publisher, "expose", |current| {
@@ -1487,7 +1640,7 @@ mod tests {
             .unwrap();
         identities.enroll(&token.secret, KEY_A, 100).unwrap();
         let publisher =
-            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+            AuthorityPublisher::for_store(&database, &identity_database, &store, None).unwrap();
 
         let mut changed = config("remote");
         changed.policies.push(vnet_core::PolicySpec {

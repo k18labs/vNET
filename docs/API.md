@@ -20,6 +20,27 @@ cargo run -p vnet-cli --bin vnetd -- \
 
 `vnetd` rejects a non-loopback listen address unless mutual TLS is configured. The token is never printed. Unix token files accessible by group or other users are rejected. On Windows, apply an ACL that grants access only to the daemon and its API clients.
 
+### Local privileged helper
+
+For local Linux `vnet apply` and `vnet network delete`, run the root-owned `vnet-helper` service. Those two commands can run as the configured operator account: the CLI persists desired state, releases its publication lock, then sends a bounded request over a Unix socket. The helper checks the connecting UID and network namespace, revalidates the exact stored revision, reconciles it, and acknowledges only that revision. Other local dataplane commands, including endpoint creation/deletion, exposure changes, `run`, and overlay reconciliation, still require root or equivalent Linux capabilities; they do not use this helper yet. The helper socket is at `/run/vnet-helper/helper.sock` by default; set `VNET_HELPER_SOCKET` for a different path. Remote-authority publications do not use this local helper.
+
+Use a dedicated operator account and group (example UID `1001`, GID `2001`). Membership in this group is trusted network-administrator authority: members can change local desired networks and request their dataplane reconciliation. Provision the database directory and file before starting the helper. The directory must be root-owned, setgid, and mode `02770`; the database must already exist, be a regular file owned by an allowlisted operator UID, and mode `0600`. SQLite WAL/SHM sidecars need group write access within that directory. The helper opens the existing database and does not change the main database mode. The same optional GID must be used by CLI and `vnetd` so all processes lock the same publication sidecar.
+
+Example with Linux systemd (replace the example IDs, executable path, and database path for your host):
+
+```sh
+sudo groupadd --gid 2001 vnet-operators
+sudo useradd --uid 1001 --gid 2001 --create-home vnet-operator
+sudo install -d -o root -g vnet-operators -m 2770 /var/lib/vnet
+sudo install -o vnet-operator -g vnet-operators -m 600 /dev/null /var/lib/vnet/vnet.db
+sudo install -d -o root -g vnet-operators -m 2770 /etc/vnet
+sudo install -o root -g root -m 644 deploy/systemd/vnet-helper.service /etc/systemd/system/vnet-helper.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now vnet-helper.service
+```
+
+Configure `VNET_PUBLICATION_LOCK_GID=2001` in the CLI and `vnetd` environment. Start and enable the helper before using CLI mutation commands: at startup it creates the shared group publication-lock sidecar so the first non-root CLI mutation can acquire it. Start the CLI as `vnet-operator` with `--db /var/lib/vnet/vnet.db`; `vnetd` must use the same database and GID. The example unit pins `/var/lib/vnet/vnet.db`, socket path, socket GID, and allowlisted UID. Only allow UIDs that own and can access the configured database. Frame I/O has an absolute deadline; reconciliation itself is synchronous and can take longer.
+
 For a remote listener, provide all three TLS options. The server certificate chain must match its private key; `--client-ca` is the operator-managed CA that signs client certificates. Partial TLS configuration is rejected, and Unix server-key files must be regular files with no group or world permissions.
 
 ```sh

@@ -34,12 +34,12 @@
 
 **Files:** `crates/cli/src/main.rs`, `crates/cli/src/daemon.rs`, `README.md`, `docs/API.md`, new systemd unit/example service config.
 
-- [ ] Add a bounded helper client and route local `apply` and `network delete` through it; remote-authority mode remains publication-only.
-- [ ] Configure CLI and daemon publication writers to use the same operator-group GID through `PublicationLock::for_database_in_group`.
-- [ ] Require the helper response revision to match the current desired revision before reporting local application success.
-- [ ] Add client tests for unavailable helper, timeout, malformed acknowledgment, successful reconcile, and deletion.
-- [ ] Document root-owned database/socket configuration, authorized UIDs, systemd setup, and failure behavior.
-- [ ] Run focused CLI tests, formatting, Clippy; commit.
+- [x] Add a bounded helper client and route local `apply` and `network delete` through it; remote-authority mode remains publication-only.
+- [x] Configure CLI and daemon publication writers to use the same operator-group GID through `PublicationLock::for_database_in_group`.
+- [x] Require the helper response revision to match the current desired revision before reporting local application success.
+- [x] Add client tests for unavailable helper, timeout, malformed acknowledgment, successful reconcile, and deletion.
+- [x] Document root-owned database/socket configuration, authorized UIDs, systemd setup, bootstrap ordering, and failure behavior.
+- [x] Run focused CLI/helper tests, formatting, and workspace Clippy. Changes are ready for review; not committed.
 
 ### Task 3: Linux integration and verification
 

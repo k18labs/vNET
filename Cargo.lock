@@ -2045,6 +2045,7 @@ dependencies = [
  "vnet-controller",
  "vnet-core",
  "vnet-dataplane",
+ "vnet-helper-protocol",
  "vnet-identity",
  "vnet-overlay",
 ]
