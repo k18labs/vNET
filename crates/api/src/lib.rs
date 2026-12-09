@@ -7,7 +7,7 @@ pub use publication_lock::{PublicationGuard, PublicationLock};
 
 use axum::{
     Json, Router,
-    body::{Body, to_bytes},
+    body::{Body, Bytes, to_bytes},
     extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -15,8 +15,9 @@ use axum::{
     routing::{get, post},
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fmt,
     sync::{
         Arc, Mutex,
@@ -42,6 +43,26 @@ const MIN_TOKEN_BYTES: usize = 32;
 const MAX_TOKEN_BYTES: usize = 4096;
 pub const MUTATION_LIMIT_PER_MINUTE: u32 = 120;
 pub const ENROLLMENT_LIMIT_PER_MINUTE: u32 = 10;
+const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(5 * 60);
+const IDEMPOTENCY_MAX_ENTRIES: usize = 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IdempotencyKey {
+    bearer_fingerprint: [u8; 32],
+    key: String,
+}
+
+#[derive(Clone)]
+struct CachedMutation {
+    request_fingerprint: [u8; 32],
+    status: StatusCode,
+    headers: HeaderMap,
+    body: Bytes,
+    expires_at: Instant,
+}
+
+#[derive(Clone, Default)]
+struct IdempotencyCache(Arc<Mutex<HashMap<IdempotencyKey, CachedMutation>>>);
 
 #[derive(Clone, Copy, Debug)]
 pub struct RateLimitConfig {
@@ -157,6 +178,8 @@ struct AccessState {
     token: ApiToken,
     additional_credentials: Arc<[AdminCredential]>,
     limiter: RateLimiter,
+    idempotency: IdempotencyCache,
+    idempotency_gate: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Clone)]
@@ -553,6 +576,8 @@ fn build_router(
                 token,
                 additional_credentials: additional_credentials.into(),
                 limiter: RateLimiter::new(limits),
+                idempotency: IdempotencyCache::default(),
+                idempotency_gate: Arc::new(tokio::sync::Mutex::new(())),
             },
             authorize,
         ))
@@ -728,6 +753,16 @@ async fn authorize_scoped_request(
     request: Request<Body>,
     next: Next,
 ) -> Response {
+    if let Some(key) = request.headers().get("idempotency-key").cloned() {
+        if limit_class(request.method(), request.uri().path()).is_none() {
+            return idempotency_problem(
+                StatusCode::BAD_REQUEST,
+                "idempotency_key_not_allowed",
+                "Idempotency-Key is accepted only on authenticated mutations",
+            );
+        }
+        return run_idempotent(access, request, next, key).await;
+    }
     if let Some(class) = limit_class(request.method(), request.uri().path())
         && let Err(retry_after) = access.limiter.check(class)
     {
@@ -739,6 +774,161 @@ async fn authorize_scoped_request(
             .into_response();
     }
     next.run(request).await
+}
+
+async fn run_idempotent(
+    access: &AccessState,
+    request: Request<Body>,
+    next: Next,
+    supplied_key: HeaderValue,
+) -> Response {
+    let Some(key) = std::str::from_utf8(supplied_key.as_bytes())
+        .ok()
+        .filter(|key| valid_idempotency_key(key))
+        .map(str::to_owned)
+    else {
+        return idempotency_problem(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Idempotency-Key must be 1-128 safe ASCII characters",
+        );
+    };
+    let (parts, body) = request.into_parts();
+    let request_body = match to_bytes(body, MAX_REQUEST_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+    };
+    let Some(bearer) = parts.headers.get(header::AUTHORIZATION) else {
+        return authentication_required();
+    };
+    let cache_key = IdempotencyKey {
+        bearer_fingerprint: Sha256::digest(bearer.as_bytes()).into(),
+        key,
+    };
+    let fingerprint = request_fingerprint(&parts, &request_body);
+
+    // Serializing only keyed mutations closes the same-process check/execute
+    // race. The ordinary mutation path remains concurrent.
+    let _serial = access.idempotency_gate.lock().await;
+    {
+        let mut entries = access
+            .idempotency
+            .0
+            .lock()
+            .expect("idempotency cache poisoned");
+        let now = Instant::now();
+        entries.retain(|_, entry| entry.expires_at > now);
+        if let Some(cached) = entries.get(&cache_key) {
+            if cached.request_fingerprint != fingerprint {
+                return idempotency_problem(
+                    StatusCode::CONFLICT,
+                    "idempotency_key_reused",
+                    "Idempotency-Key was already used for a different request",
+                );
+            }
+            let mut response = Response::new(Body::from(cached.body.clone()));
+            *response.status_mut() = cached.status;
+            *response.headers_mut() = cached.headers.clone();
+            return response;
+        }
+        if entries.len() >= IDEMPOTENCY_MAX_ENTRIES {
+            return idempotency_problem(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "idempotency_capacity_exceeded",
+                "the temporary idempotency replay cache is full",
+            );
+        }
+    }
+
+    if let Some(class) = limit_class(&parts.method, parts.uri.path())
+        && let Err(retry_after) = access.limiter.check(class)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(serde_json::json!({"error":{"code":"rate_limit_exceeded","message":"authenticated mutation rate limit exceeded"}})),
+        )
+            .into_response();
+    }
+
+    let response = next
+        .run(Request::from_parts(parts, Body::from(request_body)))
+        .await;
+    if !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let body = match to_bytes(body, MAX_REQUEST_BODY_BYTES.saturating_mul(4)).await {
+        Ok(body) => body,
+        Err(_) => {
+            return idempotency_problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "idempotency_response_too_large",
+                "the mutation response exceeded the idempotency cache limit",
+            );
+        }
+    };
+    let status = parts.status;
+    let headers = parts.headers;
+    access
+        .idempotency
+        .0
+        .lock()
+        .expect("idempotency cache poisoned")
+        .insert(
+            cache_key,
+            CachedMutation {
+                request_fingerprint: fingerprint,
+                status,
+                headers: headers.clone(),
+                body: body.clone(),
+                expires_at: Instant::now() + IDEMPOTENCY_RETENTION,
+            },
+        );
+    let mut response = Response::new(Body::from(body));
+    *response.status_mut() = status;
+    *response.headers_mut() = headers;
+    response
+}
+
+fn valid_idempotency_key(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
+}
+
+fn request_fingerprint(parts: &axum::http::request::Parts, body: &[u8]) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    let uri = parts.uri.to_string();
+    for field in [
+        parts.method.as_str().as_bytes(),
+        uri.as_bytes(),
+        parts
+            .headers
+            .get(header::IF_MATCH)
+            .map(HeaderValue::as_bytes)
+            .unwrap_or_default(),
+        parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .map(HeaderValue::as_bytes)
+            .unwrap_or_default(),
+        body,
+    ] {
+        digest.update((field.len() as u64).to_be_bytes());
+        digest.update(field);
+    }
+    digest.finalize().into()
+}
+
+fn idempotency_problem(status: StatusCode, code: &'static str, message: &'static str) -> Response {
+    (
+        status,
+        Json(serde_json::json!({"error":{"code":code,"message":message}})),
+    )
+        .into_response()
 }
 
 fn authentication_required() -> Response {
@@ -2359,6 +2549,89 @@ mod tests {
             .unwrap();
         assert_eq!(removed.status(), StatusCode::ACCEPTED);
         assert_eq!(removed.headers().get(header::ETAG).unwrap(), "\"3\"");
+    }
+
+    #[tokio::test]
+    async fn idempotency_key_replays_success_and_rejects_changed_request() {
+        let app = test_router();
+        let created = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .header("Idempotency-Key", "create-production-001")
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+        let original_etag = created.headers().get(header::ETAG).unwrap().clone();
+        let original_request_id = created.headers().get(&X_REQUEST_ID).unwrap().clone();
+        let original_body = to_bytes(created.into_body(), 4096).await.unwrap();
+
+        let replay = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .header("Idempotency-Key", "create-production-001")
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.status(), StatusCode::ACCEPTED);
+        assert_eq!(replay.headers().get(header::ETAG).unwrap(), &original_etag);
+        assert_ne!(
+            replay.headers().get(&X_REQUEST_ID).unwrap(),
+            &original_request_id
+        );
+        assert_eq!(
+            to_bytes(replay.into_body(), 4096).await.unwrap(),
+            original_body
+        );
+
+        let changed = network_body().replace("production", "analytics");
+        let rejected = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .header("Idempotency-Key", "create-production-001")
+                    .body(Body::from(changed))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(rejected.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "idempotency_key_reused");
+    }
+
+    #[tokio::test]
+    async fn idempotency_keys_are_limited_to_authenticated_mutations() {
+        let app = test_router();
+        let invalid_key = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .header("Idempotency-Key", "contains spaces")
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid_key.status(), StatusCode::BAD_REQUEST);
+
+        let on_read = app
+            .oneshot(
+                authorized(Request::get("/v1/networks"))
+                    .header("Idempotency-Key", "read-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(on_read.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

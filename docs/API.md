@@ -93,6 +93,10 @@ Authorization: Bearer <token>
 The unauthenticated `GET /healthz` endpoint returns `{"status":"ok","api":"v1"}`. Management request bodies are limited to 64 KiB.
 Every response carries an `X-Request-ID`. Clients may supply a 1–128 character safe ASCII ID; invalid IDs receive `400`. Mutations use `If-Match` revisions and responses expose numeric revisions as quoted ETags.
 
+Authenticated mutations may include an `Idempotency-Key` containing 1–128 ASCII letters, digits, or `-`, `_`, `.`, and `~`. The key is scoped to the bearer credential and request method, target, query, `If-Match`, content type, and exact body bytes. A matching successful request replays its original status, headers, and body for five minutes; the replay receives a fresh `X-Request-ID` and does not consume another rate-limit slot. Reusing a key for a different request returns `409 idempotency_key_reused`. Validation and other non-success responses are not cached, so a corrected request may reuse that key. Keys on reads are rejected with `400`.
+
+The current replay cache is process-local, holds up to 1,024 entries, and is cleared when `vnetd` restarts. Separate daemon processes do not share it. When full, new keyed mutations receive `503 idempotency_capacity_exceeded` until entries expire. Use one authoritative daemon process when relying on replay behavior; `If-Match` remains the concurrency safeguard across processes.
+
 For scoped credentials, the API requires `read` for non-identity reads, either global `network_write` or a matching network-scoped write permission for network, endpoint, and peering writes, and `identity_admin` for every `/v1/identity/*` route. Network creation takes its scope from `network.name` in the bounded JSON request body. Peering writes require permission for both named networks.
 
 Authenticated mutations use process-local fixed-window limits shared by all clients of this loopback daemon. Ordinary `POST`, `PUT`, `PATCH`, and `DELETE` requests are limited to 120 requests per 60 seconds. Enrollment-token issuance and consumption (`POST /v1/identity/enrollments` and `POST /v1/identity/enroll`) share a stricter bucket of 10 requests per 60 seconds and do not consume the ordinary bucket. Limits reset when `vnetd` restarts and are not coordinated across processes. `GET` and health requests are not limited. A rejected request returns `429`, the stable error code `rate_limit_exceeded`, and a `Retry-After` header containing whole seconds.
@@ -102,7 +106,7 @@ Authenticated mutations use process-local fixed-window limits shared by all clie
 | Method | Path | Result |
 |---|---|---|
 | `GET` | `/v1/networks` | Desired network definitions and revisions |
-| `POST` | `/v1/networks` | Create or update a JSON network document; updates require `If-Match`; returns `202` and an ETag |
+| `POST` | `/v1/networks` | Create or update a JSON network document; updates require `If-Match`; accepts optional `Idempotency-Key`; returns `202` and an ETag |
 | `GET` | `/v1/networks/{name}` | One desired network and its revision, with an ETag |
 | `DELETE` | `/v1/networks/{name}` | Mark a network for deletion; requires `If-Match`; returns `202` |
 | `GET` | `/v1/networks/{name}/status` | Desired, observed, and applied revision information |
