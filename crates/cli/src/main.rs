@@ -697,6 +697,13 @@ fn reconcile_local_with_helper(
     Ok(())
 }
 
+fn present_network_revision(store: &Store, network: &str) -> Result<i64> {
+    match store.desired_state(network)? {
+        Some(vnet_controller::DesiredState::Present(state)) => Ok(state.revision),
+        _ => anyhow::bail!("network `{network}` is no longer present"),
+    }
+}
+
 fn root_fallback_allowed(error: &helper_client::HelperClientError, effective_uid: u32) -> bool {
     effective_uid == 0 && matches!(error, helper_client::HelperClientError::Unavailable)
 }
@@ -887,20 +894,6 @@ fn require_gateway_target_assignment(
     Ok(())
 }
 
-fn exposure_writer<'a>(
-    store: &Store,
-    network: &'a str,
-) -> Result<Option<vnet_dataplane::NetworkWriter<'a>>> {
-    // In remote-authority mode the CLI database is the controller, not proof
-    // that this host owns the configured gateway uplink. Avoid even acquiring a
-    // local writer, since the gateway namespace may be owned by a remote agent.
-    if store.authority_controller()?.is_some() {
-        return Ok(None);
-    }
-    require_linux()?;
-    Ok(Some(vnet_dataplane::NetworkWriter::acquire(network)?))
-}
-
 fn reconcile_held(
     store: &Store,
     network: &str,
@@ -940,6 +933,7 @@ fn reconcile_held(
     Ok(())
 }
 
+#[cfg(test)]
 fn create_endpoint(
     store: &Store,
     publisher: &AuthorityPublisher,
@@ -985,6 +979,7 @@ fn cleanup_incarnation(
     Ok(())
 }
 
+#[cfg(test)]
 fn remove_endpoint_held(
     store: &Store,
     publisher: &AuthorityPublisher,
@@ -998,6 +993,7 @@ fn remove_endpoint_held(
     reconcile_held(store, network, writer)
 }
 
+#[cfg(test)]
 fn remove_endpoint(
     store: &Store,
     publisher: &AuthorityPublisher,
@@ -1245,7 +1241,50 @@ fn main() -> Result<ExitCode> {
                         &store,
                         cli.publication_lock_gid,
                     )?;
-                    let endpoint = create_endpoint(&store, &publisher, &network, &subnet, &name)?;
+                    let endpoint = publisher.mutate_network(&store, &network, || {
+                        Ok(store.create_endpoint(&network, &subnet, &name)?)
+                    })?;
+                    if publisher.identity.is_none() {
+                        let revision = present_network_revision(&store, &network)?;
+                        if let Err(error) = reconcile_local_with_helper(
+                            &store,
+                            &publisher,
+                            &cli.helper_socket,
+                            &network,
+                            revision,
+                            vnet_helper_protocol::ReconcileStatus::Applied,
+                        ) {
+                            let cleanup =
+                                publisher.publish_after_network_mutation(&store, &network, || {
+                                    Ok(store.request_removal_if_incarnation(&endpoint)?)
+                                });
+                            match cleanup {
+                                Ok(true) => {
+                                    let cleanup_revision =
+                                        present_network_revision(&store, &network)?;
+                                    if let Err(cleanup_error) = reconcile_local_with_helper(
+                                        &store,
+                                        &publisher,
+                                        &cli.helper_socket,
+                                        &network,
+                                        cleanup_revision,
+                                        vnet_helper_protocol::ReconcileStatus::Applied,
+                                    ) {
+                                        return Err(error.context(format!(
+                                            "endpoint cleanup reconciliation failed: {cleanup_error:#}"
+                                        )));
+                                    }
+                                }
+                                Ok(false) => {}
+                                Err(cleanup_error) => {
+                                    return Err(error.context(format!(
+                                        "endpoint cleanup publication failed: {cleanup_error:#}"
+                                    )));
+                                }
+                            }
+                            return Err(error);
+                        }
+                    }
                     println!("{}", serde_json::to_string_pretty(&endpoint)?);
                 }
                 EndpointCommand::Delete { network, name } => {
@@ -1256,7 +1295,19 @@ fn main() -> Result<ExitCode> {
                         &store,
                         cli.publication_lock_gid,
                     )?;
-                    remove_endpoint(&store, &publisher, &network, &name)?;
+                    publisher.publish_after_network_mutation(&store, &network, || {
+                        Ok(store.request_endpoint_removal(&network, &name)?)
+                    })?;
+                    if publisher.identity.is_none() {
+                        reconcile_local_with_helper(
+                            &store,
+                            &publisher,
+                            &cli.helper_socket,
+                            &network,
+                            present_network_revision(&store, &network)?,
+                            vnet_helper_protocol::ReconcileStatus::Applied,
+                        )?;
+                    }
                     println!("removed {network}/{name}");
                 }
                 EndpointCommand::Namespace { network, name } => {
@@ -1303,8 +1354,11 @@ fn main() -> Result<ExitCode> {
                         &store,
                         cli.publication_lock_gid,
                     )?;
-                    let writer = exposure_writer(&store, &network)?;
-                    mutate_exposure(&store, &publisher, &network, |config| {
+                    let remote_authority = store.authority_controller()?.is_some();
+                    if !remote_authority {
+                        require_linux()?;
+                    }
+                    let revision = mutate_exposure(&store, &publisher, &network, |config| {
                         let owner = configured_gateway_owner(config, &network)?.to_owned();
                         require_gateway_target_assignment(&store, &network, &endpoint, &owner)?;
                         let gateway = config.gateway.as_mut().ok_or_else(|| {
@@ -1319,14 +1373,21 @@ fn main() -> Result<ExitCode> {
                         });
                         Ok(())
                     })?;
-                    if let Some(writer) = writer.as_ref() {
-                        reconcile_held(&store, &network, writer)?;
-                        println!(
-                            "published {network}/{endpoint} {protocol:?} {external_address}:{port} -> {target_port}"
-                        );
-                    } else {
+                    if remote_authority {
                         println!(
                             "published {network}/{endpoint} {protocol:?} {external_address}:{port} -> {target_port}; gateway node will reconcile from its authority snapshot"
+                        );
+                    } else {
+                        reconcile_local_with_helper(
+                            &store,
+                            &publisher,
+                            &cli.helper_socket,
+                            &network,
+                            revision,
+                            vnet_helper_protocol::ReconcileStatus::Applied,
+                        )?;
+                        println!(
+                            "published {network}/{endpoint} {protocol:?} {external_address}:{port} -> {target_port}"
                         );
                     }
                 }
@@ -1342,18 +1403,28 @@ fn main() -> Result<ExitCode> {
                         &store,
                         cli.publication_lock_gid,
                     )?;
-                    let writer = exposure_writer(&store, &network)?;
-                    mutate_exposure(&store, &publisher, &network, |config| {
+                    let remote_authority = store.authority_controller()?.is_some();
+                    if !remote_authority {
+                        require_linux()?;
+                    }
+                    let revision = mutate_exposure(&store, &publisher, &network, |config| {
                         remove_ingress_rule(config, &network, external_address, port, protocol)
                     })?;
-                    if let Some(writer) = writer.as_ref() {
-                        reconcile_held(&store, &network, writer)?;
-                        println!(
-                            "removed exposure {network} {protocol:?} {external_address}:{port}"
-                        );
-                    } else {
+                    if remote_authority {
                         println!(
                             "removed exposure {network} {protocol:?} {external_address}:{port}; gateway node will reconcile from its authority snapshot"
+                        );
+                    } else {
+                        reconcile_local_with_helper(
+                            &store,
+                            &publisher,
+                            &cli.helper_socket,
+                            &network,
+                            revision,
+                            vnet_helper_protocol::ReconcileStatus::Applied,
+                        )?;
+                        println!(
+                            "removed exposure {network} {protocol:?} {external_address}:{port}"
                         );
                     }
                 }
@@ -1512,7 +1583,7 @@ mod tests {
         let endpoint = store.create_endpoint("remote", "app", "web").unwrap();
         store.set_authority_controller("controller-a").unwrap();
 
-        assert!(exposure_writer(&store, "remote").unwrap().is_none());
+        assert!(store.authority_controller().unwrap().is_some());
         assert!(require_gateway_target_assignment(&store, "remote", "web", "gateway-a").is_err());
         store
             .set_agent_endpoints("gateway-a", "remote", std::slice::from_ref(&endpoint.id))

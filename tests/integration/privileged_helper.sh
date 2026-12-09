@@ -264,10 +264,19 @@ ip netns exec "$router_ns" nft list table inet vnet >/dev/null
 
 phase="create endpoint through helper as allowlisted unprivileged operator"
 run_operator endpoint create "$network" workloads helper-endpoint >/dev/null
-run_operator endpoint list --network "$network" | python3 -c 'import json,sys; assert any(e["name"] == "helper-endpoint" for e in json.load(sys.stdin))'
+endpoint_namespace="$(run_operator endpoint namespace "$network" helper-endpoint)"
+[[ -e "/run/netns/$endpoint_namespace" ]] || { echo "helper did not create endpoint namespace $endpoint_namespace" >&2; exit 1; }
+run_operator endpoint list --network "$network" | python3 -c '
+import json, sys
+assert any(endpoint["name"] == "helper-endpoint" for endpoint in json.load(sys.stdin))
+'
 phase="delete endpoint through helper as allowlisted unprivileged operator"
 run_operator endpoint delete "$network" helper-endpoint >/dev/null
-run_operator endpoint list --network "$network" | python3 -c 'import json,sys; assert all(e["name"] != "helper-endpoint" for e in json.load(sys.stdin))'
+[[ ! -e "/run/netns/$endpoint_namespace" ]] || { echo "helper did not remove endpoint namespace $endpoint_namespace" >&2; exit 1; }
+run_operator endpoint list --network "$network" | python3 -c '
+import json, sys
+assert all(endpoint["name"] != "helper-endpoint" for endpoint in json.load(sys.stdin))
+'
 
 # Simulate a durable remote ownership claim. Local helper reconciliation must
 # reject it without making local dataplane changes; clear the marker before cleanup.
