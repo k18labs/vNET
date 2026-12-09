@@ -583,7 +583,6 @@ fn stored_network(store: &Store, network: &str) -> Result<(i64, NetworkConfig)> 
     store
         .get_network(network)
         .with_context(|| format!("load network `{network}`"))
-        .map_err(Into::into)
 }
 
 fn mutate_exposure(
@@ -593,11 +592,57 @@ fn mutate_exposure(
     update: impl FnOnce(&mut NetworkConfig) -> Result<()>,
 ) -> Result<i64> {
     publisher.mutate_network(store, network, || {
-        let (revision, mut config) = stored_network(store, network)?;
-        update(&mut config)?;
-        validate_config(&config)?;
-        Ok(store.apply_if_revision(&config, Some(revision))?.revision)
+        let (revision, config) = stored_network(store, network)?;
+        persist_exposure_update(store, config, revision, update)
     })
+}
+
+fn persist_exposure_update(
+    store: &Store,
+    mut config: NetworkConfig,
+    revision: i64,
+    update: impl FnOnce(&mut NetworkConfig) -> Result<()>,
+) -> Result<i64> {
+    update(&mut config)?;
+    validate_config(&config)?;
+    Ok(store.apply_if_revision(&config, Some(revision))?.revision)
+}
+
+fn configured_gateway_owner<'a>(config: &'a NetworkConfig, network: &str) -> Result<&'a str> {
+    let gateway = config
+        .gateway
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("network `{network}` has no configured gateway"))?;
+    if !gateway.enabled || gateway.uplink_interface.is_none() {
+        anyhow::bail!("network `{network}` has no enabled gateway uplink");
+    }
+    gateway
+        .node_identity
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("network `{network}` gateway has no node identity"))
+}
+
+fn remove_ingress_rule(
+    config: &mut NetworkConfig,
+    network: &str,
+    external_address: IpAddr,
+    port: u16,
+    protocol: Protocol,
+) -> Result<()> {
+    let gateway = config
+        .gateway
+        .as_mut()
+        .ok_or_else(|| anyhow::anyhow!("network `{network}` has no configured gateway"))?;
+    let before = gateway.ingress.len();
+    gateway.ingress.retain(|rule| {
+        !(rule.external_address == external_address
+            && rule.external_port == port
+            && rule.protocol == protocol)
+    });
+    if gateway.ingress.len() == before {
+        anyhow::bail!("no matching exposure exists on {external_address}:{port}");
+    }
+    Ok(())
 }
 
 fn require_gateway_target_assignment(
@@ -1003,16 +1048,11 @@ fn main() -> Result<ExitCode> {
                     let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
                     let writer = exposure_writer(&store, &network)?;
                     mutate_exposure(&store, &publisher, &network, |config| {
+                        let owner = configured_gateway_owner(config, &network)?.to_owned();
+                        require_gateway_target_assignment(&store, &network, &endpoint, &owner)?;
                         let gateway = config.gateway.as_mut().ok_or_else(|| {
                             anyhow::anyhow!("network `{network}` has no configured gateway")
                         })?;
-                        if !gateway.enabled || gateway.uplink_interface.is_none() {
-                            anyhow::bail!("network `{network}` has no enabled gateway uplink");
-                        }
-                        let owner = gateway.node_identity.as_deref().ok_or_else(|| {
-                            anyhow::anyhow!("network `{network}` gateway has no node identity")
-                        })?;
-                        require_gateway_target_assignment(&store, &network, &endpoint, owner)?;
                         gateway.ingress.push(IngressRuleSpec {
                             endpoint: endpoint.clone(),
                             external_address,
@@ -1042,21 +1082,7 @@ fn main() -> Result<ExitCode> {
                     let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
                     let writer = exposure_writer(&store, &network)?;
                     mutate_exposure(&store, &publisher, &network, |config| {
-                        let gateway = config.gateway.as_mut().ok_or_else(|| {
-                            anyhow::anyhow!("network `{network}` has no configured gateway")
-                        })?;
-                        let before = gateway.ingress.len();
-                        gateway.ingress.retain(|rule| {
-                            !(rule.external_address == external_address
-                                && rule.external_port == port
-                                && rule.protocol == protocol)
-                        });
-                        if gateway.ingress.len() == before {
-                            anyhow::bail!(
-                                "no matching exposure exists on {external_address}:{port}"
-                            );
-                        }
-                        Ok(())
+                        remove_ingress_rule(config, &network, external_address, port, protocol)
                     })?;
                     if let Some(writer) = writer.as_ref() {
                         reconcile_held(&store, &network, writer)?;
@@ -1117,7 +1143,7 @@ mod tests {
     use super::*;
     use ipnet::IpNet;
     use std::str::FromStr;
-    use vnet_core::{GatewaySpec, NetworkSpec, SubnetSpec};
+    use vnet_core::{GatewaySpec, NetworkSpec, PolicyAction, PolicySpec, SubnetSpec};
 
     #[test]
     fn local_doctor_allows_missing_optional_kernel_features() {
@@ -1158,6 +1184,35 @@ mod tests {
         }
     }
 
+    fn valid_exposure_config(name: &str) -> NetworkConfig {
+        let mut config = config(name);
+        config.gateway = Some(GatewaySpec {
+            enabled: true,
+            node_identity: Some("gateway-a".into()),
+            nat: true,
+            uplink_interface: Some("uplink0".into()),
+            ingress: vec![],
+            egress: vec![vnet_core::EgressRuleSpec {
+                name: "web-out".into(),
+                source: "app".into(),
+                destination: "0.0.0.0/0".parse().unwrap(),
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+            }],
+        });
+        config
+    }
+
+    fn exposure_rule() -> IngressRuleSpec {
+        IngressRuleSpec {
+            endpoint: "web".into(),
+            external_address: "192.0.2.20".parse().unwrap(),
+            protocol: Protocol::Tcp,
+            external_port: 443,
+            target_port: 8443,
+        }
+    }
+
     #[test]
     fn exposure_protocol_parser_accepts_only_tcp_and_udp() {
         assert_eq!(parse_exposure_protocol("tcp").unwrap(), Protocol::Tcp);
@@ -1182,6 +1237,124 @@ mod tests {
     }
 
     #[test]
+    fn exposure_add_rejects_missing_gateway_owner() {
+        let mut config = valid_exposure_config("no-owner");
+        config.gateway.as_mut().unwrap().node_identity = None;
+        let error = configured_gateway_owner(&config, "no-owner").unwrap_err();
+        assert!(error.to_string().contains("no node identity"));
+    }
+
+    #[test]
+    fn exposure_mutation_rejects_unavailable_network() {
+        let database = std::env::temp_dir().join(format!(
+            "vnet-cli-expose-missing-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let identity_database = database.with_extension("identity.db");
+        let store = Store::open(&database).unwrap();
+        let publisher =
+            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+        let result = mutate_exposure(&store, &publisher, "missing", |_| {
+            panic!("the update closure must not run for an unavailable network")
+        });
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn repeated_exposure_removal_returns_error_without_advancing_revision() {
+        let database = std::env::temp_dir().join(format!(
+            "vnet-cli-expose-remove-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let identity_database = database.with_extension("identity.db");
+        let store = Store::open(&database).unwrap();
+        let mut initial = valid_exposure_config("remove");
+        initial
+            .gateway
+            .as_mut()
+            .unwrap()
+            .ingress
+            .push(exposure_rule());
+        store.apply(&initial).unwrap();
+        let publisher =
+            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+
+        assert_eq!(
+            mutate_exposure(&store, &publisher, "remove", |config| {
+                remove_ingress_rule(
+                    config,
+                    "remove",
+                    "192.0.2.20".parse().unwrap(),
+                    443,
+                    Protocol::Tcp,
+                )
+            })
+            .unwrap(),
+            2
+        );
+        assert!(
+            mutate_exposure(&store, &publisher, "remove", |config| {
+                remove_ingress_rule(
+                    config,
+                    "remove",
+                    "192.0.2.20".parse().unwrap(),
+                    443,
+                    Protocol::Tcp,
+                )
+            })
+            .is_err()
+        );
+        let (revision, config) = stored_network(&store, "remove").unwrap();
+        assert_eq!(revision, 2);
+        assert!(config.gateway.unwrap().ingress.is_empty());
+    }
+
+    #[test]
+    fn stale_exposure_revision_does_not_overwrite_concurrent_network_update() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&valid_exposure_config("cas")).unwrap();
+        let (stale_revision, stale_config) = store.get_network("cas").unwrap();
+
+        let mut concurrent = valid_exposure_config("cas");
+        concurrent.policies.push(PolicySpec {
+            name: "allow-app".into(),
+            source: "app".into(),
+            destination: "app".into(),
+            protocol: Protocol::Tcp,
+            ports: vec![8080],
+            action: PolicyAction::Allow,
+        });
+        store
+            .apply_if_revision(&concurrent, Some(stale_revision))
+            .unwrap();
+
+        assert!(
+            persist_exposure_update(&store, stale_config, stale_revision, |config| {
+                config
+                    .gateway
+                    .as_mut()
+                    .unwrap()
+                    .ingress
+                    .push(exposure_rule());
+                Ok(())
+            })
+            .is_err()
+        );
+        let (revision, saved) = store.get_network("cas").unwrap();
+        assert_eq!(revision, stale_revision + 1);
+        assert_eq!(saved.policies.len(), 1);
+        assert!(saved.gateway.unwrap().ingress.is_empty());
+    }
+
+    #[test]
     fn exposure_mutations_use_current_revision_and_update_config() {
         let database = std::env::temp_dir().join(format!(
             "vnet-cli-expose-{}-{}.sqlite",
@@ -1193,31 +1366,11 @@ mod tests {
         ));
         let identity_database = database.with_extension("identity.db");
         let store = Store::open(&database).unwrap();
-        let mut initial = config("expose");
-        initial.gateway = Some(GatewaySpec {
-            enabled: true,
-            node_identity: Some("gateway-a".into()),
-            nat: true,
-            uplink_interface: Some("uplink0".into()),
-            ingress: vec![],
-            egress: vec![vnet_core::EgressRuleSpec {
-                name: "web-out".into(),
-                source: "app".into(),
-                destination: "0.0.0.0/0".parse().unwrap(),
-                protocol: Protocol::Tcp,
-                ports: vec![443],
-            }],
-        });
+        let initial = valid_exposure_config("expose");
         store.apply(&initial).unwrap();
         let publisher =
             AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
-        let rule = IngressRuleSpec {
-            endpoint: "web".into(),
-            external_address: "192.0.2.20".parse().unwrap(),
-            protocol: Protocol::Tcp,
-            external_port: 443,
-            target_port: 8443,
-        };
+        let rule = exposure_rule();
         assert_eq!(
             mutate_exposure(&store, &publisher, "expose", |current| {
                 current.gateway.as_mut().unwrap().ingress.push(rule.clone());
