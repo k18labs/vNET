@@ -40,6 +40,13 @@ pub enum DataplaneError {
     AddressPoolExhausted(String),
     #[error("private DNS operation failed: {0}")]
     Dns(String),
+    #[error(
+        "enabling router forwarding failed ({activation}); restoring disabled forwarding also failed ({rollback})"
+    )]
+    ForwardingRollback {
+        activation: Box<DataplaneError>,
+        rollback: Box<DataplaneError>,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -555,7 +562,6 @@ mod linux {
     fn ensure_link(
         endpoint: &Endpoint,
         router: &str,
-        subnet: ipnet::IpNet,
         network: ipnet::IpNet,
     ) -> Result<(), DataplaneError> {
         let host = host_if(endpoint);
@@ -591,9 +597,6 @@ mod linux {
         }
         let (router_transit, endpoint_transit, transit_prefix) = transit_pair(endpoint)?;
         let endpoint_prefix = if endpoint.address.is_ipv4() { 32 } else { 128 };
-        address_in_subnet(endpoint.address, subnet)
-            .map_err(|e| DataplaneError::InvalidEndpoint(e.to_string()))?;
-
         checked("ip", &["-n", router, "link", "set", &rif, "up"])?;
         replace_address(router, router_transit, transit_prefix, &rif)?;
         checked(
@@ -772,21 +775,15 @@ mod linux {
         endpoints: &[Endpoint],
         router: &str,
     ) -> Result<(), DataplaneError> {
-        let table_exists = Command::new("ip")
-            .args([
-                "netns", "exec", router, "nft", "list", "table", "inet", "vnet",
-            ])
-            .output()
-            .is_ok_and(|o| o.status.success());
-        let mut script = String::new();
-        if !table_exists {
-            script.push_str("add table inet vnet\n");
-            script.push_str("add chain inet vnet ingress { type filter hook prerouting priority raw; policy accept; }\n");
-            script.push_str("add chain inet vnet forward { type filter hook forward priority filter; policy drop; }\n");
-            script.push_str("add chain inet vnet input { type filter hook input priority filter; policy drop; }\n");
-        } else {
-            script.push_str("flush chain inet vnet ingress\nflush chain inet vnet forward\nflush chain inet vnet input\n");
-        }
+        // Rebuild the dedicated table in one nft transaction. Merely flushing
+        // rules would preserve incorrect hooks and default policies after drift.
+        let mut script =
+            String::from("add table inet vnet\ndelete table inet vnet\nadd table inet vnet\n");
+        script.push_str("add chain inet vnet ingress { type filter hook prerouting priority raw; policy accept; }\n");
+        script.push_str("add chain inet vnet forward { type filter hook forward priority filter; policy drop; }\n");
+        script.push_str(
+            "add chain inet vnet input { type filter hook input priority filter; policy drop; }\n",
+        );
         script.push_str("add rule inet vnet input icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept comment \"vnet IPv6 neighbor discovery\"\n");
         if config.dns.as_ref().is_some_and(|dns| dns.enabled) {
             for endpoint in endpoints {
@@ -823,38 +820,35 @@ mod linux {
         Ok(())
     }
 
-    pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
-        vnet_core::validate_config(config)
-            .map_err(|e| DataplaneError::InvalidEndpoint(e.to_string()))?;
-        let _lock = network_writer_lock(&config.network.name)?;
-        let router = router_namespace_name(&config.network.name);
-        ensure_namespace(&router)?;
-        checked(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                &router,
-                "sysctl",
-                "-q",
-                "-w",
-                "net.ipv4.ip_forward=1",
-            ],
-        )?;
-        checked(
-            "ip",
-            &[
-                "netns",
-                "exec",
-                &router,
-                "sysctl",
-                "-q",
-                "-w",
-                "net.ipv6.conf.all.forwarding=1",
-            ],
-        )?;
-        let mut transit_addresses = std::collections::HashSet::new();
+    fn validate_endpoints(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<(), DataplaneError> {
+        use std::collections::HashSet;
+        let mut names = HashSet::new();
+        let mut addresses = HashSet::new();
+        let mut transit_addresses = HashSet::new();
         for endpoint in endpoints {
+            vnet_core::validate_name(&endpoint.name)
+                .map_err(|error| DataplaneError::InvalidEndpoint(error.to_string()))?;
+            if endpoint.id.is_empty() {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "missing ID for {}",
+                    endpoint.name
+                )));
+            }
+            if !names.insert(&endpoint.name) {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "duplicate endpoint name {}",
+                    endpoint.name
+                )));
+            }
+            if !addresses.insert(endpoint.address) {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "duplicate endpoint address {}",
+                    endpoint.address
+                )));
+            }
             if endpoint.network != config.network.name {
                 return Err(DataplaneError::InvalidEndpoint(format!(
                     "{} belongs to network {}, not {}",
@@ -869,17 +863,60 @@ mod linux {
                     DataplaneError::InvalidEndpoint(format!("unknown subnet {}", endpoint.subnet))
                 })?;
             let (router_transit, _, _) = transit_pair(endpoint)?;
+            address_in_subnet(endpoint.address, subnet.cidr)
+                .map_err(|e| DataplaneError::InvalidEndpoint(e.to_string()))?;
             if !transit_addresses.insert(router_transit) {
                 return Err(DataplaneError::AddressPoolExhausted(
                     config.network.name.clone(),
                 ));
             }
-            let ens = endpoint_name(endpoint);
-            ensure_namespace(&ens)?;
-            ensure_link(endpoint, &router, subnet.cidr, config.network.cidr)?;
+        }
+        Ok(())
+    }
+
+    fn set_forwarding(router: &str, enabled: bool) -> Result<(), DataplaneError> {
+        let value = u8::from(enabled);
+        checked(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                router,
+                "sysctl",
+                "-q",
+                "-w",
+                &format!("net.ipv4.ip_forward={value}"),
+                &format!("net.ipv6.conf.all.forwarding={value}"),
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
+        vnet_core::validate_config(config)
+            .map_err(|e| DataplaneError::InvalidEndpoint(e.to_string()))?;
+        let _lock = network_writer_lock(&config.network.name)?;
+        validate_endpoints(config, endpoints)?;
+        let router = router_namespace_name(&config.network.name);
+        ensure_namespace(&router)?;
+        set_forwarding(&router, false)?;
+        firewall(config, endpoints, &router)?;
+        for endpoint in endpoints {
+            ensure_namespace(&endpoint_name(endpoint))?;
+            ensure_link(endpoint, &router, config.network.cidr)?;
         }
         reconcile_dns(config, endpoints, &router)?;
-        firewall(config, endpoints, &router)
+        if let Err(activation) = set_forwarding(&router, true) {
+            // sysctl may have written one address family before returning an error.
+            return match set_forwarding(&router, false) {
+                Ok(()) => Err(activation),
+                Err(rollback) => Err(DataplaneError::ForwardingRollback {
+                    activation: Box::new(activation),
+                    rollback: Box::new(rollback),
+                }),
+            };
+        }
+        Ok(())
     }
 
     pub fn remove_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError> {
@@ -1006,10 +1043,7 @@ mod linux {
         use std::{net::IpAddr, str::FromStr};
         use vnet_core::{NetworkSpec, SubnetSpec};
 
-        #[test]
-        #[ignore = "requires root, iproute2, and nftables"]
-        fn linux_backend_repairs_a_partial_endpoint_link_after_restart() {
-            let network = format!("recovery-{}", std::process::id());
+        fn fixture(network: String) -> (NetworkConfig, Endpoint) {
             let config = NetworkConfig {
                 network: NetworkSpec {
                     name: network.clone(),
@@ -1032,6 +1066,227 @@ mod linux {
                 name: "worker".into(),
                 address: IpAddr::from_str("10.211.1.2").unwrap(),
             };
+            (config, endpoint)
+        }
+
+        fn forwarding(namespace: Option<&str>) -> String {
+            let args = [
+                "sysctl",
+                "-n",
+                "net.ipv4.ip_forward",
+                "net.ipv6.conf.all.forwarding",
+            ];
+            let output = match namespace {
+                Some(ns) => checked("ip", &[&["netns", "exec", ns][..], &args].concat()),
+                None => checked(args[0], &args[1..]),
+            }
+            .unwrap();
+            String::from_utf8(output.stdout).unwrap()
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn linux_backend_quarantines_on_staging_and_activation_failures() {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            const CASE: &str = "VNET_TEST_STAGE_FAILURE";
+            if let Some(fault) = env::var_os(CASE) {
+                let (config, endpoint) = fixture(format!("stage-{}", std::process::id()));
+                let router = router_namespace_name(&config.network.name);
+                let endpoints = std::slice::from_ref(&endpoint);
+                let root_before = forwarding(None);
+                ensure_namespace(&router).unwrap();
+                // Start with both protocols forwarding to cover a previously active router.
+                let setup_sysctl = if fault == "sysctl" {
+                    env::var("VNET_TEST_REAL_TOOL").unwrap()
+                } else {
+                    "sysctl".into()
+                };
+                checked(
+                    "ip",
+                    &[
+                        "netns",
+                        "exec",
+                        &router,
+                        &setup_sysctl,
+                        "-qw",
+                        "net.ipv4.ip_forward=1",
+                        "net.ipv6.conf.all.forwarding=1",
+                    ],
+                )
+                .unwrap();
+                let error = reconcile(&config, endpoints).unwrap_err().to_string();
+                let router_after = forwarding(Some(&router));
+                let root_after = forwarding(None);
+                let endpoint_exists = ns_exists(&endpoint_name(&endpoint));
+                remove_network(&config.network.name, endpoints).unwrap();
+                assert!(error.contains("injected"), "{error}");
+                assert_eq!(root_after, root_before);
+                assert_eq!(
+                    router_after, "0\n0\n",
+                    "forwarding survived {fault:?} failure"
+                );
+                if fault == "nft" {
+                    assert!(
+                        !endpoint_exists,
+                        "endpoint created before firewall installation"
+                    );
+                }
+                return;
+            }
+            let dir = env::temp_dir().join(format!("vnet-stage-{}", std::process::id()));
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let path = env::join_paths(
+                std::iter::once(dir.clone()).chain(env::split_paths(&env::var_os("PATH").unwrap())),
+            )
+            .unwrap();
+            for (program, script) in [
+                (
+                    "nft",
+                    "#!/bin/sh\nif [ \"$1\" = '-f' ]; then cat >/dev/null; echo injected >&2; exit 1; fi\nexec \"$VNET_TEST_REAL_TOOL\" \"$@\"\n",
+                ),
+                (
+                    "ip",
+                    "#!/bin/sh\nif [ \"$1 $2\" = 'link add' ]; then echo injected >&2; exit 1; fi\nexec \"$VNET_TEST_REAL_TOOL\" \"$@\"\n",
+                ),
+                (
+                    "sysctl",
+                    r#"#!/bin/sh
+for arg do
+    if [ "$arg" = 'net.ipv6.conf.all.forwarding=1' ]; then
+        "$VNET_TEST_REAL_TOOL" -qw net.ipv4.ip_forward=1 || exit 2
+        echo injected >&2
+        exit 1
+    fi
+done
+exec "$VNET_TEST_REAL_TOOL" "$@"
+"#,
+                ),
+            ] {
+                let shim = dir.join(program);
+                fs::write(&shim, script).unwrap();
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
+                let result = Command::new(env::current_exe().unwrap())
+                    .args([
+                        "--ignored",
+                        "--exact",
+                        "linux::tests::linux_backend_quarantines_on_staging_and_activation_failures",
+                    ])
+                    .env("PATH", &path)
+                    .env("VNET_TEST_REAL_TOOL", command_path(program).unwrap())
+                    .env(CASE, program)
+                    .status()
+                    .unwrap();
+                fs::remove_file(shim).unwrap();
+                if !result.success() {
+                    fs::remove_dir(&dir).unwrap();
+                    panic!("{program} failure regression failed");
+                }
+            }
+            fs::remove_dir(dir).unwrap();
+        }
+
+        #[test]
+        fn rejects_conflicting_and_invalid_endpoint_identities() {
+            let (config, first) = fixture("validation".into());
+            let second = Endpoint {
+                id: "second-id".into(),
+                name: "second".into(),
+                address: "10.211.1.3".parse().unwrap(),
+                ..first.clone()
+            };
+            for invalid in [
+                Endpoint {
+                    name: first.name.clone(),
+                    ..second.clone()
+                },
+                Endpoint {
+                    address: first.address,
+                    ..second.clone()
+                },
+                Endpoint {
+                    id: String::new(),
+                    ..second.clone()
+                },
+                Endpoint {
+                    name: "bad_name".into(),
+                    ..second.clone()
+                },
+                Endpoint {
+                    subnet: "missing".into(),
+                    ..second.clone()
+                },
+                Endpoint {
+                    network: "other".into(),
+                    ..second.clone()
+                },
+                Endpoint {
+                    id: first.id.clone(),
+                    ..second
+                },
+            ] {
+                assert!(
+                    validate_endpoints(&config, &[first.clone(), invalid.clone()]).is_err(),
+                    "accepted conflicting or invalid endpoint {invalid:?}"
+                );
+            }
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn linux_backend_rejects_invalid_endpoint_before_namespace_creation() {
+            let (config, valid) = fixture(format!("preflight-{}", std::process::id()));
+            let mut invalid = valid.clone();
+            invalid.name = "second".into();
+            invalid.id = "second-endpoint".into();
+            invalid.address = "10.212.1.2".parse().unwrap();
+            let endpoints = [valid, invalid];
+            let error = reconcile(&config, &endpoints).unwrap_err();
+            let router_exists = ns_exists(&router_namespace_name(&config.network.name));
+            let any_endpoint = endpoints.iter().any(|e| ns_exists(&endpoint_name(e)));
+            remove_network(&config.network.name, &endpoints).unwrap();
+            assert!(matches!(error, DataplaneError::InvalidEndpoint(_)));
+            assert!(
+                !router_exists && !any_endpoint,
+                "partially deployed invalid revision"
+            );
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn linux_backend_restores_firewall_base_chains_before_forwarding() {
+            let (config, _) = fixture(format!("partial-firewall-{}", std::process::id()));
+            let router = router_namespace_name(&config.network.name);
+            ensure_namespace(&router).unwrap();
+            let nft = ["netns", "exec", &router, "nft", "-f", "-"];
+            checked_stdin("ip", &nft, "add table inet vnet\nadd chain inet vnet ingress\nadd chain inet vnet input\nadd chain inet vnet forward\n").unwrap();
+            let result = reconcile(&config, &[]);
+            let rules = checked(
+                "ip",
+                &[
+                    "netns", "exec", &router, "nft", "list", "table", "inet", "vnet",
+                ],
+            )
+            .unwrap();
+            let state = forwarding(Some(&router));
+            remove_network(&config.network.name, &[]).unwrap();
+            result.unwrap();
+            let rules = String::from_utf8(rules.stdout).unwrap();
+            assert!(
+                rules.contains("hook forward priority filter; policy drop;"),
+                "{rules}"
+            );
+            assert!(
+                rules.contains("hook input priority filter; policy drop;"),
+                "{rules}"
+            );
+            assert_eq!(state, "1\n1\n");
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn linux_backend_repairs_a_partial_endpoint_link_after_restart() {
+            let network = format!("recovery-{}", std::process::id());
+            let (config, endpoint) = fixture(network.clone());
             let router = router_namespace_name(&network);
             let rif = router_if(&endpoint);
             let ens = endpoint_name(&endpoint);

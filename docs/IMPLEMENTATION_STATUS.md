@@ -13,6 +13,7 @@ The local v0.1 path is implemented and exercised on Linux:
 - `vnet run` drops Linux capabilities for the workload, preserves its exit status, and removes the endpoint on ordinary exit.
 - `vnet run` forwards shutdown signals to the workload, waits for it, preserves signal-based status, then removes the endpoint.
 - Dataplane reconciliation repairs a crash-interrupted endpoint veth when only one peer remains.
+- Reconciliation validates endpoint subnet membership and transit addresses, disables forwarding in the private router, and rebuilds its dedicated nftables table in one transaction. It enables forwarding after endpoint links and DNS are ready. An installation failure leaves forwarding disabled. If enabling one address family fails, vNET requests that both be disabled and reports any rollback failure.
 - The CLI supports network apply, endpoint creation and deletion, listing, run, network deletion, and prerequisite diagnostics through `vnet doctor`.
 - The HTTP API enforces revision preconditions for mutations, returns ETags, and attaches validated request IDs.
 - The Linux `vnet overlay reconcile` command applies active, identity-authorized WireGuard peers to the network's private router namespace using explicit local tunnel addresses and a protected key file. The interface and routes stay in the private namespace, and the UDP socket stays in the root network namespace.
@@ -48,6 +49,7 @@ The CI workflow runs formatting, Clippy with warnings denied, Rust tests, and pr
 - Endpoints have no default route.
 - `vnet run` preserves a nonzero workload exit status, forwards termination signals, and cleans up after exit.
 - A privileged dataplane test moves one endpoint veth peer out of its namespace, then verifies reconciliation restores the pair.
+- Privileged dataplane tests inject firewall, endpoint-link and partial forwarding activation failures, check both private-router forwarding sysctls and compare host settings. Additional tests cover an invalid endpoint late in a revision and a table missing its filter hooks.
 - A privileged DNS integration resolves IPv4 over UDP and TCP and IPv6 over UDP in isolated workloads, verifies per-network answers for overlapping networks, and checks that deleted endpoints stop resolving.
 - A privileged CLI test reconciles two independently enrolled router namespaces, verifies encrypted bidirectional traffic and unchanged tunnel state on a repeat run, and verifies that revocation removes the peer and its route. A second privileged test verifies that reconciliation preserves a preexisting same-name root interface.
 - Identity API tests cover one-time token enrollment, active peer listing, expected-key rotation, revocation, and authentication.
@@ -70,4 +72,4 @@ Local WSL2 runs also confirmed those paths using Linux 6.18, `iproute2`, and `nf
 
 ### Remaining distributed-network acceptance work
 
-The single-host namespace tests cover two active tenant pairs with identical workload addresses, an allowed encrypted IPv4 flow and packet termination on a conflicted revocation. Physical two-host operation, distributed tenant isolation, IPv6 workload traffic through the tunnel, MTU and PMTU behavior, continuous traffic during revocation, and active policy replacement still require acceptance evidence. Fail-closed firewall staging before enabling forwarding and periodic same-revision drift repair remain open. Authenticated agent control, automatic authorization propagation, bounded leases, per-node status, gateway and peering enforcement, and independent security review remain separate milestones.
+The single-host namespace tests cover two active tenant pairs with identical workload addresses, an allowed encrypted IPv4 flow and packet termination on a conflicted revocation. Physical two-host operation, distributed tenant isolation, IPv6 workload traffic through the tunnel, MTU and PMTU behavior, continuous traffic during revocation, and active policy replacement still require acceptance evidence. Periodic same-revision drift repair remains open. Authenticated agent control, automatic authorization propagation, bounded leases, per-node status, gateway and peering enforcement, and independent security review remain separate milestones.
