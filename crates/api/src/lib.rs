@@ -513,6 +513,7 @@ fn build_router(
     additional_credentials: Vec<AdminCredential>,
 ) -> Router {
     let mut api = Router::new()
+        .route("/metrics", get(metrics))
         .route("/v1/networks", get(networks).post(apply_network))
         .route("/v1/networks/{name}", get(network).delete(delete_network))
         .route("/v1/networks/{name}/status", get(network_status))
@@ -976,6 +977,82 @@ fn limit_class(method: &Method, path: &str) -> Option<LimitClass> {
 async fn networks(State(s): State<ApiState>) -> Result<Json<serde_json::Value>, ApiError> {
     let items = s.store.networks()?.into_iter().map(|(name,revision,config)| serde_json::json!({"name":name,"revision":revision,"config":config})).collect::<Vec<_>>();
     Ok(Json(serde_json::json!({"apiVersion":"v1","items":items})))
+}
+
+async fn metrics(State(s): State<ApiState>) -> Result<Response, ApiError> {
+    use vnet_controller::DesiredState;
+
+    let mut networks = 0usize;
+    let mut endpoints = 0usize;
+    let mut applied = 0usize;
+    let mut pending = 0usize;
+    let mut failed = 0usize;
+    let mut output = String::from(
+        "# HELP vnet_networks Present desired networks.\n# TYPE vnet_networks gauge\n",
+    );
+    output.push_str(
+        "# HELP vnet_endpoints Present desired endpoints.\n# TYPE vnet_endpoints gauge\n",
+    );
+    output.push_str("# HELP vnet_network_revision Desired revision by network.\n# TYPE vnet_network_revision gauge\n");
+    output.push_str("# HELP vnet_network_reconciliation Desired-state reconciliation status (1 for the current state).\n# TYPE vnet_network_reconciliation gauge\n");
+
+    for state in s.store.desired_states()? {
+        let DesiredState::Present(present) = state else {
+            continue;
+        };
+        networks += 1;
+        endpoints += present.endpoints.len();
+        let label = prometheus_escape_label(&present.name);
+        output.push_str(&format!(
+            "vnet_network_revision{{network=\"{label}\"}} {}\n",
+            present.revision
+        ));
+        let reconciliation = s.store.reconciliation_status(&present.name)?;
+        let status = match reconciliation {
+            Some(status) if status.status == "error" => {
+                failed += 1;
+                "failed"
+            }
+            Some(status)
+                if status.status == "applied"
+                    && status.applied_revision == Some(present.revision) =>
+            {
+                applied += 1;
+                "applied"
+            }
+            _ => {
+                pending += 1;
+                "pending"
+            }
+        };
+        output.push_str(&format!(
+            "vnet_network_reconciliation{{network=\"{label}\",status=\"{status}\"}} 1\n"
+        ));
+    }
+
+    output.push_str(&format!(
+        "vnet_networks {networks}\nvnet_endpoints {endpoints}\n"
+    ));
+    output.push_str("# HELP vnet_reconciliations Desired networks by reconciliation status.\n# TYPE vnet_reconciliations gauge\n");
+    output.push_str(&format!(
+        "vnet_reconciliations{{status=\"applied\"}} {applied}\nvnet_reconciliations{{status=\"pending\"}} {pending}\nvnet_reconciliations{{status=\"failed\"}} {failed}\n"
+    ));
+
+    Ok((
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        output,
+    )
+        .into_response())
+}
+
+fn prometheus_escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
 }
 
 async fn network(
@@ -2402,6 +2479,88 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_is_prometheus_text_and_requires_read_scope() {
+        let store = Store::in_memory().unwrap();
+        let config: vnet_core::NetworkConfig = serde_json::from_str(network_body()).unwrap();
+        store.apply(&config).unwrap();
+        store
+            .record_reconciliation("production", 1, 1, Some(1), "applied", None)
+            .unwrap();
+        let app = router_with_admin_credentials(
+            store,
+            IdentityStore::in_memory().unwrap(),
+            ApiToken::new(TOKEN).unwrap(),
+            vec![
+                AdminCredential::new(
+                    "metrics-read-token-0123456789abcdef012345",
+                    [AdminScope::Read],
+                )
+                .unwrap(),
+                AdminCredential::new(
+                    "metrics-write-token-0123456789abcdef01234",
+                    [AdminScope::NetworkWrite],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let unauthenticated = app
+            .clone()
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::get("/metrics")
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer metrics-read-token-0123456789abcdef012345",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let body = String::from_utf8(
+            to_bytes(response.into_body(), 16 * 1024)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("vnet_networks 1\n"));
+        assert!(body.contains("vnet_endpoints 0\n"));
+        assert!(body.contains("vnet_network_revision{network=\"production\"} 1\n"));
+        assert!(body.contains(
+            "vnet_network_reconciliation{network=\"production\",status=\"applied\"} 1\n"
+        ));
+        assert!(body.contains("vnet_reconciliations{status=\"applied\"} 1\n"));
+
+        let write_only = app
+            .oneshot(
+                Request::get("/metrics")
+                    .header(
+                        header::AUTHORIZATION,
+                        "Bearer metrics-write-token-0123456789abcdef01234",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write_only.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

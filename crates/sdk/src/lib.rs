@@ -62,6 +62,15 @@ impl ApiClient {
         self.decode(response).await
     }
 
+    /// Fetch authenticated controller and reconciliation metrics in Prometheus text format.
+    pub async fn metrics(&self) -> Result<String, ApiError> {
+        self.ensure_success(self.send(Method::GET, "/metrics").await?)
+            .await?
+            .text()
+            .await
+            .map_err(ApiError::decode)
+    }
+
     /// Fetch a desired network and its current revision.
     pub async fn get_network(&self, name: &str) -> Result<Revisioned<NetworkConfig>, ApiError> {
         let response = self

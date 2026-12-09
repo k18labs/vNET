@@ -107,6 +107,7 @@ Authenticated mutations use process-local fixed-window limits shared by all clie
 
 | Method | Path | Result |
 |---|---|---|
+| `GET` | `/metrics` | Authenticated Prometheus text snapshot of desired networks/endpoints, network revisions, and reconciliation states; requires `read` scope |
 | `GET` | `/v1/networks` | Desired network definitions and revisions |
 | `POST` | `/v1/networks` | Create or update a JSON network document; updates require `If-Match`; accepts optional `Idempotency-Key`; returns `202` and an ETag |
 | `GET` | `/v1/networks/{name}` | One desired network and its revision, with an ETag |
@@ -161,7 +162,7 @@ vnet expose remove production --external-address 198.51.100.10 --port 8443 --pro
 
 Removing the last ingress rule from an ingress-only gateway removes that gateway configuration. If egress rules remain, the gateway stays enabled with those rules.
 
-The `vnet-sdk` Rust crate provides an authenticated async API client for listing and reading networks, reading reconciliation status, desired policy and route intent, listing authorized nodes, applying and deleting networks, listing/creating/deleting endpoints, and the documented administrator identity and agent-credential routes. Mutations use revision preconditions where the API requires them; the client preserves returned revisions and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. One-time enrollment tokens are redacted from the SDK type's debug output.
+The `vnet-sdk` Rust crate provides an authenticated async API client for Prometheus metrics, listing and reading networks, reading reconciliation status, desired policy and route intent, listing authorized nodes and peerings, applying and deleting networks, listing/creating/deleting endpoints, approving/revoking peering, and the documented administrator identity and agent-credential routes. Mutations use revision preconditions where the API requires them; the client preserves returned revisions and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. One-time enrollment tokens are redacted from the SDK type's debug output.
 
 ## Example
 
