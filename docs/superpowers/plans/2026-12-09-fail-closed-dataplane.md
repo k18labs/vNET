@@ -23,6 +23,7 @@
 
 - Invalid endpoint/network/subnet or duplicate transit input is rejected before namespace/sysctl mutation.
 - Failure applying the nftables transaction leaves both address-family forwarding sysctls disabled.
+- A preexisting `inet vnet` table with missing or altered base-chain hooks cannot be mistaken for an enforced firewall.
 - Failure reconciling a link or DNS after policy installation leaves both forwarding sysctls disabled.
 - Successful reconciliation enables forwarding only after nftables, endpoint links and DNS are ready.
 - Reconciliation failure does not modify host-root forwarding sysctls.
@@ -46,7 +47,7 @@
 - [ ] Run the focused privileged test against the current implementation and confirm it fails because forwarding is enabled before firewall installation.
 - [ ] Validate every endpoint's network, subnet, transit allocation and unique transit address before namespace or sysctl mutation.
 - [ ] Set both router forwarding sysctls to zero before firewall/link/DNS changes.
-- [ ] Install the complete firewall policy before creating or bringing up endpoint links; reconcile links and DNS while forwarding remains disabled.
+- [ ] Rebuild the dedicated `inet vnet` table, base-chain hooks, drop policies, and complete ruleset in one nftables transaction before creating or bringing up endpoint links; reconcile links and DNS while forwarding remains disabled.
 - [ ] Enable both forwarding sysctls only after every prior stage succeeds; preserve fail-closed state on any error.
 - [ ] Run focused unit/privileged tests, the workspace suite, formatting and Clippy; update status evidence.
 - [ ] Commit as `fix(dataplane): stage policy before enabling forwarding`.
