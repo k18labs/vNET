@@ -192,6 +192,17 @@ impl ApiClient {
         self.decode(response).await
     }
 
+    /// List active nodes authorized on one network.
+    pub async fn list_nodes(&self, network: &str) -> Result<NodeList, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!("/v1/networks/{}/nodes", path_segment(network)),
+            )
+            .await?;
+        self.decode(response).await
+    }
+
     /// Request endpoint deletion using optimistic concurrency via `If-Match`.
     pub async fn delete_endpoint(
         &self,
@@ -655,6 +666,9 @@ pub struct PeerList {
     pub network: String,
     pub items: Vec<AuthorizedPeer>,
 }
+
+/// Node collection returned for one network.
+pub type NodeList = PeerList;
 
 /// Agent certificate fingerprint bound to an identity membership.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]

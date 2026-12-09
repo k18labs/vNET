@@ -57,6 +57,7 @@ Authenticated mutations use process-local fixed-window limits shared by all clie
 | `GET` | `/v1/networks/{name}/status` | Desired, observed, and applied revision information |
 | `GET` | `/v1/networks/{name}/policies` | Desired policy list at the current network revision |
 | `GET` | `/v1/networks/{name}/routes` | Desired local subnet routes and, when identity storage is configured, active authorized overlay prefixes; this does not report whether routes are installed in the kernel |
+| `GET` | `/v1/networks/{name}/nodes` | When identity storage is configured, active identities authorized for this network, including tunnel keys, optional underlay endpoints, and approved prefixes |
 | `GET` | `/v1/networks/{name}/endpoints` | Stored endpoints for a network |
 | `POST` | `/v1/networks/{name}/endpoints` | Allocate an endpoint address from a named subnet; requires `If-Match`; JSON body: `{"subnet":"frontend","name":"web"}` |
 | `DELETE` | `/v1/networks/{name}/endpoints/{endpoint}` | Mark an endpoint for removal; requires `If-Match`; returns `202` |
@@ -87,7 +88,7 @@ An enabled `[gateway]` requires `enabled = true`, `uplink_interface`, and at lea
 
 The operator must pre-provision a supported `veth`, `macvlan`, or `ipvlan` uplink inside the network's private router namespace. Give it the configured interface name, alias `vnet-gateway:<network-name>`, and a unicast default route for each address family used by the egress rules. IPv4 rules additionally require a usable IPv4 uplink address for masquerading; IPv6 requires a usable non-link-local IPv6 uplink address. vNET checks the required state before enabling forwarding and never creates, renames, or changes the uplink. For example, the network in `examples/egress-nat.toml` expects an `uplink0` with alias `vnet-gateway:production-egress`. Applying a revision with the gateway disabled removes gateway rules and endpoint default routes before forwarding resumes. Ingress exposure and network peering are not implemented.
 
-The `vnet-sdk` Rust crate provides an authenticated async API client for listing and reading networks, reading reconciliation status, desired policy and route intent, applying and deleting networks, listing/creating/deleting endpoints, and the documented administrator identity and agent-credential routes. Mutations use revision preconditions where the API requires them; the client preserves returned revisions and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. One-time enrollment tokens are redacted from the SDK type's debug output.
+The `vnet-sdk` Rust crate provides an authenticated async API client for listing and reading networks, reading reconciliation status, desired policy and route intent, listing authorized nodes, applying and deleting networks, listing/creating/deleting endpoints, and the documented administrator identity and agent-credential routes. Mutations use revision preconditions where the API requires them; the client preserves returned revisions and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. One-time enrollment tokens are redacted from the SDK type's debug output.
 
 ## Example
 

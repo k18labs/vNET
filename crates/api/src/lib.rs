@@ -325,6 +325,7 @@ fn build_router(
                 axum::routing::post(issue_enrollment),
             )
             .route("/v1/identity/enroll", axum::routing::post(enroll_node))
+            .route("/v1/networks/{name}/nodes", get(network_nodes))
             .route("/v1/identity/networks/{network}/peers", get(identity_peers))
             .route(
                 "/v1/identity/nodes/{identity}/key",
@@ -1050,6 +1051,13 @@ async fn identity_peers(
     Ok(Json(serde_json::json!({"network":network,"items":items})))
 }
 
+async fn network_nodes(
+    State(s): State<ApiState>,
+    Path(network): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    identity_peers(State(s), Path(network)).await
+}
+
 fn unix_time_seconds() -> Result<i64, ProtocolError> {
     let seconds = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1771,6 +1779,22 @@ mod tests {
         assert_eq!(peers["items"][0]["tunnelPublicKey"], KEY_B);
         assert_eq!(peers["items"][0]["endpoint"], "192.0.2.10:51820");
 
+        let nodes = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/networks/blue/nodes"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nodes.status(), StatusCode::OK);
+        let nodes: serde_json::Value =
+            serde_json::from_slice(&to_bytes(nodes.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(nodes["network"], "blue");
+        assert_eq!(nodes["items"][0]["identity"], "node-a");
+        assert_eq!(nodes["items"][0]["allowedPrefixes"][0], "10.20.0.0/24");
+
         let green_peers = app
             .clone()
             .oneshot(
@@ -1826,6 +1850,16 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let unauthorized_nodes = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/networks/blue/nodes")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized_nodes.status(), StatusCode::UNAUTHORIZED);
         let issued = app.clone().oneshot(
             authorized(Request::post("/v1/identity/enrollments"))
                 .body(Body::from(r#"{"network":"blue","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
