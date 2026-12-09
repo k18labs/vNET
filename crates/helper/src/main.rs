@@ -461,7 +461,7 @@ mod linux {
                 .as_ref()
                 .ok_or(ProtocolError::OverlayNotConfigured)?;
             let writer =
-                vnet_dataplane::NetworkWriter::acquire(network).map_err(|e| map_writer_error(e))?;
+                vnet_dataplane::NetworkWriter::acquire(network).map_err(map_writer_error)?;
             let _publication = self
                 .publication
                 .acquire()
