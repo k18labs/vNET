@@ -33,7 +33,7 @@
 
 **Files:**
 - Modify: `crates/core/src/lib.rs`
-- Modify: `crates/cli/src/main.rs`, `crates/dataplane/src/gateway.rs` (update existing `GatewaySpec` literals for the new field)
+- Modify: `crates/cli/src/main.rs`, `crates/dataplane/src/gateway.rs`, `crates/agent/src/lib.rs`, `crates/sdk/tests/error_contract.rs`, `crates/sdk/tests/identity_contract.rs`, `crates/sdk/tests/network_contract.rs`, `crates/sdk/tests/route_policy_contract.rs` (update existing `GatewaySpec` literals for the new field)
 - Test: `crates/core/src/lib.rs`
 
 **Interfaces:**
