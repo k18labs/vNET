@@ -88,6 +88,11 @@ impl ObservedRoute {
 pub trait Backend {
     type Error: std::error::Error + Send + Sync + 'static;
     fn inspect(&mut self, context: &OverlayContext) -> Result<BackendState, Self::Error>;
+    fn underlay_mtu(
+        &mut self,
+        context: &OverlayContext,
+        endpoint: SocketAddr,
+    ) -> Result<Option<u32>, Self::Error>;
     /// Persist inspected legacy route identities before withdrawing their peer.
     /// Future inspections must verify each exact row and retire absent claims.
     fn retain_legacy_routes(
@@ -279,6 +284,46 @@ impl LinuxBackend {
 }
 impl Backend for LinuxBackend {
     type Error = io::Error;
+    fn underlay_mtu(
+        &mut self,
+        context: &OverlayContext,
+        endpoint: SocketAddr,
+    ) -> io::Result<Option<u32>> {
+        let namespace = Self::socket_namespace(context);
+        let mut route = Self::command_in(namespace, "ip");
+        route.args(["-j", "route", "get", &endpoint.ip().to_string()]);
+        let output = Self::output(route)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("Network is unreachable") || stderr.contains("unreachable") {
+                return Ok(None);
+            }
+            return Err(command_error(output));
+        }
+        let routes: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|_| invalid("invalid route lookup response"))?;
+        let Some(route) = routes.as_array().and_then(|routes| routes.first()) else {
+            return Ok(None);
+        };
+        let mtu = route
+            .get("mtu")
+            .or_else(|| {
+                route
+                    .get("metrics")
+                    .and_then(|metrics| metrics.get(0))
+                    .and_then(|metrics| metrics.get("mtu"))
+            })
+            .and_then(serde_json::Value::as_u64);
+        if let Some(mtu) = mtu {
+            return u32::try_from(mtu)
+                .map(Some)
+                .map_err(|_| invalid("invalid route MTU"));
+        }
+        let Some(device) = route.get("dev").and_then(serde_json::Value::as_str) else {
+            return Ok(None);
+        };
+        Self::interface_mtu(namespace, device)
+    }
     fn inspect(&mut self, context: &OverlayContext) -> io::Result<BackendState> {
         ownership::verify_root(context)?;
         let mut state = BackendState::default();

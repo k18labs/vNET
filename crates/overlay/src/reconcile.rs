@@ -28,6 +28,7 @@ fn desired_peers(desired: &OverlayConfig) -> BTreeSet<PeerState> {
 
 /// Check the owned interface and authorized routing without changing the dataplane.
 pub fn is_applied<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Result<bool, B::Error> {
+    let mtu = effective_mtu(backend, desired)?;
     let current = backend.inspect(&desired.context)?;
     let peers = desired_peers(desired);
     let prefixes = peers
@@ -37,7 +38,7 @@ pub fn is_applied<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Resul
     Ok(current.interface_configured
         && current.local_public_key == Some(desired.private_key.public_key())
         && current.listen_port == desired.listen_port
-        && current.mtu == Some(desired.mtu)
+        && current.mtu == Some(mtu)
         && current.local_addresses == desired.local_addresses
         && current.peers == peers
         && current
@@ -54,6 +55,7 @@ pub fn reconcile<B: Backend>(
     backend: &mut B,
     desired: &OverlayConfig,
 ) -> Result<(), ReconcileError<B::Error>> {
+    let mtu = effective_mtu(backend, desired).map_err(ReconcileError::Backend)?;
     let current = backend
         .inspect(&desired.context)
         .map_err(ReconcileError::Backend)?;
@@ -143,14 +145,14 @@ pub fn reconcile<B: Backend>(
     if !current.interface_configured
         || current.local_public_key.as_ref() != Some(&desired.private_key.public_key())
         || current.listen_port != desired.listen_port
-        || current.mtu != Some(desired.mtu)
+        || current.mtu != Some(mtu)
     {
         backend
             .configure_interface(
                 &desired.context,
                 &desired.private_key,
                 desired.listen_port,
-                desired.mtu,
+                mtu,
             )
             .map_err(ReconcileError::Backend)?;
     }
@@ -184,6 +186,23 @@ pub fn reconcile<B: Backend>(
             .map_err(ReconcileError::Backend)?;
     }
     Ok(())
+}
+
+fn effective_mtu<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Result<u32, B::Error> {
+    let mut mtu = desired.mtu;
+    for endpoint in desired.peers.iter().filter_map(|peer| peer.endpoint) {
+        let Some(path_mtu) = backend.underlay_mtu(&desired.context, endpoint)? else {
+            continue;
+        };
+        let overhead = if endpoint.is_ipv4() { 60 } else { 80 };
+        // WireGuard pads encrypted packets to a 16-byte boundary. Leave the
+        // outer packet within the discovered path MTU after that padding.
+        let path_tunnel_mtu = path_mtu.saturating_sub(overhead) / 16 * 16;
+        if path_tunnel_mtu >= 1280 {
+            mtu = mtu.min(path_tunnel_mtu);
+        }
+    }
+    Ok(mtu)
 }
 
 fn check_destinations<E: std::error::Error + 'static>(

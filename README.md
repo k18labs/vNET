@@ -70,7 +70,7 @@ sudo vnet --db /var/lib/vnet/vnet.db overlay reconcile \
 
 Run the command from the host PID and network namespaces. Supply a regular key file with permissions `0600` or stricter. The key must match the local membership. Assign one or more tunnel addresses whose host IPs and connected subnets are clear of workload routes. Give peers their authorized workload prefixes and configure permitted flows on both routers. Different tunnel hosts can share a dedicated connected WireGuard subnet.
 
-The WireGuard interface MTU defaults to 1420 bytes and can be set with `--mtu` (1280–65535). Choose a smaller value when the underlay path cannot carry the encapsulated packets; IPv6 Packet Too Big messages must be delivered.
+The WireGuard interface MTU defaults to 1420 bytes and can be set with `--mtu` (1280–65535). On Linux, reconciliation also checks the current route MTU to each peer endpoint in the UDP socket namespace and lowers the tunnel MTU to fit a smaller discovered path MTU. The kernel learns path MTUs from ICMP Packet Too Big messages; reconcile after an underlay path change. IPv6 Packet Too Big messages must be delivered.
 
 vNET creates the WireGuard interface and UDP socket in the root network namespace, then moves the interface into the tenant router. Each manual overlay uses a single dedicated interface, initially `vnet-wg0`. Reconciliation verifies its root-owned creation receipt, namespace, sysfs object, and interface alias before using it. An existing tunnel without a matching receipt requires operator inspection.
 

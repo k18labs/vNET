@@ -136,7 +136,7 @@ No public listener or outbound internet access is enabled implicitly. NAT transl
 
 ### 6.5 Packet handling
 
-Validate endpoint membership and source address, evaluate applicable policy, select the authorized route, and forward through the local or encrypted remote path. Enforce destination-side authorization as well. Return traffic is permitted only for authorized established flows. WireGuard interfaces use a configurable inner MTU (default 1420 bytes, minimum 1280 for IPv6). Linux kernel path MTU discovery and fragmentation behavior apply; operators must lower the configured value when the underlay cannot carry the encapsulated packet. IPv6 routers do not fragment forwarded packets, so ICMPv6 Packet Too Big delivery is required. Test both IP families and ICMP errors on constrained paths before production use.
+Validate endpoint membership and source address, evaluate applicable policy, select the authorized route, and forward through the local or encrypted remote path. Enforce destination-side authorization as well. Return traffic is permitted only for authorized established flows. WireGuard interfaces use a configurable inner MTU (default 1420 bytes, minimum 1280 for IPv6). On Linux, each reconciliation checks the UDP socket namespace's route to every peer endpoint and lowers the tunnel MTU when the kernel reports a smaller route MTU, accounting for outer IP, UDP, WireGuard, and packet padding. This uses the kernel's current route and PMTU cache; reconcile again after the underlay path changes. IPv6 routers do not fragment forwarded packets, so ICMPv6 Packet Too Big delivery is required. Test both IP families and ICMP errors on constrained paths before production use.
 
 ## 7. Technology stack
 

@@ -12,11 +12,19 @@ struct MockBackend {
     fail_receipt: bool,
     conflict_after_inspect: Option<IpNet>,
     fail_peer_update: bool,
+    underlay_mtu: Option<u32>,
     state: BackendState,
     operations: Vec<String>,
 }
 impl Backend for MockBackend {
     type Error = std::io::Error;
+    fn underlay_mtu(
+        &mut self,
+        _: &OverlayContext,
+        _: SocketAddr,
+    ) -> Result<Option<u32>, Self::Error> {
+        Ok(self.underlay_mtu)
+    }
     fn retain_legacy_routes(
         &mut self,
         _: &OverlayContext,
@@ -177,6 +185,40 @@ fn reconcile_repairs_wireguard_mtu_drift_on_an_existing_interface() {
             .iter()
             .any(|operation| operation == "interface")
     );
+}
+
+#[test]
+fn reconcile_caps_wireguard_mtu_to_discovered_ipv6_underlay_path() {
+    let desired = OverlayConfig::new(
+        OverlayContext::new(
+            InterfaceName::new("vnet42").unwrap(),
+            Some(NamespaceName::new("tenant-a").unwrap()),
+            42,
+        ),
+        PrivateKey::parse(KEY_A).unwrap(),
+        Some(51820),
+        vec![
+            PeerConfig::new(
+                NodeIdentity::new("remote").unwrap(),
+                PublicKey::parse(KEY_B).unwrap(),
+                Some("[2001:db8::2]:51820".parse().unwrap()),
+                ["fd42:1::2/128".parse().unwrap()].into(),
+                None,
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_mtu(1500)
+    .unwrap();
+    let mut backend = MockBackend {
+        underlay_mtu: Some(1380),
+        ..Default::default()
+    };
+
+    reconcile(&mut backend, &desired).unwrap();
+
+    assert_eq!(backend.state.mtu, Some(1296));
 }
 
 #[test]
@@ -1077,6 +1119,360 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
         output.status.success(),
         "encrypted overlay ping failed: {}",
         String::from_utf8_lossy(&output.stderr)
+    );
+    drop(cleanup);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires root, iproute2, ping, wireguard-tools, and kernel WireGuard support"]
+fn linux_backend_propagates_ipv6_packet_too_big_from_routed_underlay() {
+    use std::process::Command;
+
+    fn checked(program: &str, args: &[&str]) -> String {
+        let output = Command::new(program).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{program} {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    }
+    fn ip(args: &[&str]) -> String {
+        checked("ip", args)
+    }
+    struct Cleanup(Vec<String>);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            for namespace in &self.0 {
+                let _ = Command::new("ip")
+                    .args(["netns", "del", namespace])
+                    .status();
+            }
+        }
+    }
+
+    assert_eq!(checked("id", &["-u"]).trim(), "0", "requires root");
+    let suffix = std::process::id() % 10_000;
+    let left_router = format!("pm-lr-{suffix}");
+    let right_router = format!("pm-rr-{suffix}");
+    let left_underlay = format!("pm-lu-{suffix}");
+    let right_underlay = format!("pm-ru-{suffix}");
+    let middle = format!("pm-mid-{suffix}");
+    let cleanup = Cleanup(vec![
+        left_router.clone(),
+        right_router.clone(),
+        left_underlay.clone(),
+        right_underlay.clone(),
+        middle.clone(),
+    ]);
+    for namespace in &cleanup.0 {
+        ip(&["netns", "add", namespace]);
+    }
+
+    ip(&["link", "add", "pl0", "type", "veth", "peer", "name", "pm0"]);
+    ip(&["link", "set", "pl0", "netns", &left_underlay]);
+    ip(&["link", "set", "pm0", "netns", &middle]);
+    ip(&["link", "add", "pm1", "type", "veth", "peer", "name", "pr0"]);
+    ip(&["link", "set", "pm1", "netns", &middle]);
+    ip(&["link", "set", "pr0", "netns", &right_underlay]);
+    for namespace in &cleanup.0 {
+        ip(&["-n", namespace, "link", "set", "lo", "up"]);
+    }
+    for (namespace, device, mtu) in [
+        (&left_underlay, "pl0", "1500"),
+        (&middle, "pm0", "1500"),
+        (&middle, "pm1", "1380"),
+        (&right_underlay, "pr0", "1500"),
+    ] {
+        ip(&[
+            "-n", namespace, "link", "set", "dev", device, "mtu", mtu, "up",
+        ]);
+    }
+    for (namespace, address, device) in [
+        (&left_underlay, "2001:db8:1::1/64", "pl0"),
+        (&middle, "2001:db8:1::2/64", "pm0"),
+        (&middle, "2001:db8:2::1/64", "pm1"),
+        (&right_underlay, "2001:db8:2::2/64", "pr0"),
+    ] {
+        ip(&[
+            "-n", namespace, "-6", "address", "add", address, "dev", device, "nodad",
+        ]);
+    }
+    for (namespace, device, address) in [
+        (&left_underlay, "pl0", "02:00:00:00:01:01"),
+        (&middle, "pm0", "02:00:00:00:01:02"),
+        (&middle, "pm1", "02:00:00:00:02:01"),
+        (&right_underlay, "pr0", "02:00:00:00:02:02"),
+    ] {
+        ip(&[
+            "-n", namespace, "link", "set", "dev", device, "address", address,
+        ]);
+    }
+    for (namespace, address, mac, device) in [
+        (&left_underlay, "2001:db8:1::2", "02:00:00:00:01:02", "pl0"),
+        (&middle, "2001:db8:1::1", "02:00:00:00:01:01", "pm0"),
+        (&middle, "2001:db8:2::2", "02:00:00:00:02:02", "pm1"),
+        (&right_underlay, "2001:db8:2::1", "02:00:00:00:02:01", "pr0"),
+    ] {
+        ip(&[
+            "-n",
+            namespace,
+            "-6",
+            "neigh",
+            "add",
+            address,
+            "lladdr",
+            mac,
+            "dev",
+            device,
+            "nud",
+            "permanent",
+        ]);
+    }
+    ip(&[
+        "-n",
+        &left_underlay,
+        "-6",
+        "route",
+        "add",
+        "2001:db8:2::2/128",
+        "via",
+        "2001:db8:1::2",
+    ]);
+    ip(&[
+        "-n",
+        &right_underlay,
+        "-6",
+        "route",
+        "add",
+        "2001:db8:1::1/128",
+        "via",
+        "2001:db8:2::1",
+    ]);
+    checked(
+        "ip",
+        &[
+            "netns",
+            "exec",
+            &middle,
+            "sysctl",
+            "-qw",
+            "net.ipv6.conf.all.forwarding=1",
+        ],
+    );
+
+    let underlay_ping = Command::new("ip")
+        .args([
+            "netns",
+            "exec",
+            &left_underlay,
+            "ping",
+            "-6",
+            "-I",
+            "pl0",
+            "-c",
+            "1",
+            "-W",
+            "2",
+            "2001:db8:2::2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        underlay_ping.status.success(),
+        "underlay IPv6 path must be reachable before WireGuard:\n{}\n{}\nLEFT ADDRESSES:\n{}\nLEFT ROUTES:\n{}\nMIDDLE ADDRESSES:\n{}\nMIDDLE ROUTES:\n{}\nFORWARDING:\n{}",
+        String::from_utf8_lossy(&underlay_ping.stdout),
+        String::from_utf8_lossy(&underlay_ping.stderr),
+        ip(&["-n", &left_underlay, "-6", "address", "show"]),
+        ip(&["-n", &left_underlay, "-6", "route", "show", "table", "all"]),
+        ip(&["-n", &middle, "-6", "address", "show"]),
+        ip(&["-n", &middle, "-6", "route", "show", "table", "all"]),
+        checked(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                &middle,
+                "sysctl",
+                "-n",
+                "net.ipv6.conf.all.forwarding",
+            ],
+        ),
+    );
+
+    let pmtu_probe = Command::new("ip")
+        .args([
+            "netns",
+            "exec",
+            &left_underlay,
+            "ping",
+            "-6",
+            "-I",
+            "pl0",
+            "-M",
+            "do",
+            "-c",
+            "1",
+            "-W",
+            "2",
+            "-s",
+            "1341",
+            "2001:db8:2::2",
+        ])
+        .output()
+        .unwrap();
+    let pmtu_output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&pmtu_probe.stdout),
+        String::from_utf8_lossy(&pmtu_probe.stderr)
+    )
+    .to_lowercase();
+    assert!(
+        pmtu_output.contains("packet too big"),
+        "oversized underlay probe must discover IPv6 path MTU before overlay setup:\n{pmtu_output}"
+    );
+
+    let left_key = PrivateKey::parse(checked("wg", &["genkey"]).trim().to_owned()).unwrap();
+    let right_key = PrivateKey::parse(checked("wg", &["genkey"]).trim().to_owned()).unwrap();
+    let left = OverlayConfig::new(
+        OverlayContext::new(
+            InterfaceName::new("wg-pmtu-l").unwrap(),
+            Some(NamespaceName::new(&left_router).unwrap()),
+            254,
+        )
+        .with_socket_namespace(SocketNamespace::Named(
+            NamespaceName::new(&left_underlay).unwrap(),
+        )),
+        left_key.clone(),
+        Some(51831),
+        vec![
+            PeerConfig::new(
+                NodeIdentity::new("pmtu-right").unwrap(),
+                right_key.public_key(),
+                Some("[2001:db8:2::2]:51832".parse().unwrap()),
+                ["fd42:1::2/128".parse().unwrap()].into(),
+                Some(1),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_local_addresses(["fd42:1::1/128".parse().unwrap()].into())
+    .unwrap()
+    .with_mtu(1500)
+    .unwrap();
+    let right = OverlayConfig::new(
+        OverlayContext::new(
+            InterfaceName::new("wg-pmtu-r").unwrap(),
+            Some(NamespaceName::new(&right_router).unwrap()),
+            254,
+        )
+        .with_socket_namespace(SocketNamespace::Named(
+            NamespaceName::new(&right_underlay).unwrap(),
+        )),
+        right_key.clone(),
+        Some(51832),
+        vec![
+            PeerConfig::new(
+                NodeIdentity::new("pmtu-left").unwrap(),
+                left_key.public_key(),
+                Some("[2001:db8:1::1]:51831".parse().unwrap()),
+                ["fd42:1::1/128".parse().unwrap()].into(),
+                Some(1),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap()
+    .with_local_addresses(["fd42:1::2/128".parse().unwrap()].into())
+    .unwrap()
+    .with_mtu(1500)
+    .unwrap();
+
+    let mut backend = LinuxBackend::new();
+    reconcile(&mut backend, &left).unwrap();
+    let left_mtu = backend.inspect(&left.context).unwrap().mtu;
+    assert_eq!(
+        left_mtu,
+        Some(1296),
+        "reconcile should apply the discovered path MTU; underlay route: {}; JSON: {}",
+        ip(&["-n", &left_underlay, "-6", "route", "get", "2001:db8:2::2"]),
+        ip(&[
+            "-n",
+            &left_underlay,
+            "-6",
+            "-j",
+            "route",
+            "get",
+            "2001:db8:2::2"
+        ])
+    );
+    reconcile(&mut backend, &right).unwrap();
+    let fits = Command::new("ip")
+        .args([
+            "netns",
+            "exec",
+            &left_router,
+            "ping",
+            "-6",
+            "-I",
+            "fd42:1::1",
+            "-M",
+            "do",
+            "-c",
+            "1",
+            "-W",
+            "3",
+            "-s",
+            "1232",
+            "fd42:1::2",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fits.status.success(),
+        "1280-byte inner IPv6 packet should fit the 1380-byte underlay:\n{}\n{}\nLEFT ROUTES:\n{}\nRIGHT ROUTES:\n{}\nLEFT WG:\n{}\nRIGHT WG:\n{}\nUNDERLAY ROUTE:\n{}",
+        String::from_utf8_lossy(&fits.stdout),
+        String::from_utf8_lossy(&fits.stderr),
+        ip(&["-n", &left_router, "-6", "route", "show", "table", "all"]),
+        ip(&["-n", &right_router, "-6", "route", "show", "table", "all"]),
+        ip(&["netns", "exec", &left_router, "wg", "show"]),
+        ip(&["netns", "exec", &right_router, "wg", "show"]),
+        ip(&["-n", &left_underlay, "-6", "route", "get", "2001:db8:2::2"]),
+    );
+
+    let too_large = Command::new("ip")
+        .args([
+            "netns",
+            "exec",
+            &left_router,
+            "ping",
+            "-6",
+            "-I",
+            "fd42:1::1",
+            "-M",
+            "do",
+            "-c",
+            "1",
+            "-W",
+            "3",
+            "-s",
+            "1249",
+            "fd42:1::2",
+        ])
+        .output()
+        .unwrap();
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&too_large.stdout),
+        String::from_utf8_lossy(&too_large.stderr)
+    )
+    .to_lowercase();
+    assert!(
+        output.contains("packet too big") || output.contains("message too long"),
+        "oversized IPv6 packet must receive ICMPv6 Packet Too Big or a local MTU error instead of being silently dropped:\n{output}"
     );
     drop(cleanup);
 }
