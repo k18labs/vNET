@@ -50,11 +50,13 @@ agent_a=""
 agent_b=""
 http_pid=""
 http_pid_a=""
+echo_pid=""
+traffic_pid=""
 cleanup() {
   local result=$?
   set +e
   if (( result != 0 )); then
-    for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log; do
+    for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log "$tmp"/echo-server.log "$tmp"/traffic-client.csv; do
       if [[ -f "$log" ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
     done
     for worker in "$worker_a" "$worker_b"; do
@@ -72,10 +74,10 @@ cleanup() {
     done
     echo "Preserving failed run data in $tmp" >&2
   fi
-  for p in "$http_pid" "$http_pid_a" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$http_pid" "$http_pid_a" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && kill "$p" 2>/dev/null
   done
-  for p in "$http_pid" "$http_pid_a" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$http_pid" "$http_pid_a" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && wait "$p" 2>/dev/null
   done
   ip netns del "$host_a" 2>/dev/null
@@ -149,10 +151,10 @@ suffix="$$"
 net_a="pea$suffix"
 net_b="peb$suffix"
 cat >"$tmp/network-a.json" <<EOF
-{"network":{"name":"$net_a","cidr":"10.90.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"frontend","cidr":"10.90.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081],"action":"allow"}]}
+{"network":{"name":"$net_a","cidr":"10.90.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"frontend","cidr":"10.90.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081,18083],"action":"allow"}]}
 EOF
 cat >"$tmp/network-b.json" <<EOF
-{"network":{"name":"$net_b","cidr":"10.91.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"database","cidr":"10.91.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081],"action":"allow"}]}
+{"network":{"name":"$net_b","cidr":"10.91.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"database","cidr":"10.91.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081,18083],"action":"allow"}]}
 EOF
 headers="$tmp/headers"
 "${admin[@]}" -fsS -D "$headers" -o /dev/null -H 'Content-Type: application/json' -d @"$tmp/network-a.json" "https://198.18.78.254:18788/v1/networks"
@@ -222,8 +224,48 @@ find_epns() {
 epns_a="$(find_epns "$worker_a" "$addr_a")"
 epns_b="$(find_epns "$worker_b" "$addr_b")"
 [[ -n "$epns_a" && -n "$epns_b" ]] || { echo "direct-peering workload namespaces were not created" >&2; exit 1; }
+router_ns_a="$(nsrun "$worker_a" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
+router_ns_b="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
+[[ -n "$router_ns_a" && -n "$router_ns_b" ]] || { echo "direct-peering router namespaces were not created" >&2; exit 1; }
+conntrack_rows() {
+  local worker="$1" router="$2"
+  nsrun "$worker" ip netns exec "$router" conntrack -L -p tcp --orig-src "$addr_a" --orig-dst "$addr_b" 2>/dev/null \
+    | grep -E 'dport=18083([[:space:]]|$)' || true
+}
 nsrun "$worker_b" ip netns exec "$epns_b" python3 -u -m http.server 18081 --bind "$addr_b" >"$tmp/http.log" 2>&1 & http_pid=$!
 nsrun "$worker_a" ip netns exec "$epns_a" python3 -u -m http.server 18082 --bind "$addr_a" >"$tmp/http-a.log" 2>&1 & http_pid_a=$!
+cat >"$tmp/echo_server.py" <<'PY'
+import socket,sys,time
+host,port,log=sys.argv[1],int(sys.argv[2]),sys.argv[3]
+server=socket.socket(); server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); server.bind((host,port)); server.listen(1)
+conn,_=server.accept()
+with open(log,"a",buffering=1) as out:
+    while True:
+        data=conn.recv(4)
+        if not data: break
+        seq=int.from_bytes(data,"big")
+        out.write(f"{time.monotonic():.6f},{seq}\n")
+        conn.sendall(data)
+PY
+cat >"$tmp/traffic_client.py" <<'PY'
+import socket,sys,time
+host,port,log,duration=sys.argv[1],int(sys.argv[2]),sys.argv[3],float(sys.argv[4])
+sock=socket.create_connection((host,port),timeout=3); sock.settimeout(.12)
+deadline=time.monotonic()+duration; seq=0
+with open(log,"a",buffering=1) as out:
+    while time.monotonic()<deadline:
+        payload=seq.to_bytes(4,"big"); ok=0
+        try:
+            sock.sendall(payload)
+            response=sock.recv(4)
+            ok=int(response==payload)
+        except (OSError,TimeoutError):
+            pass
+        out.write(f"{time.monotonic():.6f},{seq},{ok}\n")
+        seq+=1; time.sleep(.025)
+sock.close()
+PY
+nsrun "$worker_b" ip netns exec "$epns_b" python3 -u "$tmp/echo_server.py" "$addr_b" 18083 "$tmp/echo-server.log" >"$tmp/echo-server.log.stdout" 2>&1 & echo_pid=$!
 for _ in $(seq 1 60); do nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1 && break; sleep .1; done
 for _ in $(seq 1 60); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_a:18082/" >/dev/null 2>&1 && break; sleep .1; done
 
@@ -273,13 +315,68 @@ PY
 rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/net-b-allow.h" | tail -1)"
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18081/" >/dev/null
+
+# Keep one TCP flow active across revocation and record application-level echo
+# success, server receives, and conntrack state on both routers.
+nsrun "$worker_a" ip netns exec "$epns_a" python3 -u "$tmp/traffic_client.py" "$addr_b" 18083 "$tmp/traffic-client.csv" 12 \
+  >"$tmp/traffic-client.log" 2>&1 & traffic_pid=$!
+sleep .75
+if ! python3 - "$tmp/traffic-client.csv" <<'PY'
+import csv,sys
+with open(sys.argv[1]) as f:
+    count=sum(1 for row in csv.reader(f) if len(row)==3 and row[2]=='1')
+sys.exit(0 if count >= 5 else 1)
+PY
+then
+  echo "sustained echo flow did not establish before revocation" >&2; exit 1
+fi
+for _ in $(seq 1 40); do
+  rows_a="$(conntrack_rows "$worker_a" "$router_ns_a")"
+  rows_b="$(conntrack_rows "$worker_b" "$router_ns_b")"
+  [[ -n "$rows_a" && -n "$rows_b" ]] && break
+  sleep .05
+done
+[[ -n "$rows_a" && -n "$rows_b" ]] || {
+  echo "active TCP flow was absent from one router's conntrack table before revoke" >&2
+  echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
+}
+
 "${admin[@]}" -fsS -X DELETE "https://198.18.78.254:18788/v1/networks/$net_a/peers/$net_b" >/dev/null
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+withdrawal_ack_time="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+sleep .75
+if ! python3 - "$tmp/traffic-client.csv" "$tmp/echo-server.log" "$withdrawal_ack_time" <<'PY'
+import csv,sys
+client_path,server_path,ack= sys.argv[1],sys.argv[2],float(sys.argv[3])
+cutoff=ack+.5
+with open(client_path) as f:
+    client=[row for row in csv.reader(f) if len(row)==3 and row[2]=='1' and float(row[0])>cutoff]
+with open(server_path) as f:
+    server=[row for row in csv.reader(f) if len(row)==2 and float(row[0])>cutoff]
+if client or server:
+    print(f"post-withdrawal echo acknowledgments={len(client)}, server receives={len(server)}",file=sys.stderr)
+    sys.exit(1)
+PY
+then
+  echo "workload packets continued succeeding after both agents acknowledged revocation" >&2; exit 1
+fi
 if nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show | grep -q 'proto 243.*metric 4243'; then
   echo "revoked peering left a workload route" >&2; exit 1
+fi
+if nsrun "$worker_b" ip netns exec "$epns_b" ip -4 route show | grep -q 'proto 243.*metric 4243'; then
+  echo "revoked peering left a reverse workload route" >&2; exit 1
+fi
+rows_a="$(conntrack_rows "$worker_a" "$router_ns_a")"
+rows_b="$(conntrack_rows "$worker_b" "$router_ns_b")"
+if [[ -n "$rows_a" || -n "$rows_b" ]]; then
+  echo "revoked peering left matching conntrack state" >&2
+  echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
 fi
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1; then
   echo "revoked peering passed workload traffic" >&2; exit 1
 fi
+kill "$traffic_pid" "$echo_pid" 2>/dev/null || true
+wait "$traffic_pid" "$echo_pid" 2>/dev/null || true
+traffic_pid=""; echo_pid=""
 
-echo "direct peering emulation passed (pending approval, remote route installation, bilateral policy, destination deny, and route revocation); physical multi-host acceptance remains pending"
+echo "direct peering emulation passed (pending approval, remote route installation, bilateral policy, destination deny, and active-flow route/conntrack withdrawal after both-agent acknowledgment); physical multi-host acceptance remains pending"
