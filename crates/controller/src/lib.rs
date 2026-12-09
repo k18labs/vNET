@@ -592,6 +592,26 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Aggregate latest remote-agent reports without returning node identifiers.
+    /// Freshness is measured against each report's original lease deadline.
+    pub fn agent_status_counts(&self, now: i64) -> Result<Vec<(String, String, i64)>, StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT CASE
+                WHEN s.grant_id IS NULL THEN 'never_reported'
+                WHEN s.received_at<=?1 AND ?1<s.grant_expires_at THEN 'recent'
+                ELSE 'stale'
+             END AS freshness,
+             COALESCE(s.status,'none') AS status,COUNT(*)
+             FROM authority_assignments a
+             LEFT JOIN authority_status s ON s.node=a.node AND s.network=a.network
+             GROUP BY freshness,status ORDER BY freshness,status",
+        )?;
+        let rows = stmt.query_map([now], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Assigns existing endpoint IDs to one remote node. The authority assignment
     /// is marked dirty in the same transaction, so pulls cannot issue a grant until
     /// a complete node snapshot has been published.

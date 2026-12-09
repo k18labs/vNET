@@ -995,6 +995,7 @@ async fn metrics(State(s): State<ApiState>) -> Result<Response, ApiError> {
     );
     output.push_str("# HELP vnet_network_revision Desired revision by network.\n# TYPE vnet_network_revision gauge\n");
     output.push_str("# HELP vnet_network_reconciliation Desired-state reconciliation status (1 for the current state).\n# TYPE vnet_network_reconciliation gauge\n");
+    output.push_str("# HELP vnet_agents Latest accepted remote-agent report counts by lease freshness and reported status; this is not a live dataplane probe.\n# TYPE vnet_agents gauge\n");
 
     for state in s.store.desired_states()? {
         let DesiredState::Present(present) = state else {
@@ -1037,6 +1038,11 @@ async fn metrics(State(s): State<ApiState>) -> Result<Response, ApiError> {
     output.push_str(&format!(
         "vnet_reconciliations{{status=\"applied\"}} {applied}\nvnet_reconciliations{{status=\"pending\"}} {pending}\nvnet_reconciliations{{status=\"failed\"}} {failed}\n"
     ));
+    for (freshness, status, count) in s.store.agent_status_counts(unix_time_seconds()?)? {
+        output.push_str(&format!(
+            "vnet_agents{{freshness=\"{freshness}\",status=\"{status}\"}} {count}\n"
+        ));
+    }
 
     Ok((
         [(
@@ -2489,6 +2495,9 @@ mod tests {
         store
             .record_reconciliation("production", 1, 1, Some(1), "applied", None)
             .unwrap();
+        store
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
         let app = router_with_admin_credentials(
             store,
             IdentityStore::in_memory().unwrap(),
@@ -2547,6 +2556,7 @@ mod tests {
             "vnet_network_reconciliation{network=\"production\",status=\"applied\"} 1\n"
         ));
         assert!(body.contains("vnet_reconciliations{status=\"applied\"} 1\n"));
+        assert!(body.contains("vnet_agents{freshness=\"never_reported\",status=\"none\"} 1\n"));
 
         let write_only = app
             .oneshot(
