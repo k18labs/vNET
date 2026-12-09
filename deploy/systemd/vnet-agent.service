@@ -7,7 +7,7 @@ RequiresMountsFor=/var/lib/vnet
 [Service]
 Type=simple
 User=root
-Group=vnet-operator
+Group=vnet-operators
 UMask=0007
 EnvironmentFile=-/etc/default/vnet-agent
 ExecStart=/usr/local/sbin/vnet-agent --db /var/lib/vnet/vnet.db $VNET_AGENT_OPTIONS

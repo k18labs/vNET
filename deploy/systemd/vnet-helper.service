@@ -6,7 +6,7 @@ RequiresMountsFor=/var/lib/vnet
 [Service]
 Type=simple
 User=root
-Group=root
+Group=vnet-operators
 UMask=0007
 Environment=VNET_HELPER_DATABASE=/var/lib/vnet/vnet.db
 Environment=VNET_HELPER_SOCKET=/run/vnet-helper/helper.sock

@@ -5,18 +5,17 @@ binaries with `cargo build --locked --workspace --release`, then install
 `vnet`, `vnetd`, `vnet-agent`, and (when using local privileged reconciliation)
 `vnet-helper` in `/usr/local/sbin`.
 
-Create a dedicated `vnet` account, a `vnet-operator` group, and a persistent
-data directory. The account running `vnetd` must also own the pre-created
-controller database when using `vnet-helper`; the helper validates that the
-database is a regular file owned by an allowlisted operator and has mode
-`0600`. Keep the database directory writable by the vnet account and group
-`vnet-operator` so the root agent can create SQLite sidecar files accessible to
-the daemon. Keep the database itself owner-only. Run administrative local CLI
-commands as the same `vnet` account, or use the authenticated API.
+Create the `vnet-operator` account (UID 1001 in the example) and
+`vnet-operators` group (GID 2001 in the example). This is the unprivileged
+control-plane and local CLI identity. Use a root-owned, group-writable setgid
+data directory at mode `02770`, as required by the group publication lock.
+The `vnet.db` file must be owned by `vnet-operator` and mode `0600`; the helper
+also checks this. The root agent uses the `vnet-operators` group and umask
+`0007` so SQLite sidecar files remain available to the daemon.
 
-Provision `/etc/vnet/api.token` as a regular file readable by the `vnet`
-service account and no other untrusted account. For example, root-owned mode
-`0640` with group `vnet-operator` works. The API remains on loopback by default.
+Provision `/etc/vnet/api.token` as a regular file owned by `vnet-operator` and
+mode `0600`; `vnetd` rejects group or world access. TLS private keys must also
+be readable by `vnet-operator` and mode `0600`. The API remains on loopback by default.
 For remote agent authority, install the controller TLS certificate and key and
 the client CA, then configure the stable controller ID and bounded lease in
 `/etc/default/vnetd`. Keep the bearer token even when mTLS is enabled; it
@@ -37,33 +36,40 @@ from `vnet-helper.env.example`. Run the helper only after provisioning its
 database; it refuses to initialize or adopt an unowned database.
 
 For a remote host, copy `vnet-agent.env.example` to `/etc/default/vnet-agent`,
-configure all remote options, and provision the referenced CA, client
+configure all remote options, and create `/var/lib/vnet-agent` as a root-owned
+mode `0700` directory for the accepted-state file. Provision the referenced CA, client
 certificate, client key, and WireGuard private key as root-owned files with
 restrictive permissions. Use a unique tunnel address and listen port per
 network membership. Ensure the controller can reach the node's WireGuard UDP
 endpoint and that the node can reach the controller's mTLS API.
 
 ```sh
-sudo install -d -o vnet -g vnet-operator -m 2770 /var/lib/vnet
-sudo install -d -o root -g vnet-operator -m 0750 /etc/vnet
-sudo install -o root -g vnet-operator -m 0640 /dev/null /etc/vnet/api.token
-sudo -u vnet sqlite3 /var/lib/vnet/vnet.db 'PRAGMA user_version;'
+sudo groupadd --gid 2001 vnet-operators
+sudo useradd --uid 1001 --gid 2001 --create-home vnet-operator
+sudo install -d -o root -g vnet-operators -m 2770 /var/lib/vnet
+sudo install -d -o vnet-operator -g vnet-operators -m 0700 /etc/vnet
+sudo install -d -o root -g root -m 0700 /var/lib/vnet-agent
+sudo -u vnet-operator sqlite3 /var/lib/vnet/vnet.db 'PRAGMA user_version;'
 sudo chmod 0600 /var/lib/vnet/vnet.db
+sudo -u vnet-operator sh -c 'umask 077; openssl rand -hex 32 > /etc/vnet/api.token'
+sudo install -o root -g root -m 0644 deploy/systemd/vnetd.env.example /etc/default/vnetd
+sudo install -o root -g root -m 0644 deploy/systemd/vnet-agent.env.example /etc/default/vnet-agent
 sudo install -o root -g root -m 0644 deploy/systemd/vnetd.service /etc/systemd/system/
 sudo install -o root -g root -m 0644 deploy/systemd/vnet-agent.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now vnetd.service vnet-agent.service
 ```
 
-Replace the example token file with a generated secret before starting the
-daemon. Review `vnet doctor`, `docs/API.md`, `SECURITY.md`, and
+The commands above generate the API token as `vnet-operator` with mode `0600`.
+Review `vnet doctor`, `docs/API.md`, `SECURITY.md`, and
 `docs/IMPLEMENTATION_STATUS.md` before exposing the control plane or attaching
 workloads. These units do not imply production readiness or resolve the
 multi-host, supported-distribution, lease-timing, or independent security
 review requirements in `DESIGN.md`.
 
 When using the privileged helper, also install its unit and environment file,
-set `VNET_OPERATOR_UID` to the `vnet` account UID and `VNET_OPERATOR_GID` to the
-group GID, then enable `vnet-helper.service`. The helper checks that the
+set `VNET_OPERATOR_UID` to the `vnet-operator` account UID and
+`VNET_OPERATOR_GID` to the `vnet-operators` group GID, then enable
+`vnet-helper.service`. The helper checks that the
 database stays owned by the allowlisted account and mode `0600`; do not let
 another service replace or loosen its permissions.
