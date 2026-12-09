@@ -29,7 +29,10 @@ if [[ "$(cat "$probe/target/check")" != parent ]]; then
 fi
 rm -rf "$probe"
 ip netns help >/dev/null 2>&1 || true
-for exe in target/debug/vnetd target/debug/vnet-agent; do
+target_dir="${VNET_TARGET_DIR:-target}"
+target_bin_dir="$target_dir/debug"
+[[ "$target_bin_dir" == /* ]] || target_bin_dir="${PWD}/${target_bin_dir}"
+for exe in "$target_bin_dir"/vnetd "$target_bin_dir"/vnet-agent; do
   [[ -x "$exe" ]] || { echo "missing $exe (build vnetd and vnet-agent first)" >&2; exit 2; }
 done
 
@@ -141,7 +144,7 @@ token="0123456789abcdef0123456789abcdef"; printf '%s\n' "$token" >"$tmp/token"; 
 
 nsrun() { nsenter -t "$1" -m -n -- "${@:2}"; }
 daemon_args=(--db "$tmp/control.db" --identity-db "$tmp/identity.db" --listen 198.18.77.254:18787 --tls-cert "$tmp/server.crt" --tls-key "$tmp/server.key" --client-ca "$tmp/ca.crt" --api-token-file "$tmp/token" --agent-controller-id emulated --agent-lease-seconds 12)
-"${PWD}/target/debug/vnetd" "${daemon_args[@]}" >"$tmp/vnetd.log" 2>&1 & daemon_pid=$!
+"${target_bin_dir}/vnetd" "${daemon_args[@]}" >"$tmp/vnetd.log" 2>&1 & daemon_pid=$!
 admin=(curl -sS --cacert "$tmp/ca.crt" --cert "$tmp/admin.crt" --key "$tmp/admin.key" -H "Authorization: Bearer $token")
 for _ in $(seq 1 100); do "${admin[@]}" https://198.18.77.254:18787/healthz >/dev/null 2>&1 && break; sleep .1; done
 "${admin[@]}" -fsS https://198.18.77.254:18787/healthz >/dev/null
@@ -187,7 +190,7 @@ start_agent() {
   local args=(--interval-ms 1500 --remote-controller-url https://198.18.77.254:18787 --remote-controller-id emulated --remote-node "node-$node" --remote-network "$net" --remote-ca-certificate "$tmp/ca.crt" --remote-client-certificate "$tmp/node-$node.crt" --remote-client-private-key "$tmp/node-$node.key" --remote-wireguard-private-key "$key" --remote-tunnel-address "$tunnel/32" --remote-listen-port "$port" --remote-accepted-state "$tmp/$node.accepted" --remote-max-lease-seconds 12)
   # Keep the agent in the root network namespace as required by WireGuard,
   # while giving each emulated host its own mount view of router state.
-  nsenter -t "$worker" -m -- "${PWD}/target/debug/vnet-agent" \
+  nsenter -t "$worker" -m -- "${target_bin_dir}/vnet-agent" \
     "${args[@]}" >"$tmp/agent-$node.log" 2>&1 &
   printf -v "$pidvar" '%s' "$!"
 }
