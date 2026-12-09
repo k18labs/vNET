@@ -4,6 +4,9 @@ use std::{path::PathBuf, time::Duration};
 use vnet_agent::Agent;
 use vnet_controller::Store;
 
+#[cfg(feature = "memguard")]
+mod memguard_runtime;
+
 #[derive(Parser)]
 #[command(
     name = "vnet-agent",
@@ -24,6 +27,9 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(feature = "memguard")]
+    memguard_runtime::initialize()?;
+
     let store = Store::open(args.db)?;
     let agent = Agent::new(store, Duration::from_millis(args.interval_ms))?;
     if args.once {
