@@ -2,11 +2,12 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{
     fs,
+    net::IpAddr,
     path::{Path, PathBuf},
     process::ExitCode,
 };
 use vnet_controller::Store;
-use vnet_core::{NetworkConfig, validate_config};
+use vnet_core::{IngressRuleSpec, NetworkConfig, Protocol, validate_config};
 use vnet_identity::IdentityStore;
 
 #[derive(Parser)]
@@ -66,6 +67,11 @@ enum Command {
     Endpoint {
         #[command(subcommand)]
         command: EndpointCommand,
+    },
+    /// Publish explicitly configured TCP or UDP ports through a network gateway.
+    Expose {
+        #[command(subcommand)]
+        command: ExposeCommand,
     },
     Identity {
         #[command(subcommand)]
@@ -358,6 +364,41 @@ enum EndpointCommand {
     },
 }
 #[derive(Subcommand)]
+enum ExposeCommand {
+    Add {
+        network: String,
+        endpoint: String,
+        #[arg(long)]
+        external_address: IpAddr,
+        #[arg(long)]
+        port: u16,
+        #[arg(long)]
+        target_port: u16,
+        #[arg(long, value_parser = parse_exposure_protocol)]
+        protocol: Protocol,
+    },
+    Remove {
+        network: String,
+        #[arg(long)]
+        external_address: IpAddr,
+        #[arg(long)]
+        port: u16,
+        #[arg(long, value_parser = parse_exposure_protocol)]
+        protocol: Protocol,
+    },
+    List {
+        network: String,
+    },
+}
+
+fn parse_exposure_protocol(value: &str) -> Result<Protocol, String> {
+    match value {
+        "tcp" => Ok(Protocol::Tcp),
+        "udp" => Ok(Protocol::Udp),
+        _ => Err("protocol must be tcp or udp".into()),
+    }
+}
+#[derive(Subcommand)]
 enum NetworkCommand {
     Delete { name: String },
 }
@@ -536,6 +577,63 @@ fn require_linux() -> Result<()> {
 fn reconcile(store: &Store, network: &str) -> Result<()> {
     let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
     reconcile_held(store, network, &writer)
+}
+
+fn stored_network(store: &Store, network: &str) -> Result<(i64, NetworkConfig)> {
+    store
+        .get_network(network)
+        .with_context(|| format!("load network `{network}`"))
+        .map_err(Into::into)
+}
+
+fn mutate_exposure(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    network: &str,
+    update: impl FnOnce(&mut NetworkConfig) -> Result<()>,
+) -> Result<i64> {
+    publisher.mutate_network(store, network, || {
+        let (revision, mut config) = stored_network(store, network)?;
+        update(&mut config)?;
+        validate_config(&config)?;
+        Ok(store.apply_if_revision(&config, Some(revision))?.revision)
+    })
+}
+
+fn require_gateway_target_assignment(
+    store: &Store,
+    network: &str,
+    endpoint: &str,
+    owner: &str,
+) -> Result<()> {
+    let endpoint_record = store
+        .endpoints(Some(network))?
+        .into_iter()
+        .find(|candidate| candidate.name == endpoint)
+        .ok_or_else(|| {
+            anyhow::anyhow!("endpoint `{endpoint}` was not found in network `{network}`")
+        })?;
+    if store.authority_controller()?.is_some()
+        && !store
+            .assigned_endpoints(owner, network)?
+            .iter()
+            .any(|candidate| candidate.id == endpoint_record.id)
+    {
+        anyhow::bail!(
+            "endpoint `{endpoint}` must be assigned to gateway node `{owner}` before it can be exposed"
+        );
+    }
+    Ok(())
+}
+
+fn should_reconcile_exposure_locally(store: &Store) -> Result<bool> {
+    // In remote-authority mode the CLI database is the controller, not proof
+    // that this host owns the configured gateway uplink. Let the assigned agent
+    // reconcile the published snapshot on the gateway node.
+    if store.authority_controller()?.is_some() {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 fn reconcile_held(
@@ -879,6 +977,98 @@ fn main() -> Result<ExitCode> {
                 ),
             }
         }
+        Command::Expose { command } => {
+            let store = Store::open(&cli.db)?;
+            match command {
+                ExposeCommand::List { network } => {
+                    let (_, config) = stored_network(&store, &network)?;
+                    let ingress = config
+                        .gateway
+                        .map(|gateway| gateway.ingress)
+                        .unwrap_or_default();
+                    println!("{}", serde_json::to_string_pretty(&ingress)?);
+                }
+                ExposeCommand::Add {
+                    network,
+                    endpoint,
+                    external_address,
+                    port,
+                    target_port,
+                    protocol,
+                } => {
+                    require_linux()?;
+                    let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+                    let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
+                    mutate_exposure(&store, &publisher, &network, |config| {
+                        let gateway = config.gateway.as_mut().ok_or_else(|| {
+                            anyhow::anyhow!("network `{network}` has no configured gateway")
+                        })?;
+                        if !gateway.enabled || gateway.uplink_interface.is_none() {
+                            anyhow::bail!("network `{network}` has no enabled gateway uplink");
+                        }
+                        let owner = gateway.node_identity.as_deref().ok_or_else(|| {
+                            anyhow::anyhow!("network `{network}` gateway has no node identity")
+                        })?;
+                        require_gateway_target_assignment(&store, &network, &endpoint, owner)?;
+                        gateway.ingress.push(IngressRuleSpec {
+                            endpoint: endpoint.clone(),
+                            external_address,
+                            protocol,
+                            external_port: port,
+                            target_port,
+                        });
+                        Ok(())
+                    })?;
+                    if should_reconcile_exposure_locally(&store)? {
+                        reconcile_held(&store, &network, &writer)?;
+                        println!(
+                            "published {network}/{endpoint} {protocol:?} {external_address}:{port} -> {target_port}"
+                        );
+                    } else {
+                        println!(
+                            "published {network}/{endpoint} {protocol:?} {external_address}:{port} -> {target_port}; gateway node will reconcile from its authority snapshot"
+                        );
+                    }
+                }
+                ExposeCommand::Remove {
+                    network,
+                    external_address,
+                    port,
+                    protocol,
+                } => {
+                    require_linux()?;
+                    let publisher = AuthorityPublisher::for_store(&cli.db, &identity_db, &store)?;
+                    let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
+                    mutate_exposure(&store, &publisher, &network, |config| {
+                        let gateway = config.gateway.as_mut().ok_or_else(|| {
+                            anyhow::anyhow!("network `{network}` has no configured gateway")
+                        })?;
+                        let before = gateway.ingress.len();
+                        gateway.ingress.retain(|rule| {
+                            !(rule.external_address == external_address
+                                && rule.external_port == port
+                                && rule.protocol == protocol)
+                        });
+                        if gateway.ingress.len() == before {
+                            anyhow::bail!(
+                                "no matching exposure exists on {external_address}:{port}"
+                            );
+                        }
+                        Ok(())
+                    })?;
+                    if should_reconcile_exposure_locally(&store)? {
+                        reconcile_held(&store, &network, &writer)?;
+                        println!(
+                            "removed exposure {network} {protocol:?} {external_address}:{port}"
+                        );
+                    } else {
+                        println!(
+                            "removed exposure {network} {protocol:?} {external_address}:{port}; gateway node will reconcile from its authority snapshot"
+                        );
+                    }
+                }
+            }
+        }
         Command::Overlay {
             command: OverlayCommand::Reconcile(args),
         } => reconcile_overlay(&cli.db, &identity_db, args)?,
@@ -957,12 +1147,116 @@ mod tests {
             dns: None,
             gateway: Some(GatewaySpec {
                 enabled: false,
+                node_identity: None,
                 nat: false,
                 uplink_interface: None,
                 ingress: vec![],
                 egress: vec![],
             }),
         }
+    }
+
+    #[test]
+    fn exposure_protocol_parser_accepts_only_tcp_and_udp() {
+        assert_eq!(parse_exposure_protocol("tcp").unwrap(), Protocol::Tcp);
+        assert_eq!(parse_exposure_protocol("udp").unwrap(), Protocol::Udp);
+        assert!(parse_exposure_protocol("icmp").is_err());
+        assert!(parse_exposure_protocol("TCP").is_err());
+    }
+
+    #[test]
+    fn exposure_target_must_be_assigned_to_gateway_node() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config("remote")).unwrap();
+        let endpoint = store.create_endpoint("remote", "app", "web").unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+
+        assert!(!should_reconcile_exposure_locally(&store).unwrap());
+        assert!(require_gateway_target_assignment(&store, "remote", "web", "gateway-a").is_err());
+        store
+            .set_agent_endpoints("gateway-a", "remote", std::slice::from_ref(&endpoint.id))
+            .unwrap();
+        require_gateway_target_assignment(&store, "remote", "web", "gateway-a").unwrap();
+    }
+
+    #[test]
+    fn exposure_mutations_use_current_revision_and_update_config() {
+        let database = std::env::temp_dir().join(format!(
+            "vnet-cli-expose-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let identity_database = database.with_extension("identity.db");
+        let store = Store::open(&database).unwrap();
+        let mut initial = config("expose");
+        initial.gateway = Some(GatewaySpec {
+            enabled: true,
+            node_identity: Some("gateway-a".into()),
+            nat: true,
+            uplink_interface: Some("uplink0".into()),
+            ingress: vec![],
+            egress: vec![vnet_core::EgressRuleSpec {
+                name: "web-out".into(),
+                source: "app".into(),
+                destination: "0.0.0.0/0".parse().unwrap(),
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+            }],
+        });
+        store.apply(&initial).unwrap();
+        let publisher =
+            AuthorityPublisher::for_store(&database, &identity_database, &store).unwrap();
+        let rule = IngressRuleSpec {
+            endpoint: "web".into(),
+            external_address: "192.0.2.20".parse().unwrap(),
+            protocol: Protocol::Tcp,
+            external_port: 443,
+            target_port: 8443,
+        };
+        assert_eq!(
+            mutate_exposure(&store, &publisher, "expose", |current| {
+                current.gateway.as_mut().unwrap().ingress.push(rule.clone());
+                Ok(())
+            })
+            .unwrap(),
+            2
+        );
+        let saved_rule = stored_network(&store, "expose")
+            .unwrap()
+            .1
+            .gateway
+            .unwrap()
+            .ingress
+            .remove(0);
+        assert_eq!(saved_rule.endpoint, rule.endpoint);
+        assert_eq!(saved_rule.external_port, rule.external_port);
+        assert_eq!(saved_rule.target_port, rule.target_port);
+
+        assert_eq!(
+            mutate_exposure(&store, &publisher, "expose", |current| {
+                current
+                    .gateway
+                    .as_mut()
+                    .unwrap()
+                    .ingress
+                    .retain(|existing| existing.endpoint != rule.endpoint);
+                Ok(())
+            })
+            .unwrap(),
+            3
+        );
+        assert!(
+            stored_network(&store, "expose")
+                .unwrap()
+                .1
+                .gateway
+                .unwrap()
+                .ingress
+                .is_empty()
+        );
     }
 
     #[test]

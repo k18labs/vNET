@@ -192,6 +192,8 @@ pub struct DnsSpec {
 #[serde(deny_unknown_fields)]
 pub struct GatewaySpec {
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_identity: Option<String>,
     #[serde(default)]
     pub nat: bool,
     #[serde(default)]
@@ -345,6 +347,7 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
 fn validate_gateway(gateway: &GatewaySpec, config: &NetworkConfig) -> Result<(), ValidationError> {
     if !gateway.enabled {
         if gateway.nat
+            || gateway.node_identity.is_some()
             || gateway.uplink_interface.is_some()
             || !gateway.egress.is_empty()
             || !gateway.ingress.is_empty()
@@ -359,6 +362,20 @@ fn validate_gateway(gateway: &GatewaySpec, config: &NetworkConfig) -> Result<(),
     let uplink = gateway.uplink_interface.as_deref().ok_or_else(|| {
         ValidationError::InvalidGateway("enabled gateway requires an uplink interface".into())
     })?;
+    if let Some(node) = gateway.node_identity.as_deref()
+        && (node.is_empty()
+            || node.len() > 512
+            || !node.bytes().all(|byte| byte.is_ascii_graphic()))
+    {
+        return Err(ValidationError::InvalidGateway(
+            "gateway node identity must be 1 to 512 printable ASCII characters".into(),
+        ));
+    }
+    if !gateway.ingress.is_empty() && gateway.node_identity.is_none() {
+        return Err(ValidationError::InvalidGateway(
+            "ingress requires an explicit gateway node identity".into(),
+        ));
+    }
     if uplink.is_empty()
         || uplink.len() > 15
         || uplink == "."
@@ -694,6 +711,7 @@ mod tests {
         config.gateway = Some(
             serde_json::from_value(serde_json::json!({
                 "enabled": true,
+                "node_identity": "gateway-a",
                 "uplink_interface": "eth0",
                 "ingress": rules
             }))
@@ -716,6 +734,22 @@ mod tests {
                 serde_json::json!([ingress_rule(address, "tcp"), ingress_rule(address, "udp")])
             );
         }
+    }
+
+    #[test]
+    fn ingress_requires_a_valid_gateway_node_identity() {
+        let mut config = ingress_config(config(), vec![ingress_rule("192.0.2.42", "tcp")]);
+        config.gateway.as_mut().unwrap().node_identity = None;
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidGateway(message)) if message.contains("node identity")
+        ));
+
+        config.gateway.as_mut().unwrap().node_identity = Some("".into());
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidGateway(message)) if message.contains("node identity")
+        ));
     }
 
     #[test]
@@ -809,6 +843,7 @@ mod tests {
     fn valid_gateway() -> GatewaySpec {
         GatewaySpec {
             enabled: true,
+            node_identity: None,
             nat: true,
             uplink_interface: Some("eth0".into()),
             ingress: vec![],
@@ -894,6 +929,7 @@ mod tests {
         let mut c = ipv6_config();
         c.gateway = Some(GatewaySpec {
             enabled: true,
+            node_identity: None,
             nat: false,
             uplink_interface: Some("eth0".into()),
             ingress: vec![],
@@ -973,6 +1009,7 @@ mod tests {
         // false/None/empty; enabled legacy configurations lack explicit rules.
         c.gateway = Some(GatewaySpec {
             enabled: true,
+            node_identity: None,
             nat: true,
             uplink_interface: None,
             ingress: vec![],

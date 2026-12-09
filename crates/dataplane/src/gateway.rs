@@ -733,6 +733,7 @@ mod tests {
             dns: None,
             gateway: Some(GatewaySpec {
                 enabled: true,
+                node_identity: None,
                 nat: true,
                 uplink_interface: Some("uplink0".into()),
                 ingress: vec![],
@@ -1476,6 +1477,7 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
             dns: None,
             gateway: Some(GatewaySpec {
                 enabled: true,
+                node_identity: None,
                 nat: false,
                 uplink_interface: Some("uplink0".into()),
                 ingress: vec![],

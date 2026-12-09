@@ -22,6 +22,7 @@ fn config() -> NetworkConfig {
         dns: None,
         gateway: Some(GatewaySpec {
             enabled: false,
+            node_identity: None,
             nat: false,
             uplink_interface: None,
             ingress: vec![],

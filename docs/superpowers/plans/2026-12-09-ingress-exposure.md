@@ -19,6 +19,7 @@
 - Only an address assigned to the configured uplink may be exposed; no wildcard address is inferred.
 - The external address must use the network's IP family and the target endpoint's family.
 - Do not add source NAT for ingress or TLS termination.
+- Ingress has an explicit gateway node owner. Only that node receives/reconciles gateway state, and targets must be assigned to that node until cross-node gateway routing is implemented.
 
 ## Review Focus
 
@@ -61,29 +62,36 @@
 - `gateway::reconcile_endpoint_routes(...)` installs a default route only for the address family needed by an active ingress or egress rule; firewall policy still denies unrelated new outbound flows.
 - `gateway::ready(...)` compares all ingress comments, returns false for unresolved configured targets, and detects missing or extra rules.
 
-- [ ] Test generated IPv4 and IPv6 DNAT, TCP and UDP target-port translation, the conntrack DNAT guard, tuple-scoped return rules, and absence of source NAT.
-- [ ] Test uplink address mismatch, absent endpoint, stale rule, unchanged deny-before-allow ordering, and exact family-scoped endpoint default routes for ingress replies.
-- [ ] Run focused dataplane gateway tests to confirm failures before implementation.
-- [ ] Implement plan generation, exact uplink-address attestation, nftables generation, and readiness comparison.
-- [ ] Run `cargo test --locked -p vnet-dataplane`.
-- [ ] Commit dataplane ingress enforcement.
+- [x] Test generated IPv4 and IPv6 DNAT, TCP and UDP target-port translation, the conntrack DNAT guard, tuple-scoped return rules, and absence of source NAT.
+- [x] Test uplink address mismatch, absent endpoint, stale rule, unchanged deny-before-allow ordering, and exact family-scoped endpoint default routes for ingress replies.
+- [x] Run focused dataplane gateway tests to confirm failures before implementation.
+- [x] Implement plan generation, exact uplink-address attestation, nftables generation, and readiness comparison.
+- [x] Run `cargo test --locked -p vnet-dataplane`.
+- [x] Commit dataplane ingress enforcement.
 
-### Task 3: Revisioned CLI exposure operations
+### Task 3: Gateway ownership, revisioned CLI exposure operations, and authority projection
 
 **Files:**
 - Modify: `crates/cli/src/main.rs`
+- Modify: `crates/core/src/lib.rs`, `crates/agent/src/authority.rs`
 - Test: `crates/cli/src/main.rs`
+- Test: `crates/core/src/lib.rs`, `crates/agent/src/authority.rs`
 
 **Interfaces:**
 - Add `vnet expose add <network> <endpoint> --external-address <IP> --port <N> --target-port <N> --protocol tcp|udp`.
 - Add `vnet expose remove <network> --external-address <IP> --port <N> --protocol tcp|udp` and `vnet expose list <network>`.
+- Add an optional gateway owner identity to `GatewaySpec`; require it when ingress is configured, while allowing older egress-only configurations to omit it.
+- The remote agent validates the full network config, then removes gateway settings from its local desired config when `localNode.identity` is not the gateway owner. Use this local config for reconcile, readiness, and policy health so unrelated nodes do not wait on gateway state.
+- `vnet expose add` requires the named endpoint to be assigned to the configured gateway owner. Cross-node ingress targets fail with a clear error.
 - Add/remove read the current `(revision, NetworkConfig)`, mutate `GatewaySpec.ingress`, and call `Store::apply_if_revision` with that revision inside the existing `AuthorityPublisher::mutate_network` and per-network writer lock. A revision conflict returns an error without overwriting concurrent edits.
 - After a successful write, reconcile the network through the existing guarded path.
 
-- [ ] Test CLI add/list/remove, duplicate removal, unavailable network, missing gateway, and concurrent revision mismatch.
+- [x] Test gateway-owner validation and remote authority projection for owner and non-owner nodes; verify ownerless legacy gateway behavior remains unchanged.
+- [x] Test CLI TCP/UDP parsing, gateway target assignment, and revisioned exposure add/remove mutations.
 - [ ] Run focused CLI tests to confirm failures before implementation.
-- [ ] Implement the subcommands with no additional persistence table or API route; existing revisioned network API/SDK reads and writes carry `IngressRuleSpec`.
-- [ ] Run `cargo test --locked -p vnet-cli`.
+- [x] Implement the subcommands with no additional persistence table or API route; existing revisioned network API/SDK reads and writes carry `IngressRuleSpec`.
+- [x] Run focused `cargo test --locked -p vnet-cli exposure_` tests.
+- [ ] Add dedicated cases for duplicate removal, missing gateway owner, unavailable network, and concurrent CLI revision mismatch.
 - [ ] Commit the CLI operations.
 
 ### Task 4: Privileged end-to-end acceptance and docs

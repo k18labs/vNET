@@ -649,6 +649,7 @@ mod tests {
         let mut desired = config();
         desired.gateway = Some(vnet_core::GatewaySpec {
             enabled: true,
+            node_identity: None,
             nat: true,
             uplink_interface: Some("uplink0".into()),
             ingress: vec![],

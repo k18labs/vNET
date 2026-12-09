@@ -340,6 +340,19 @@ fn scoped_endpoints(cfg: &RemoteAgentConfig, endpoints: &[Endpoint]) -> bool {
     endpoints.iter().all(|e| e.network == cfg.network)
 }
 
+fn network_config_for_node(config: &NetworkConfig, node_identity: &str) -> NetworkConfig {
+    let mut local = config.clone();
+    if local
+        .gateway
+        .as_ref()
+        .and_then(|gateway| gateway.node_identity.as_deref())
+        .is_some_and(|owner| owner != node_identity)
+    {
+        local.gateway = None;
+    }
+    local
+}
+
 pub(super) fn apply(
     cfg: &RemoteAgentConfig,
     session: &mut Session,
@@ -424,6 +437,8 @@ pub(super) fn apply(
             }
             vnet_core::validate_config(&network_config)
                 .map_err(|e| Error::InvalidSnapshot(e.to_string()))?;
+            let node_network_config =
+                network_config_for_node(&network_config, &local_node.identity);
             let desired = overlay_config(cfg, local_node, peers)?;
             let dns_ready = || {
                 if lifetime == ProcessLifetime::OneShot
@@ -437,12 +452,12 @@ pub(super) fn apply(
                 writer.dns_state_ready(&network_config, &endpoints)
             };
             let gateway_ready = || {
-                if network_config
+                if node_network_config
                     .gateway
                     .as_ref()
                     .is_some_and(|gateway| gateway.enabled)
                 {
-                    writer.gateway_ready(&network_config, &endpoints)
+                    writer.gateway_ready(&node_network_config, &endpoints)
                 } else {
                     Ok(true)
                 }
@@ -459,7 +474,7 @@ pub(super) fn apply(
                     && dns_ready()?
                     && gateway_ready()?
                     && writer
-                        .policy_health(&network_config)
+                        .policy_health(&node_network_config)
                         .is_ok_and(|actual| actual == *policy)
                 {
                     arm()?;
@@ -470,7 +485,7 @@ pub(super) fn apply(
             session.policy_fingerprint = None;
             accepted.persist(&cfg.accepted_state)?;
             session.accepted = Some(accepted);
-            writer.policy(&network_config, &endpoints, &removed_endpoints)?;
+            writer.policy(&node_network_config, &endpoints, &removed_endpoints)?;
             writer.overlay(&desired)?;
             let gate = writer.gate()?;
             if !gate.installed
@@ -484,7 +499,7 @@ pub(super) fn apply(
                     "staged DNS, overlay or gate is unhealthy".into(),
                 ));
             }
-            let policy = writer.policy_health(&network_config)?;
+            let policy = writer.policy_health(&node_network_config)?;
             arm()?;
             session.applied_revision = Some(response.revision);
             session.policy_fingerprint = Some(policy);
@@ -499,4 +514,81 @@ pub(super) fn apply(
         writer.close()?;
     }
     result
+}
+
+#[cfg(test)]
+mod gateway_projection_tests {
+    use super::network_config_for_node;
+    use std::net::IpAddr;
+    use vnet_core::{
+        EgressRuleSpec, GatewaySpec, NetworkConfig, NetworkSpec, Protocol, SubnetSpec,
+    };
+
+    fn config(owner: Option<&str>) -> NetworkConfig {
+        NetworkConfig {
+            network: NetworkSpec {
+                name: "blue".into(),
+                cidr: "10.0.0.0/16".parse().unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![SubnetSpec {
+                name: "app".into(),
+                cidr: "10.0.1.0/24".parse().unwrap(),
+            }],
+            policies: vec![],
+            dns: None,
+            gateway: Some(GatewaySpec {
+                enabled: true,
+                node_identity: owner.map(str::to_owned),
+                nat: owner.is_none(),
+                uplink_interface: Some("uplink0".into()),
+                egress: if owner.is_none() {
+                    vec![EgressRuleSpec {
+                        name: "web-out".into(),
+                        source: "app".into(),
+                        destination: "0.0.0.0/0".parse().unwrap(),
+                        protocol: Protocol::Tcp,
+                        ports: vec![443],
+                    }]
+                } else {
+                    vec![]
+                },
+                ingress: owner.map_or_else(Vec::new, |_| {
+                    vec![vnet_core::IngressRuleSpec {
+                        endpoint: "web".into(),
+                        external_address: IpAddr::V4("192.0.2.4".parse().unwrap()),
+                        protocol: Protocol::Tcp,
+                        external_port: 443,
+                        target_port: 3000,
+                    }]
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn gateway_rules_are_projected_only_to_the_owner_node() {
+        let config = config(Some("gateway-a"));
+        assert!(
+            network_config_for_node(&config, "gateway-a")
+                .gateway
+                .is_some()
+        );
+        assert!(
+            network_config_for_node(&config, "worker-b")
+                .gateway
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn legacy_gateway_without_owner_keeps_existing_projection() {
+        let config = config(None);
+        assert!(
+            network_config_for_node(&config, "worker-b")
+                .gateway
+                .is_some()
+        );
+    }
 }
