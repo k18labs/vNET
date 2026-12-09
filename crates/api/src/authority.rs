@@ -5,7 +5,7 @@ use std::{
     error::Error,
     fmt,
 };
-use vnet_controller::{Store, StoreError};
+use vnet_controller::{DesiredState, Store, StoreError};
 use vnet_core::{Endpoint, NetworkConfig};
 use vnet_identity::{AuthorizedPeer, IdentityError, IdentityStore};
 
@@ -79,6 +79,17 @@ pub fn publish_network(
     network: &str,
     generations: &BTreeMap<String, i64>,
 ) -> Result<(), AuthorityError> {
+    publish_network_with_retirements(store, identity, network, generations, &BTreeMap::new())
+}
+
+/// Publish snapshots with endpoint ownership changes captured before mutation.
+pub fn publish_network_with_retirements(
+    store: &Store,
+    identity: &IdentityStore,
+    network: &str,
+    generations: &BTreeMap<String, i64>,
+    extra_retirements: &BTreeMap<String, Vec<Endpoint>>,
+) -> Result<(), AuthorityError> {
     if store.authority_controller()?.is_none() {
         return Ok(());
     }
@@ -90,6 +101,12 @@ pub fn publish_network(
         .into_iter()
         .find(|(name, _, _)| name == network)
         .map(|(_, _, config)| config);
+    let desired_state = store.desired_state(network)?;
+    let removed_endpoints = match &desired_state {
+        Some(DesiredState::Present(state)) => state.removed_endpoints.clone(),
+        Some(DesiredState::Removed(state)) => state.endpoints.clone(),
+        None => Vec::new(),
+    };
 
     let mut peer_by_node = active_peers
         .iter()
@@ -102,15 +119,33 @@ pub fn publish_network(
     for node in nodes {
         let generation = ensure_authority_assignment(store, &node, network, generations)?;
         let Some(config) = current_config.as_ref() else {
-            store.publish_authority(&node, network, generation, &withdrawn_payload())?;
+            let mut retired = store.assigned_endpoints(&node, network)?;
+            retired.extend(removed_endpoints.iter().cloned());
+            retired.sort_by(|a, b| a.id.cmp(&b.id));
+            retired.dedup_by(|a, b| a.id == b.id);
+            store.publish_authority(&node, network, generation, &withdrawn_payload(&retired)?)?;
             continue;
         };
         let Some(local_peer) = peer_by_node.remove(&node) else {
-            store.publish_authority(&node, network, generation, &withdrawn_payload())?;
+            let mut retired = store.assigned_endpoints(&node, network)?;
+            retired.extend(removed_endpoints.iter().cloned());
+            retired.sort_by(|a, b| a.id.cmp(&b.id));
+            retired.dedup_by(|a, b| a.id == b.id);
+            store.publish_authority(&node, network, generation, &withdrawn_payload(&retired)?)?;
             continue;
         };
         let endpoints = store.assigned_endpoints(&node, network)?;
-        let payload = present_payload(config, &endpoints, &local_peer, &active_peers)?;
+        let mut retire_on_node = removed_endpoints.clone();
+        retire_on_node.extend(extra_retirements.get(&node).into_iter().flatten().cloned());
+        retire_on_node.sort_by(|a, b| a.id.cmp(&b.id));
+        retire_on_node.dedup_by(|a, b| a.id == b.id);
+        let payload = present_payload(
+            config,
+            &endpoints,
+            &retire_on_node,
+            &local_peer,
+            &active_peers,
+        )?;
         store.publish_authority(&node, network, generation, &payload)?;
     }
     Ok(())
@@ -162,12 +197,15 @@ pub fn recover_all(store: &Store, identity: &IdentityStore) -> Result<(), Author
 fn present_payload(
     config: &NetworkConfig,
     endpoints: &[Endpoint],
+    removed_endpoints: &[Endpoint],
     local_peer: &AuthorizedPeer,
     all_peers: &[AuthorizedPeer],
 ) -> Result<serde_json::Value, AuthorityError> {
     let network_config = serde_json::to_value(config)
         .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
     let endpoints = serde_json::to_value(endpoints)
+        .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
+    let removed_endpoints = serde_json::to_value(removed_endpoints)
         .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
     let local_node = serde_json::json!({
         "identity": local_peer.identity,
@@ -192,13 +230,16 @@ fn present_payload(
         "state": "present",
         "networkConfig": network_config,
         "endpoints": endpoints,
+        "removedEndpoints": removed_endpoints,
         "localNode": local_node,
         "peers": peers,
     }))
 }
 
-fn withdrawn_payload() -> serde_json::Value {
-    serde_json::json!({"schemaVersion":1,"state":"withdrawn"})
+fn withdrawn_payload(endpoints: &[Endpoint]) -> Result<serde_json::Value, AuthorityError> {
+    let endpoints = serde_json::to_value(endpoints)
+        .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
+    Ok(serde_json::json!({"schemaVersion":1,"state":"withdrawn","endpoints":endpoints}))
 }
 
 #[cfg(test)]
@@ -270,6 +311,7 @@ mod tests {
         assert_eq!(payload["localNode"]["identity"], "node-a");
         assert_eq!(payload["endpoints"][0]["id"], endpoint.id);
         assert_eq!(payload["peers"][0]["identity"], "node-b");
+        assert!(payload["removedEndpoints"].as_array().unwrap().is_empty());
 
         let b = store.current_authority("node-b", "blue").unwrap().unwrap();
         let payload: serde_json::Value = serde_json::from_str(&b.payload).unwrap();
@@ -285,7 +327,12 @@ mod tests {
             .begin_authority_publication("old-node", "blue")
             .unwrap();
         store
-            .publish_authority("old-node", "blue", generation, &withdrawn_payload())
+            .publish_authority(
+                "old-node",
+                "blue",
+                generation,
+                &withdrawn_payload(&[]).unwrap(),
+            )
             .unwrap();
 
         let generations = mark_network_dirty(&store, &identity, "blue").unwrap();
@@ -303,6 +350,32 @@ mod tests {
     }
 
     #[test]
+    fn endpoint_deletion_publishes_cleanup_tombstones_to_every_member() {
+        let (store, identity) = stores();
+        let endpoint = store.create_endpoint("blue", "workloads", "api").unwrap();
+        store
+            .set_agent_endpoints("node-a", "blue", std::slice::from_ref(&endpoint.id))
+            .unwrap();
+        let generations = mark_network_dirty(&store, &identity, "blue").unwrap();
+        publish_network(&store, &identity, "blue", &generations).unwrap();
+
+        store.remove_endpoint("blue", "api").unwrap();
+        let generations = store
+            .authority_assignments(Some("blue"))
+            .unwrap()
+            .into_iter()
+            .map(|assignment| (assignment.node, assignment.generation))
+            .collect();
+        publish_network(&store, &identity, "blue", &generations).unwrap();
+
+        for node in ["node-a", "node-b"] {
+            let snapshot = store.current_authority(node, "blue").unwrap().unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&snapshot.payload).unwrap();
+            assert_eq!(payload["removedEndpoints"][0]["id"], endpoint.id);
+        }
+    }
+
+    #[test]
     fn recovery_publishes_withdrawal_and_rejects_unmarked_source_drift() {
         let (store, identity) = stores();
         publish_network(&store, &identity, "blue", &BTreeMap::new()).unwrap();
@@ -314,7 +387,7 @@ mod tests {
         let withdrawn = store.current_authority("node-b", "blue").unwrap().unwrap();
         let payload: serde_json::Value = serde_json::from_str(&withdrawn.payload).unwrap();
         assert!(withdrawn.revision > before.revision);
-        assert_eq!(payload, withdrawn_payload());
+        assert_eq!(payload, withdrawn_payload(&[]).unwrap());
 
         // A source update without the dirty bracket cannot silently replace a clean view.
         identity

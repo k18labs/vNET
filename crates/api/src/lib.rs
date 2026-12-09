@@ -809,11 +809,28 @@ async fn set_agent_endpoints(
     if !peers.iter().any(|peer| peer.identity == identity) {
         return Err(IdentityError::NodeNotFound(identity).into());
     }
+    let previous_endpoints = s.store.assigned_endpoints(&identity, &network)?;
     s.store
         .set_agent_endpoints(&identity, &network, &body.endpoint_ids)?;
     let generations = current_authority_generations(&s.store, &network)?;
     if let Some(identity_store) = s.identity.as_ref() {
-        authority::publish_network(&s.store, identity_store, &network, &generations)?;
+        let current = s.store.assigned_endpoints(&identity, &network)?;
+        let current_ids = current
+            .iter()
+            .map(|endpoint| endpoint.id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let retired = previous_endpoints
+            .into_iter()
+            .filter(|endpoint| !current_ids.contains(endpoint.id.as_str()))
+            .collect::<Vec<_>>();
+        let retirements = std::collections::BTreeMap::from([(identity.clone(), retired)]);
+        authority::publish_network_with_retirements(
+            &s.store,
+            identity_store,
+            &network,
+            &generations,
+            &retirements,
+        )?;
     }
     let endpoints = s.store.assigned_endpoints(&identity, &network)?;
     Ok(Json(

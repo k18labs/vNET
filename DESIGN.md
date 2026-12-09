@@ -28,7 +28,7 @@ Unlike a conventional VPN, vNET manages entire virtual networks, their endpoints
 | Category | Software-defined networking |
 | Deployment | Self-hosted, single or multiple hosts |
 
-These are design proposals, not established project requirements. No repository, software or benchmark is created by this specification.
+This document describes the target architecture and acceptance criteria. The linked repository contains a partial implementation; the status document tracks verified coverage and remaining work. Nothing here should be read as evidence of production readiness or a completed security review.
 
 ## 3. Goals and non-goals
 

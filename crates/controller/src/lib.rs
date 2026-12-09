@@ -1109,12 +1109,8 @@ impl Store {
         };
         tx.execute(
             "UPDATE authority_assignments SET dirty=1,generation=generation+1
-             WHERE network=?1 AND EXISTS(
-                SELECT 1 FROM agent_endpoint_assignments a
-                WHERE a.node=authority_assignments.node
-                  AND a.network=authority_assignments.network
-                  AND a.endpoint_id=?2)",
-            params![network, endpoint.id],
+             WHERE network=?1",
+            [network],
         )?;
         let revision: i64 = tx.query_row(
             "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1 RETURNING revision",
@@ -1824,6 +1820,17 @@ mod tests {
             &serde_json::json!({"state":"present"}),
         )
         .unwrap();
+        let generation = store
+            .begin_authority_publication("node-b", "production")
+            .unwrap();
+        store
+            .publish_authority(
+                "node-b",
+                "production",
+                generation,
+                &serde_json::json!({"state":"present"}),
+            )
+            .unwrap();
 
         store.remove_endpoint("production", "worker").unwrap();
         assert!(
@@ -1842,6 +1849,24 @@ mod tests {
         assert!(
             store
                 .issue_lease("node-a", "production", "challenge-endpoint-delete", 30, 20)
+                .is_err()
+        );
+        assert!(
+            store
+                .authority_assignment("node-b", "production")
+                .unwrap()
+                .unwrap()
+                .dirty
+        );
+        assert!(
+            store
+                .issue_lease(
+                    "node-b",
+                    "production",
+                    "challenge-endpoint-delete-b",
+                    30,
+                    20
+                )
                 .is_err()
         );
 

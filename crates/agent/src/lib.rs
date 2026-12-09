@@ -1,5 +1,10 @@
 //! Periodic reconciliation of controller desired state into the host dataplane.
 
+#[cfg(target_os = "linux")]
+pub mod remote;
+#[cfg(target_os = "linux")]
+pub use remote::{RemoteAgent, RemoteAgentConfig, RemoteAgentError};
+
 use std::{collections::HashMap, fmt, future::Future, sync::Mutex, time::Duration};
 
 use thiserror::Error;
