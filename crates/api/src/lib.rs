@@ -308,6 +308,8 @@ fn build_router(
         .route("/v1/networks", get(networks).post(apply_network))
         .route("/v1/networks/{name}", get(network).delete(delete_network))
         .route("/v1/networks/{name}/status", get(network_status))
+        .route("/v1/networks/{name}/policies", get(network_policies))
+        .route("/v1/networks/{name}/routes", get(network_routes))
         .route(
             "/v1/networks/{name}/endpoints",
             get(endpoints).post(create_endpoint),
@@ -502,6 +504,57 @@ async fn network_status(
             "error": null,
         }),
     }))
+}
+
+async fn network_policies(
+    State(s): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (revision, config) = s.store.get_network(&name)?;
+    Ok(Json(serde_json::json!({
+        "apiVersion": "v1",
+        "network": name,
+        "revision": revision,
+        "state": "desired",
+        "items": config.policies,
+    })))
+}
+
+async fn network_routes(
+    State(s): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (revision, config) = s.store.get_network(&name)?;
+    let mut items = config
+        .subnets
+        .iter()
+        .map(|subnet| {
+            serde_json::json!({
+                "kind": "local_subnet",
+                "destination": subnet.cidr,
+                "subnet": subnet.name,
+            })
+        })
+        .collect::<Vec<_>>();
+    if let Some(identity) = &s.identity {
+        for peer in identity.authorized_peers(&name)? {
+            for prefix in peer.allowed_prefixes {
+                items.push(serde_json::json!({
+                    "kind": "authorized_overlay_prefix",
+                    "destination": prefix,
+                    "peer": peer.identity,
+                    "underlayEndpoint": peer.endpoint,
+                }));
+            }
+        }
+    }
+    Ok(Json(serde_json::json!({
+        "apiVersion": "v1",
+        "network": name,
+        "revision": revision,
+        "state": "desired",
+        "items": items,
+    })))
 }
 
 async fn apply_network(
@@ -1348,6 +1401,106 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn policy_and_route_reads_are_authenticated_and_revisioned() {
+        const PUBLIC_KEY: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+        let store = Store::in_memory().unwrap();
+        let mut config: vnet_core::NetworkConfig = serde_json::from_str(network_body()).unwrap();
+        config.policies.push(vnet_core::PolicySpec {
+            name: "web".into(),
+            source: "frontend".into(),
+            destination: "frontend".into(),
+            protocol: vnet_core::Protocol::Tcp,
+            ports: vec![443],
+            action: vnet_core::PolicyAction::Allow,
+        });
+        store.apply(&config).unwrap();
+
+        let identities = IdentityStore::in_memory().unwrap();
+        let enrollment = identities
+            .issue_enrollment(
+                "production",
+                "node-b",
+                &["10.200.0.0/24".parse().unwrap()],
+                300,
+            )
+            .unwrap();
+        identities
+            .enroll(&enrollment.secret, PUBLIC_KEY, 100)
+            .unwrap();
+        identities
+            .set_membership_endpoint(
+                Some("production"),
+                "node-b",
+                "192.0.2.10:51820".parse().unwrap(),
+            )
+            .unwrap();
+        let app = router_with_identity(store, identities, ApiToken::new(TOKEN).unwrap());
+
+        for path in [
+            "/v1/networks/production/policies",
+            "/v1/networks/production/routes",
+        ] {
+            let unauthorized = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        let policies = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/networks/production/policies"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(policies.status(), StatusCode::OK);
+        let policies: serde_json::Value =
+            serde_json::from_slice(&to_bytes(policies.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(policies["network"], "production");
+        assert_eq!(policies["revision"], 1);
+        assert_eq!(policies["state"], "desired");
+        assert_eq!(policies["items"][0]["name"], "web");
+
+        let routes = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/networks/production/routes"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(routes.status(), StatusCode::OK);
+        let routes: serde_json::Value =
+            serde_json::from_slice(&to_bytes(routes.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(routes["revision"], 1);
+        assert_eq!(routes["state"], "desired");
+        assert!(routes["items"].as_array().unwrap().iter().any(|route| {
+            route["kind"] == "local_subnet" && route["destination"] == "10.100.1.0/24"
+        }));
+        assert!(routes["items"].as_array().unwrap().iter().any(|route| {
+            route["kind"] == "authorized_overlay_prefix"
+                && route["destination"] == "10.200.0.0/24"
+                && route["peer"] == "node-b"
+                && route["underlayEndpoint"] == "192.0.2.10:51820"
+        }));
+
+        let missing = app
+            .oneshot(
+                authorized(Request::get("/v1/networks/missing/routes"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -5,7 +5,7 @@ use reqwest::{Method, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, time::Duration};
 use thiserror::Error;
-use vnet_core::{ApplyResult, Endpoint, NetworkConfig};
+use vnet_core::{ApplyResult, Endpoint, NetworkConfig, PolicySpec};
 
 /// A value returned with the desired-state revision observed by the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,6 +91,31 @@ impl ApiClient {
             )
             .await?;
         self.decode(response).await
+    }
+
+    /// Read configured network policies at the current desired revision.
+    pub async fn network_policies(&self, name: &str) -> Result<NetworkPolicyList, ApiError> {
+        self.decode(
+            self.send(
+                Method::GET,
+                &format!("/v1/networks/{}/policies", path_segment(name)),
+            )
+            .await?,
+        )
+        .await
+    }
+
+    /// Read local subnet routes and active authorized overlay prefix intent.
+    /// These are desired routes; the response does not claim kernel installation.
+    pub async fn network_routes(&self, name: &str) -> Result<NetworkRouteList, ApiError> {
+        self.decode(
+            self.send(
+                Method::GET,
+                &format!("/v1/networks/{}/routes", path_segment(name)),
+            )
+            .await?,
+        )
+        .await
     }
 
     /// Create or update a network definition. Supply its current revision when updating.
@@ -523,6 +548,39 @@ impl ApiClient {
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 pub struct EndpointList {
     pub items: Vec<Endpoint>,
+}
+
+/// Desired policy collection returned by `GET /v1/networks/{name}/policies`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkPolicyList {
+    pub api_version: String,
+    pub network: String,
+    pub revision: i64,
+    pub state: String,
+    pub items: Vec<PolicySpec>,
+}
+
+/// One desired route intent row returned by `GET /v1/networks/{name}/routes`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteIntent {
+    pub kind: String,
+    pub destination: IpNet,
+    pub subnet: Option<String>,
+    pub peer: Option<String>,
+    pub underlay_endpoint: Option<SocketAddr>,
+}
+
+/// Desired local and authorized overlay route collection.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkRouteList {
+    pub api_version: String,
+    pub network: String,
+    pub revision: i64,
+    pub state: String,
+    pub items: Vec<RouteIntent>,
 }
 
 /// Result returned after requesting endpoint deletion.
