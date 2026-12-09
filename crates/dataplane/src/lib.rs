@@ -944,6 +944,16 @@ mod linux {
         router: &str,
         gateway: Option<&gateway::GatewayPlan>,
     ) -> Result<(), DataplaneError> {
+        let script = firewall_script(config, endpoints, gateway)?;
+        checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], &script)?;
+        Ok(())
+    }
+
+    fn firewall_script(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        gateway: Option<&gateway::GatewayPlan>,
+    ) -> Result<String, DataplaneError> {
         // Rebuild the dedicated table in one nft transaction. Merely flushing
         // rules would preserve incorrect hooks and default policies after drift.
         // Clear any emergency guard in the same transaction that installs the
@@ -980,18 +990,20 @@ mod linux {
         // Explicit denies are evaluated before all allows. The chain's drop policy
         // denies unmatched traffic. Replies match the original authorized tuple,
         // so deleting an allow rule also blocks replies on existing flows.
-        let mut policy_rules = Vec::new();
-        append_policy_rules(&mut policy_rules, config, &PolicyAction::Deny, "");
-        append_policy_rules(&mut policy_rules, config, &PolicyAction::Allow, "new");
-        for rule in policy_rules {
-            script.push_str(&rule);
-            script.push('\n');
+        for (action, state) in [(PolicyAction::Deny, ""), (PolicyAction::Allow, "new")] {
+            if matches!(action, PolicyAction::Allow)
+                && let Some(plan) = gateway
+            {
+                gateway::append_nft(&mut script, plan, endpoints, router_if);
+            }
+            let mut rules = Vec::new();
+            append_policy_rules(&mut rules, config, &action, state);
+            for rule in rules {
+                script.push_str(&rule);
+                script.push('\n');
+            }
         }
-        if let Some(gateway) = gateway {
-            gateway::append_nft(&mut script, gateway, endpoints, router_if);
-        }
-        checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], &script)?;
-        Ok(())
+        Ok(script)
     }
 
     fn validate_endpoints(
@@ -1230,7 +1242,7 @@ mod linux {
         {
             return Ok(false);
         }
-        gateway::ready(&router, &config.network.name, plan.as_ref(), endpoints)
+        gateway::ready(&router, config, plan.as_ref(), endpoints)
     }
 
     pub fn remove_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError> {

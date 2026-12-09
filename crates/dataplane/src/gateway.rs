@@ -1,7 +1,7 @@
 use crate::DataplaneError;
 use ipnet::IpNet;
 use serde::Deserialize;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, SocketAddr};
 use vnet_core::{Endpoint, NetworkConfig, Protocol};
 
 #[derive(Clone, Debug)]
@@ -9,8 +9,30 @@ pub(super) struct GatewayPlan {
     uplink: String,
     marker: String,
     rules: Vec<GatewayRule>,
+    ingress: Vec<IngressRule>,
     ipv4: bool,
     ipv6: bool,
+}
+
+#[derive(Clone, Debug)]
+struct IngressRule {
+    external: SocketAddr,
+    target_port: u16,
+    transport: &'static str,
+    endpoint: Option<Endpoint>,
+}
+
+impl IngressRule {
+    fn comment(&self, endpoint: &Endpoint) -> String {
+        let id = vnet_core::dataplane_hash(&[
+            self.transport,
+            &self.external.to_string(),
+            &self.target_port.to_string(),
+            &endpoint.address.to_string(),
+            &endpoint.id,
+        ]);
+        format!("gateway:ingress:{id:016x}")
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -29,37 +51,19 @@ impl GatewayPlan {
 
     fn endpoint_authorized_family(&self, endpoint: &Endpoint, ipv4: bool) -> bool {
         endpoint.address.is_ipv4() == ipv4
-            && self.rules.iter().any(|rule| {
+            && (self.rules.iter().any(|rule| {
                 rule.source == endpoint.subnet && matches!(rule.destination, IpNet::V4(_)) == ipv4
-            })
-    }
-
-    fn expected_comments(&self, endpoints: &[Endpoint]) -> Vec<String> {
-        let mut comments = vec![self.marker.clone()];
-        for rule in &self.rules {
-            for endpoint in endpoints.iter().filter(|endpoint| {
-                endpoint.subnet == rule.source
-                    && endpoint.address.is_ipv4() == matches!(rule.destination, IpNet::V4(_))
-            }) {
-                comments.extend([
-                    format!("gateway:{}:{}", rule.name, endpoint.id),
-                    format!("gateway:{}:{}:established", rule.name, endpoint.id),
-                    format!("gateway:{}:{}:reply", rule.name, endpoint.id),
-                    format!("gateway:{}:{}:related", rule.name, endpoint.id),
-                ]);
-                if endpoint.address.is_ipv4() {
-                    comments.push(format!("gateway:{}:{}:nat", rule.name, endpoint.id));
-                }
-            }
-        }
-        comments.sort();
-        comments
+            }) || self.ingress.iter().any(|rule| {
+                rule.endpoint
+                    .as_ref()
+                    .is_some_and(|target| target.id == endpoint.id)
+            }))
     }
 }
 
 pub(super) fn build(
     config: &NetworkConfig,
-    _endpoints: &[Endpoint],
+    endpoints: &[Endpoint],
 ) -> Result<Option<GatewayPlan>, DataplaneError> {
     let Some(gateway) = config.gateway.as_ref().filter(|gateway| gateway.enabled) else {
         return Ok(None);
@@ -90,6 +94,36 @@ pub(super) fn build(
             "IPv4 gateway egress requires NAT to be explicitly enabled".into(),
         ));
     }
+    let mut ingress = Vec::new();
+    for rule in &gateway.ingress {
+        let endpoint = endpoints
+            .iter()
+            .find(|e| e.network == config.network.name && e.name == rule.endpoint);
+        let external_v4 = rule.external_address.is_ipv4();
+        if external_v4 != matches!(config.network.cidr, IpNet::V4(_))
+            || endpoint.is_some_and(|e| e.address.is_ipv4() != external_v4)
+        {
+            return Err(DataplaneError::InvalidEndpoint(format!(
+                "ingress address {} and target {} must match the network address family",
+                rule.external_address, rule.endpoint
+            )));
+        }
+        let transport = match rule.protocol {
+            Protocol::Tcp => "tcp",
+            Protocol::Udp => "udp",
+            _ => {
+                return Err(DataplaneError::InvalidEndpoint(
+                    "ingress requires TCP or UDP".into(),
+                ));
+            }
+        };
+        ingress.push(IngressRule {
+            external: SocketAddr::new(rule.external_address, rule.external_port),
+            target_port: rule.target_port,
+            transport,
+            endpoint: endpoint.cloned(),
+        });
+    }
     let encoded = serde_json::to_string(gateway)
         .map_err(|error| gateway_error(format!("cannot encode desired state: {error}")))?;
     let marker = format!(
@@ -100,8 +134,9 @@ pub(super) fn build(
         uplink,
         marker,
         rules,
-        ipv4,
-        ipv6,
+        ipv4: ipv4 || ingress.iter().any(|rule| rule.external.is_ipv4()),
+        ipv6: ipv6 || ingress.iter().any(|rule| rule.external.is_ipv6()),
+        ingress,
     }))
 }
 
@@ -147,6 +182,37 @@ pub(super) fn append_nft(
         quote(&plan.marker)
     ));
     let uplink = quote(&plan.uplink);
+    if !plan.ingress.is_empty() {
+        script.push_str("add chain inet vnet prerouting { type nat hook prerouting priority dstnat; policy accept; }\n");
+    }
+    for rule in &plan.ingress {
+        let Some(endpoint) = &rule.endpoint else {
+            continue;
+        };
+        let interface = quote(&router_interface(endpoint));
+        let family = if rule.external.is_ipv4() { "ip" } else { "ip6" };
+        let transport = rule.transport;
+        let external = rule.external.ip();
+        let port = rule.external.port();
+        let target = endpoint.address;
+        let target_port = rule.target_port;
+        let translated = SocketAddr::new(target, target_port);
+        let id = rule.comment(endpoint);
+        script.push_str(&format!(
+            "add rule inet vnet prerouting iifname {uplink} {family} daddr {external} {transport} dport {port} dnat {family} to {translated} comment \"{id}:dnat\"\n"
+        ));
+        // Test both conntrack tuples on every forwarded packet. Updating the
+        // target or its port must also withdraw previously translated flows.
+        let connection = format!(
+            "ct status dnat ct original {family} daddr {external} ct original protocol {transport} ct original proto-dst {port} ct reply {family} saddr {target} ct reply proto-src {target_port}"
+        );
+        script.push_str(&format!(
+            "add rule inet vnet forward iifname {uplink} oifname {interface} ct direction original ct state {{ new, established }} {connection} {family} daddr {target} {transport} dport {target_port} accept comment \"{id}:forward\"\n"
+        ));
+        script.push_str(&format!(
+            "add rule inet vnet forward iifname {interface} oifname {uplink} ct direction reply ct state {{ established, related }} {connection} accept comment \"{id}:reply\"\n"
+        ));
+    }
     for rule in &plan.rules {
         let ipv4 = matches!(rule.destination, IpNet::V4(_));
         let family = if ipv4 { "ip" } else { "ip6" };
@@ -215,6 +281,14 @@ pub(super) fn append_nft(
             }
         }
     }
+    // Internal subnet rules follow these drops. They authorize traffic inside
+    // the network even when an external interface sees overlapping addresses.
+    script.push_str(&format!(
+        "add rule inet vnet forward iifname {uplink} drop comment \"gateway:drop-in\"\n"
+    ));
+    script.push_str(&format!(
+        "add rule inet vnet forward oifname {uplink} drop comment \"gateway:drop-out\"\n"
+    ));
 }
 
 #[derive(Deserialize)]
@@ -244,6 +318,10 @@ struct AddressInventory {
 struct AddressInfo {
     family: String,
     local: String,
+    #[serde(default)]
+    tentative: bool,
+    #[serde(default)]
+    dadfailed: bool,
 }
 
 #[derive(Deserialize)]
@@ -273,16 +351,17 @@ struct UplinkInventory<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct RequiredFamilies {
+struct RequiredFamilies<'a> {
     ipv4: bool,
     ipv6: bool,
+    ingress: &'a [IngressRule],
 }
 
 fn attest_inventory(
     network: &str,
     uplink: &str,
     inventory: UplinkInventory<'_>,
-    required: RequiredFamilies,
+    required: RequiredFamilies<'_>,
 ) -> Result<(), DataplaneError> {
     let links: Vec<LinkInventory> = serde_json::from_slice(inventory.links)
         .map_err(|error| gateway_error(error.to_string()))?;
@@ -306,62 +385,69 @@ fn attest_inventory(
         )));
     }
 
-    if required.ipv4 {
-        let addresses: Vec<AddressInventory> = serde_json::from_slice(inventory.addresses_v4)
-            .map_err(|error| gateway_error(error.to_string()))?;
-        let has_address = addresses
+    for (ipv4, needed, family, label, addresses, routes) in [
+        (
+            true,
+            required.ipv4,
+            "inet",
+            "IPv4",
+            inventory.addresses_v4,
+            inventory.routes_v4,
+        ),
+        (
+            false,
+            required.ipv6,
+            "inet6",
+            "IPv6",
+            inventory.addresses_v6,
+            inventory.routes_v6,
+        ),
+    ] {
+        if !needed {
+            continue;
+        }
+        let addresses: Vec<AddressInventory> =
+            serde_json::from_slice(addresses).map_err(|error| gateway_error(error.to_string()))?;
+        let usable: std::collections::HashSet<_> = addresses
             .iter()
             .filter(|entry| entry.ifname == uplink)
             .flat_map(|entry| &entry.addr_info)
-            .filter(|address| address.family == "inet")
-            .filter_map(|address| address.local.parse::<Ipv4Addr>().ok())
-            .any(|address| !address.is_unspecified() && !address.is_multicast());
-        if !has_address {
-            return Err(gateway_error(format!(
-                "{uplink} has no usable IPv4 address"
-            )));
-        }
-        let routes: Vec<RouteInventory> = serde_json::from_slice(inventory.routes_v4)
-            .map_err(|error| gateway_error(error.to_string()))?;
-        if !routes.iter().any(|route| {
-            route.dst.as_deref() == Some("default")
-                && route.dev.as_deref().is_none_or(|device| device == uplink)
-                && matches!(route.kind.as_deref(), None | Some("unicast"))
-        }) {
-            return Err(gateway_error(format!(
-                "{uplink} has no unicast IPv4 default route"
-            )));
-        }
-    }
-    if required.ipv6 {
-        let addresses: Vec<AddressInventory> = serde_json::from_slice(inventory.addresses_v6)
-            .map_err(|error| gateway_error(error.to_string()))?;
-        let has_address = addresses
-            .iter()
-            .filter(|entry| entry.ifname == uplink)
-            .flat_map(|entry| &entry.addr_info)
-            .filter(|address| address.family == "inet6")
-            .filter_map(|address| address.local.parse::<Ipv6Addr>().ok())
-            .any(|address| {
-                !address.is_unspecified()
+            .filter(|address| address.family == family && !address.tentative && !address.dadfailed)
+            .filter_map(|address| address.local.parse::<IpAddr>().ok())
+            .filter(|address| {
+                address.is_ipv4() == ipv4
+                    && !address.is_unspecified()
                     && !address.is_multicast()
                     && !address.is_loopback()
-                    && !address.is_unicast_link_local()
-            });
-        if !has_address {
+                    && !matches!(address, IpAddr::V6(v6) if v6.is_unicast_link_local())
+            })
+            .collect();
+        if usable.is_empty() {
             return Err(gateway_error(format!(
-                "{uplink} has no usable IPv6 address"
+                "{uplink} has no usable {label} address"
             )));
         }
-        let routes: Vec<RouteInventory> = serde_json::from_slice(inventory.routes_v6)
-            .map_err(|error| gateway_error(error.to_string()))?;
+        for exposure in required
+            .ingress
+            .iter()
+            .filter(|rule| rule.external.is_ipv4() == ipv4)
+        {
+            if !usable.contains(&exposure.external.ip()) {
+                return Err(gateway_error(format!(
+                    "{} is not a usable address on {uplink}",
+                    exposure.external.ip()
+                )));
+            }
+        }
+        let routes: Vec<RouteInventory> =
+            serde_json::from_slice(routes).map_err(|error| gateway_error(error.to_string()))?;
         if !routes.iter().any(|route| {
             route.dst.as_deref() == Some("default")
                 && route.dev.as_deref().is_none_or(|device| device == uplink)
                 && matches!(route.kind.as_deref(), None | Some("unicast"))
         }) {
             return Err(gateway_error(format!(
-                "{uplink} has no unicast IPv6 default route"
+                "{uplink} has no unicast {label} default route"
             )));
         }
     }
@@ -463,6 +549,7 @@ pub(super) fn attest(
         RequiredFamilies {
             ipv4: plan.ipv4,
             ipv6: plan.ipv6,
+            ingress: &plan.ingress,
         },
     )
 }
@@ -541,35 +628,49 @@ fn endpoint_routes_ready(
         && route.prefsrc.as_deref() == Some(source.as_str()))
 }
 
-fn collect_gateway_comments(value: &serde_json::Value, comments: &mut Vec<String>) {
-    match value {
-        serde_json::Value::Object(object) => {
-            if let Some(comment) = object.get("comment").and_then(serde_json::Value::as_str)
-                && (comment.starts_with("gateway:") || comment.starts_with("gateway-state:"))
-            {
-                comments.push(comment.to_owned());
-            }
-            for value in object.values() {
-                collect_gateway_comments(value, comments);
-            }
-        }
-        serde_json::Value::Array(values) => {
-            for value in values {
-                collect_gateway_comments(value, comments);
-            }
-        }
-        _ => {}
+// Compare rule positions within each chain, including rules with no comment.
+// A rule inserted ahead of the gateway drops changes which traffic can pass.
+fn rule_inventory_ready(script: &str, inventory: &serde_json::Value) -> bool {
+    use std::collections::BTreeMap;
+
+    let mut expected = BTreeMap::<&str, Vec<String>>::new();
+    for rule in script
+        .lines()
+        .filter_map(|line| line.strip_prefix("add rule inet vnet "))
+    {
+        let Some((chain, rule)) = rule.split_once(' ') else {
+            return false;
+        };
+        let Some((_, comment)) = rule.rsplit_once(" comment ") else {
+            return false;
+        };
+        let Ok(comment) = serde_json::from_str::<String>(comment) else {
+            return false;
+        };
+        expected.entry(chain).or_default().push(comment);
     }
+    let Some(rows) = inventory["nftables"].as_array() else {
+        return false;
+    };
+    let mut actual = BTreeMap::<&str, Vec<String>>::new();
+    for row in rows.iter().filter_map(|row| row.get("rule")) {
+        let (Some(chain), Some(comment)) = (row["chain"].as_str(), row["comment"].as_str()) else {
+            return false;
+        };
+        actual.entry(chain).or_default().push(comment.to_owned());
+    }
+    actual == expected
 }
 
 pub(super) fn ready(
     router: &str,
-    network: &str,
+    config: &NetworkConfig,
     plan: Option<&GatewayPlan>,
     endpoints: &[Endpoint],
 ) -> Result<bool, DataplaneError> {
     if let Some(plan) = plan
-        && attest(router, network, plan).is_err()
+        && (plan.ingress.iter().any(|rule| rule.endpoint.is_none())
+            || attest(router, &config.network.name, plan).is_err())
     {
         return Ok(false);
     }
@@ -597,10 +698,8 @@ pub(super) fn ready(
     )?;
     let value: serde_json::Value = serde_json::from_slice(&output.stdout)
         .map_err(|error| gateway_error(format!("cannot inspect firewall: {error}")))?;
-    let mut actual = Vec::new();
-    collect_gateway_comments(&value, &mut actual);
-    actual.sort();
-    Ok(actual == plan.expected_comments(endpoints))
+    let script = super::firewall_script(config, endpoints, Some(plan))?;
+    Ok(rule_inventory_ready(&script, &value))
 }
 
 #[cfg(test)]
@@ -680,6 +779,201 @@ mod tests {
         endpoints[0].address = "2001:db8:42:1::2".parse().unwrap();
         endpoints[1].address = "2001:db8:42:2::2".parse().unwrap();
         (config, endpoints)
+    }
+
+    fn ingress_fixture(ipv4: bool, protocol: Protocol) -> (NetworkConfig, Vec<Endpoint>) {
+        let (mut config, endpoints) = if ipv4 { fixture() } else { ipv6_fixture() };
+        let gateway = config.gateway.as_mut().unwrap();
+        gateway.nat = false;
+        gateway.egress.clear();
+        gateway.ingress = vec![vnet_core::IngressRuleSpec {
+            endpoint: endpoints[0].name.clone(),
+            external_address: if ipv4 {
+                "192.0.2.10"
+            } else {
+                "2001:db8:ffff::10"
+            }
+            .parse()
+            .unwrap(),
+            protocol,
+            external_port: 443,
+            target_port: 3000,
+        }];
+        (config, endpoints)
+    }
+
+    #[test]
+    fn ingress_translates_only_the_published_tuple_and_allows_its_replies() {
+        for ipv4 in [true, false] {
+            for (protocol, transport) in [(Protocol::Udp, "udp"), (Protocol::Tcp, "tcp")] {
+                let (config, endpoints) = ingress_fixture(ipv4, protocol);
+                let target = endpoints[0].address;
+                let family = if ipv4 { "ip" } else { "ip6" };
+                let external = config.gateway.as_ref().unwrap().ingress[0].external_address;
+                let plan = build(&config, &endpoints).unwrap().unwrap();
+                let mut script = String::new();
+                append_nft(&mut script, &plan, &endpoints, |e| {
+                    format!("rif-{}", e.name)
+                });
+                let translated = std::net::SocketAddr::new(target, 3000);
+                assert!(script.contains(&format!(
+                    "iifname \"uplink0\" {family} daddr {external} {transport} dport 443 dnat {family} to {translated}"
+                )), "{script}");
+                let accepts: Vec<_> = script
+                    .lines()
+                    .filter(|l| l.contains("forward ") && l.contains(" accept "))
+                    .collect();
+                assert!(accepts.iter().any(|l| l.contains("ct direction original")
+                    && l.contains("iifname \"uplink0\" oifname \"rif-client\"")
+                    && l.contains(&format!("{family} daddr {target} {transport} dport 3000"))));
+                assert!(accepts.iter().any(|l| l.contains("ct direction reply")
+                    && l.contains("iifname \"rif-client\" oifname \"uplink0\"")));
+                for line in accepts {
+                    assert!(line.contains("ct status dnat"), "{line}");
+                    assert!(
+                        line.contains(&format!("ct original {family} daddr {external}")),
+                        "{line}"
+                    );
+                    assert!(
+                        line.contains(&format!("ct original protocol {transport}")),
+                        "{line}"
+                    );
+                    assert!(line.contains("ct original proto-dst 443"), "{line}");
+                    assert!(
+                        line.contains(&format!("ct reply {family} saddr {target}")),
+                        "{line}"
+                    );
+                    assert!(line.contains("ct reply proto-src 3000"), "{line}");
+                }
+                assert!(!script.contains("masquerade"));
+                assert!(plan.endpoint_authorized_family(&endpoints[0], target.is_ipv4()));
+                assert!(!plan.endpoint_authorized_family(&endpoints[0], target.is_ipv6()));
+                assert!(!plan.endpoint_authorized_family(&endpoints[1], target.is_ipv4()));
+            }
+        }
+    }
+
+    #[test]
+    fn ingress_withdraws_unresolved_targets_and_rejects_wrong_target_family() {
+        let (config, mut endpoints) = ingress_fixture(true, Protocol::Tcp);
+        endpoints[0].network = "other".into();
+        let plan = build(&config, &endpoints).unwrap().unwrap();
+        assert!(!ready("missing-router", &config, Some(&plan), &endpoints).unwrap());
+        assert!(plan.ingress[0].endpoint.is_none());
+        assert!(!plan.endpoint_authorized_family(&endpoints[0], true));
+        let script = super::super::firewall_script(&config, &endpoints[1..], Some(&plan)).unwrap();
+        assert!(!script.contains("dnat "));
+
+        endpoints[0].network.clone_from(&config.network.name);
+        endpoints[0].address = "2001:db8::1".parse().unwrap();
+        assert!(build(&config, &endpoints).is_err());
+    }
+
+    #[test]
+    fn ingress_attestation_requires_each_address_on_the_uplink() {
+        for ipv4 in [true, false] {
+            let (config, endpoints) = ingress_fixture(ipv4, Protocol::Tcp);
+            let plan = build(&config, &endpoints).unwrap().unwrap();
+            let address = plan.ingress[0].external.ip().to_string();
+            let family = if ipv4 { "inet" } else { "inet6" };
+            let other = if ipv4 {
+                "192.0.2.11"
+            } else {
+                "2001:db8:ffff::11"
+            };
+            let link = br#"[{"ifname":"uplink0","ifalias":"vnet-gateway:egress-test","flags":["UP"],"linkinfo":{"info_kind":"veth"}}]"#;
+            let route = br#"[{"dst":"default","dev":"uplink0"}]"#;
+            for (device, ip, tentative, valid) in [
+                ("uplink0", address.as_str(), false, true),
+                ("other", address.as_str(), false, false),
+                ("uplink0", other, false, false),
+                ("uplink0", address.as_str(), true, false),
+            ] {
+                let addresses = serde_json::to_vec(&serde_json::json!([
+                    {"ifname":device,"addr_info":[{"family":family,"local":ip,"tentative":tentative}]},
+                    {"ifname":"uplink0","addr_info":[{"family":family,"local":other}]}
+                ])).unwrap();
+                let inventory = UplinkInventory {
+                    links: link,
+                    addresses_v4: &addresses,
+                    addresses_v6: &addresses,
+                    routes_v4: route,
+                    routes_v6: route,
+                };
+                assert_eq!(
+                    attest_inventory(
+                        "egress-test",
+                        "uplink0",
+                        inventory,
+                        RequiredFamilies {
+                            ipv4: plan.ipv4,
+                            ipv6: plan.ipv6,
+                            ingress: &plan.ingress
+                        }
+                    )
+                    .is_ok(),
+                    valid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ingress_orders_policy_denies_before_gateway_rules_and_protects_internal_allows() {
+        let (mut config, endpoints) = ingress_fixture(true, Protocol::Tcp);
+        for (name, action) in [
+            ("permit", vnet_core::PolicyAction::Allow),
+            ("reject", vnet_core::PolicyAction::Deny),
+        ] {
+            config.policies.push(vnet_core::PolicySpec {
+                name: name.into(),
+                action,
+                source: "allowed".into(),
+                destination: "blocked".into(),
+                protocol: Protocol::Tcp,
+                ports: vec![3000],
+            });
+        }
+        let plan = build(&config, &endpoints).unwrap();
+        let script = super::super::firewall_script(&config, &endpoints, plan.as_ref()).unwrap();
+        let positions = [
+            "drop comment \"policy:reject\"",
+            "ct status dnat",
+            "drop comment \"gateway:drop-in\"",
+            "drop comment \"gateway:drop-out\"",
+            "accept comment \"policy:permit\"",
+        ]
+        .map(|needle| script.find(needle).unwrap());
+        assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    #[ignore = "requires root, unshare and nftables"]
+    fn ingress_firewall_is_accepted_by_the_kernel_and_detects_rule_drift() {
+        for (ipv4, protocol) in [(true, Protocol::Tcp), (false, Protocol::Udp)] {
+            let (config, endpoints) = ingress_fixture(ipv4, protocol);
+            let plan = build(&config, &endpoints).unwrap();
+            let script = super::super::firewall_script(&config, &endpoints, plan.as_ref()).unwrap();
+            let output = super::super::checked_stdin(
+                "unshare",
+                &["-n", "sh", "-ec", "nft -f -; nft -j list table inet vnet"],
+                &script,
+            )
+            .unwrap();
+            let mut inventory: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert!(rule_inventory_ready(&script, &inventory));
+            let rows = inventory["nftables"].as_array_mut().unwrap();
+            let index = rows
+                .iter()
+                .position(|row| row["rule"]["chain"] == "prerouting")
+                .unwrap();
+            let dnat = rows.remove(index);
+            assert!(!rule_inventory_ready(&script, &inventory));
+            let rows = inventory["nftables"].as_array_mut().unwrap();
+            rows.push(dnat);
+            rows.push(serde_json::json!({"rule": {"chain":"prerouting", "expr":[]}}));
+            assert!(!rule_inventory_ready(&script, &inventory));
+        }
     }
 
     #[test]
@@ -764,6 +1058,7 @@ mod tests {
         let ipv4_only = RequiredFamilies {
             ipv4: true,
             ipv6: false,
+            ingress: &[],
         };
         assert!(
             attest_inventory(
@@ -818,6 +1113,7 @@ mod tests {
         let ipv6_only = RequiredFamilies {
             ipv4: false,
             ipv6: true,
+            ingress: &[],
         };
         assert!(
             attest_inventory(
