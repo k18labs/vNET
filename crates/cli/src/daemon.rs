@@ -77,6 +77,7 @@ async fn main() -> Result<()> {
         .identity_db
         .unwrap_or_else(|| args.db.with_extension("identity.db"));
     let store = Store::open(&args.db)?;
+    let publication_lock = vnet_api::PublicationLock::new(publication_lock_path(&args.db)?);
     let identity = vnet_identity::IdentityStore::open(&identity_db).with_context(|| {
         format!(
             "failed to open identity database `{}`",
@@ -102,6 +103,9 @@ async fn main() -> Result<()> {
                 config.validate().is_ok(),
                 "invalid remote agent configuration"
             );
+            let _guard = publication_lock
+                .acquire()
+                .context("failed to lock authority recovery")?;
             store.set_authority_controller(&controller)?;
             vnet_api::authority::recover_all(&store, &identity)
                 .context("failed to recover remote-agent authority before serving")?;
@@ -113,11 +117,18 @@ async fn main() -> Result<()> {
         ),
     };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    let app = if let Some(config) = agent_config {
-        vnet_api::router_with_identity_and_agents(store, identity, token, config)
-            .layer(middleware::from_fn(attach_agent_certificate_fingerprint))
+    let agents_enabled = agent_config.is_some();
+    let app = vnet_api::router_with_publication_lock(
+        store,
+        identity,
+        token,
+        publication_lock,
+        agent_config,
+    );
+    let app = if agents_enabled {
+        app.layer(middleware::from_fn(attach_agent_certificate_fingerprint))
     } else {
-        vnet_api::router_with_identity(store, identity, token)
+        app
     };
     if let Some(tls) = tls {
         eprintln!(
@@ -136,6 +147,22 @@ async fn main() -> Result<()> {
         axum::serve(listener, app).await?;
     }
     Ok(())
+}
+
+fn publication_lock_path(database: &Path) -> Result<PathBuf> {
+    let mut database = database
+        .canonicalize()
+        .context("failed to resolve controller database")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        anyhow::ensure!(
+            database.metadata()?.nlink() == 1,
+            "controller database has multiple hard links"
+        );
+    }
+    database.as_mut_os_string().push(".publication.lock");
+    Ok(database)
 }
 
 async fn attach_agent_certificate_fingerprint(mut request: Request<Body>, next: Next) -> Response {
@@ -329,6 +356,32 @@ mod tests {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         }
         path
+    }
+
+    #[test]
+    fn publication_lock_name_preserves_the_controller_database_filename() {
+        let temp = token_file(b"");
+        let path = temp.with_extension("db");
+        fs::rename(temp, &path).unwrap();
+        let mut expected = path.canonicalize().unwrap().into_os_string();
+        expected.push(".publication.lock");
+        assert_eq!(
+            publication_lock_path(&path).unwrap(),
+            PathBuf::from(expected)
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_lock_rejects_ambiguous_controller_database_hard_links() {
+        let path = token_file(b"");
+        let alias = path.with_extension("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(publication_lock_path(&path).is_err());
+        assert!(publication_lock_path(&alias).is_err());
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

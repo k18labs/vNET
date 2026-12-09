@@ -2,6 +2,8 @@
 
 pub mod agent;
 pub mod authority;
+mod publication_lock;
+pub use publication_lock::{PublicationGuard, PublicationLock};
 
 use axum::{
     Json, Router,
@@ -209,16 +211,28 @@ impl std::error::Error for TokenError {}
 struct ApiState {
     store: Store,
     identity: Option<IdentityStore>,
-    authority_publication_lock: Arc<Mutex<()>>,
+    authority_publication_lock: PublicationLock,
+}
+
+impl ApiState {
+    fn lock_publication(&self) -> Result<PublicationGuard<'_>, ProtocolError> {
+        self.authority_publication_lock
+            .acquire()
+            .map_err(|_| ProtocolError {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                code: "authority_lock_unavailable",
+                message: "could not acquire the authority publication lock",
+            })
+    }
 }
 
 pub fn router(store: Store, token: ApiToken) -> Router {
-    build_router(store, None, token, RateLimitConfig::default())
+    router_with_rate_limits(store, token, RateLimitConfig::default())
 }
 
 /// Builds the local management API with node enrollment and peer authorization routes.
 pub fn router_with_identity(store: Store, identity: IdentityStore, token: ApiToken) -> Router {
-    build_router(store, Some(identity), token, RateLimitConfig::default())
+    router_with_identity_and_rate_limits(store, identity, token, RateLimitConfig::default())
 }
 
 /// Builds the administrator API plus the separate mTLS-only agent router.
@@ -230,17 +244,42 @@ pub fn router_with_identity_and_agents(
     token: ApiToken,
     config: agent::AgentApiConfig,
 ) -> Router {
-    build_router(
-        store.clone(),
-        Some(identity.clone()),
+    router_with_publication_lock(
+        store,
+        identity,
+        token,
+        PublicationLock::default(),
+        Some(config),
+    )
+}
+
+/// Builds the daemon's administrator API and optional mTLS-only agent routes.
+/// The daemon shares its publication lock with startup recovery.
+/// Enabling agent routes requires a mutual-TLS listener and the verified
+/// certificate fingerprint middleware.
+pub fn router_with_publication_lock(
+    store: Store,
+    identity: IdentityStore,
+    token: ApiToken,
+    lock: PublicationLock,
+    agents: Option<agent::AgentApiConfig>,
+) -> Router {
+    let agent_routes = agents.map(|config| agent::router(store.clone(), identity.clone(), config));
+    let admin = build_router(
+        store,
+        Some(identity),
         token,
         RateLimitConfig::default(),
-    )
-    .merge(agent::router(store, identity, config))
+        lock,
+    );
+    match agent_routes {
+        Some(routes) => admin.merge(routes),
+        None => admin,
+    }
 }
 
 pub fn router_with_rate_limits(store: Store, token: ApiToken, limits: RateLimitConfig) -> Router {
-    build_router(store, None, token, limits)
+    build_router(store, None, token, limits, PublicationLock::default())
 }
 
 pub fn router_with_identity_and_rate_limits(
@@ -249,7 +288,13 @@ pub fn router_with_identity_and_rate_limits(
     token: ApiToken,
     limits: RateLimitConfig,
 ) -> Router {
-    build_router(store, Some(identity), token, limits)
+    build_router(
+        store,
+        Some(identity),
+        token,
+        limits,
+        PublicationLock::default(),
+    )
 }
 
 fn build_router(
@@ -257,6 +302,7 @@ fn build_router(
     identity: Option<IdentityStore>,
     token: ApiToken,
     limits: RateLimitConfig,
+    authority_publication_lock: PublicationLock,
 ) -> Router {
     let mut api = Router::new()
         .route("/v1/networks", get(networks).post(apply_network))
@@ -316,7 +362,7 @@ fn build_router(
         .with_state(ApiState {
             store,
             identity,
-            authority_publication_lock: Arc::new(Mutex::new(())),
+            authority_publication_lock,
         });
 
     Router::new()
@@ -597,10 +643,7 @@ async fn enroll_node(
         .identity
         .as_ref()
         .expect("identity routes require an identity store");
-    let _authority_guard = s
-        .authority_publication_lock
-        .lock()
-        .expect("authority publication mutex poisoned");
+    let _authority_guard = s.lock_publication()?;
     let network = identity_store.enrollment_network(&body.token)?;
     let generations = authority::mark_network_dirty(&s.store, identity_store, &network)?;
     let node = identity_store.enroll(&body.token, &body.tunnel_public_key, unix_time_seconds()?)?;
@@ -797,10 +840,7 @@ async fn set_agent_endpoints(
     Path((network, identity)): Path<(String, String)>,
     Json(body): Json<SetAgentEndpoints>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let _authority_guard = s
-        .authority_publication_lock
-        .lock()
-        .expect("authority publication mutex poisoned");
+    let _authority_guard = s.lock_publication()?;
     let peers = s
         .identity
         .as_ref()
@@ -854,10 +894,7 @@ fn mutate_network_authority<T>(
     network: &str,
     operation: impl FnOnce() -> Result<T, StoreError>,
 ) -> Result<T, ApiError> {
-    let _authority_guard = state
-        .authority_publication_lock
-        .lock()
-        .expect("authority publication mutex poisoned");
+    let _authority_guard = state.lock_publication()?;
     let generations = if let Some(identity) = state.identity.as_ref() {
         authority::mark_network_dirty(&state.store, identity, network)?
     } else {
@@ -875,10 +912,7 @@ fn publish_after_store_mutation<T>(
     network: &str,
     operation: impl FnOnce() -> Result<T, StoreError>,
 ) -> Result<T, ApiError> {
-    let _authority_guard = state
-        .authority_publication_lock
-        .lock()
-        .expect("authority publication mutex poisoned");
+    let _authority_guard = state.lock_publication()?;
     let result = operation();
     if let Some(identity) = state.identity.as_ref() {
         let generations = current_authority_generations(&state.store, network)?;
@@ -892,10 +926,7 @@ fn mutate_identity_authority<T>(
     network_lookup: impl FnOnce() -> Result<Vec<String>, IdentityError>,
     operation: impl FnOnce() -> Result<T, IdentityError>,
 ) -> Result<T, ApiError> {
-    let _authority_guard = state
-        .authority_publication_lock
-        .lock()
-        .expect("authority publication mutex poisoned");
+    let _authority_guard = state.lock_publication()?;
     let networks = network_lookup()?;
     let mut generations = std::collections::BTreeMap::new();
     if let Some(identity) = state.identity.as_ref() {

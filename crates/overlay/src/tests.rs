@@ -1031,3 +1031,37 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
     );
     drop(cleanup);
 }
+
+#[test]
+fn renewal_checks_exact_interface_peers_routes_and_conflicts_without_reapplying() {
+    let desired = config(vec![peer("remote", KEY_B, &["10.0.2.0/24"])]);
+    let mut backend = MockBackend::default();
+    assert!(!is_applied(&mut backend, &desired).unwrap());
+    reconcile(&mut backend, &desired).unwrap();
+    backend.operations.clear();
+    assert!(is_applied(&mut backend, &desired).unwrap());
+    let healthy = backend.state.clone();
+    for change in ["peer", "key", "port", "address", "route", "conflict"] {
+        backend.state = healthy.clone();
+        match change {
+            "peer" => backend.state.peers.clear(),
+            "key" => backend.state.local_public_key = None,
+            "port" => backend.state.listen_port = Some(1),
+            "address" => {
+                backend
+                    .state
+                    .local_addresses
+                    .insert("10.5.0.1/32".parse().unwrap());
+            }
+            "route" => backend.state.routes.clear(),
+            _ => {
+                backend
+                    .state
+                    .reserved_prefixes
+                    .insert("10.0.2.1/32".parse().unwrap());
+            }
+        }
+        assert!(!is_applied(&mut backend, &desired).unwrap(), "{change}");
+    }
+    assert!(backend.operations.is_empty());
+}

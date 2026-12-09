@@ -1,0 +1,436 @@
+//! Stage an authenticated authority under the network writer lock.
+use super::{
+    AuthorityPayload, LocalNode, Peer, PullResponse, RemoteAgentConfig, RemoteAgentError as Error,
+    ReportStatus, fresh_challenge,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+    time::Duration,
+};
+use vnet_core::{Endpoint, NetworkConfig};
+use vnet_dataplane::{LeaseGateState, RemoteNetworkWriter, router_namespace_name};
+use vnet_overlay::{
+    InterfaceName, LinuxBackend, NamespaceName, NodeIdentity, OverlayConfig, OverlayContext,
+    PeerConfig, PrivateKey, PublicKey, SocketNamespace,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AcceptedAuthority {
+    controller: String,
+    node: String,
+    network: String,
+    revision: i64,
+    digest: String,
+}
+
+impl AcceptedAuthority {
+    fn check_previous(&self, previous: &Self) -> Result<(), Error> {
+        if self.controller != previous.controller
+            || self.node != previous.node
+            || self.network != previous.network
+            || self.revision < previous.revision
+            || (self.revision == previous.revision && self.digest != previous.digest)
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    fn load(path: &Path) -> Result<Option<Self>, Error> {
+        // The directory protects the name as well as the file. Never follow a
+        // directory symlink or allow another user to replace the watermark.
+        let directory = state_directory(path)?;
+        let directory = std::path::absolute(directory)?;
+        let uid = unsafe { libc::geteuid() };
+        if directory
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        {
+            return Err(Error::Config(
+                "accepted state path cannot traverse parent directories",
+            ));
+        }
+        for ancestor in directory.ancestors() {
+            let meta = fs::symlink_metadata(ancestor)?;
+            // A sticky ancestor such as /tmp protects each trusted child name.
+            // The immediate parent must also protect an as-yet absent file.
+            let sticky_ancestor = ancestor != directory && meta.mode() & 0o1000 != 0;
+            if !meta.is_dir()
+                || (meta.uid() != uid && meta.uid() != 0)
+                || (!sticky_ancestor && meta.mode() & 0o022 != 0)
+            {
+                return Err(Error::Config(
+                    "accepted state requires a protected directory path",
+                ));
+            }
+        }
+        let file = match restricted_file(path, 4096) {
+            Err(Error::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        let mut bytes = Vec::new();
+        file.take(4097).read_to_end(&mut bytes)?;
+        if bytes.len() > 4096 {
+            return Err(Error::Config("accepted state exceeds size limit"));
+        }
+        let record: Self = serde_json::from_slice(&bytes)
+            .map_err(|_| Error::Config("invalid accepted authority state"))?;
+        if record.revision <= 0
+            || record.digest.len() != 64
+            || !record
+                .digest
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(Error::Config("invalid accepted authority state"));
+        }
+        Ok(Some(record))
+    }
+    fn persist(&self, path: &Path) -> Result<(), Error> {
+        let directory = state_directory(path)?;
+        let temp = directory.join(format!(".vnet-{}.tmp", fresh_challenge()));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temp)?;
+        let result = (|| -> Result<(), Error> {
+            file.write_all(
+                &serde_json::to_vec(self).map_err(|_| Error::Config("invalid authority state"))?,
+            )?;
+            file.sync_all()?;
+            fs::rename(&temp, path)?;
+            File::open(directory)?.sync_all()?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    }
+}
+
+fn state_directory(path: &Path) -> Result<&Path, Error> {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or(Error::Config(
+            "accepted state must include its protected parent directory",
+        ))
+}
+
+pub(super) fn restricted_file(path: &Path, max_bytes: u64) -> Result<File, Error> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let m = file.metadata()?;
+    if !m.is_file()
+        || m.mode() & 0o7177 != 0
+        || m.uid() != unsafe { libc::geteuid() }
+        || m.len() > max_bytes
+    {
+        return Err(Error::Config(
+            "protected file must be a bounded, owner-only regular file",
+        ));
+    }
+    Ok(file)
+}
+
+pub(super) fn private_key(path: &Path) -> Result<PrivateKey, Error> {
+    let mut bytes = String::new();
+    restricted_file(path, 46)?
+        .take(47)
+        .read_to_string(&mut bytes)?;
+    let key = bytes
+        .strip_suffix("\r\n")
+        .or_else(|| bytes.strip_suffix('\n'))
+        .unwrap_or(&bytes);
+    Ok(PrivateKey::parse(key)?)
+}
+
+fn context(cfg: &RemoteAgentConfig) -> Result<OverlayContext, Error> {
+    Ok(OverlayContext::new(
+        InterfaceName::new("vnet-wg0")?,
+        Some(NamespaceName::new(router_namespace_name(&cfg.network))?),
+        254,
+    )
+    .with_socket_namespace(SocketNamespace::Root)
+    .with_owner(NodeIdentity::new(&cfg.node)?))
+}
+
+fn overlay_config(
+    cfg: &RemoteAgentConfig,
+    local: LocalNode,
+    peers: Vec<Peer>,
+) -> Result<OverlayConfig, Error> {
+    let key = private_key(&cfg.wireguard_private_key)?;
+    if local.identity != cfg.node
+        || local.tunnel_public_key != key.public_key().as_str()
+        || local.allowed_prefixes.is_empty()
+        || local.endpoint.is_some_and(|e| e.port() == 0)
+    {
+        return Err(Error::Authority(
+            "local WireGuard identity does not match the snapshot".into(),
+        ));
+    }
+    let mut desired = Vec::with_capacity(peers.len());
+    for peer in peers {
+        if peer.identity == local.identity
+            || peer.endpoint.is_some_and(|e| e.port() == 0)
+            || peer.allowed_prefixes.iter().any(|p| {
+                local
+                    .allowed_prefixes
+                    .iter()
+                    .any(|l| l.contains(&p.network()) || p.contains(&l.network()))
+            })
+        {
+            return Err(Error::Authority(
+                "invalid or overlapping peer authorization".into(),
+            ));
+        }
+        desired.push(PeerConfig::new(
+            NodeIdentity::new(peer.identity)?,
+            PublicKey::parse(peer.tunnel_public_key)?,
+            peer.endpoint,
+            peer.allowed_prefixes.into_iter().collect(),
+            None,
+        )?);
+    }
+    Ok(
+        OverlayConfig::new(context(cfg)?, key, Some(cfg.listen_port), desired)?
+            .with_local_addresses(cfg.tunnel_addresses.iter().copied().collect())?,
+    )
+}
+
+#[derive(Default, Debug)]
+pub(super) struct Session {
+    pub(super) applied_revision: Option<i64>,
+    accepted: Option<AcceptedAuthority>,
+    // A disk watermark alone is never evidence of an applied data plane.
+    policy_fingerprint: Option<String>,
+}
+
+pub(super) trait RouterWriter {
+    fn close(&self) -> Result<(), Error>;
+    fn arm(&self, remaining: Duration) -> Result<(), Error>;
+    fn gate(&self) -> Result<LeaseGateState, Error>;
+    fn policy(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        removed: &[Endpoint],
+    ) -> Result<(), Error>;
+    fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error>;
+    fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error>;
+    fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error>;
+    fn dns(&self, config: &NetworkConfig) -> Result<bool, Error>;
+    fn retire(&self, context: &OverlayContext) -> Result<(), Error>;
+    fn remove(&self, endpoints: &[Endpoint]) -> Result<(), Error>;
+}
+
+impl RouterWriter for RemoteNetworkWriter<'_> {
+    fn close(&self) -> Result<(), Error> {
+        Ok(self.close()?)
+    }
+    fn arm(&self, remaining: Duration) -> Result<(), Error> {
+        Ok(self.arm(remaining)?)
+    }
+    fn gate(&self) -> Result<LeaseGateState, Error> {
+        Ok(self.inspect()?)
+    }
+    fn policy(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        removed: &[Endpoint],
+    ) -> Result<(), Error> {
+        Ok(self.reconcile_with_removals(config, endpoints, removed)?)
+    }
+    fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error> {
+        vnet_overlay::reconcile(&mut LinuxBackend::new(), desired)
+            .map_err(|e| Error::Authority(e.to_string()))
+    }
+    fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error> {
+        Ok(vnet_overlay::is_applied(&mut LinuxBackend::new(), desired)?)
+    }
+    fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error> {
+        let namespace = router_namespace_name(&config.network.name);
+        let inspect = |args: &[&str]| -> Result<Vec<u8>, Error> {
+            let output = std::process::Command::new("ip")
+                .args(["netns", "exec", &namespace])
+                .args(args)
+                .output()?;
+            if !output.status.success() {
+                return Err(Error::Authority(
+                    "could not inspect router forwarding or firewall".into(),
+                ));
+            }
+            Ok(output.stdout)
+        };
+        if inspect(&[
+            "sysctl",
+            "-n",
+            "net.ipv4.ip_forward",
+            "net.ipv6.conf.all.forwarding",
+        ])? != b"1\n1\n"
+        {
+            return Err(Error::Authority("router forwarding is disabled".into()));
+        }
+        let policy = inspect(&["nft", "-s", "list", "table", "inet", "vnet"])?;
+        Ok(format!("{:x}", Sha256::digest(policy)))
+    }
+    fn dns(&self, config: &NetworkConfig) -> Result<bool, Error> {
+        Ok(!config.dns.as_ref().is_some_and(|dns| dns.enabled) || self.dns_ready(config)?)
+    }
+    fn retire(&self, context: &OverlayContext) -> Result<(), Error> {
+        Ok(LinuxBackend::new().retire_member(context)?)
+    }
+    fn remove(&self, endpoints: &[Endpoint]) -> Result<(), Error> {
+        Ok(self.remove_network(endpoints)?)
+    }
+}
+
+fn scoped_endpoints(cfg: &RemoteAgentConfig, endpoints: &[Endpoint]) -> bool {
+    endpoints.iter().all(|e| e.network == cfg.network)
+}
+
+pub(super) fn apply(
+    cfg: &RemoteAgentConfig,
+    session: &mut Session,
+    response: &PullResponse,
+    writer: &impl RouterWriter,
+    elapsed: impl Fn() -> Result<Duration, Error>,
+) -> Result<ReportStatus, Error> {
+    let duration = Duration::from_secs(response.duration_seconds.min(cfg.max_lease_seconds).into());
+    let remaining = || {
+        duration
+            .checked_sub(elapsed()?)
+            .filter(|d| d.as_millis() > 0)
+            .ok_or(Error::Expired)
+    };
+    remaining()?;
+    let accepted = AcceptedAuthority {
+        controller: response.controller.clone(),
+        node: response.node.clone(),
+        network: response.network.clone(),
+        revision: response.revision,
+        digest: response.digest.clone(),
+    };
+    let previous = match AcceptedAuthority::load(&cfg.accepted_state) {
+        Ok(value) => value,
+        Err(error) => {
+            session.policy_fingerprint = None;
+            writer.close()?;
+            return Err(error);
+        }
+    };
+    if let Some(cached) = &session.accepted
+        && previous
+            .as_ref()
+            .is_none_or(|disk| disk.check_previous(cached).is_err())
+    {
+        session.policy_fingerprint = None;
+        writer.close()?;
+        return Err(Error::Config(
+            "accepted state disappeared or regressed on disk",
+        ));
+    }
+    if let Some(previous) = &previous {
+        accepted.check_previous(previous)?;
+    }
+    let changed = previous.as_ref() != Some(&accepted);
+    let payload = serde_json::from_value::<AuthorityPayload>(response.payload.clone())
+        .map_err(|e| Error::InvalidSnapshot(e.to_string()))?;
+    let arm = || {
+        writer.arm(remaining()?)?;
+        // Kernel verification in arm can also consume the last milliseconds.
+        remaining()?;
+        Ok::<_, Error>(())
+    };
+    let result = (|| match payload {
+        AuthorityPayload::Withdrawn {
+            schema_version: 1,
+            endpoints,
+        } if scoped_endpoints(cfg, &endpoints) => {
+            writer.close()?;
+            session.policy_fingerprint = None;
+            accepted.persist(&cfg.accepted_state)?;
+            session.accepted = Some(accepted);
+            writer.retire(&context(cfg)?)?;
+            writer.remove(&endpoints)?;
+            session.applied_revision = None;
+            Ok(ReportStatus::Withdrawn)
+        }
+        AuthorityPayload::Present {
+            schema_version: 1,
+            network_config,
+            endpoints,
+            removed_endpoints,
+            local_node,
+            peers,
+        } if network_config.network.name == cfg.network
+            && scoped_endpoints(cfg, &endpoints)
+            && scoped_endpoints(cfg, &removed_endpoints) =>
+        {
+            if local_node.identity != cfg.node {
+                return Err(Error::InvalidSnapshot("local node mismatch".into()));
+            }
+            vnet_core::validate_config(&network_config)
+                .map_err(|e| Error::InvalidSnapshot(e.to_string()))?;
+            let desired = overlay_config(cfg, local_node, peers)?;
+            if !changed
+                && session.accepted.as_ref() == Some(&accepted)
+                && let Some(policy) = &session.policy_fingerprint
+            {
+                let gate = writer.gate()?;
+                if gate.installed
+                    && gate.open_ipv4
+                    && gate.open_ipv6
+                    && writer.inspect_overlay(&desired)?
+                    && writer.dns(&network_config)?
+                    && writer
+                        .policy_health(&network_config)
+                        .is_ok_and(|actual| actual == *policy)
+                {
+                    arm()?;
+                    return Ok(ReportStatus::Applied);
+                }
+            }
+            writer.close()?;
+            session.policy_fingerprint = None;
+            accepted.persist(&cfg.accepted_state)?;
+            session.accepted = Some(accepted);
+            writer.policy(&network_config, &endpoints, &removed_endpoints)?;
+            writer.overlay(&desired)?;
+            let gate = writer.gate()?;
+            if !gate.installed
+                || gate.open_ipv4
+                || gate.open_ipv6
+                || !writer.dns(&network_config)?
+                || !writer.inspect_overlay(&desired)?
+            {
+                return Err(Error::Authority(
+                    "staged DNS, overlay or gate is unhealthy".into(),
+                ));
+            }
+            let policy = writer.policy_health(&network_config)?;
+            arm()?;
+            session.applied_revision = Some(response.revision);
+            session.policy_fingerprint = Some(policy);
+            Ok(ReportStatus::Applied)
+        }
+        _ => Err(Error::InvalidSnapshot(
+            "snapshot schema or network scope is invalid".into(),
+        )),
+    })();
+    if result.is_err() && !matches!(result, Err(Error::InvalidSnapshot(_))) {
+        session.policy_fingerprint = None;
+        writer.close()?;
+    }
+    result
+}

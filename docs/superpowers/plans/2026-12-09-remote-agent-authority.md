@@ -67,10 +67,10 @@
 
 **Interfaces:** Remote mode takes explicit controller trust, node credentials, network, local WireGuard key, and maximum acceptable duration. The agent uses the pulled snapshot to build the existing validated dataplane and overlay inputs. Persist `AcceptedAuthority { controller, node, network, revision, digest }` durably before arming. Compute remaining grant from the start of the one in-flight, challenge-bound request and subtract the full time spent staging it. The persisted record cannot arm a lease.
 
-- [ ] Add deterministic clock tests `late_or_replayed_grant_cannot_renew`, `invalid_revision_or_identity_does_not_extend_lease`, `expiry_during_apply_never_arms` and `same_revision_renews_only_when_healthy`. Check valid refresh during active traffic, withdrawal, apply failure, restart without controller, and controller identity or sequence rollback.
-- [ ] Add `remote_agent_reports_observed_applied_and_expired_states`. A failed operation reports the attempted revision and retains the previous applied value. A report transmission failure cannot grant or extend permission.
-- [ ] Observe regressions, then implement one bounded authenticated poll with a fresh challenge and strict response pairing. Stage changed authority under the closed guard, reuse existing dataplane/overlay validation, and report status after checking the kernel gate. Close the gate before withdrawing the owned tunnel. On valid same-revision renewal, inspect the expected owned state before refreshing the latch.
-- [ ] Run agent, overlay and local reconciliation checks. Commit the remote agent path.
+- [x] Add deterministic clock tests `late_or_replayed_grant_cannot_renew`, `invalid_revision_or_identity_does_not_extend_lease`, `expiry_during_apply_never_arms` and `same_revision_renews_only_when_healthy`. Check valid refresh during active traffic, withdrawal, apply failure, restart without controller, and controller identity or sequence rollback.
+- [x] Add `remote_agent_reports_observed_applied_and_expired_states`. A failed operation reports the attempted revision and retains the previous applied value. A report transmission failure cannot grant or extend permission.
+- [x] Observe regressions, then implement one bounded authenticated poll with a fresh challenge and strict response pairing. Stage changed authority under the closed guard, reuse existing dataplane/overlay validation, and report status after checking the kernel gate. Close the gate before withdrawing the owned tunnel. On valid same-revision renewal, inspect the expected owned state before refreshing the latch.
+- [x] Run agent, overlay and local reconciliation checks. Commit the remote agent path. (Implementation and focused tests are ready; final integration commit/CI is tracked by the parent task.)
 
 ## Task 5. Verify the complete path on two separate Linux kernels
 

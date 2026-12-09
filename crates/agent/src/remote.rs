@@ -2,12 +2,10 @@
 
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
-    sync::{
-        Mutex,
-        atomic::{AtomicI64, Ordering},
-    },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicI64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rand::RngCore;
@@ -19,7 +17,12 @@ use thiserror::Error;
 use vnet_core::{Endpoint, NetworkConfig};
 use vnet_dataplane::RemoteNetworkWriter;
 
-const MAX_LEASE_SECONDS: u32 = 24 * 60 * 60;
+#[path = "authority.rs"]
+mod authority;
+use authority::{Session, apply, restricted_file};
+
+const MAX_LEASE_SECONDS: u32 = vnet_controller::MAX_AUTHORITY_LEASE_SECONDS;
+const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
 pub struct RemoteAgentConfig {
@@ -30,6 +33,11 @@ pub struct RemoteAgentConfig {
     pub ca_certificate: PathBuf,
     pub client_certificate: PathBuf,
     pub client_private_key: PathBuf,
+    pub wireguard_private_key: PathBuf,
+    pub tunnel_addresses: Vec<ipnet::IpNet>,
+    pub listen_port: u16,
+    pub accepted_state: PathBuf,
+    pub max_lease_seconds: u32,
 }
 
 #[derive(Debug, Error)]
@@ -42,6 +50,16 @@ pub enum RemoteAgentError {
     Rejected(StatusCode),
     #[error("remote authority response is invalid: {0}")]
     Authority(String),
+    #[error("protected file or overlay inspection failed: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    OverlayConfig(#[from] vnet_overlay::ConfigError),
+    #[error("authority scope, revision or digest conflicts with durable state")]
+    Conflict,
+    #[error("invalid snapshot: {0}")]
+    InvalidSnapshot(String),
+    #[error("controller grant expired")]
+    Expired,
     #[error(transparent)]
     Dataplane(#[from] vnet_dataplane::DataplaneError),
     #[error("local clock is before the Unix epoch or outside the supported range")]
@@ -55,7 +73,7 @@ pub struct RemoteAgent {
     config: RemoteAgentConfig,
     client: Client,
     sequence: AtomicI64,
-    applied: Mutex<Option<(i64, String)>>,
+    state: tokio::sync::Mutex<PollState>,
 }
 
 impl RemoteAgent {
@@ -73,16 +91,24 @@ impl RemoteAgent {
         let mut identity = fs::read(&config.client_certificate)
             .map_err(|_| RemoteAgentError::Config("client certificate file cannot be read"))?;
         identity.extend_from_slice(b"\n");
-        identity.extend_from_slice(
-            &fs::read(&config.client_private_key)
-                .map_err(|_| RemoteAgentError::Config("client private key cannot be read"))?,
-        );
-        ensure_private_key_is_restricted(&config.client_private_key)?;
+        const MAX_TLS_KEY_BYTES: u64 = 64 * 1024;
+        let mut key = Vec::new();
+        restricted_file(&config.client_private_key, MAX_TLS_KEY_BYTES)?
+            .take(MAX_TLS_KEY_BYTES + 1)
+            .read_to_end(&mut key)?;
+        if key.len() as u64 > MAX_TLS_KEY_BYTES {
+            return Err(RemoteAgentError::Config(
+                "TLS private key exceeds size limit",
+            ));
+        }
+        identity.extend_from_slice(&key);
         let identity = Identity::from_pem(&identity).map_err(|_| {
             RemoteAgentError::Config("client certificate/key pair is not valid PEM")
         })?;
         let client = Client::builder()
             .https_only(true)
+            .tls_built_in_root_certs(false)
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .add_root_certificate(ca)
             .identity(identity)
@@ -92,177 +118,92 @@ impl RemoteAgent {
             config,
             client,
             sequence: AtomicI64::new(sequence),
-            applied: Mutex::new(None),
+            state: tokio::sync::Mutex::new(PollState::default()),
         })
     }
 
-    /// Pull, validate, stage policy under a closed gate, and report controller status.
-    /// On a transient network failure an existing kernel TTL is left alone so it
-    /// expires at its original deadline. Authentication and scope failures close it.
+    /// A single in-flight challenge owns this request clock and its one opportunity to arm.
     pub async fn poll_once(&self) -> Result<(), RemoteAgentError> {
+        let mut state = self.state.lock().await;
         let writer = self.writer()?;
+        self.poll(&mut state, &writer, self).await
+    }
+
+    async fn poll(
+        &self,
+        state: &mut PollState,
+        writer: &impl authority::RouterWriter,
+        transport: &impl Transport,
+    ) -> Result<(), RemoteAgentError> {
         let challenge = fresh_challenge();
-        let response = match self.pull(&challenge).await {
+        let started = RequestStart::now()?;
+        let response = match transport.pull(&challenge).await {
             Ok(response) => response,
             Err(error) => {
-                let close = match &error {
-                    RemoteAgentError::Rejected(status) => matches!(
-                        *status,
-                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-                    ),
-                    RemoteAgentError::Http(error) => error.is_decode(),
-                    _ => false,
-                };
-                if close {
-                    writer.close()?;
-                }
-                return Err(error);
-            }
-        };
-        if let Err(error) = self.validate_envelope(&response, &challenge) {
-            writer.close()?;
-            return Err(error);
-        }
-        let payload_digest = match digest_payload(&response.payload) {
-            Ok(digest) => digest,
-            Err(error) => {
-                writer.close()?;
-                return Err(error);
-            }
-        };
-        if payload_digest != response.digest {
-            writer.close()?;
-            return Err(RemoteAgentError::Authority(
-                "payload digest does not match the controller digest".into(),
-            ));
-        }
-        if response.duration_seconds == 0 || response.duration_seconds > MAX_LEASE_SECONDS {
-            writer.close()?;
-            return Err(RemoteAgentError::Authority(
-                "lease duration is outside the supported range".into(),
-            ));
-        }
-        let payload: AuthorityPayload = match serde_json::from_value(response.payload.clone()) {
-            Ok(payload) => payload,
-            Err(error) => {
-                writer.close()?;
-                return Err(RemoteAgentError::Authority(format!(
-                    "payload schema is invalid: {error}"
-                )));
-            }
-        };
-        let status = match payload {
-            AuthorityPayload::Withdrawn {
-                schema_version,
-                endpoints,
-            } => {
-                if schema_version != 1 {
-                    writer.close()?;
-                    return Err(RemoteAgentError::Authority(
-                        "unsupported schema version".into(),
-                    ));
-                }
-                writer.close()?;
-                match writer.remove_network(&endpoints) {
-                    Ok(()) => {
-                        *self.applied.lock().expect("remote revision mutex poisoned") = None;
-                        (ReportStatus::Withdrawn, None)
-                    }
-                    Err(error) => {
-                        writer.close()?;
-                        self.report(&response, ReportStatus::Degraded, None).await?;
-                        return Err(RemoteAgentError::Dataplane(error));
-                    }
-                }
-            }
-            AuthorityPayload::Present {
-                schema_version,
-                network_config,
-                endpoints,
-                removed_endpoints,
-                local_node,
-                peers,
-            } => {
-                if schema_version != 1
-                    || network_config.network.name != self.config.network
-                    || local_node.identity != self.config.node
-                    || local_node.tunnel_public_key.is_empty()
-                    || local_node.allowed_prefixes.is_empty()
-                    || local_node
-                        .endpoint
-                        .is_some_and(|endpoint| endpoint.port() == 0)
-                    || endpoints
-                        .iter()
-                        .any(|endpoint| endpoint.network != self.config.network)
-                    || removed_endpoints
-                        .iter()
-                        .any(|endpoint| endpoint.network != self.config.network)
-                    || peers.iter().any(|peer| {
-                        peer.identity.is_empty()
-                            || peer.tunnel_public_key.is_empty()
-                            || peer.allowed_prefixes.is_empty()
-                            || peer.endpoint.is_some_and(|endpoint| endpoint.port() == 0)
-                    })
+                // Reporting a previously observed expiry is independent of the
+                // failed pull and cannot touch the gate or renew the grant.
+                if let Some(last) = &state.last_grant
+                    && last.start.elapsed()? >= last.duration
                 {
-                    writer.close()?;
-                    return Err(RemoteAgentError::Authority(
-                        "snapshot identity or network scope does not match this agent".into(),
-                    ));
+                    transport
+                        .report(
+                            &last.receipt,
+                            ReportStatus::Expired,
+                            state.session.applied_revision,
+                        )
+                        .await?;
+                    state.last_grant = None;
                 }
-                if let Err(error) = vnet_core::validate_config(&network_config) {
-                    writer.close()?;
-                    return Err(RemoteAgentError::Authority(format!(
-                        "network configuration is invalid: {error}"
-                    )));
-                }
-                let already_applied = self
-                    .applied
-                    .lock()
-                    .expect("remote revision mutex poisoned")
-                    .as_ref()
-                    .is_some_and(|(revision, digest)| {
-                        *revision == response.revision && digest == &response.digest
-                    });
-                let gate = match writer.inspect() {
-                    Ok(gate) => gate,
-                    Err(error) => {
-                        writer.close()?;
-                        return Err(RemoteAgentError::Dataplane(error));
-                    }
-                };
-                let healthy_unchanged =
-                    already_applied && gate.installed && !gate.open_ipv4 && !gate.open_ipv6;
-                if !healthy_unchanged {
-                    writer.close()?;
-                    if let Err(error) = writer.reconcile_with_removals(
-                        &network_config,
-                        &endpoints,
-                        &removed_endpoints,
-                    ) {
-                        writer.close()?;
-                        self.report(&response, ReportStatus::Degraded, None).await?;
-                        return Err(RemoteAgentError::Authority(format!(
-                            "dataplane reconciliation failed: {error}"
-                        )));
-                    }
-                    *self.applied.lock().expect("remote revision mutex poisoned") =
-                        Some((response.revision, response.digest.clone()));
-                }
-                // The policy has been staged, but the WireGuard peer state in
-                // this authority has not been applied by this agent version.
-                // Keep the guard closed and report degraded until that operation
-                // is available; never claim or grant full application.
-                writer.close()?;
-                (ReportStatus::Degraded, None)
+                return Err(error);
             }
         };
-        if matches!(status.0, ReportStatus::Degraded) {
-            eprintln!(
-                "vnet-agent has not applied the WireGuard overlay for {}/{}; forwarding remains closed",
-                self.config.network, self.config.node
-            );
+        self.validate_envelope(&response, &challenge)?;
+        if response.duration_seconds == 0
+            || response.duration_seconds > MAX_LEASE_SECONDS
+            || digest_payload(&response.payload)? != response.digest
+        {
+            return Err(RemoteAgentError::Authority(
+                "invalid grant duration or payload digest".into(),
+            ));
         }
-        self.report(&response, status.0, status.1).await
+        let duration = Duration::from_secs(
+            response
+                .duration_seconds
+                .min(self.config.max_lease_seconds)
+                .into(),
+        );
+        if started.elapsed()? >= duration {
+            return Err(RemoteAgentError::Expired);
+        }
+        let receipt = Receipt {
+            grant_id: response.grant_id,
+            revision: response.revision,
+        };
+        let result = apply(&self.config, &mut state.session, &response, writer, || {
+            started.elapsed()
+        });
+        let status = match &result {
+            Ok(status) => *status,
+            Err(RemoteAgentError::Expired) => ReportStatus::Expired,
+            Err(RemoteAgentError::Conflict | RemoteAgentError::InvalidSnapshot(_)) => {
+                return result.map(|_| ());
+            }
+            Err(_) => ReportStatus::Degraded,
+        };
+        state.last_grant = if status == ReportStatus::Applied {
+            Some(LastGrant {
+                start: started,
+                duration,
+                receipt,
+            })
+        } else {
+            None
+        };
+        // The status channel has no access to the writer or a lease deadline.
+        transport
+            .report(&receipt, status, state.session.applied_revision)
+            .await?;
+        result.map(|_| ())
     }
 
     pub async fn run_until<F>(
@@ -312,54 +253,6 @@ impl RemoteAgent {
         }
     }
 
-    async fn pull(&self, challenge: &str) -> Result<PullResponse, RemoteAgentError> {
-        let response = self
-            .client
-            .post(format!(
-                "{}/v1/agent/pull",
-                self.config.controller_url.trim_end_matches('/')
-            ))
-            .json(&PullRequest {
-                network: &self.config.network,
-                challenge,
-            })
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(RemoteAgentError::Rejected(response.status()));
-        }
-        Ok(response.json().await?)
-    }
-
-    async fn report(
-        &self,
-        response: &PullResponse,
-        status: ReportStatus,
-        applied_revision: Option<i64>,
-    ) -> Result<(), RemoteAgentError> {
-        let report_sequence = self.next_sequence()?;
-        let response = self
-            .client
-            .post(format!(
-                "{}/v1/agent/status",
-                self.config.controller_url.trim_end_matches('/')
-            ))
-            .json(&StatusRequest {
-                network: &self.config.network,
-                grant_id: response.grant_id,
-                report_sequence,
-                observed_revision: response.revision,
-                applied_revision,
-                status,
-            })
-            .send()
-            .await?;
-        if !response.status().is_success() {
-            return Err(RemoteAgentError::Rejected(response.status()));
-        }
-        Ok(())
-    }
-
     fn validate_envelope(
         &self,
         response: &PullResponse,
@@ -405,6 +298,130 @@ impl RemoteAgent {
     }
 }
 
+#[derive(Debug, Default)]
+struct PollState {
+    session: Session,
+    last_grant: Option<LastGrant>,
+}
+#[derive(Debug)]
+struct LastGrant {
+    start: RequestStart,
+    duration: Duration,
+    receipt: Receipt,
+}
+#[derive(Debug, Clone, Copy)]
+struct Receipt {
+    grant_id: i64,
+    revision: i64,
+}
+
+#[derive(Debug)]
+struct RequestStart {
+    monotonic: Instant,
+    boot: Duration,
+}
+impl RequestStart {
+    fn now() -> Result<Self, RemoteAgentError> {
+        Ok(Self {
+            monotonic: Instant::now(),
+            boot: boot_time()?,
+        })
+    }
+    fn elapsed(&self) -> Result<Duration, RemoteAgentError> {
+        let elapsed = boot_time()?
+            .checked_sub(self.boot)
+            .ok_or(RemoteAgentError::Clock)?;
+        Ok(self.monotonic.elapsed().max(elapsed))
+    }
+}
+fn boot_time() -> Result<Duration, RemoteAgentError> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // CLOCK_BOOTTIME also counts time spent in system suspend.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } != 0 {
+        return Err(RemoteAgentError::Clock);
+    }
+    Ok(Duration::new(
+        time.tv_sec
+            .try_into()
+            .map_err(|_| RemoteAgentError::Clock)?,
+        time.tv_nsec
+            .try_into()
+            .map_err(|_| RemoteAgentError::Clock)?,
+    ))
+}
+
+trait Transport {
+    async fn pull(&self, challenge: &str) -> Result<PullResponse, RemoteAgentError>;
+    async fn report(
+        &self,
+        receipt: &Receipt,
+        status: ReportStatus,
+        applied: Option<i64>,
+    ) -> Result<(), RemoteAgentError>;
+}
+impl Transport for RemoteAgent {
+    async fn pull(&self, challenge: &str) -> Result<PullResponse, RemoteAgentError> {
+        let response = self
+            .client
+            .post(format!(
+                "{}/v1/agent/pull",
+                self.config.controller_url.trim_end_matches('/')
+            ))
+            .json(&PullRequest {
+                network: &self.config.network,
+                challenge,
+            })
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(RemoteAgentError::Rejected(response.status()));
+        }
+        let mut response = response;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                return Err(RemoteAgentError::Authority(
+                    "pull response exceeds size limit".into(),
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&bytes).map_err(|e| RemoteAgentError::Authority(e.to_string()))
+    }
+
+    async fn report(
+        &self,
+        response: &Receipt,
+        status: ReportStatus,
+        applied_revision: Option<i64>,
+    ) -> Result<(), RemoteAgentError> {
+        let report_sequence = self.next_sequence()?;
+        let response = self
+            .client
+            .post(format!(
+                "{}/v1/agent/status",
+                self.config.controller_url.trim_end_matches('/')
+            ))
+            .json(&StatusRequest {
+                network: &self.config.network,
+                grant_id: response.grant_id,
+                report_sequence,
+                observed_revision: response.revision,
+                applied_revision,
+                status,
+            })
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            return Err(RemoteAgentError::Rejected(response.status()));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct PullRequest<'a> {
     network: &'a str,
@@ -436,9 +453,11 @@ struct StatusRequest<'a> {
     status: ReportStatus,
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum ReportStatus {
+    Applied,
+    Expired,
     Degraded,
     Withdrawn,
 }
@@ -525,6 +544,14 @@ fn validate_config_fields(config: &RemoteAgentConfig) -> Result<(), RemoteAgentE
             "controller URL must be an HTTPS origin or base path",
         ));
     }
+    if config.tunnel_addresses.is_empty()
+        || config.listen_port == 0
+        || !(1..=MAX_LEASE_SECONDS).contains(&config.max_lease_seconds)
+    {
+        return Err(RemoteAgentError::Config(
+            "explicit tunnel addresses, listen port and bounded maximum lease are required",
+        ));
+    }
     for path in [
         &config.ca_certificate,
         &config.client_certificate,
@@ -537,29 +564,24 @@ fn validate_config_fields(config: &RemoteAgentConfig) -> Result<(), RemoteAgentE
     Ok(())
 }
 
-#[cfg(unix)]
-fn ensure_private_key_is_restricted(path: &Path) -> Result<(), RemoteAgentError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = fs::metadata(path)
-        .map_err(|_| RemoteAgentError::Config("client private key metadata cannot be read"))?
-        .permissions()
-        .mode();
-    if mode & 0o077 != 0 {
-        return Err(RemoteAgentError::Config(
-            "client private key permissions must exclude group and other users",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn ensure_private_key_is_restricted(_: &Path) -> Result<(), RemoteAgentError> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_symlink_even_when_its_private_key_target_is_restricted() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(fresh_challenge());
+        fs::create_dir(&dir).unwrap();
+        let key = dir.join("key");
+        fs::write(&key, "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=").unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("link");
+        symlink(&key, &link).unwrap();
+        let result = authority::private_key(&link);
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(result.is_err(), "a symlink cannot select a private key");
+    }
 
     #[test]
     fn payload_digest_matches_controller_json_encoding() {
@@ -609,6 +631,11 @@ mod tests {
             ca_certificate: "missing-ca.pem".into(),
             client_certificate: "missing-client.pem".into(),
             client_private_key: "missing-key.pem".into(),
+            wireguard_private_key: "wg.key".into(),
+            tunnel_addresses: vec![],
+            listen_port: 51820,
+            accepted_state: "state".into(),
+            max_lease_seconds: 60,
         };
         assert!(matches!(
             validate_config_fields(&cfg),
@@ -616,3 +643,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "authority_tests.rs"]
+mod authority_tests;

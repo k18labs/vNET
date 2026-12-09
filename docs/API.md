@@ -29,7 +29,7 @@ cargo run -p vnet-cli --bin vnetd -- \
   --api-token-file /etc/vnet/api.token
 ```
 
-Remote clients must validate the server certificate, present a client certificate signed by `client-ca.pem`, and send the bearer token. For example, `curl` can use `--cacert`, `--cert`, and `--key` with the `Authorization: Bearer ...` header. This secures remote API transport; it does not yet provide remote agent enrollment, configuration delivery, or WireGuard peer propagation.
+Remote administrator clients must validate the server certificate, present a client certificate signed by `client-ca.pem`, and send the bearer token. Agent requests use separate mTLS-only `/v1/agent` routes and do not use the administrator bearer token.
 
 ## Request authentication
 
@@ -62,6 +62,11 @@ Authenticated mutations use process-local fixed-window limits shared by all clie
 | `PUT` | `/v1/identity/nodes/{identity}/endpoint` | Set a membership endpoint with `{"network":"blue","endpoint":"203.0.113.10:51820"}`; returns `204` |
 | `DELETE` | `/v1/identity/nodes/{identity}` | Revoke a node; returns `204` |
 | `GET` | `/v1/identity/networks/{network}/peers` | Active authorized identities, tunnel public keys, optional underlay endpoints, and allowed prefixes for only the requested network |
+| `POST` / `PUT` | `/v1/identity/agent-credentials` | Provision or replace a node's mTLS client-certificate SHA-256 fingerprint; JSON fields use `network`, `identity`, and `fingerprint` (replacement also requires `expectedFingerprint` and `newFingerprint`) |
+| `DELETE` | `/v1/identity/networks/{network}/nodes/{identity}/agent-credential` | Revoke that node's remote-agent certificate |
+| `GET` / `PUT` | `/v1/identity/networks/{network}/nodes/{identity}/endpoints` | Read or assign the endpoint IDs included in that node's authority snapshot; PUT body: `{"endpointIds":["endpoint-id"]}` |
+| `POST` | `/v1/agent/pull` | mTLS-only challenge-bound authority pull; configured only when the daemon's agent listener is enabled |
+| `POST` | `/v1/agent/status` | mTLS-only status report scoped to the certificate identity and issued grant |
 
 Key and endpoint updates require the network when a node has multiple memberships. Each membership has a distinct tunnel credential. Revocation applies to every membership of the node.
 
@@ -80,8 +85,24 @@ For the TLS listener, replace the HTTP URL with its HTTPS address and include `-
 
 Keep the token out of shell history, logs, and shared files. Protect all private keys. A non-loopback listener should be reachable only through the operator's intended network controls.
 
-Identity state is stored separately from desired network state (by default, `vnet.identity.db` beside `vnet.db`). Enrollment tokens are returned only at creation, expire after at most 24 hours, and are consumed once. All identity routes currently require the same administrator bearer token as other `/v1` routes. There is no remote agent control channel, finer-grained credential system, or distributed rate limiting yet.
+Identity state is stored separately from desired network state (by default, `vnet.identity.db` beside `vnet.db`). Enrollment tokens are returned only at creation, expire after at most 24 hours, and are consumed once. All administrator identity routes require the same bearer token as other `/v1` admin routes. Agent credentials are separate certificate fingerprints scoped to a node and network; the server checks them on every mTLS request. Agent pull/status has its own per-certificate rate limit. Controller mutations use a protected cross-process lock when daemon instances share the same canonical database path; direct database writers are not coordinated.
 
 Node identity and its tunnel public key are global, while prefix membership is scoped by network. The same identity may join more than one network only by presenting its already-enrolled public key. Prefixes must not overlap within one network, but isolated networks may safely reuse the same CIDRs. Revoking an identity removes it from every network's active peer view. Databases created before network scoping are migrated transactionally and their memberships are retained under the explicit `__legacy__` network scope for an administrator to review. The schema v2 migration adds the optional node endpoint column transactionally; existing nodes remain without an endpoint until one is configured.
 
-Underlay endpoints are optional administrator-managed socket addresses stored with each node. They are included in active peer snapshots and in the identity-to-overlay configuration bridge. The endpoint must have a unicast address and nonzero UDP port. Endpoint metadata does not establish membership or connect a remote agent; active propagation and node-authenticated control access are still pending.
+Underlay endpoints are optional administrator-managed socket addresses stored with each node. They are included in active peer snapshots and in the identity-to-overlay configuration bridge. The endpoint must have a unicast address and nonzero UDP port. Remote agents receive active authorized peers only after endpoint assignments and authority publication are clean.
+
+## Remote Linux agent
+
+Enable the agent routes on `vnetd` by pairing `--agent-controller-id` with `--agent-lease-seconds`; the listener must use the mutual-TLS options above. Use a stable controller ID and choose a lease duration from 1 to 86400 seconds. Enroll the node, issue its client certificate, then provision the SHA-256 fingerprint of the client certificate's DER leaf. For example:
+
+```sh
+openssl x509 -in agent-client.pem -outform DER | sha256sum
+curl --fail --silent --show-error --cacert server-ca.pem \
+  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"network":"production","identity":"node-a","fingerprint":"<lowercase-sha256>"}' \
+  https://controller.example:8787/v1/identity/agent-credentials
+```
+
+Run `vnet-agent` on Linux with all remote settings configured: `VNET_REMOTE_CONTROLLER_URL`, `VNET_REMOTE_CONTROLLER_ID`, `VNET_REMOTE_NODE`, `VNET_REMOTE_NETWORK`, `VNET_REMOTE_CA_CERT`, `VNET_REMOTE_CLIENT_CERT`, `VNET_REMOTE_CLIENT_KEY`, `VNET_REMOTE_WIREGUARD_PRIVATE_KEY`, `VNET_REMOTE_TUNNEL_ADDRESSES`, `VNET_REMOTE_LISTEN_PORT`, `VNET_REMOTE_ACCEPTED_STATE`, and `VNET_REMOTE_MAX_LEASE_SECONDS`. The tunnel private key must be in a protected owner-only file and must match the enrolled node key. Tunnel addresses are explicit host-local WireGuard interface addresses, separate from workload prefixes. The accepted-state file belongs in an agent-owned directory that is not group/world writable. Store all secrets in protected files or a service manager's secret mechanism; do not place private key contents in command arguments.
+
+The agent stages policy and overlay changes with forwarding closed, persists the accepted revision/digest before arming, and grants only the remaining time from the matching pull request. A restart cannot restore a grant from disk. Physical two-host acceptance, kernel suspend behavior, and the strict wall-clock bound across nftables command dispatch remain to be verified; see [implementation status](IMPLEMENTATION_STATUS.md).

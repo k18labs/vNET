@@ -13,14 +13,8 @@ pub enum ReconcileError<E: std::error::Error + 'static> {
     AmbiguousRoute(IpNet),
 }
 
-pub fn reconcile<B: Backend>(
-    backend: &mut B,
-    desired: &OverlayConfig,
-) -> Result<(), ReconcileError<B::Error>> {
-    let current = backend
-        .inspect(&desired.context)
-        .map_err(ReconcileError::Backend)?;
-    let peers: BTreeSet<_> = desired
+fn desired_peers(desired: &OverlayConfig) -> BTreeSet<PeerState> {
+    desired
         .peers
         .iter()
         .map(|peer| PeerState {
@@ -29,7 +23,40 @@ pub fn reconcile<B: Backend>(
             allowed_prefixes: peer.allowed_prefixes.clone(),
             persistent_keepalive: peer.persistent_keepalive,
         })
+        .collect()
+}
+
+/// Check the owned interface and authorized routing without changing the dataplane.
+pub fn is_applied<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Result<bool, B::Error> {
+    let current = backend.inspect(&desired.context)?;
+    let peers = desired_peers(desired);
+    let prefixes = peers
+        .iter()
+        .flat_map(|p| p.allowed_prefixes.iter().copied())
         .collect();
+    Ok(current.interface_configured
+        && current.local_public_key == Some(desired.private_key.public_key())
+        && current.listen_port == desired.listen_port
+        && current.local_addresses == desired.local_addresses
+        && current.peers == peers
+        && current
+            .routes
+            .iter()
+            .map(|r| r.prefix)
+            .collect::<BTreeSet<_>>()
+            == prefixes
+        && current.ambiguous_routes.is_empty()
+        && check_destinations::<B::Error>(&current, desired, &prefixes).is_ok())
+}
+
+pub fn reconcile<B: Backend>(
+    backend: &mut B,
+    desired: &OverlayConfig,
+) -> Result<(), ReconcileError<B::Error>> {
+    let current = backend
+        .inspect(&desired.context)
+        .map_err(ReconcileError::Backend)?;
+    let peers = desired_peers(desired);
     let routes: BTreeSet<_> = peers
         .iter()
         .flat_map(|peer| {

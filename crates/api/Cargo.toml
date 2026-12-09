@@ -17,5 +17,8 @@ vnet-core = { path = "../core" }
 vnet-controller = { path = "../controller" }
 vnet-identity = { path = "../identity" }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
