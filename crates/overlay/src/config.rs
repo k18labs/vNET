@@ -32,6 +32,8 @@ pub enum ConfigError {
     DuplicateNodeIdentity,
     #[error("listen port must be non-zero")]
     InvalidListenPort,
+    #[error("WireGuard MTU must be between 1280 and 65535 bytes")]
+    InvalidMtu,
     #[error("local overlay addresses must be scoped, non-multicast host prefixes")]
     InvalidLocalAddress,
 }
@@ -268,6 +270,7 @@ pub struct OverlayConfig {
     pub(crate) context: OverlayContext,
     pub(crate) private_key: PrivateKey,
     pub(crate) listen_port: Option<u16>,
+    pub(crate) mtu: u32,
     pub(crate) local_addresses: BTreeSet<IpNet>,
     pub(crate) peers: Vec<PeerConfig>,
 }
@@ -318,6 +321,7 @@ impl OverlayConfig {
             context,
             private_key,
             listen_port,
+            mtu: 1420,
             local_addresses: BTreeSet::new(),
             peers,
         })
@@ -327,6 +331,13 @@ impl OverlayConfig {
     }
     pub fn peers(&self) -> &[PeerConfig] {
         &self.peers
+    }
+    pub fn with_mtu(mut self, mtu: u32) -> Result<Self, ConfigError> {
+        if !(1280..=65535).contains(&mtu) {
+            return Err(ConfigError::InvalidMtu);
+        }
+        self.mtu = mtu;
+        Ok(self)
     }
     pub fn with_local_addresses(mut self, addresses: BTreeSet<IpNet>) -> Result<Self, ConfigError> {
         if addresses.iter().any(|net| {

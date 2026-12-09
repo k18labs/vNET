@@ -37,6 +37,7 @@ pub fn is_applied<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Resul
     Ok(current.interface_configured
         && current.local_public_key == Some(desired.private_key.public_key())
         && current.listen_port == desired.listen_port
+        && current.mtu == Some(desired.mtu)
         && current.local_addresses == desired.local_addresses
         && current.peers == peers
         && current
@@ -142,9 +143,15 @@ pub fn reconcile<B: Backend>(
     if !current.interface_configured
         || current.local_public_key.as_ref() != Some(&desired.private_key.public_key())
         || current.listen_port != desired.listen_port
+        || current.mtu != Some(desired.mtu)
     {
         backend
-            .configure_interface(&desired.context, &desired.private_key, desired.listen_port)
+            .configure_interface(
+                &desired.context,
+                &desired.private_key,
+                desired.listen_port,
+                desired.mtu,
+            )
             .map_err(ReconcileError::Backend)?;
     }
     for address in desired.local_addresses.difference(&observed_addresses) {

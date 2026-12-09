@@ -13,6 +13,7 @@ pub struct BackendState {
     pub interface_configured: bool,
     pub local_public_key: Option<PublicKey>,
     pub listen_port: Option<u16>,
+    pub mtu: Option<u32>,
     pub local_addresses: BTreeSet<IpNet>,
     pub peers: BTreeSet<PeerState>,
     /// Managed direct routes, including tagged routes whose peer has disappeared.
@@ -99,6 +100,7 @@ pub trait Backend {
         context: &OverlayContext,
         key: &PrivateKey,
         port: Option<u16>,
+        mtu: u32,
     ) -> Result<(), Self::Error>;
     fn upsert_address(
         &mut self,
@@ -254,6 +256,26 @@ impl LinuxBackend {
             Err(command_error(output))
         }
     }
+    fn interface_mtu(namespace: Option<&str>, interface: &str) -> io::Result<Option<u32>> {
+        let mut command = Self::command_in(namespace, "ip");
+        command.args(["-o", "link", "show", "dev", interface]);
+        let output = Self::output(command)?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("does not exist") || stderr.contains("Cannot find device") {
+                return Ok(None);
+            }
+            return Err(command_error(output));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let fields: Vec<_> = stdout.split_whitespace().collect();
+        let mtu = fields
+            .windows(2)
+            .find(|pair| pair[0] == "mtu")
+            .and_then(|pair| pair[1].parse::<u32>().ok())
+            .ok_or_else(|| invalid("invalid interface MTU"))?;
+        Ok(Some(mtu))
+    }
 }
 impl Backend for LinuxBackend {
     type Error = io::Error;
@@ -267,6 +289,7 @@ impl Backend for LinuxBackend {
             let mut addresses = Self::command(context, "ip");
             addresses.args(["-o", "address", "show", "dev", context.interface().as_str()]);
             state.interface_configured = up;
+            state.mtu = Self::interface_mtu(context.namespace(), context.interface().as_str())?;
             state.local_addresses = parse_addresses(&Self::checked_text(addresses)?)?;
             (state.local_public_key, state.listen_port, state.peers) = inspect_wg(context)?;
         }
@@ -322,6 +345,7 @@ impl Backend for LinuxBackend {
         context: &OverlayContext,
         key: &PrivateKey,
         port: Option<u16>,
+        mtu: u32,
     ) -> io::Result<()> {
         let socket_namespace = Self::socket_namespace(context);
         let target_namespace = context.namespace();
@@ -389,7 +413,15 @@ impl Backend for LinuxBackend {
             }
         }
         let mut up = Self::command(context, "ip");
-        up.args(["link", "set", "dev", context.interface().as_str(), "up"]);
+        up.args([
+            "link",
+            "set",
+            "dev",
+            context.interface().as_str(),
+            "mtu",
+            &mtu.to_string(),
+            "up",
+        ]);
         Self::checked(up)?;
         // A tunnel created after the router namespace enables global IPv6
         // forwarding inherits `conf.default.forwarding`, which may be off.

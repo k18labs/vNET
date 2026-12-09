@@ -203,7 +203,8 @@ fn overlay_config(
     }
     Ok(
         OverlayConfig::new(context(cfg)?, key, Some(cfg.listen_port), desired)?
-            .with_local_addresses(cfg.tunnel_addresses.iter().copied().collect())?,
+            .with_local_addresses(cfg.tunnel_addresses.iter().copied().collect())?
+            .with_mtu(cfg.tunnel_mtu)?,
     )
 }
 

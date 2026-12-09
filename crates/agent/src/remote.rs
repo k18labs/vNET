@@ -36,6 +36,7 @@ pub struct RemoteAgentConfig {
     pub wireguard_private_key: PathBuf,
     pub tunnel_addresses: Vec<ipnet::IpNet>,
     pub listen_port: u16,
+    pub tunnel_mtu: u32,
     pub accepted_state: PathBuf,
     pub max_lease_seconds: u32,
 }
@@ -555,6 +556,11 @@ fn validate_config_fields(config: &RemoteAgentConfig) -> Result<(), RemoteAgentE
             "explicit tunnel addresses, listen port and bounded maximum lease are required",
         ));
     }
+    if !(1280..=65535).contains(&config.tunnel_mtu) {
+        return Err(RemoteAgentError::Config(
+            "WireGuard MTU must be between 1280 and 65535 bytes",
+        ));
+    }
     for path in [
         &config.ca_certificate,
         &config.client_certificate,
@@ -637,12 +643,38 @@ mod tests {
             wireguard_private_key: "wg.key".into(),
             tunnel_addresses: vec![],
             listen_port: 51820,
+            tunnel_mtu: 1420,
             accepted_state: "state".into(),
             max_lease_seconds: 60,
         };
         assert!(matches!(
             validate_config_fields(&cfg),
             Err(RemoteAgentError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_remote_wireguard_mtu_below_ipv6_minimum() {
+        let cfg = RemoteAgentConfig {
+            controller_url: "https://controller.example".into(),
+            controller_id: "controller-a".into(),
+            node: "node-a".into(),
+            network: "blue".into(),
+            ca_certificate: "missing-ca.pem".into(),
+            client_certificate: "missing-client.pem".into(),
+            client_private_key: "missing-key.pem".into(),
+            wireguard_private_key: "wg.key".into(),
+            tunnel_addresses: vec!["172.20.0.1/32".parse().unwrap()],
+            listen_port: 51820,
+            tunnel_mtu: 1279,
+            accepted_state: "state".into(),
+            max_lease_seconds: 60,
+        };
+        assert!(matches!(
+            validate_config_fields(&cfg),
+            Err(RemoteAgentError::Config(
+                "WireGuard MTU must be between 1280 and 65535 bytes"
+            ))
         ));
     }
 }

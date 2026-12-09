@@ -416,6 +416,9 @@ struct OverlayReconcileArgs {
     address: Vec<ipnet::IpNet>,
     #[arg(long, value_name = "PORT")]
     listen_port: u16,
+    /// WireGuard interface MTU in bytes (minimum 1280 for IPv6).
+    #[arg(long, default_value_t = 1420)]
+    mtu: u32,
     #[arg(long, value_name = "NAME", default_value = "vnet-wg0")]
     interface: String,
 }
@@ -511,7 +514,7 @@ fn reconcile_overlay(db: &Path, identity_db: &Path, args: OverlayReconcileArgs) 
     {
         LinuxBackend::new().retire_member(&context)?;
     }
-    let desired = desired?;
+    let desired = desired?.with_mtu(args.mtu)?;
     anyhow::ensure!(lock.is_some(), "router namespace does not exist");
     vnet_overlay::reconcile(&mut LinuxBackend::new(), &desired)?;
     println!("reconciled WireGuard overlay for {}", args.network);

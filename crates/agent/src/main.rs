@@ -53,6 +53,9 @@ struct Args {
     /// Local WireGuard UDP listen port.
     #[arg(long, env = "VNET_REMOTE_LISTEN_PORT", value_parser = clap::value_parser!(u16).range(1..))]
     remote_listen_port: Option<u16>,
+    /// Local WireGuard interface MTU in bytes (minimum 1280 for IPv6).
+    #[arg(long, env = "VNET_REMOTE_TUNNEL_MTU", default_value_t = 1420)]
+    remote_tunnel_mtu: u32,
     /// Durable watermark file inside a protected, agent-owned directory.
     #[arg(long, env = "VNET_REMOTE_ACCEPTED_STATE")]
     remote_accepted_state: Option<PathBuf>,
@@ -96,6 +99,7 @@ async fn main() -> Result<()> {
             wireguard_private_key: args.remote_wireguard_private_key.unwrap(),
             tunnel_addresses: args.remote_tunnel_address,
             listen_port: args.remote_listen_port.unwrap(),
+            tunnel_mtu: args.remote_tunnel_mtu,
             accepted_state: args.remote_accepted_state.unwrap(),
             max_lease_seconds: args.remote_max_lease_seconds.unwrap(),
         })

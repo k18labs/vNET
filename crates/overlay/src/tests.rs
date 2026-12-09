@@ -52,11 +52,13 @@ impl Backend for MockBackend {
         _: &OverlayContext,
         key: &PrivateKey,
         port: Option<u16>,
+        mtu: u32,
     ) -> Result<(), Self::Error> {
         self.operations.push("interface".into());
         self.state.interface_configured = true;
         self.state.local_public_key = Some(key.public_key());
         self.state.listen_port = port;
+        self.state.mtu = Some(mtu);
         Ok(())
     }
     fn upsert_address(&mut self, _: &OverlayContext, address: IpNet) -> Result<(), Self::Error> {
@@ -148,6 +150,33 @@ fn config(peers: Vec<PeerConfig>) -> OverlayConfig {
         peers,
     )
     .unwrap()
+}
+
+#[test]
+fn overlay_mtu_rejects_values_below_ipv6_minimum() {
+    assert!(config(vec![]).with_mtu(1279).is_err());
+    assert!(config(vec![]).with_mtu(65535).is_ok());
+    assert!(config(vec![]).with_mtu(65536).is_err());
+}
+
+#[test]
+fn reconcile_repairs_wireguard_mtu_drift_on_an_existing_interface() {
+    let desired = config(vec![]).with_mtu(1400).unwrap();
+    let mut backend = MockBackend::default();
+    backend.state.interface_configured = true;
+    backend.state.local_public_key = Some(PrivateKey::parse(KEY_A).unwrap().public_key());
+    backend.state.listen_port = Some(51820);
+    backend.state.mtu = Some(1280);
+
+    reconcile(&mut backend, &desired).unwrap();
+
+    assert_eq!(backend.state.mtu, Some(1400));
+    assert!(
+        backend
+            .operations
+            .iter()
+            .any(|operation| operation == "interface")
+    );
 }
 
 #[test]
@@ -977,6 +1006,8 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
     )
     .unwrap()
     .with_local_addresses(["10.254.0.1/24".parse().unwrap()].into())
+    .unwrap()
+    .with_mtu(1380)
     .unwrap();
     let right = OverlayConfig::new(
         OverlayContext::new(
@@ -1000,11 +1031,25 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
     )
     .unwrap()
     .with_local_addresses(["10.254.0.2/24".parse().unwrap()].into())
+    .unwrap()
+    .with_mtu(1380)
     .unwrap();
 
     let mut backend = LinuxBackend::new();
     reconcile(&mut backend, &left).unwrap();
     reconcile(&mut backend, &right).unwrap();
+    for (namespace, interface) in [(&left_ns, "wg-left"), (&right_ns, "wg-right")] {
+        let output = Command::new("ip")
+            .args(["-n", namespace, "-o", "link", "show", "dev", interface])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("mtu 1380"),
+            "configured WireGuard MTU was not applied: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
     // Re-reading kernel state must leave both configs unchanged.
     reconcile(&mut backend, &left).unwrap();
     reconcile(&mut backend, &right).unwrap();
@@ -1018,6 +1063,10 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
             "1",
             "-W",
             "3",
+            "-M",
+            "do",
+            "-s",
+            "1352",
             "-I",
             "10.254.0.1",
             "10.254.0.2",
@@ -1041,12 +1090,13 @@ fn renewal_checks_exact_interface_peers_routes_and_conflicts_without_reapplying(
     backend.operations.clear();
     assert!(is_applied(&mut backend, &desired).unwrap());
     let healthy = backend.state.clone();
-    for change in ["peer", "key", "port", "address", "route", "conflict"] {
+    for change in ["peer", "key", "port", "mtu", "address", "route", "conflict"] {
         backend.state = healthy.clone();
         match change {
             "peer" => backend.state.peers.clear(),
             "key" => backend.state.local_public_key = None,
             "port" => backend.state.listen_port = Some(1),
+            "mtu" => backend.state.mtu = Some(1200),
             "address" => {
                 backend
                     .state

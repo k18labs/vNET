@@ -33,6 +33,7 @@ impl Fixture {
                 wireguard_private_key: key,
                 tunnel_addresses: vec!["172.20.0.1/32".parse().unwrap()],
                 listen_port: 51820,
+                tunnel_mtu: 1420,
                 accepted_state: dir.join("state"),
                 max_lease_seconds: 6,
             },
