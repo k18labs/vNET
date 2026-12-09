@@ -348,21 +348,44 @@ mod linux {
 
     /// All local writers use the same persistent inode, including namespace creation and removal.
     pub fn network_writer_lock(network: &str) -> io::Result<fs::File> {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
         let dir = std::path::Path::new("/run/vnet-writers");
-        fs::create_dir_all(dir)?;
+        match fs::DirBuilder::new().mode(0o755).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
         let st = fs::symlink_metadata(dir)?;
         if !st.is_dir() || st.uid() != 0 || st.mode() & 0o022 != 0 {
             return Err(io::Error::other("untrusted vNET writer lock directory"));
         }
-        let file = fs::OpenOptions::new()
+        let lock_path = dir.join(router_namespace_name(network));
+        let file = match fs::OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
+            .create_new(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join(router_namespace_name(network)))?;
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+            .open(&lock_path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let existing = fs::symlink_metadata(&lock_path)?;
+                if !trusted_network_writer_lock(&existing) {
+                    return Err(io::Error::other("untrusted vNET writer lock file"));
+                }
+                fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+                    .open(&lock_path)?
+            }
+            Err(error) => return Err(error),
+        };
+        let lock_metadata = file.metadata()?;
+        if !trusted_network_writer_lock(&lock_metadata) {
+            return Err(io::Error::other("untrusted vNET writer lock file"));
+        }
         loop {
             // The file descriptor stays open until the caller drops the guard.
             if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
@@ -373,6 +396,15 @@ mod linux {
                 return Err(error);
             }
         }
+    }
+
+    fn trusted_network_writer_lock(metadata: &fs::Metadata) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        metadata.is_file()
+            && metadata.uid() == 0
+            && metadata.mode() & 0o7777 == 0o600
+            && metadata.nlink() == 1
     }
 
     fn resolver_path(endpoint: &Endpoint) -> std::path::PathBuf {
