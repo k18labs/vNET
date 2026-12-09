@@ -129,6 +129,35 @@ action = "allow"
             .args(args))
     }
 
+    fn diagnostics(&self, interface: &str) -> String {
+        let router = vnet_dataplane::router_namespace_name(&self.name);
+        let output = |program: &str, args: &[&str]| {
+            let result = Command::new(program).args(args).output().unwrap();
+            format!(
+                "$ {program} {}\nstatus: {}\n{}{}",
+                args.join(" "),
+                result.status,
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            )
+        };
+        [
+            output("ip", &["-n", &router, "-6", "addr", "show"]),
+            output(
+                "ip",
+                &["-n", &router, "-6", "route", "show", "table", "all"],
+            ),
+            output("ip", &["netns", "exec", &router, "wg", "show", interface]),
+            output(
+                "ip",
+                &[
+                    "netns", "exec", &router, "nft", "list", "table", "inet", "vnet",
+                ],
+            ),
+        ]
+        .join("\n")
+    }
+
     fn workload_namespace(&self) -> String {
         run(self
             .command()
@@ -288,9 +317,13 @@ fn ipv6_workload_traffic_uses_encrypted_overlay_and_denies_reverse_initiation() 
     let allowed = ping(&left_workload, &right_address);
     assert!(
         allowed.status.success(),
-        "authorized IPv6 ping failed:\n{}\n{}",
+        "authorized IPv6 ping failed:\n{}\n{}\nLEFT ROUTER:\n{}\nRIGHT ROUTER:\n{}\nLEFT WORKLOAD ROUTES:\n{}\nRIGHT WORKLOAD ROUTES:\n{}",
         String::from_utf8_lossy(&allowed.stdout),
-        String::from_utf8_lossy(&allowed.stderr)
+        String::from_utf8_lossy(&allowed.stderr),
+        left.diagnostics("vnet-wg0"),
+        right.diagnostics(&suffix_interface),
+        run(Command::new("ip").args(["-n", &left_workload, "-6", "route", "show"])),
+        run(Command::new("ip").args(["-n", &right_workload, "-6", "route", "show"])),
     );
     let left_transfer = left.exec("wg", &["show", "vnet-wg0", "transfer"]);
     assert!(
