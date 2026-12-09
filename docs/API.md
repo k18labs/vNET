@@ -20,6 +20,28 @@ cargo run -p vnet-cli --bin vnetd -- \
 
 `vnetd` rejects a non-loopback listen address unless mutual TLS is configured. The token is never printed. Unix token files accessible by group or other users are rejected. On Windows, apply an ACL that grants access only to the daemon and its API clients.
 
+The existing `--api-token-file` credential remains a full administrator. To give other API clients limited access, pass `--admin-credentials-file /etc/vnet/admin-credentials.toml` (or set `VNET_ADMIN_CREDENTIALS_FILE`). On Unix, this optional file must be a regular, non-symlink file owned by the `vnetd` user with mode `0600` or stricter. The daemon refuses it on non-Unix hosts because it cannot verify those ownership and mode rules there. The file is limited to 64 KiB and 64 credentials.
+
+Credentials are loaded when `vnetd` starts. Changes to the file take effect after restarting the daemon; live reload is not supported.
+
+Use one `[[credentials]]` table per token. Tokens must be unique, printable ASCII, and at least 32 bytes. Scopes are `read`, `network_write`, and `identity_admin`; a credential may have more than one scope. Example (replace the sample values with independently generated secrets):
+
+```toml
+[[credentials]]
+token = "replace-with-a-unique-read-token-at-least-32-bytes"
+scopes = ["read"]
+
+[[credentials]]
+token = "replace-with-a-unique-network-token-at-least-32-bytes"
+scopes = ["read", "network_write"]
+
+[[credentials]]
+token = "replace-with-a-unique-identity-token-at-least-32-bytes"
+scopes = ["identity_admin"]
+```
+
+Install it for a root-run daemon with `sudo install -o root -g root -m 600 admin-credentials.toml /etc/vnet/admin-credentials.toml`. `read` permits non-identity `GET` and `HEAD` routes. `network_write` permits network, endpoint, and peering mutations across all networks; it is global and is not restricted to a named network. `identity_admin` permits the `/v1/identity/*` routes, including reads. Combine scopes when a client needs both ordinary reads and identity administration. A recognized token missing the route's scope gets `403 insufficient_scope`; a missing or unknown token remains `401`. The original API token continues to bypass scope checks as full admin. mTLS agent routes remain certificate-fingerprint scoped and do not use these administrator credentials.
+
 ### Local privileged helper
 
 For local Linux `vnet apply`, `vnet network delete`, endpoint create/delete, and exposure add/remove, run the root-owned `vnet-helper` service. These commands can run as the configured operator account: the CLI persists desired state, releases its publication lock, then sends a bounded request over a Unix socket. The helper checks the connecting UID and network namespace, revalidates the exact stored revision, reconciles it, and acknowledges only that revision. Endpoint deletion keeps its cleanup tombstone if reconciliation fails, so a later `vnet apply` can retry. If the socket is missing or has no listener, a root CLI falls back to direct reconciliation under the same network and publication locks; non-root callers fail. Root fallback does not apply to permission or path errors, timeouts, authentication failures, malformed responses, or helper errors. Workload launch with `vnet run` and overlay reconciliation still require root or equivalent Linux capabilities. Remote-authority publications continue through the controller and agent path without this local helper.
@@ -69,6 +91,8 @@ Authorization: Bearer <token>
 
 The unauthenticated `GET /healthz` endpoint returns `{"status":"ok","api":"v1"}`. Management request bodies are limited to 64 KiB.
 Every response carries an `X-Request-ID`. Clients may supply a 1–128 character safe ASCII ID; invalid IDs receive `400`. Mutations use `If-Match` revisions and responses expose numeric revisions as quoted ETags.
+
+For scoped credentials, the API requires `read` for non-identity reads, `network_write` for network, endpoint, and peering writes, and `identity_admin` for every `/v1/identity/*` route. This first version uses global network-write authority because network creation/update carries its resource name in the request body; it does not claim per-network authorization.
 
 Authenticated mutations use process-local fixed-window limits shared by all clients of this loopback daemon. Ordinary `POST`, `PUT`, `PATCH`, and `DELETE` requests are limited to 120 requests per 60 seconds. Enrollment-token issuance and consumption (`POST /v1/identity/enrollments` and `POST /v1/identity/enroll`) share a stricter bucket of 10 requests per 60 seconds and do not consume the ordinary bucket. Limits reset when `vnetd` restarts and are not coordinated across processes. `GET` and health requests are not limited. A rejected request returns `429`, the stable error code `rate_limit_exceeded`, and a `Retry-After` header containing whole seconds.
 

@@ -16,6 +16,7 @@ use axum::{
 };
 use serde::Deserialize;
 use std::{
+    collections::BTreeSet,
     fmt,
     sync::{
         Arc, Mutex,
@@ -154,6 +155,7 @@ impl RateLimiter {
 #[derive(Clone)]
 struct AccessState {
     token: ApiToken,
+    additional_credentials: Arc<[AdminCredential]>,
     limiter: RateLimiter,
 }
 
@@ -183,7 +185,74 @@ impl ApiToken {
     fn authorizes(&self, supplied: &[u8]) -> bool {
         supplied.len() == self.bearer.len() && bool::from(supplied.ct_eq(self.bearer.as_ref()))
     }
+
+    fn same_token(&self, other: &Self) -> bool {
+        self.bearer.len() == other.bearer.len()
+            && bool::from(self.bearer.ct_eq(other.bearer.as_ref()))
+    }
 }
+
+/// Coarse permissions granted to an additional management API credential.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum AdminScope {
+    Read,
+    NetworkWrite,
+    IdentityAdmin,
+}
+
+/// An additional bearer credential with a deliberately limited set of scopes.
+#[derive(Clone)]
+pub struct AdminCredential {
+    token: ApiToken,
+    scopes: BTreeSet<AdminScope>,
+}
+
+impl AdminCredential {
+    pub fn new(
+        token: impl AsRef<str>,
+        scopes: impl IntoIterator<Item = AdminScope>,
+    ) -> Result<Self, AdminCredentialError> {
+        let scopes: Vec<_> = scopes.into_iter().collect();
+        if scopes.is_empty() {
+            return Err(AdminCredentialError::EmptyScopes);
+        }
+        let scope_count = scopes.len();
+        let scopes: BTreeSet<_> = scopes.into_iter().collect();
+        if scopes.len() != scope_count {
+            return Err(AdminCredentialError::DuplicateScope);
+        }
+        Ok(Self {
+            token: ApiToken::new(token).map_err(AdminCredentialError::InvalidToken)?,
+            scopes,
+        })
+    }
+
+    fn allows(&self, scope: AdminScope) -> bool {
+        self.scopes.contains(&scope)
+    }
+}
+
+#[derive(Debug)]
+pub enum AdminCredentialError {
+    InvalidToken(TokenError),
+    EmptyScopes,
+    DuplicateScope,
+    DuplicateToken,
+}
+
+impl fmt::Display for AdminCredentialError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidToken(error) => write!(f, "invalid admin credential token: {error}"),
+            Self::EmptyScopes => f.write_str("admin credential must have at least one scope"),
+            Self::DuplicateScope => f.write_str("admin credential scopes must be unique"),
+            Self::DuplicateToken => f.write_str("admin credential tokens must be unique"),
+        }
+    }
+}
+
+impl std::error::Error for AdminCredentialError {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenError {
@@ -235,6 +304,24 @@ pub fn router_with_identity(store: Store, identity: IdentityStore, token: ApiTok
     router_with_identity_and_rate_limits(store, identity, token, RateLimitConfig::default())
 }
 
+/// Builds the administrator API with additional scoped bearer credentials.
+/// The original token remains a full administrator for compatibility.
+pub fn router_with_admin_credentials(
+    store: Store,
+    identity: IdentityStore,
+    token: ApiToken,
+    additional_credentials: Vec<AdminCredential>,
+) -> Result<Router, AdminCredentialError> {
+    router_with_publication_lock_and_credentials(
+        store,
+        identity,
+        token,
+        PublicationLock::default(),
+        None,
+        additional_credentials,
+    )
+}
+
 /// Builds the administrator API plus the separate mTLS-only agent router.
 /// The caller must add the verified TLS fingerprint extension middleware to the
 /// resulting router and must not expose this variant over plaintext HTTP.
@@ -264,6 +351,29 @@ pub fn router_with_publication_lock(
     lock: PublicationLock,
     agents: Option<agent::AgentApiConfig>,
 ) -> Router {
+    router_with_publication_lock_and_credentials(store, identity, token, lock, agents, Vec::new())
+        .expect("no additional credentials cannot conflict")
+}
+
+/// Builds the administrator API with extra scoped credentials. The `token` argument
+/// remains the compatibility super-admin credential and always has every scope.
+pub fn router_with_publication_lock_and_credentials(
+    store: Store,
+    identity: IdentityStore,
+    token: ApiToken,
+    lock: PublicationLock,
+    agents: Option<agent::AgentApiConfig>,
+    additional_credentials: Vec<AdminCredential>,
+) -> Result<Router, AdminCredentialError> {
+    for (index, credential) in additional_credentials.iter().enumerate() {
+        if token.same_token(&credential.token)
+            || additional_credentials[..index]
+                .iter()
+                .any(|earlier| earlier.token.same_token(&credential.token))
+        {
+            return Err(AdminCredentialError::DuplicateToken);
+        }
+    }
     let agent_routes = agents.map(|config| agent::router(store.clone(), identity.clone(), config));
     let admin = build_router(
         store,
@@ -271,15 +381,23 @@ pub fn router_with_publication_lock(
         token,
         RateLimitConfig::default(),
         lock,
+        additional_credentials,
     );
-    match agent_routes {
+    Ok(match agent_routes {
         Some(routes) => admin.merge(routes),
         None => admin,
-    }
+    })
 }
 
 pub fn router_with_rate_limits(store: Store, token: ApiToken, limits: RateLimitConfig) -> Router {
-    build_router(store, None, token, limits, PublicationLock::default())
+    build_router(
+        store,
+        None,
+        token,
+        limits,
+        PublicationLock::default(),
+        Vec::new(),
+    )
 }
 
 pub fn router_with_identity_and_rate_limits(
@@ -294,6 +412,7 @@ pub fn router_with_identity_and_rate_limits(
         token,
         limits,
         PublicationLock::default(),
+        Vec::new(),
     )
 }
 
@@ -303,6 +422,7 @@ fn build_router(
     token: ApiToken,
     limits: RateLimitConfig,
     authority_publication_lock: PublicationLock,
+    additional_credentials: Vec<AdminCredential>,
 ) -> Router {
     let mut api = Router::new()
         .route("/v1/networks", get(networks).post(apply_network))
@@ -366,6 +486,7 @@ fn build_router(
         .route_layer(middleware::from_fn_with_state(
             AccessState {
                 token,
+                additional_credentials: additional_credentials.into(),
                 limiter: RateLimiter::new(limits),
             },
             authorize,
@@ -428,30 +549,84 @@ async fn authorize(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let authorized = request
+    let supplied = request
         .headers()
         .get(header::AUTHORIZATION)
-        .is_some_and(|value| access.token.authorizes(value.as_bytes()));
-    if authorized {
-        if let Some(class) = limit_class(request.method(), request.uri().path())
-            && let Err(retry_after) = access.limiter.check(class)
-        {
-            return (
-                StatusCode::TOO_MANY_REQUESTS,
-                [(header::RETRY_AFTER, retry_after.to_string())],
-                Json(serde_json::json!({"error":{"code":"rate_limit_exceeded","message":"authenticated mutation rate limit exceeded"}})),
-            )
-                .into_response();
-        }
-        return next.run(request).await;
+        .map(HeaderValue::as_bytes);
+    let Some(supplied) = supplied else {
+        return authentication_required();
+    };
+    if access.token.authorizes(supplied) {
+        return authorize_scoped_request(&access, request, next).await;
     }
 
+    let required = required_scope(request.method(), request.uri().path());
+    let Some(credential) = access
+        .additional_credentials
+        .iter()
+        .find(|credential| credential.token.authorizes(supplied))
+    else {
+        return authentication_required();
+    };
+    if credential.allows(required) {
+        return authorize_scoped_request(&access, request, next).await;
+    }
+
+    (
+        StatusCode::FORBIDDEN,
+        Json(serde_json::json!({
+            "error": {
+                "code": "insufficient_scope",
+                "message": format!("credential does not include the {} scope", scope_name(required))
+            }
+        })),
+    )
+        .into_response()
+}
+
+async fn authorize_scoped_request(
+    access: &AccessState,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Some(class) = limit_class(request.method(), request.uri().path())
+        && let Err(retry_after) = access.limiter.check(class)
+    {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(serde_json::json!({"error":{"code":"rate_limit_exceeded","message":"authenticated mutation rate limit exceeded"}})),
+        )
+            .into_response();
+    }
+    next.run(request).await
+}
+
+fn authentication_required() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         [(header::WWW_AUTHENTICATE, "Bearer")],
         Json(serde_json::json!({"error":"authentication required"})),
     )
         .into_response()
+}
+
+fn required_scope(method: &Method, path: &str) -> AdminScope {
+    if path.starts_with("/v1/identity/") {
+        AdminScope::IdentityAdmin
+    } else if matches!(*method, Method::GET | Method::HEAD) {
+        AdminScope::Read
+    } else {
+        AdminScope::NetworkWrite
+    }
+}
+
+fn scope_name(scope: AdminScope) -> &'static str {
+    match scope {
+        AdminScope::Read => "read",
+        AdminScope::NetworkWrite => "network_write",
+        AdminScope::IdentityAdmin => "identity_admin",
+    }
 }
 
 fn limit_class(method: &Method, path: &str) -> Option<LimitClass> {
@@ -1371,6 +1546,29 @@ mod tests {
         )
     }
 
+    fn scoped_router() -> Router {
+        router_with_admin_credentials(
+            Store::in_memory().unwrap(),
+            IdentityStore::in_memory().unwrap(),
+            ApiToken::new(TOKEN).unwrap(),
+            vec![
+                AdminCredential::new("read-token-0123456789abcdef0123456789", [AdminScope::Read])
+                    .unwrap(),
+                AdminCredential::new(
+                    "network-token-0123456789abcdef012345",
+                    [AdminScope::NetworkWrite],
+                )
+                .unwrap(),
+                AdminCredential::new(
+                    "identity-token-0123456789abcdef012345",
+                    [AdminScope::IdentityAdmin],
+                )
+                .unwrap(),
+            ],
+        )
+        .unwrap()
+    }
+
     fn network_body() -> &'static str {
         r#"{"network":{"name":"production","cidr":"10.100.0.0/16"},"subnets":[{"name":"frontend","cidr":"10.100.1.0/24"}]}"#
     }
@@ -1379,6 +1577,132 @@ mod tests {
         builder
             .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
             .header(header::CONTENT_TYPE, "application/json")
+    }
+
+    fn authorized_as(
+        builder: axum::http::request::Builder,
+        token: &str,
+    ) -> axum::http::request::Builder {
+        builder
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+    }
+
+    #[tokio::test]
+    async fn admin_credentials_are_limited_to_their_configured_scopes() {
+        const READ: &str = "read-token-0123456789abcdef0123456789";
+        const NETWORK_WRITE: &str = "network-token-0123456789abcdef012345";
+        const IDENTITY_ADMIN: &str = "identity-token-0123456789abcdef012345";
+
+        let app = scoped_router();
+        let read = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::get("/v1/networks"), READ)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+
+        let read_identity = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::get("/v1/identity/networks/production/peers"), READ)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_identity.status(), StatusCode::FORBIDDEN);
+
+        let read_write = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::post("/v1/networks"), READ)
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_write.status(), StatusCode::FORBIDDEN);
+
+        let write = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::post("/v1/networks"), NETWORK_WRITE)
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(write.status(), StatusCode::ACCEPTED);
+
+        let network_credential_issue = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::post("/v1/identity/enrollments"), NETWORK_WRITE)
+                    .body(Body::from(
+                        r#"{"network":"production","identity":"node-a","prefixes":["10.100.0.0/24"],"expiresInSeconds":300}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(network_credential_issue.status(), StatusCode::FORBIDDEN);
+
+        let identity_read = app
+            .clone()
+            .oneshot(
+                authorized_as(
+                    Request::get("/v1/identity/networks/production/peers"),
+                    IDENTITY_ADMIN,
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(identity_read.status(), StatusCode::OK);
+
+        let identity_write = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::post("/v1/identity/enrollments"), IDENTITY_ADMIN)
+                    .body(Body::from(
+                        r#"{"network":"production","identity":"node-a","prefixes":["10.100.0.0/24"],"expiresInSeconds":300}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(identity_write.status(), StatusCode::CREATED);
+
+        let unknown_bearer = app
+            .clone()
+            .oneshot(
+                authorized_as(
+                    Request::get("/v1/networks"),
+                    "unknown-token-0123456789abcdef012345",
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown_bearer.status(), StatusCode::UNAUTHORIZED);
+
+        let legacy_admin = app
+            .oneshot(
+                authorized(Request::post("/v1/networks/production/endpoints"))
+                    .header(header::IF_MATCH, "1")
+                    .body(Body::from(r#"{"subnet":"frontend","name":"web"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_admin.status(), StatusCode::CREATED);
     }
 
     #[tokio::test]
@@ -1704,6 +2028,22 @@ mod tests {
         assert!(ApiToken::new("short").is_err());
         assert!(ApiToken::new(format!("{}\nextra", TOKEN)).is_err());
         assert!(ApiToken::new(TOKEN).is_ok());
+    }
+
+    #[test]
+    fn scoped_credentials_require_unique_nonempty_scopes_and_tokens() {
+        assert!(AdminCredential::new(TOKEN, []).is_err());
+        assert!(AdminCredential::new(TOKEN, [AdminScope::Read, AdminScope::Read]).is_err());
+        let duplicate_root = router_with_admin_credentials(
+            Store::in_memory().unwrap(),
+            IdentityStore::in_memory().unwrap(),
+            ApiToken::new(TOKEN).unwrap(),
+            vec![AdminCredential::new(TOKEN, [AdminScope::Read]).unwrap()],
+        );
+        assert!(matches!(
+            duplicate_root,
+            Err(AdminCredentialError::DuplicateToken)
+        ));
     }
 
     #[tokio::test]
