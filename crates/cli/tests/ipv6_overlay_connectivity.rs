@@ -231,7 +231,6 @@ fn overlay_command(
     key_file: &Path,
     address: &str,
     port: u16,
-    mtu: u32,
     interface: Option<&str>,
 ) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_vnet"));
@@ -248,14 +247,7 @@ fn overlay_command(
         ])
         .arg("--private-key-file")
         .arg(key_file)
-        .args([
-            "--address",
-            address,
-            "--listen-port",
-            &port.to_string(),
-            "--mtu",
-            &mtu.to_string(),
-        ]);
+        .args(["--address", address, "--listen-port", &port.to_string()]);
     if let Some(interface) = interface {
         command.args(["--interface", interface]);
     }
@@ -317,26 +309,28 @@ fn ipv6_workload_traffic_uses_encrypted_overlay_and_denies_reverse_initiation() 
     drop(sockets);
 
     let suffix_interface = format!("v6wg{suffix}");
-    successful_output(&mut overlay_command(
+    let mut left_overlay = overlay_command(
         &left_db,
         &left_name,
         "left",
         &left_key_file,
         "192.0.2.9/32",
         left_endpoint.port(),
-        1500,
         None,
-    ));
-    successful_output(&mut overlay_command(
+    );
+    left_overlay.args(["--mtu", "1500"]);
+    successful_output(&mut left_overlay);
+    let mut right_overlay = overlay_command(
         &right_db,
         &right_name,
         "right",
         &right_key_file,
         "192.0.2.10/32",
         right_endpoint.port(),
-        1500,
         Some(&suffix_interface),
-    ));
+    );
+    right_overlay.args(["--mtu", "1500"]);
+    successful_output(&mut right_overlay);
 
     let route = left.exec("ip", &["-6", "route", "get", &right_address]);
     assert!(
