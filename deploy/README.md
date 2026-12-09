@@ -2,8 +2,10 @@
 
 These systemd units are starting points for a single Linux host. Build release
 binaries with `cargo build --locked --workspace --release`, then install
-`vnet`, `vnetd`, `vnet-agent`, and (when using local privileged reconciliation)
-`vnet-helper` in `/usr/local/sbin`.
+`vnet` in `/usr/bin` and `vnetd`, `vnet-agent`, and (when using local
+privileged reconciliation) `vnet-helper` in `/usr/sbin`. An experimental Debian
+package can be built with `bash packaging/deb/build.sh`; see
+[`packaging/deb/README.md`](../packaging/deb/README.md).
 
 Create the `vnet-operator` account (UID 1001 in the example) and
 `vnet-operators` group (GID 2001 in the example). This is the unprivileged

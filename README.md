@@ -88,7 +88,7 @@ For locally managed routers, rerun reconciliation on each participating host aft
 
 See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage and current verification evidence.
 
-Linux systemd deployment templates and setup guidance are in [deploy](deploy/README.md). They provide a starting point for installing the controller, local agent, and optional privileged helper; signed distribution packages and production hardening remain future work.
+Linux systemd deployment templates and setup guidance are in [deploy](deploy/README.md). An experimental Debian `amd64` package can be built with [packaging/deb](packaging/deb/README.md); signed distribution repositories, broader architecture and distribution coverage, and production hardening remain future work.
 
 ## Security
 

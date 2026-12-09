@@ -45,7 +45,7 @@ The Linux `vnet-agent` can pull and validate controller snapshots over mTLS, per
 | v0.3 WireGuard, node enrollment, remote agents | In progress | Manual and remote-agent overlay reconciliation work on Linux. mTLS pull/status, node-scoped agent credentials, coarse and per-network administrator scopes, generation-fenced node snapshots, endpoint assignment, a fail-closed lease gate and bounded automatic policy/WireGuard application exist; physical multi-host acceptance remains |
 | v0.4 private DNS, NAT, ingress, integrations | In progress | Private UDP/TCP A/AAAA DNS, explicitly authorized IPv4 NAT, routed IPv6 gateway egress, gateway-owned TCP/UDP ingress exposure, and directly approved peering with bilateral policy enforcement exist; physical multi-host acceptance and container/VM adapters remain |
 | v0.5 metrics and diagnostics | Partial | `doctor` prerequisite diagnostics, stored-state `vnet stats` counts, live nftables policy packet/byte counters, and Prometheus text output exist; scrape endpoints, broader observability and optional acceleration remain |
-| v1.0 HA, stable API, packaging, security review | Not implemented | systemd deployment templates and operator setup notes exist; OS packages, HA, signed/reproducible builds, API stability and independent security review remain |
+| v1.0 HA, stable API, packaging, security review | Not implemented | systemd deployment templates, operator setup notes and an experimental Debian package build exist; HA, signed/reproducible distribution, wider OS packages, API stability and independent security review remain |
 
 ## Verification evidence
 

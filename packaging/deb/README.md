@@ -1,0 +1,29 @@
+# Experimental Debian package
+
+Build a local package from the locked Rust workspace:
+
+```sh
+bash packaging/deb/build.sh
+```
+
+The builder supports native Debian `amd64` and `arm64` hosts; CI currently emits
+an `amd64` artifact only. It installs the CLI, controller,
+local agent, optional privileged helper, systemd units, and default configuration.
+First install creates the `vnet-operator` account and `vnet-operators` group,
+provisions `/var/lib/vnet` with the required setgid permissions, and creates an
+owner-only API token at `/etc/vnet/api.token`. The API binds to loopback by
+default. The `vnetd` and local agent units are enabled and started by package
+installation when systemd is available. The privileged helper is installed but
+is not enabled automatically; provision and verify its database before enabling
+`vnet-helper.service`.
+
+Configuration under `/etc/default` is preserved by dpkg upgrades. Inspect it
+before enabling a non-loopback API listener or remote agent authority. Runtime
+dependencies include `iproute2`, `nftables`, `conntrack`, and `wireguard-tools`.
+The package does not configure a firewall, create public listeners, or enable
+gateway access implicitly.
+
+This is an initial packaging path. It does not provide signed repositories,
+package reproducibility attestation, RPM packages, or a supported-distribution
+matrix. See [the deployment guide](../../deploy/README.md) and
+[`docs/IMPLEMENTATION_STATUS.md`](../../docs/IMPLEMENTATION_STATUS.md).

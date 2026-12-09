@@ -8,6 +8,23 @@ permissions:
   contents: read
 
 jobs:
+  package-deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build experimental Debian package
+        run: bash packaging/deb/build.sh
+      - name: Verify package contents and scripts
+        run: |
+          package="$(find target/packages -maxdepth 1 -name '*.deb' -print -quit)"
+          test -n "$package"
+          bash packaging/deb/verify.sh "$package"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vnet-debian-amd64
+          path: target/packages/*.deb
+          if-no-files-found: error
   rust:
     runs-on: ubuntu-latest
     steps:
