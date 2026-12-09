@@ -38,20 +38,21 @@ name = "bench"
 cidr = "10.248.1.0/24"
 EOF
 
-"$bin" --db "$db" apply "$tmp/network.toml" >/dev/null
-python3 - "$bin" "$db" "$network" "$iterations" <<'PY'
+python3 - "$bin" "$db" "$network" "$tmp/network.toml" "$iterations" <<'PY'
 import math
 import subprocess
 import sys
 import time
 
-binary, database, network, iterations = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+binary, database, network, config, iterations = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
 samples_ms = []
 for index in range(iterations):
+    subprocess.run([binary, "--db", database, "apply", config], check=True, stdout=subprocess.DEVNULL)
     command = [binary, "--db", database, "endpoint", "create", network, "bench", f"endpoint-{index}"]
     started = time.perf_counter_ns()
     subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
     samples_ms.append((time.perf_counter_ns() - started) / 1_000_000)
+    subprocess.run([binary, "--db", database, "network", "delete", network], check=True, stdout=subprocess.DEVNULL)
 
 ordered = sorted(samples_ms)
 def percentile(value):
