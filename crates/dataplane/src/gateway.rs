@@ -516,8 +516,7 @@ fn endpoint_route_ready(
         &["-j", family, "-n", &namespace, "route", "show", "default"],
     )?;
     let (gateway, _, _) = super::transit_pair(endpoint)?;
-    let present = endpoint_routes_ready(endpoint, &gateway.to_string(), expected, &output.stdout)?;
-    Ok(expected == present)
+    endpoint_routes_ready(endpoint, &gateway.to_string(), expected, &output.stdout)
 }
 
 fn endpoint_routes_ready(
