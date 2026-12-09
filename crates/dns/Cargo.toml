@@ -9,5 +9,9 @@ rust-version.workspace = true
 [dependencies]
 hickory-proto = { version = "=0.26.1", default-features = false }
 ipnet.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+serde_json.workspace = true

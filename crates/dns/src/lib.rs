@@ -1,6 +1,4 @@
-//! Network-scoped private DNS registry primitives.
-//!
-//! This is a registry layer for a future server adapter, not a DNS packet codec.
+//! Network-scoped private DNS registry, control messages, and authoritative server.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -8,6 +6,12 @@ use std::{
 };
 use thiserror::Error;
 
+mod control;
+pub use control::{
+    DNS_CONTROL_VERSION, DnsControlError, DnsControlOperation, DnsControlRequest,
+    DnsControlResponse, DnsControlResult, DnsEndpointSnapshot, REGISTRY_SNAPSHOT_VERSION,
+    RegistrySnapshot, ValidatedDnsControlOperation,
+};
 mod server;
 pub use server::{AuthoritativeServer, ServerError};
 
@@ -321,6 +325,226 @@ mod tests {
             ips.iter().map(|v| IpAddr::from_str(v).unwrap()),
         )
         .unwrap()
+    }
+
+    fn snapshot_fixture() -> RegistrySnapshot {
+        RegistrySnapshot {
+            version: REGISTRY_SNAPSHOT_VERSION,
+            network: "red".into(),
+            zone: "svc.internal.".into(),
+            endpoints: vec![DnsEndpointSnapshot {
+                endpoint_id: "one".into(),
+                name: "api.svc.internal.".into(),
+                addresses: vec!["10.0.0.7".parse().unwrap(), "fd00::7".parse().unwrap()],
+            }],
+        }
+    }
+
+    #[test]
+    fn snapshot_round_trip_preserves_single_network_and_dual_stack_answers() {
+        let snapshot = snapshot_fixture();
+        let mut red = Registry::from_snapshot(&snapshot).unwrap();
+        red.add_network("blue", n("other.internal."), ForwardingPolicy::Disabled)
+            .unwrap();
+        let snapshot_bytes = serde_json::to_vec(&red.snapshot_for("red").unwrap()).unwrap();
+        let parsed: RegistrySnapshot = serde_json::from_slice(&snapshot_bytes).unwrap();
+        assert_eq!(parsed, snapshot);
+        let rebuilt = Registry::from_snapshot(&parsed).unwrap();
+        let name = n("api.svc.internal.");
+        let answers = rebuilt.resolve("red", &name).unwrap();
+        assert_eq!(answers.a, ["10.0.0.7".parse::<Ipv4Addr>().unwrap()]);
+        assert_eq!(answers.aaaa, ["fd00::7".parse::<Ipv6Addr>().unwrap()]);
+        assert!(rebuilt.resolve("blue", &name).is_err());
+    }
+
+    #[test]
+    fn snapshot_rebuild_checks_data_and_reuses_registry_constraints() {
+        let snapshot = snapshot_fixture();
+        let mut invalid = snapshot.clone();
+        invalid.version += 1;
+        assert!(matches!(
+            Registry::from_snapshot(&invalid),
+            Err(DnsControlError::SnapshotVersion(_))
+        ));
+        let mut invalid = snapshot.clone();
+        invalid.network.clear();
+        assert!(matches!(
+            Registry::from_snapshot(&invalid),
+            Err(DnsControlError::EmptyNetwork)
+        ));
+        let mut invalid = snapshot.clone();
+        invalid.zone = "invalid".into();
+        assert!(Registry::from_snapshot(&invalid).is_err());
+
+        for name in ["api.SVC.internal.", "api.other.internal."] {
+            let mut invalid = snapshot.clone();
+            invalid.endpoints[0].name = name.into();
+            assert!(Registry::from_snapshot(&invalid).is_err());
+        }
+        for field in ["id", "address"] {
+            let mut invalid = snapshot.clone();
+            let mut second = DnsEndpointSnapshot {
+                endpoint_id: "two".into(),
+                name: "web.svc.internal.".into(),
+                addresses: vec!["10.0.0.8".parse().unwrap()],
+            };
+            if field == "id" {
+                second.endpoint_id = invalid.endpoints[0].endpoint_id.clone();
+            } else {
+                second.addresses = invalid.endpoints[0].addresses.clone();
+            }
+            invalid.endpoints.push(second);
+            assert!(Registry::from_snapshot(&invalid).is_err(), "{field}");
+        }
+        let mut invalid = snapshot;
+        let repeated = invalid.endpoints[0].addresses[0];
+        invalid.endpoints[0].addresses.push(repeated);
+        assert!(matches!(
+            Registry::from_snapshot(&invalid),
+            Err(DnsControlError::DuplicateEndpointAddress(_))
+        ));
+        invalid.endpoints[0].addresses.clear();
+        assert!(matches!(
+            Registry::from_snapshot(&invalid),
+            Err(DnsControlError::Registry(DnsError::EmptyAddresses(_)))
+        ));
+        invalid.endpoints[0].endpoint_id.clear();
+        assert!(matches!(
+            Registry::from_snapshot(&invalid),
+            Err(DnsControlError::EmptyEndpoint)
+        ));
+    }
+
+    #[test]
+    fn control_messages_validate_version_scope_and_acknowledgment() {
+        let snapshot = snapshot_fixture();
+        let request = DnsControlRequest {
+            version: DNS_CONTROL_VERSION,
+            request_id: 77,
+            network: "red".into(),
+            operation: DnsControlOperation::Replace(snapshot.clone()),
+        };
+        let bytes = serde_json::to_vec(&request).unwrap();
+        let decoded: DnsControlRequest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, request);
+        assert!(matches!(
+            decoded.validate_for("red").unwrap(),
+            ValidatedDnsControlOperation::Replace(_)
+        ));
+        assert!(decoded.validate_for("blue").is_err());
+
+        let mut invalid = request.clone();
+        invalid.version += 1;
+        assert!(invalid.validate_for("red").is_err());
+        let mut invalid = request.clone();
+        invalid.network.clear();
+        assert!(invalid.validate_for("").is_err());
+        let mut invalid = request.clone();
+        invalid.operation = DnsControlOperation::Replace(RegistrySnapshot {
+            network: "blue".into(),
+            ..snapshot
+        });
+        assert!(invalid.validate_for("red").is_err());
+
+        let response = DnsControlResponse {
+            version: DNS_CONTROL_VERSION,
+            request_id: 77,
+            network: "red".into(),
+            result: DnsControlResult::Applied,
+        };
+        let bytes = serde_json::to_vec(&response).unwrap();
+        let decoded: DnsControlResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, response);
+        decoded.validate_for(&request).unwrap();
+        for invalid in [
+            DnsControlResponse {
+                version: DNS_CONTROL_VERSION + 1,
+                ..response.clone()
+            },
+            DnsControlResponse {
+                request_id: 78,
+                ..response.clone()
+            },
+            DnsControlResponse {
+                network: "blue".into(),
+                ..response.clone()
+            },
+            DnsControlResponse {
+                result: DnsControlResult::Stopped,
+                ..response.clone()
+            },
+        ] {
+            assert!(invalid.validate_for(&request).is_err());
+        }
+
+        let stop = DnsControlRequest {
+            operation: DnsControlOperation::Stop,
+            ..request
+        };
+        let bytes = serde_json::to_vec(&stop).unwrap();
+        let decoded: DnsControlRequest = serde_json::from_slice(&bytes).unwrap();
+        assert!(matches!(
+            decoded.validate_for("red").unwrap(),
+            ValidatedDnsControlOperation::Stop
+        ));
+        let stopped = DnsControlResponse {
+            result: DnsControlResult::Stopped,
+            ..response
+        };
+        stopped.validate_for(&stop).unwrap();
+        let rejected = DnsControlResponse {
+            result: DnsControlResult::Rejected {
+                message: "invalid registry".into(),
+            },
+            ..stopped
+        };
+        let bytes = serde_json::to_vec(&rejected).unwrap();
+        let decoded: DnsControlResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded, rejected);
+        decoded.validate_for(&stop).unwrap();
+    }
+
+    #[test]
+    fn snapshot_export_requires_a_known_private_dns_scope_without_forwarding() {
+        let mut registry = Registry::new();
+        registry
+            .add_network(
+                "open",
+                n("open.internal."),
+                ForwardingPolicy::AllowZones([n("example.net.")].into_iter().collect()),
+            )
+            .unwrap();
+        assert!(matches!(
+            registry.snapshot_for("open"),
+            Err(DnsControlError::ForwardingEnabled)
+        ));
+        assert!(matches!(
+            registry.snapshot_for("missing"),
+            Err(DnsControlError::Registry(DnsError::UnknownNetwork(_)))
+        ));
+    }
+
+    #[test]
+    fn control_wire_messages_reject_unknown_fields_and_operations() {
+        let request = serde_json::json!({
+            "version": 1,
+            "request_id": 77,
+            "network": "red",
+            "operation": {"kind": "stop"},
+        });
+        assert!(serde_json::from_value::<DnsControlRequest>(request.clone()).is_ok());
+        for operation in [
+            serde_json::json!({"kind": "unknown"}),
+            serde_json::json!({"kind": "stop", "extra": true}),
+            serde_json::json!({"kind": "replace"}),
+        ] {
+            let mut invalid = request.clone();
+            invalid["operation"] = operation;
+            assert!(serde_json::from_value::<DnsControlRequest>(invalid).is_err());
+        }
+        let mut invalid = request;
+        invalid["extra"] = serde_json::json!(true);
+        assert!(serde_json::from_value::<DnsControlRequest>(invalid).is_err());
     }
 
     #[test]
