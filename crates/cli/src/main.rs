@@ -616,6 +616,7 @@ fn reconcile(store: &Store, network: &str) -> Result<()> {
 
 fn reconcile_local_with_helper(
     store: &Store,
+    publisher: &AuthorityPublisher,
     socket: &Path,
     network: &str,
     expected_revision: i64,
@@ -643,11 +644,23 @@ fn reconcile_local_with_helper(
         }
     }
 
-    helper_client::HelperClient::new(socket.to_path_buf()).reconcile(
+    match helper_client::HelperClient::new(socket.to_path_buf()).reconcile(
         network,
         expected_revision,
         expected_status.clone(),
-    )?;
+    ) {
+        Ok(_) => {}
+        Err(error) if root_fallback_allowed(&error, effective_uid()) => {
+            reconcile_local_direct(
+                store,
+                publisher,
+                network,
+                expected_revision,
+                &expected_status,
+            )?;
+        }
+        Err(error) => return Err(error.into()),
+    }
 
     match expected_status {
         vnet_helper_protocol::ReconcileStatus::Applied => {
@@ -667,9 +680,9 @@ fn reconcile_local_with_helper(
             );
         }
     }
-    let status = store
-        .reconciliation_status(network)?
-        .ok_or_else(|| anyhow::anyhow!("helper did not record reconciliation for `{network}`"))?;
+    let status = store.reconciliation_status(network)?.ok_or_else(|| {
+        anyhow::anyhow!("local reconciliation did not record status for `{network}`")
+    })?;
     anyhow::ensure!(
         status.desired_revision == expected_revision
             && status.observed_revision == expected_revision
@@ -679,8 +692,100 @@ fn reconcile_local_with_helper(
                     vnet_helper_protocol::ReconcileStatus::Applied => "applied",
                     vnet_helper_protocol::ReconcileStatus::Removed => "removed",
                 },
-        "helper reconciliation status for `{network}` does not match revision {expected_revision}"
+        "local reconciliation status for `{network}` does not match revision {expected_revision}"
     );
+    Ok(())
+}
+
+fn root_fallback_allowed(error: &helper_client::HelperClientError, effective_uid: u32) -> bool {
+    effective_uid == 0 && matches!(error, helper_client::HelperClientError::Unavailable)
+}
+
+#[cfg(target_os = "linux")]
+fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn effective_uid() -> u32 {
+    u32::MAX
+}
+
+fn reconcile_local_direct(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    network: &str,
+    expected_revision: i64,
+    expected_status: &vnet_helper_protocol::ReconcileStatus,
+) -> Result<()> {
+    // Preserve the global lock order used by helper and writer clients.
+    let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
+    let _publication = publisher.lock.acquire()?;
+    let state = store.desired_state(network)?.ok_or_else(|| {
+        anyhow::anyhow!("network `{network}` disappeared before direct reconcile")
+    })?;
+    anyhow::ensure!(
+        state.revision() == expected_revision,
+        "network `{network}` changed to revision {} before direct reconcile (expected {expected_revision})",
+        state.revision()
+    );
+    match (expected_status, state) {
+        (
+            vnet_helper_protocol::ReconcileStatus::Applied,
+            vnet_controller::DesiredState::Present(present),
+        ) => {
+            anyhow::ensure!(
+                present.config.network.name == network
+                    && present
+                        .endpoints
+                        .iter()
+                        .all(|endpoint| endpoint.network == network)
+                    && present
+                        .removed_endpoints
+                        .iter()
+                        .all(|endpoint| endpoint.network == network),
+                "stored desired state for `{network}` has inconsistent network names"
+            );
+            validate_config(&present.config)?;
+            writer.reconcile_with_removals(
+                &present.config,
+                &present.endpoints,
+                &present.removed_endpoints,
+            )?;
+            store.record_reconciliation(
+                network,
+                expected_revision,
+                expected_revision,
+                Some(expected_revision),
+                "applied",
+                None,
+            )?;
+            store.acknowledge_present(network, expected_revision)?;
+        }
+        (
+            vnet_helper_protocol::ReconcileStatus::Removed,
+            vnet_controller::DesiredState::Removed(removed),
+        ) => {
+            anyhow::ensure!(
+                removed
+                    .endpoints
+                    .iter()
+                    .all(|endpoint| endpoint.network == network),
+                "stored removal state for `{network}` has inconsistent endpoint names"
+            );
+            writer.remove_network(&removed.endpoints)?;
+            store.record_reconciliation(
+                network,
+                expected_revision,
+                expected_revision,
+                Some(expected_revision),
+                "removed",
+                None,
+            )?;
+            store.acknowledge_removed(network, expected_revision)?;
+        }
+        _ => anyhow::bail!("network `{network}` desired-state kind does not match operation"),
+    }
     Ok(())
 }
 
@@ -946,6 +1051,7 @@ fn main() -> Result<ExitCode> {
             if publisher.identity.is_none() {
                 reconcile_local_with_helper(
                     &store,
+                    &publisher,
                     &cli.helper_socket,
                     &result.network,
                     result.revision,
@@ -1115,6 +1221,7 @@ fn main() -> Result<ExitCode> {
             } else {
                 reconcile_local_with_helper(
                     &store,
+                    &publisher,
                     &cli.helper_socket,
                     &name,
                     removal.revision,
@@ -1316,6 +1423,24 @@ mod tests {
             missing("wg")
         ]));
         assert!(!local_network_available(&[missing("CAP_NET_ADMIN")]));
+    }
+
+    #[test]
+    fn helper_fallback_is_limited_to_unavailable_service_for_root() {
+        use helper_client::HelperClientError as Error;
+
+        assert!(root_fallback_allowed(&Error::Unavailable, 0));
+        assert!(!root_fallback_allowed(&Error::Unavailable, 1000));
+        for error in [
+            Error::Timeout,
+            Error::ConnectionFailed,
+            Error::MalformedResponse,
+            Error::InvalidResponse,
+            Error::UnexpectedReceipt,
+            Error::Service(vnet_helper_protocol::ProtocolError::Unauthorized),
+        ] {
+            assert!(!root_fallback_allowed(&error, 0));
+        }
     }
 
     fn config(name: &str) -> NetworkConfig {

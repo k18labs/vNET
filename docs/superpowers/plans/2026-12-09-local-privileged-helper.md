@@ -45,10 +45,10 @@
 
 **Files:** `.github/workflows/ci.yml`, `tests/integration/privileged_helper.sh`, `docs/IMPLEMENTATION_STATUS.md`.
 
-- [ ] Start the helper against the root-configured canonical DB and socket, apply a network through the authorized unprivileged client, inspect router state, induce drift and verify repair, then delete it through the client.
-- [ ] Verify remote-owned networks and unauthorized callers are rejected and host forwarding/firewall state is unchanged.
-- [ ] Ensure cleanup removes service process, socket, namespaces, and temporary state on success and failure.
-- [ ] Add the privileged integration to Linux CI; run it locally, workspace Clippy, formatting, and focused tests.
+- [x] Start the helper against the root-configured canonical DB and socket, apply a network through the authorized unprivileged client, inspect router state, induce drift and verify repair, then delete it through the client.
+- [x] Verify remote-owned networks and unauthorized callers are rejected and host forwarding/firewall state is unchanged.
+- [x] Ensure cleanup removes service process, socket, owned namespaces, markers, users/groups, and temporary state on success and failure.
+- [x] Add the privileged integration to Linux CI; run it locally, workspace Clippy, formatting, and focused tests.
 - [ ] Commit and push; confirm GitHub CI and CodeQL.
 
 ## Execution notes

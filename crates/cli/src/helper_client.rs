@@ -9,6 +9,7 @@ pub struct HelperClient {
 pub enum HelperClientError {
     Unavailable,
     Timeout,
+    ConnectionFailed,
     MalformedResponse,
     InvalidResponse,
     UnexpectedReceipt,
@@ -20,6 +21,7 @@ impl fmt::Display for HelperClientError {
         match self {
             Self::Unavailable => write!(formatter, "local helper is unavailable"),
             Self::Timeout => write!(formatter, "local helper timed out"),
+            Self::ConnectionFailed => write!(formatter, "failed to connect to local helper"),
             Self::MalformedResponse => {
                 write!(formatter, "local helper returned a malformed response")
             }
@@ -66,13 +68,7 @@ mod linux {
             expected_revision: i64,
             expected_status: ReconcileStatus,
         ) -> Result<Receipt, HelperClientError> {
-            let mut stream = UnixStream::connect(&self.socket).map_err(|error| {
-                if error.kind() == io::ErrorKind::TimedOut {
-                    HelperClientError::Timeout
-                } else {
-                    HelperClientError::Unavailable
-                }
-            })?;
+            let mut stream = UnixStream::connect(&self.socket).map_err(map_connect_error)?;
             let request = Request {
                 version: VERSION,
                 request_id: format!(
@@ -91,6 +87,16 @@ mod linux {
                 expected_status,
                 CLIENT_TIMEOUT,
             )
+        }
+    }
+
+    fn map_connect_error(error: io::Error) -> HelperClientError {
+        match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
+                HelperClientError::Unavailable
+            }
+            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => HelperClientError::Timeout,
+            _ => HelperClientError::ConnectionFailed,
         }
     }
 
@@ -243,6 +249,25 @@ mod linux {
                 .reconcile("blue", 1, ReconcileStatus::Applied)
                 .unwrap_err();
             assert_eq!(error, HelperClientError::Unavailable);
+        }
+
+        #[test]
+        fn only_missing_or_refused_socket_connects_enable_root_fallback() {
+            for kind in [io::ErrorKind::NotFound, io::ErrorKind::ConnectionRefused] {
+                let error = map_connect_error(io::Error::from(kind));
+                assert_eq!(error, HelperClientError::Unavailable);
+                assert!(crate::root_fallback_allowed(&error, 0));
+            }
+
+            for kind in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+                let error = map_connect_error(io::Error::from(kind));
+                assert_eq!(error, HelperClientError::Timeout);
+                assert!(!crate::root_fallback_allowed(&error, 0));
+            }
+
+            let error = map_connect_error(io::Error::from(io::ErrorKind::PermissionDenied));
+            assert_eq!(error, HelperClientError::ConnectionFailed);
+            assert!(!crate::root_fallback_allowed(&error, 0));
         }
 
         #[test]

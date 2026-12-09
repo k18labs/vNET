@@ -31,7 +31,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux networking tools
         run: sudo apt-get update && sudo apt-get install -y iproute2 nftables curl python3 iputils-ping wireguard-tools
-      - run: cargo build -p vnet-cli
+      - run: cargo build --locked -p vnet-cli -p vnet-helper
+      - name: Exercise privileged local helper with an unprivileged operator
+        run: sudo bash tests/integration/privileged_helper.sh target/debug/vnet target/debug/vnet-helper
       - name: Exercise local namespaces and firewall
         run: sudo bash tests/integration/local_network.sh target/debug/vnet
       - name: Exercise namespace-scoped private DNS

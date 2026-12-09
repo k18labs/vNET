@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$(id -u)" != 0 ]]; then
+  echo "run this integration test as root (it creates Linux network namespaces and temporary users)" >&2
+  exit 2
+fi
+
+cli_bin="${1:-target/debug/vnet}"
+helper_bin="${2:-target/debug/vnet-helper}"
+for binary in "$cli_bin" "$helper_bin"; do
+  [[ -x "$binary" ]] || { echo "binary is missing or not executable: $binary" >&2; exit 2; }
+done
+
+tag="$$"
+operator_group="vnetit${tag}g"
+operator_user="vnetit${tag}u"
+denied_user="vnetit${tag}x"
+network="vnetit${tag}"
+remote_network="vntrm${tag}"
+tmp="$(mktemp -d /var/tmp/vnet-helper-integration.XXXXXX)"
+db_dir="$tmp/state"
+db="$db_dir/vnet.db"
+socket_dir="/run/vnet-helper-it-$tag"
+socket="$socket_dir/helper.sock"
+socket_dir_created=false
+helper_pid=""
+group_created=false
+operator_created=false
+denied_created=false
+marker_path=""
+remote_marker_dir_created=false
+vnet_dir_created=false
+router_cleanup_allowed=false
+remote_router_cleanup_allowed=false
+phase="initializing"
+router_ns=""
+remote_router=""
+
+router_namespace() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+name = sys.argv[1].encode()
+digest = hashlib.sha256(len(name).to_bytes(8, "big") + name).digest()
+print("vnet-r-%016x" % int.from_bytes(digest[:8], "big"))
+PY
+}
+
+netns_reference_exists() {
+  local reference="/run/netns/$1"
+  [[ -e "$reference" || -L "$reference" ]]
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  if [[ "$status" != 0 && "${VNET_KEEP_INTEGRATION_TMP:-0}" == 1 ]]; then
+    echo "helper integration failed during phase: $phase" >&2
+  fi
+  if [[ -n "$marker_path" ]]; then rm -f -- "$marker_path"; fi
+  if [[ -n "$helper_pid" ]]; then
+    runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+      "$cli_bin" --db "$db" network delete "$remote_network" >/dev/null 2>&1 || true
+    runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+      "$cli_bin" --db "$db" network delete "$network" >/dev/null 2>&1 || true
+    kill "$helper_pid" 2>/dev/null || true
+    wait "$helper_pid" 2>/dev/null || true
+  fi
+  if [[ "$router_cleanup_allowed" == true ]] && netns_reference_exists "$router_ns"; then
+    ip netns del "$router_ns" 2>/dev/null || true
+  fi
+  if [[ "$remote_router_cleanup_allowed" == true ]] && netns_reference_exists "$remote_router"; then
+    ip netns del "$remote_router" 2>/dev/null || true
+  fi
+  if [[ "$denied_created" == true ]]; then userdel "$denied_user" >/dev/null 2>&1 || true; fi
+  if [[ "$operator_created" == true ]]; then userdel "$operator_user" >/dev/null 2>&1 || true; fi
+  if [[ "$group_created" == true ]]; then groupdel "$operator_group" >/dev/null 2>&1 || true; fi
+  if [[ -f "$tmp/host-ipv4-forwarding" ]]; then
+    local after_ipv4 after_ipv6
+    after_ipv4="$(sysctl -n net.ipv4.ip_forward)"
+    after_ipv6="$(sysctl -n net.ipv6.conf.all.forwarding)"
+    if [[ "$after_ipv4" != "$(cat "$tmp/host-ipv4-forwarding")" || "$after_ipv6" != "$(cat "$tmp/host-ipv6-forwarding")" ]]; then
+      echo "host forwarding sysctls changed during helper integration" >&2
+      status=1
+    fi
+    if ! nft -j list ruleset >"$tmp/host-firewall-after.json" 2>/dev/null; then
+      echo "could not read host nftables ruleset after helper integration" >&2
+      status=1
+    else
+      python3 - "$tmp/host-firewall-before.json" "$tmp/host-firewall-after.json" \
+        "$tmp/host-firewall-before-normalized.json" "$tmp/host-firewall-after-normalized.json" <<'PY'
+import json, sys
+
+def normalize(value):
+    if isinstance(value, dict):
+        return {key: normalize(item) for key, item in value.items() if key != "counter"}
+    if isinstance(value, list):
+        return [normalize(item) for item in value]
+    return value
+
+for source, destination in zip(sys.argv[1:3], sys.argv[3:5]):
+    with open(source) as stream:
+        normalized = normalize(json.load(stream))
+    with open(destination, "w") as stream:
+        json.dump(normalized, stream, sort_keys=True)
+PY
+      if ! cmp -s "$tmp/host-firewall-before-normalized.json" "$tmp/host-firewall-after-normalized.json"; then
+        echo "host nftables ruleset changed during helper integration (packet counters ignored)" >&2
+        diff -u "$tmp/host-firewall-before-normalized.json" "$tmp/host-firewall-after-normalized.json" >&2 || true
+        status=1
+      fi
+    fi
+  fi
+  if [[ "$socket_dir_created" == true ]]; then rm -rf -- "$socket_dir"; fi
+  if [[ "${VNET_KEEP_INTEGRATION_TMP:-0}" == 1 ]]; then
+    echo "preserved helper integration diagnostics at $tmp" >&2
+  else
+    rm -rf -- "$tmp"
+  fi
+  if [[ "$remote_marker_dir_created" == true ]]; then rmdir /var/lib/vnet/remote-routers 2>/dev/null || true; fi
+  if [[ "$vnet_dir_created" == true ]]; then rmdir /var/lib/vnet 2>/dev/null || true; fi
+  if [[ "$status" == 0 ]]; then
+    echo "privileged helper integration passed (allowlisted and denied UID, local apply, drift repair, remote-owned rejection, deletion, unchanged host forwarding/firewall)"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+chmod 755 "$tmp"
+router_ns="$(router_namespace "$network")"
+remote_router="$(router_namespace "$remote_network")"
+
+sysctl -n net.ipv4.ip_forward >"$tmp/host-ipv4-forwarding"
+sysctl -n net.ipv6.conf.all.forwarding >"$tmp/host-ipv6-forwarding"
+nft -j list ruleset >"$tmp/host-firewall-before.json"
+
+phase="create temporary operator accounts and provision database"
+groupadd "$operator_group"
+group_created=true
+operator_gid="$(getent group "$operator_group" | cut -d: -f3)"
+useradd --system --no-create-home --gid "$operator_gid" "$operator_user"
+operator_created=true
+useradd --system --no-create-home --gid "$operator_gid" "$denied_user"
+denied_created=true
+
+install -d -o root -g "$operator_gid" -m 2770 "$db_dir"
+install -o "$operator_user" -g "$operator_gid" -m 600 /dev/null "$db"
+[[ ! -e "$socket_dir" && ! -L "$socket_dir" ]] || { echo "refusing to replace preexisting helper runtime directory: $socket_dir" >&2; exit 1; }
+install -d -o root -g "$operator_gid" -m 750 "$socket_dir"
+socket_dir_created=true
+if [[ -L /var/lib/vnet ]]; then
+  echo "refusing to use symlinked /var/lib/vnet" >&2
+  exit 1
+fi
+if [[ ! -e /var/lib/vnet ]]; then
+  install -d -o root -g root -m 755 /var/lib/vnet
+  vnet_dir_created=true
+elif [[ ! -d /var/lib/vnet || "$(stat -c %u /var/lib/vnet)" != 0 ]] || (( (8#$(stat -c %a /var/lib/vnet) & 0022) != 0 )); then
+  echo "refusing to use untrusted /var/lib/vnet" >&2
+  exit 1
+fi
+if [[ -L /var/lib/vnet/remote-routers ]]; then
+  echo "refusing to use symlinked remote router ownership directory" >&2
+  exit 1
+fi
+if [[ ! -e /var/lib/vnet/remote-routers ]]; then
+  install -d -o root -g root -m 700 /var/lib/vnet/remote-routers
+  remote_marker_dir_created=true
+elif [[ ! -d /var/lib/vnet/remote-routers || "$(stat -c %u /var/lib/vnet/remote-routers)" != 0 || "$(stat -c %a /var/lib/vnet/remote-routers)" != 700 ]]; then
+  echo "refusing to use untrusted remote router ownership directory" >&2
+  exit 1
+fi
+
+operator_uid="$(id -u "$operator_user")"
+phase="start privileged helper"
+"$helper_bin" --database "$db" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" >"$tmp/helper.log" 2>&1 &
+helper_pid=$!
+for _ in $(seq 1 100); do
+  if [[ -S "$socket" && -e "$db.publication.lock" ]]; then break; fi
+  if ! kill -0 "$helper_pid" 2>/dev/null; then
+    cat "$tmp/helper.log" >&2
+    echo "vnet-helper exited before becoming ready" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+[[ -S "$socket" && -e "$db.publication.lock" ]] || { cat "$tmp/helper.log" >&2; echo "vnet-helper did not become ready" >&2; exit 1; }
+
+cat >"$tmp/allowed.toml" <<EOF
+[network]
+name = "$network"
+cidr = "10.249.0.0/16"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "workloads"
+cidr = "10.249.1.0/24"
+EOF
+chmod 644 "$tmp/allowed.toml"
+operator_uid="$(id -u "$operator_user")"
+run_operator() {
+  runuser -u "$operator_user" -- env \
+    VNET_PUBLICATION_LOCK_GID="$operator_gid" \
+    VNET_HELPER_SOCKET="$socket" \
+    "$cli_bin" --db "$db" "$@"
+}
+
+if netns_reference_exists "$router_ns"; then
+  echo "refusing to use preexisting router namespace: $router_ns" >&2
+  exit 1
+fi
+router_cleanup_allowed=true
+
+# A client in the helper socket group but outside the UID allowlist must be
+# rejected by SO_PEERCRED authorization before the request can reach SQLite.
+phase="reject UID outside the allowlist"
+cat >"$tmp/deny-probe.py" <<'PY'
+import json, socket, struct, sys
+sock = socket.socket(socket.AF_UNIX)
+sock.connect(sys.argv[1])
+body = json.dumps({"version": 1, "request_id": "unauthorized-probe", "operation": {"kind": "ReconcileNetwork", "network": "missing"}}).encode()
+sock.sendall(struct.pack("!I", len(body)) + body)
+def receive(count):
+    result = bytearray()
+    while len(result) < count:
+        chunk = sock.recv(count - len(result))
+        if not chunk:
+            raise SystemExit("helper closed before replying to unauthorized UID")
+        result.extend(chunk)
+    return bytes(result)
+size = struct.unpack("!I", receive(4))[0]
+reply = json.loads(receive(size))
+if "unauthorized" not in json.dumps(reply).lower():
+    raise SystemExit(f"unexpected unauthorized UID response: {reply!r}")
+PY
+chmod 644 "$tmp/deny-probe.py"
+runuser -u "$denied_user" -- python3 "$tmp/deny-probe.py" "$socket"
+
+# This authorized, unprivileged mutation proves that the helper UID allowlist,
+# shared DB permissions, bootstrap lock, host-netns check and dataplane path work.
+phase="apply network as allowlisted unprivileged operator"
+run_operator apply "$tmp/allowed.toml" >/dev/null
+ip netns exec "$router_ns" nft list table inet vnet >/dev/null
+
+# Remove the router policy to simulate drift. A same-network apply must restore it.
+phase="repair intentional router firewall drift"
+ip netns exec "$router_ns" nft delete table inet vnet
+run_operator apply "$tmp/allowed.toml" >/dev/null
+ip netns exec "$router_ns" nft list table inet vnet >/dev/null
+
+# Simulate a durable remote ownership claim. Local helper reconciliation must
+# reject it without making local dataplane changes; clear the marker before cleanup.
+phase="reject remote-owned network"
+if netns_reference_exists "$remote_router"; then
+  echo "refusing to use preexisting remote router namespace: $remote_router" >&2
+  exit 1
+fi
+remote_marker_candidate="/var/lib/vnet/remote-routers/${remote_router}.json"
+[[ ! -e "$remote_marker_candidate" && ! -L "$remote_marker_candidate" ]] || { echo "unexpected remote ownership marker already exists: $remote_marker_candidate" >&2; exit 1; }
+marker_path="$remote_marker_candidate"
+remote_router_cleanup_allowed=true
+printf '{"network":"%s","controller":"integration-controller","node":"integration-node"}\n' "$remote_network" >"$marker_path"
+chown root:root "$marker_path"
+chmod 600 "$marker_path"
+sed "s/name = \"$network\"/name = \"$remote_network\"/; s/10\.249\./10.248./g" "$tmp/allowed.toml" >"$tmp/remote.toml"
+chmod 644 "$tmp/remote.toml"
+if run_operator apply "$tmp/remote.toml" >"$tmp/remote-output.txt" 2>&1; then
+  echo "local helper unexpectedly reconciled a remotely owned network" >&2
+  exit 1
+fi
+grep -qi 'RemoteOwned\|remote-owned' "$tmp/remote-output.txt" || {
+  cat "$tmp/remote-output.txt" >&2
+  echo "remote-owned reconciliation failed for an unexpected reason" >&2
+  exit 1
+}
+rm -f -- "$marker_path"
+marker_path=""
+
+phase="delete networks through helper"
+run_operator network delete "$remote_network" >/dev/null
+run_operator network delete "$network" >/dev/null
+kill "$helper_pid" 2>/dev/null || true
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+
+# The EXIT trap performs final host-state assertions after cleanup as well.
