@@ -48,6 +48,8 @@ jobs:
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test -p vnet-overlay --lib linux_backend_establishes_encrypted_connectivity_between_namespaces -- --ignored
       - name: Exercise IPv6 PMTU handling across a routed underlay
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-overlay --lib linux_backend_propagates_ipv6_packet_too_big_from_routed_underlay -- --ignored --test-threads=1
+      - name: Exercise IPv4 PMTU handling across a routed underlay
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-overlay --lib linux_backend_propagates_ipv4_packet_too_big_from_routed_underlay -- --ignored --test-threads=1
       - name: Exercise manual overlay with workload policy and route recovery
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test overlay_connectivity -- --ignored --test-threads=1
       - name: Exercise encrypted IPv6 overlay policy
