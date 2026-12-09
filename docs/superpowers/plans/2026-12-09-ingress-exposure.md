@@ -17,6 +17,7 @@
 - “Configuration must reject unknown security-sensitive fields, invalid CIDRs, missing references and ambiguous policies.”
 - “Default deny; explicit deny takes precedence over allow.”
 - Only an address assigned to the configured uplink may be exposed; no wildcard address is inferred.
+- The external address must use the network's IP family and the target endpoint's family.
 - Do not add source NAT for ingress or TLS termination.
 
 ## Review Focus
@@ -39,9 +40,9 @@
 **Interfaces:**
 - Produce `IngressRuleSpec { endpoint: String, external_address: IpAddr, protocol: Protocol, external_port: u16, target_port: u16 }`.
 - Add `#[serde(default)] pub ingress: Vec<IngressRuleSpec>` to `GatewaySpec` so old schema-version-1 files deserialize unchanged.
-- `validate_config(&NetworkConfig)` rejects ingress on a disabled gateway, invalid endpoint names, non-unicast bind addresses, `Protocol::Any`/`Icmp`, duplicate `(external_address, protocol, external_port)` tuples, and ingress settings without an enabled gateway and uplink.
+- `validate_config(&NetworkConfig)` rejects ingress on a disabled gateway, invalid endpoint names, non-unicast bind addresses, external addresses outside the network's IP family, `Protocol::Any`/`Icmp`, duplicate `(external_address, protocol, external_port)` tuples, and ingress settings without an enabled gateway and uplink.
 
-- [ ] Add tests for valid IPv4/IPv6 TCP/UDP rules, omitted legacy `ingress`, duplicate tuple rejection, zero ports, invalid protocol/address/name, and disabled gateway rejection.
+- [ ] Add tests for valid IPv4/IPv6 TCP/UDP rules, omitted legacy `ingress`, both cross-family address mismatch directions, duplicate tuple rejection, zero ports, invalid protocol/address/name, and disabled gateway rejection.
 - [ ] Run `cargo test --locked -p vnet-core` and confirm the new invalid cases fail before implementation.
 - [ ] Implement the config type and validation without changing existing egress rules.
 - [ ] Run `cargo test --locked -p vnet-core` and `cargo fmt --all -- --check`.
@@ -54,13 +55,13 @@
 - Test: `crates/dataplane/src/gateway.rs`
 
 **Interfaces:**
-- `gateway::build(config, endpoints)` resolves each ingress `endpoint` by the network-scoped endpoint name and includes the endpoint address/interface in the plan.
+- `gateway::build(config, endpoints)` resolves each ingress `endpoint` by the network-scoped endpoint name and includes the endpoint address/interface in the plan. A present target with a different IP family is a configuration error; an absent target is tracked as unresolved.
 - `gateway::attest(router, network, plan)` verifies every external address is assigned to the configured uplink, in addition to existing link and family checks.
-- `gateway::append_nft(...)` emits a destination-NAT prerouting rule, a tuple-scoped new-flow forward rule, and matching established/related return rules. It emits no masquerade rule for ingress.
+- `gateway::append_nft(...)` emits a destination-NAT prerouting rule, a tuple-scoped new-flow forward rule guarded by conntrack DNAT status, and matching established/related return rules. It emits no masquerade rule for ingress.
 - `gateway::reconcile_endpoint_routes(...)` installs a default route only for the address family needed by an active ingress or egress rule; firewall policy still denies unrelated new outbound flows.
-- `gateway::ready(...)` compares all ingress comments, returns false for missing configured targets, and detects missing or extra rules.
+- `gateway::ready(...)` compares all ingress comments, returns false for unresolved configured targets, and detects missing or extra rules.
 
-- [ ] Test generated IPv4 and IPv6 DNAT, TCP and UDP target-port translation, tuple-scoped return rules, and absence of source NAT.
+- [ ] Test generated IPv4 and IPv6 DNAT, TCP and UDP target-port translation, the conntrack DNAT guard, tuple-scoped return rules, and absence of source NAT.
 - [ ] Test uplink address mismatch, absent endpoint, stale rule, unchanged deny-before-allow ordering, and exact family-scoped endpoint default routes for ingress replies.
 - [ ] Run focused dataplane gateway tests to confirm failures before implementation.
 - [ ] Implement plan generation, exact uplink-address attestation, nftables generation, and readiness comparison.

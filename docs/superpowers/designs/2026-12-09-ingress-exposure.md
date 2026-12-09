@@ -14,9 +14,10 @@ Allow an operator to publish one named TCP or UDP port from a network endpoint t
 
 - Each rule names an endpoint, external address, protocol, external port, and target port.
 - The external address must be a unicast address assigned to the configured uplink in the router namespace. Binding to every address is never implicit.
+- The external bind address must use the same IP family as the network CIDR and target endpoint. Cross-family translation is not part of this feature.
 - The network's existing single `GatewaySpec` is the unambiguous gateway. The network configuration API already uses `If-Match` revisions; ingress is stored and updated through that same resource.
 - Only TCP and UDP are exposed. An explicit rule authorizes the selected external tuple to the named endpoint and target port. Existing deny-before-allow ordering for network policies remains unchanged.
-- DNAT and forwarding rules are compiled into the existing `inet vnet` nftables table. Return packets are accepted only for the matching conntrack flow. The target endpoint receives a family-specific default route through its router so replies can reach external clients; firewall policy still blocks unrelated new outbound flows. No source NAT is added for ingress, and no TLS termination is performed.
+- DNAT and forwarding rules are compiled into the existing `inet vnet` nftables table. The forward allow requires a conntrack DNAT status and the exact translated endpoint tuple. Return packets are accepted only for the matching conntrack flow. The target endpoint receives a family-specific default route through its router so replies can reach external clients; firewall policy still blocks unrelated new outbound flows. No source NAT is added for ingress, and no TLS termination is performed.
 - An exposure whose endpoint is currently absent installs no translation and makes gateway readiness false; reconciliation can still complete for unrelated endpoints. If that named endpoint later returns, the desired exposure applies to it.
 - Removing or changing an exposure atomically replaces the rules through the existing guarded reconciliation path.
 
