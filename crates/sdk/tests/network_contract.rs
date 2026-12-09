@@ -19,6 +19,8 @@ fn config() -> NetworkConfig {
         gateway: Some(GatewaySpec {
             enabled: false,
             nat: false,
+            uplink_interface: None,
+            egress: vec![],
         }),
     }
 }
@@ -52,6 +54,8 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
         .unwrap();
     assert_eq!(created.value.network, "blue");
     assert_eq!(created.revision, 2);
+    let endpoints = client.list_endpoints("blue").await.unwrap();
+    assert_eq!(endpoints.items, vec![created.value.clone()]);
     let updated = client
         .apply_network(&config(), Some(created.revision))
         .await
@@ -65,5 +69,41 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
         .unwrap_err();
     assert_eq!(stale.status().as_u16(), 412);
     assert_eq!(stale.code(), Some("revision_mismatch"));
+
+    let stale_delete = client
+        .delete_endpoint("blue", "web", current.revision)
+        .await
+        .unwrap_err();
+    assert_eq!(stale_delete.status().as_u16(), 412);
+    assert_eq!(stale_delete.code(), Some("revision_mismatch"));
+
+    let removed_endpoint = client
+        .delete_endpoint("blue", "web", updated.revision)
+        .await
+        .unwrap();
+    assert_eq!(removed_endpoint.value.status, "deleting");
+    assert_eq!(removed_endpoint.value.endpoint, created.value);
+    assert!(
+        client
+            .list_endpoints("blue")
+            .await
+            .unwrap()
+            .items
+            .is_empty()
+    );
+
+    let stale_network_delete = client
+        .delete_network("blue", updated.revision)
+        .await
+        .unwrap_err();
+    assert_eq!(stale_network_delete.status().as_u16(), 412);
+    assert_eq!(stale_network_delete.code(), Some("revision_mismatch"));
+
+    let deleted_network = client
+        .delete_network("blue", removed_endpoint.revision)
+        .await
+        .unwrap();
+    assert_eq!(deleted_network.network, "blue");
+    assert_eq!(deleted_network.status, "deleting");
     server.abort();
 }

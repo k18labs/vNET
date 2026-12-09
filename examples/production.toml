@@ -37,5 +37,5 @@ enabled = true
 domain = "production.vnet.internal"
 
 [gateway]
-enabled = true
-nat = true
+enabled = false
+nat = false

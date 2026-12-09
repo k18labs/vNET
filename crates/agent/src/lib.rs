@@ -26,6 +26,9 @@ pub trait Dataplane: Send + Sync {
     fn dns_ready(&self, _config: &NetworkConfig) -> bool {
         false
     }
+    fn gateway_ready(&self, _config: &NetworkConfig, _endpoints: &[Endpoint]) -> bool {
+        false
+    }
     fn reconcile(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), String>;
     fn reconcile_with_removals(
         &self,
@@ -80,6 +83,9 @@ impl Dataplane for vnet_dataplane::NetworkWriter<'_> {
     fn dns_ready(&self, config: &NetworkConfig) -> bool {
         // Full reconciliation quarantines the router and records any persistent failure.
         self.dns_ready(config).unwrap_or(false)
+    }
+    fn gateway_ready(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> bool {
+        self.gateway_ready(config, endpoints).unwrap_or(false)
     }
     fn reconcile(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), String> {
         self.reconcile(config, endpoints).map_err(|e| e.to_string())
@@ -195,6 +201,9 @@ impl<D: Dataplane> Agent<D> {
                 .is_some_and(|s| s.applied_revision == Some(revision) && s.status != "error")
             && !matches!(&desired, DesiredState::Present(state)
                 if state.config.dns.as_ref().is_some_and(|dns| dns.enabled) && !writer.dns_ready(&state.config))
+            && !matches!(&desired, DesiredState::Present(state)
+                if state.config.gateway.as_ref().is_some_and(|gateway| gateway.enabled)
+                    && !writer.gateway_ready(&state.config, &state.endpoints))
         {
             return self.acknowledge(&desired);
         }
@@ -293,7 +302,7 @@ mod tests {
 
     use ipnet::IpNet;
     use vnet_controller::Store;
-    use vnet_core::{Endpoint, NetworkConfig, NetworkSpec, SubnetSpec};
+    use vnet_core::{EgressRuleSpec, Endpoint, NetworkConfig, NetworkSpec, Protocol, SubnetSpec};
 
     use super::*;
 
@@ -596,6 +605,37 @@ mod tests {
         assert_eq!(status.applied_revision, Some(1));
         assert_eq!(status.status, "applied");
         assert_eq!(status.error, None);
+    }
+
+    #[test]
+    fn same_revision_gateway_drift_forces_reconciliation() {
+        let store = Store::in_memory().unwrap();
+        let mut desired = config();
+        desired.gateway = Some(vnet_core::GatewaySpec {
+            enabled: true,
+            nat: true,
+            uplink_interface: Some("uplink0".into()),
+            egress: vec![EgressRuleSpec {
+                name: "web-egress".into(),
+                source: "frontend".into(),
+                destination: IpNet::from_str("0.0.0.0/0").unwrap(),
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+            }],
+        });
+        store.apply(&desired).unwrap();
+        let agent =
+            Agent::with_dataplane(store, FakeDataplane::default(), Duration::from_secs(1)).unwrap();
+
+        agent.reconcile_once().unwrap();
+        // The fake gateway inspector reports not ready, like a removed uplink
+        // or missing endpoint default route. Same revision must be repaired.
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(
+            *agent.dataplane().calls.lock().unwrap(),
+            ["reconcile:production", "reconcile:production"]
+        );
     }
 
     #[test]

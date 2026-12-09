@@ -157,6 +157,26 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    pub fn gateway_ready(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        for endpoint in endpoints {
+            self.check_scope(&endpoint.network)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::gateway_ready(config, endpoints)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     pub fn remove_endpoint(&self, endpoint: &Endpoint) -> Result<(), DataplaneError> {
         self.check_scope(&endpoint.network)?;
         #[cfg(target_os = "linux")]
@@ -187,6 +207,7 @@ impl<'a> NetworkWriter<'a> {
 mod linux {
     mod dns_control;
     mod dns_owner;
+    mod gateway;
     use super::*;
     use std::{
         env, fs,
@@ -825,6 +846,7 @@ mod linux {
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         router: &str,
+        gateway: Option<&gateway::GatewayPlan>,
     ) -> Result<(), DataplaneError> {
         // Rebuild the dedicated table in one nft transaction. Merely flushing
         // rules would preserve incorrect hooks and default policies after drift.
@@ -868,6 +890,9 @@ mod linux {
         for rule in policy_rules {
             script.push_str(&rule);
             script.push('\n');
+        }
+        if let Some(gateway) = gateway {
+            gateway::append_nft(&mut script, gateway, endpoints, router_if);
         }
         checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], &script)?;
         Ok(())
@@ -1002,14 +1027,19 @@ mod linux {
         let router = router_namespace_name(&config.network.name);
         ensure_namespace(&router)?;
         disable_forwarding(&router)?;
+        let gateway = gateway::build(config, endpoints)?;
+        if let Some(gateway) = &gateway {
+            gateway::attest(&router, &config.network.name, gateway)?;
+        }
         for endpoint in removed {
             remove_endpoint_locked(endpoint)?;
         }
-        firewall(config, endpoints, &router)?;
+        firewall(config, endpoints, &router, gateway.as_ref())?;
         for endpoint in endpoints {
             ensure_namespace(&endpoint_name(endpoint))?;
             ensure_link(endpoint, &router, config.network.cidr)?;
         }
+        gateway::reconcile_endpoint_routes(gateway.as_ref(), endpoints)?;
         reconcile_dns(config, endpoints, &router, registry)?;
         if let Err(activation) = set_forwarding(&router, true) {
             // sysctl may have written one address family before returning an error.
@@ -1022,6 +1052,23 @@ mod linux {
             };
         }
         Ok(())
+    }
+
+    pub(super) fn gateway_ready(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        let Some(plan) = gateway::build(config, endpoints)? else {
+            return Ok(true);
+        };
+        let router = router_namespace_name(&config.network.name);
+        if !std::path::Path::new("/run/netns")
+            .join(&router)
+            .try_exists()?
+        {
+            return Ok(false);
+        }
+        gateway::ready(&router, &config.network.name, &plan, endpoints)
     }
 
     pub fn remove_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError> {

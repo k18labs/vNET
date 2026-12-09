@@ -47,6 +47,10 @@ pub enum ValidationError {
     DuplicateSubnet(String),
     #[error("duplicate policy name `{0}`")]
     DuplicatePolicy(String),
+    #[error("duplicate gateway egress rule `{0}`")]
+    DuplicateEgressRule(String),
+    #[error("invalid gateway configuration: {0}")]
+    InvalidGateway(String),
     #[error("invalid DNS domain `{0}`: use lowercase DNS labels separated by dots")]
     InvalidDnsDomain(String),
     #[error("policy `{0}` references an unknown subnet")]
@@ -91,7 +95,7 @@ pub struct SubnetSpec {
     pub cidr: IpNet,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Tcp,
@@ -132,6 +136,21 @@ pub struct GatewaySpec {
     pub enabled: bool,
     #[serde(default)]
     pub nat: bool,
+    #[serde(default)]
+    pub uplink_interface: Option<String>,
+    #[serde(default)]
+    pub egress: Vec<EgressRuleSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EgressRuleSpec {
+    pub name: String,
+    pub source: String,
+    pub destination: IpNet,
+    pub protocol: Protocol,
+    #[serde(default)]
+    pub ports: Vec<u16>,
 }
 
 fn default_policy() -> String {
@@ -222,6 +241,9 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
     if let Some(dns) = &config.dns {
         validate_dns_domain(&dns.domain)?;
     }
+    if let Some(gateway) = &config.gateway {
+        validate_gateway(gateway, &config.subnets)?;
+    }
     let mut policy_names = HashSet::new();
     for policy in &config.policies {
         validate_name(&policy.name)?;
@@ -244,6 +266,91 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
         }
         if policy.ports.contains(&0) {
             return Err(ValidationError::InvalidPort(policy.name.clone()));
+        }
+    }
+    Ok(())
+}
+
+fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(), ValidationError> {
+    if !gateway.enabled {
+        if gateway.nat || gateway.uplink_interface.is_some() || !gateway.egress.is_empty() {
+            return Err(ValidationError::InvalidGateway(
+                "disabled gateway must not retain NAT, uplink, or egress settings".into(),
+            ));
+        }
+        return Ok(());
+    }
+
+    if !gateway.nat {
+        return Err(ValidationError::InvalidGateway(
+            "enabled gateway requires NAT to be explicitly enabled".into(),
+        ));
+    }
+    let uplink = gateway.uplink_interface.as_deref().ok_or_else(|| {
+        ValidationError::InvalidGateway("enabled gateway requires an uplink interface".into())
+    })?;
+    if uplink.is_empty()
+        || uplink.len() > 15
+        || uplink == "."
+        || uplink == ".."
+        || !uplink
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    {
+        return Err(ValidationError::InvalidGateway(format!(
+            "invalid Linux uplink interface name `{uplink}`"
+        )));
+    }
+    if gateway.egress.is_empty() {
+        return Err(ValidationError::InvalidGateway(
+            "enabled gateway requires at least one explicit egress rule".into(),
+        ));
+    }
+
+    let mut names = HashSet::new();
+    let mut rule_keys = HashSet::new();
+    for rule in &gateway.egress {
+        validate_name(&rule.name)?;
+        if !names.insert(rule.name.as_str()) {
+            return Err(ValidationError::DuplicateEgressRule(rule.name.clone()));
+        }
+        let Some(source) = subnets.iter().find(|subnet| subnet.name == rule.source) else {
+            return Err(ValidationError::UnknownSubnet(rule.source.clone()));
+        };
+        if !matches!(source.cidr, IpNet::V4(_)) {
+            return Err(ValidationError::InvalidGateway(format!(
+                "egress rule `{}` source subnet must be IPv4",
+                rule.name
+            )));
+        }
+        if !matches!(rule.destination, IpNet::V4(_)) {
+            return Err(ValidationError::InvalidGateway(format!(
+                "egress rule `{}` destination must be IPv4",
+                rule.name
+            )));
+        }
+        if rule.destination.trunc() != rule.destination {
+            return Err(ValidationError::HostBits(rule.destination));
+        }
+        if !rule_keys.insert((
+            rule.source.as_str(),
+            rule.destination,
+            rule.protocol,
+            &rule.ports,
+        )) {
+            return Err(ValidationError::DuplicateEgressRule(rule.name.clone()));
+        }
+        match rule.protocol {
+            Protocol::Tcp | Protocol::Udp if rule.ports.is_empty() => {
+                return Err(ValidationError::EmptyPorts(rule.name.clone()));
+            }
+            Protocol::Icmp | Protocol::Any if !rule.ports.is_empty() => {
+                return Err(ValidationError::InvalidPort(rule.name.clone()));
+            }
+            _ => {}
+        }
+        if rule.ports.contains(&0) {
+            return Err(ValidationError::InvalidPort(rule.name.clone()));
         }
     }
     Ok(())
@@ -283,7 +390,7 @@ pub struct ApplyResult {
     pub status: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub id: String,
     pub network: String,
@@ -405,6 +512,141 @@ mod tests {
         assert!(matches!(
             validate_config(&c),
             Err(ValidationError::DuplicatePolicy(_))
+        ));
+    }
+
+    fn valid_gateway() -> GatewaySpec {
+        GatewaySpec {
+            enabled: true,
+            nat: true,
+            uplink_interface: Some("eth0".into()),
+            egress: vec![EgressRuleSpec {
+                name: "web-egress".into(),
+                source: "frontend".into(),
+                destination: IpNet::from_str("0.0.0.0/0").unwrap(),
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+            }],
+        }
+    }
+
+    #[test]
+    fn accepts_explicit_ipv4_gateway_egress() {
+        let mut c = config();
+        c.gateway = Some(valid_gateway());
+        assert!(validate_config(&c).is_ok());
+    }
+
+    #[test]
+    fn disabled_gateway_rejects_latent_settings() {
+        let mut c = config();
+        let mut gateway = valid_gateway();
+        gateway.enabled = false;
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+    }
+
+    #[test]
+    fn enabled_gateway_requires_explicit_egress_and_uplink() {
+        let mut c = config();
+        let mut gateway = valid_gateway();
+        gateway.egress.clear();
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+
+        let mut gateway = valid_gateway();
+        gateway.uplink_interface = None;
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+    }
+
+    #[test]
+    fn gateway_egress_requires_known_source_and_ipv4_destination() {
+        let mut c = config();
+        let mut gateway = valid_gateway();
+        gateway.egress[0].source = "missing".into();
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::UnknownSubnet(_))
+        ));
+
+        let mut gateway = valid_gateway();
+        gateway.egress[0].destination = IpNet::from_str("2001:db8::/32").unwrap();
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+    }
+
+    #[test]
+    fn gateway_egress_validates_names_uniqueness_ports_protocol_and_uplink() {
+        let mut c = config();
+        let mut gateway = valid_gateway();
+        gateway.egress.push(gateway.egress[0].clone());
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::DuplicateEgressRule(_))
+        ));
+
+        let mut gateway = valid_gateway();
+        gateway.egress[0].name = "Bad_Name".into();
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidName(_))
+        ));
+
+        let mut gateway = valid_gateway();
+        gateway.egress[0].ports = vec![0];
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidPort(_))
+        ));
+
+        let mut gateway = valid_gateway();
+        gateway.egress[0].protocol = Protocol::Icmp;
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidPort(_))
+        ));
+
+        let mut gateway = valid_gateway();
+        gateway.uplink_interface = Some("interface-name-too-long".into());
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_enabled_gateway_defaults_fail_closed() {
+        let mut c = config();
+        // Serde defaults for fields absent from old stored configs are
+        // false/None/empty; enabled legacy configurations lack explicit rules.
+        c.gateway = Some(GatewaySpec {
+            enabled: true,
+            nat: true,
+            uplink_interface: None,
+            egress: vec![],
+        });
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidGateway(_))
         ));
     }
 

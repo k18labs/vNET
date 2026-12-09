@@ -77,7 +77,13 @@ Endpoint unassignment records cleanup in the same transaction as the assignment 
 
 Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence.
 
-The `vnet-sdk` Rust crate provides an authenticated async API client for listing and reading networks, reading reconciliation status, applying network definitions, and creating endpoints with revision preconditions. It returns typed core models, preserves response revisions, and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. Coverage of network removal, endpoint listing/removal and identity routes is still pending.
+## Explicit outbound gateway
+
+An enabled `[gateway]` supports IPv4 outbound NAT only. It must set `enabled = true`, `nat = true`, `uplink_interface`, and at least one `[[gateway.egress]]` rule. Each rule names an existing IPv4 source subnet, an IPv4 destination CIDR, a protocol, and (for TCP/UDP) explicit destination ports. NAT does not itself authorize traffic. The endpoint receives an IPv4 default route only when its subnet has an egress rule; IPv6 remains unchanged and has no gateway route.
+
+The operator must pre-provision a supported `veth`, `macvlan`, or `ipvlan` uplink inside the network's private router namespace. Give it the configured interface name, alias `vnet-gateway:<network-name>`, an IPv4 address, and an IPv4 unicast default route. vNET checks that state before enabling forwarding and never creates, renames, or changes the uplink. For example, the network in `examples/egress-nat.toml` expects an `uplink0` with alias `vnet-gateway:production-egress`. Applying a revision with the gateway disabled removes its NAT rules and endpoint default routes before forwarding resumes. Ingress exposure, IPv6 egress, and network peering are not implemented.
+
+The `vnet-sdk` Rust crate provides an authenticated async API client for listing and reading networks, reading reconciliation status, applying and deleting networks, listing/creating/deleting endpoints, and the documented administrator identity and agent-credential routes. Mutations use revision preconditions where the API requires them; the client preserves returned revisions and exposes HTTP status, stable error code, request ID and retry delay. It does not retry requests automatically. One-time enrollment tokens are redacted from the SDK type's debug output.
 
 ## Example
 

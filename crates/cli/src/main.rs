@@ -762,6 +762,8 @@ mod tests {
             gateway: Some(GatewaySpec {
                 enabled: false,
                 nat: false,
+                uplink_interface: None,
+                egress: vec![],
             }),
         }
     }

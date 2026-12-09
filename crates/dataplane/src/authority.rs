@@ -263,6 +263,15 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
         self.inner.dns_ready(config)
     }
 
+    /// Recheck gateway uplink attestation, egress rules, and endpoint routes.
+    pub fn gateway_ready(
+        &self,
+        config: &vnet_core::NetworkConfig,
+        endpoints: &[vnet_core::Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        self.inner.gateway_ready(config, endpoints)
+    }
+
     /// Whether the private DNS listeners are owned by this process.
     pub fn owns_dns(&self) -> bool {
         super::linux::owns_dns(self.inner.network)

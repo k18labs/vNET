@@ -1,8 +1,9 @@
 //! Typed client for the vNET administrator HTTP API.
 
+use ipnet::IpNet;
 use reqwest::{Method, Response, StatusCode, header};
-use serde::Deserialize;
-use std::{fmt, time::Duration};
+use serde::{Deserialize, Serialize};
+use std::{fmt, net::SocketAddr, time::Duration};
 use thiserror::Error;
 use vnet_core::{ApplyResult, Endpoint, NetworkConfig};
 
@@ -107,6 +108,7 @@ impl ApiClient {
             request = request.header(header::IF_MATCH, revision);
         }
         let response = request.send().await.map_err(ApiError::transport)?;
+        let response = self.ensure_success(response).await?;
         let revision = response_revision(&response)?;
         let result = self.decode(response).await?;
         Ok(Revisioned {
@@ -139,12 +141,329 @@ impl ApiClient {
             .send()
             .await
             .map_err(ApiError::transport)?;
+        let response = self.ensure_success(response).await?;
         let revision = response_revision(&response)?;
         let endpoint = self.decode(response).await?;
         Ok(Revisioned {
             value: endpoint,
             revision,
         })
+    }
+
+    /// List the endpoints currently allocated to a network.
+    pub async fn list_endpoints(&self, network: &str) -> Result<EndpointList, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!("/v1/networks/{}/endpoints", path_segment(network)),
+            )
+            .await?;
+        self.decode(response).await
+    }
+
+    /// Request endpoint deletion using optimistic concurrency via `If-Match`.
+    pub async fn delete_endpoint(
+        &self,
+        network: &str,
+        endpoint: &str,
+        expected_revision: i64,
+    ) -> Result<Revisioned<DeletedEndpoint>, ApiError> {
+        let response = self
+            .client
+            .request(
+                Method::DELETE,
+                format!(
+                    "{}/v1/networks/{}/endpoints/{}",
+                    self.base_url,
+                    path_segment(network),
+                    path_segment(endpoint)
+                ),
+            )
+            .bearer_auth(&self.token)
+            .header(header::IF_MATCH, expected_revision)
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        let response = self.ensure_success(response).await?;
+        let revision = response_revision(&response)?;
+        let value = self.decode(response).await?;
+        Ok(Revisioned { value, revision })
+    }
+
+    /// Request network deletion using optimistic concurrency via `If-Match`.
+    pub async fn delete_network(
+        &self,
+        network: &str,
+        expected_revision: i64,
+    ) -> Result<DeletedNetwork, ApiError> {
+        let response = self
+            .client
+            .request(
+                Method::DELETE,
+                format!("{}/v1/networks/{}", self.base_url, path_segment(network)),
+            )
+            .bearer_auth(&self.token)
+            .header(header::IF_MATCH, expected_revision)
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        self.decode(response).await
+    }
+
+    /// Issue a one-time enrollment token bound to a network, identity, and prefixes.
+    pub async fn issue_enrollment(
+        &self,
+        network: &str,
+        identity: &str,
+        prefixes: &[IpNet],
+        expires_in_seconds: u64,
+    ) -> Result<EnrollmentToken, ApiError> {
+        self.json_request(
+            Method::POST,
+            "/v1/identity/enrollments",
+            &IssueEnrollment {
+                network,
+                identity,
+                prefixes,
+                expires_in_seconds,
+            },
+        )
+        .await
+    }
+
+    /// Consume an enrollment token and enroll its bound identity.
+    pub async fn enroll(
+        &self,
+        token: &str,
+        tunnel_public_key: &str,
+    ) -> Result<EnrolledNode, ApiError> {
+        self.json_request(
+            Method::POST,
+            "/v1/identity/enroll",
+            &EnrollNode {
+                token,
+                tunnel_public_key,
+            },
+        )
+        .await
+    }
+
+    /// List active peers authorized on one network.
+    pub async fn authorized_peers(&self, network: &str) -> Result<PeerList, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!("/v1/identity/networks/{}/peers", path_segment(network)),
+            )
+            .await?;
+        self.decode(response).await
+    }
+
+    /// Rotate a membership tunnel key, optionally selecting its network.
+    pub async fn rotate_key(
+        &self,
+        identity: &str,
+        network: Option<&str>,
+        expected_current_key: &str,
+        new_key: &str,
+    ) -> Result<(), ApiError> {
+        self.empty_json_request(
+            Method::PUT,
+            &format!("/v1/identity/nodes/{}/key", path_segment(identity)),
+            &RotateKey {
+                network,
+                expected_current_key,
+                new_key,
+            },
+        )
+        .await
+    }
+
+    /// Set a membership's advertised WireGuard socket endpoint.
+    pub async fn set_identity_endpoint(
+        &self,
+        identity: &str,
+        network: Option<&str>,
+        endpoint: SocketAddr,
+    ) -> Result<(), ApiError> {
+        self.empty_json_request(
+            Method::PUT,
+            &format!("/v1/identity/nodes/{}/endpoint", path_segment(identity)),
+            &SetIdentityEndpoint { network, endpoint },
+        )
+        .await
+    }
+
+    /// Revoke an identity and all its network memberships.
+    pub async fn revoke_identity(&self, identity: &str) -> Result<(), ApiError> {
+        self.empty_request(
+            Method::DELETE,
+            &format!("/v1/identity/nodes/{}", path_segment(identity)),
+        )
+        .await
+    }
+
+    /// Provision a remote agent certificate fingerprint for a membership.
+    pub async fn provision_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+        fingerprint: &str,
+    ) -> Result<AgentCredential, ApiError> {
+        self.json_request(
+            Method::POST,
+            "/v1/identity/agent-credentials",
+            &ProvisionAgentCredential {
+                network,
+                identity,
+                fingerprint,
+            },
+        )
+        .await
+    }
+
+    /// Replace a remote agent fingerprint using its expected current value.
+    pub async fn replace_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+        expected_fingerprint: &str,
+        new_fingerprint: &str,
+    ) -> Result<AgentCredential, ApiError> {
+        self.json_request(
+            Method::PUT,
+            "/v1/identity/agent-credentials",
+            &ReplaceAgentCredential {
+                network,
+                identity,
+                expected_fingerprint,
+                new_fingerprint,
+            },
+        )
+        .await
+    }
+
+    /// Revoke a remote agent certificate credential.
+    pub async fn revoke_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+    ) -> Result<(), ApiError> {
+        self.empty_request(
+            Method::DELETE,
+            &format!(
+                "/v1/identity/networks/{}/nodes/{}/agent-credential",
+                path_segment(network),
+                path_segment(identity)
+            ),
+        )
+        .await
+    }
+
+    /// Get endpoints assigned to a node's authority snapshot.
+    pub async fn assigned_endpoints(
+        &self,
+        network: &str,
+        identity: &str,
+    ) -> Result<AssignedEndpoints, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!(
+                    "/v1/identity/networks/{}/nodes/{}/endpoints",
+                    path_segment(network),
+                    path_segment(identity)
+                ),
+            )
+            .await?;
+        self.decode(response).await
+    }
+
+    /// Replace the endpoint IDs assigned to a node's authority snapshot.
+    pub async fn set_assigned_endpoints(
+        &self,
+        network: &str,
+        identity: &str,
+        endpoint_ids: &[String],
+    ) -> Result<AssignedEndpoints, ApiError> {
+        self.json_request(
+            Method::PUT,
+            &format!(
+                "/v1/identity/networks/{}/nodes/{}/endpoints",
+                path_segment(network),
+                path_segment(identity)
+            ),
+            &SetAgentEndpoints { endpoint_ids },
+        )
+        .await
+    }
+
+    /// Read the current publication and agent report status for a node.
+    pub async fn node_status(&self, network: &str, identity: &str) -> Result<NodeStatus, ApiError> {
+        let response = self
+            .send(
+                Method::GET,
+                &format!(
+                    "/v1/identity/networks/{}/nodes/{}/status",
+                    path_segment(network),
+                    path_segment(identity)
+                ),
+            )
+            .await?;
+        self.decode(response).await
+    }
+
+    async fn json_request<T: for<'de> Deserialize<'de>>(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, ApiError> {
+        let response = self
+            .client
+            .request(method, format!("{}{}", self.base_url, path))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        self.decode(response).await
+    }
+
+    async fn empty_json_request(
+        &self,
+        method: Method,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<(), ApiError> {
+        let response = self
+            .client
+            .request(method, format!("{}{}", self.base_url, path))
+            .bearer_auth(&self.token)
+            .json(body)
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        self.empty_response(response).await
+    }
+
+    async fn empty_request(&self, method: Method, path: &str) -> Result<(), ApiError> {
+        let response = self
+            .client
+            .request(method, format!("{}{}", self.base_url, path))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .map_err(ApiError::transport)?;
+        self.empty_response(response).await
+    }
+
+    async fn empty_response(&self, response: Response) -> Result<(), ApiError> {
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let _: serde_json::Value = self.decode(response).await?;
+        Ok(())
     }
 
     async fn send(&self, method: Method, path: &str) -> Result<Response, ApiError> {
@@ -160,7 +479,18 @@ impl ApiClient {
         &self,
         response: Response,
     ) -> Result<T, ApiError> {
+        self.ensure_success(response)
+            .await?
+            .json()
+            .await
+            .map_err(ApiError::decode)
+    }
+
+    async fn ensure_success(&self, response: Response) -> Result<Response, ApiError> {
         let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
         let request_id = response
             .headers()
             .get("x-request-id")
@@ -171,25 +501,184 @@ impl ApiClient {
             .get(header::RETRY_AFTER)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse().ok());
-        if !status.is_success() {
-            let body = response.json::<ErrorEnvelope>().await.ok();
-            let error = body.map(|v| v.error).unwrap_or_default();
-            return Err(ApiError {
-                status: Some(status),
-                code: error.code,
-                message: error.message.unwrap_or_else(|| {
-                    status
-                        .canonical_reason()
-                        .unwrap_or("request failed")
-                        .to_owned()
-                }),
-                request_id,
-                retry_after,
-                kind: ErrorKind::Http,
-            });
-        }
-        response.json().await.map_err(ApiError::decode)
+        let body = response.json::<ErrorEnvelope>().await.ok();
+        let error = body.map(|v| v.error).unwrap_or_default();
+        Err(ApiError {
+            status: Some(status),
+            code: error.code,
+            message: error.message.unwrap_or_else(|| {
+                status
+                    .canonical_reason()
+                    .unwrap_or("request failed")
+                    .to_owned()
+            }),
+            request_id,
+            retry_after,
+            kind: ErrorKind::Http,
+        })
     }
+}
+
+/// Endpoints returned by `GET /v1/networks/{name}/endpoints`.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct EndpointList {
+    pub items: Vec<Endpoint>,
+}
+
+/// Result returned after requesting endpoint deletion.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DeletedEndpoint {
+    pub status: String,
+    pub endpoint: Endpoint,
+}
+
+/// Result returned after requesting network deletion.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct DeletedNetwork {
+    pub network: String,
+    pub status: String,
+}
+
+/// One-time enrollment secret and its network binding.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrollmentToken {
+    pub token: String,
+    pub network: String,
+    pub expires_at: i64,
+}
+
+impl fmt::Debug for EnrollmentToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EnrollmentToken")
+            .field("token", &"[redacted]")
+            .field("network", &self.network)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// Membership created by consuming an enrollment token.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnrolledNode {
+    pub identity: String,
+    pub network: String,
+    pub tunnel_public_key: String,
+    pub authorized_prefixes: Vec<IpNet>,
+}
+
+/// An active peer authorized on a network.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizedPeer {
+    pub identity: String,
+    pub tunnel_public_key: String,
+    pub endpoint: Option<SocketAddr>,
+    pub allowed_prefixes: Vec<IpNet>,
+}
+
+/// Peer collection returned for one network.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PeerList {
+    pub network: String,
+    pub items: Vec<AuthorizedPeer>,
+}
+
+/// Agent certificate fingerprint bound to an identity membership.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AgentCredential {
+    pub network: String,
+    pub identity: String,
+    pub fingerprint: String,
+}
+
+/// Assigned endpoints included in a node's authority snapshot.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct AssignedEndpoints {
+    pub network: String,
+    pub identity: String,
+    pub items: Vec<Endpoint>,
+}
+
+/// Last agent report included in a node status response.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LastAgentReport {
+    pub status: String,
+    pub observed_revision: i64,
+    pub applied_revision: Option<i64>,
+    pub received_at: i64,
+    pub contact_age_seconds: i64,
+    pub grant_expires_at: i64,
+}
+
+/// Publication and last-report status for a network membership.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeStatus {
+    pub identity: String,
+    pub network: String,
+    pub desired_revision: Option<i64>,
+    pub publication_pending: bool,
+    pub freshness: String,
+    pub last_report: Option<LastAgentReport>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct IssueEnrollment<'a> {
+    network: &'a str,
+    identity: &'a str,
+    prefixes: &'a [IpNet],
+    expires_in_seconds: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnrollNode<'a> {
+    token: &'a str,
+    tunnel_public_key: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RotateKey<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<&'a str>,
+    expected_current_key: &'a str,
+    new_key: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetIdentityEndpoint<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    network: Option<&'a str>,
+    endpoint: SocketAddr,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProvisionAgentCredential<'a> {
+    network: &'a str,
+    identity: &'a str,
+    fingerprint: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplaceAgentCredential<'a> {
+    network: &'a str,
+    identity: &'a str,
+    expected_fingerprint: &'a str,
+    new_fingerprint: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SetAgentEndpoints<'a> {
+    endpoint_ids: &'a [String],
 }
 
 #[derive(Debug, Serialize)]
@@ -197,8 +686,6 @@ struct CreateEndpoint<'a> {
     subnet: &'a str,
     name: &'a str,
 }
-use serde::Serialize;
-
 #[derive(Deserialize)]
 struct NetworkPayload {
     revision: i64,

@@ -234,6 +234,13 @@ pub(super) trait RouterWriter {
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error>;
     fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error>;
     fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error>;
+    fn gateway_ready(
+        &self,
+        _config: &NetworkConfig,
+        _endpoints: &[Endpoint],
+    ) -> Result<bool, Error> {
+        Ok(false)
+    }
     fn owns_dns(&self) -> bool;
     fn dns(&self, config: &NetworkConfig) -> Result<bool, Error>;
     fn retire(&self, context: &OverlayContext) -> Result<(), Error>;
@@ -293,6 +300,9 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
         }
         let policy = inspect(&["nft", "-s", "list", "table", "inet", "vnet"])?;
         Ok(format!("{:x}", Sha256::digest(policy)))
+    }
+    fn gateway_ready(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<bool, Error> {
+        Ok(self.gateway_ready(config, endpoints)?)
     }
     fn owns_dns(&self) -> bool {
         self.owns_dns()
@@ -411,6 +421,17 @@ pub(super) fn apply(
                 }
                 writer.dns(&network_config)
             };
+            let gateway_ready = || {
+                if network_config
+                    .gateway
+                    .as_ref()
+                    .is_some_and(|gateway| gateway.enabled)
+                {
+                    writer.gateway_ready(&network_config, &endpoints)
+                } else {
+                    Ok(true)
+                }
+            };
             if !changed
                 && session.accepted.as_ref() == Some(&accepted)
                 && let Some(policy) = &session.policy_fingerprint
@@ -421,6 +442,7 @@ pub(super) fn apply(
                     && gate.open_ipv6
                     && writer.inspect_overlay(&desired)?
                     && dns_ready()?
+                    && gateway_ready()?
                     && writer
                         .policy_health(&network_config)
                         .is_ok_and(|actual| actual == *policy)
@@ -440,6 +462,7 @@ pub(super) fn apply(
                 || gate.open_ipv4
                 || gate.open_ipv6
                 || !dns_ready()?
+                || !gateway_ready()?
                 || !writer.inspect_overlay(&desired)?
             {
                 return Err(Error::Authority(
