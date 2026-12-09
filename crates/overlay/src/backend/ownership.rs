@@ -1,10 +1,12 @@
 //! Root-owned creation receipts tie an unpredictable link alias to the actual
 //! namespace inodes present when vNET created the tunnel and its UDP socket.
-use super::{LinuxBackend, invalid};
+use super::{LinuxBackend, ObservedRoute, invalid};
 use crate::{OverlayContext, SocketNamespace};
 use serde_json::{Value, json};
 use std::{
-    fs, io,
+    collections::BTreeSet,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
 };
 
@@ -77,7 +79,23 @@ fn check_directory() -> io::Result<()> {
     Ok(())
 }
 pub(super) fn read(context: &OverlayContext) -> io::Result<Option<Value>> {
-    match check_directory().and_then(|()| fs::read(path(context))) {
+    let read_file = || {
+        check_directory()?;
+        let path = path(context);
+        let st = fs::symlink_metadata(&path)?;
+        if !st.is_file() {
+            return Err(invalid("invalid interface ownership file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if st.uid() != 0 || st.mode() & 0o022 != 0 {
+                return Err(invalid("untrusted interface ownership file"));
+            }
+        }
+        fs::read(path)
+    };
+    match read_file() {
         Ok(bytes) => serde_json::from_slice(&bytes)
             .map(Some)
             .map_err(io::Error::other),
@@ -100,9 +118,26 @@ pub(super) fn write(context: &OverlayContext, record: &Value) -> io::Result<()> 
     fs::create_dir_all(DIRECTORY)?;
     check_directory()?;
     let path = path(context);
-    let tmp = path.with_extension(format!("new-{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec(record)?)?;
-    fs::rename(tmp, path)
+    let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let tmp = path.with_extension(format!("new-{}", nonce.trim()));
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| {
+        file.write_all(&serde_json::to_vec(record)?)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        fs::File::open(DIRECTORY)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 pub(super) fn check_other_interface(context: &OverlayContext) -> io::Result<()> {
     if let Some(record) = read(context)? {
@@ -118,7 +153,26 @@ pub(super) fn check_other_interface(context: &OverlayContext) -> io::Result<()> 
     }
     Ok(())
 }
-pub(super) fn verify(context: &OverlayContext) -> io::Result<()> {
+pub(super) struct VerifiedReceipt {
+    record: Value,
+    pub(super) pending: BTreeSet<ObservedRoute>,
+}
+
+impl VerifiedReceipt {
+    pub(super) fn store_pending(
+        mut self,
+        context: &OverlayContext,
+        pending: BTreeSet<ObservedRoute>,
+    ) -> io::Result<()> {
+        if pending == self.pending {
+            return Ok(());
+        }
+        self.record["pending_legacy_cleanup"] = serde_json::to_value(pending)?;
+        write(context, &self.record)
+    }
+}
+
+pub(super) fn verify_link(context: &OverlayContext) -> io::Result<Value> {
     verify_root(context)?;
     let record = read(context)?.ok_or_else(|| invalid("missing interface ownership record"))?;
     let mut cmd = LinuxBackend::command(context, "ip");
@@ -143,5 +197,28 @@ pub(super) fn verify(context: &OverlayContext) -> io::Result<()> {
     {
         return Err(invalid("interface ownership or socket namespace mismatch"));
     }
-    Ok(())
+    Ok(record)
+}
+
+pub(super) fn verify(context: &OverlayContext) -> io::Result<VerifiedReceipt> {
+    let record = verify_link(context)?;
+    // Older receipts predate the journal and have no pending routes. A
+    // present, malformed field must never silently become an empty journal.
+    let mut pending = BTreeSet::new();
+    if let Some(value) = record.get("pending_legacy_cleanup") {
+        pending = serde_json::from_value(value.clone())
+            .map_err(|_| invalid("invalid pending legacy route cleanup record"))?;
+        if serde_json::to_value(&pending)? != *value
+            || pending.iter().any(|route: &ObservedRoute| {
+                &route.device != context.interface()
+                    || route.table != context.route_table()
+                    || route.prefix != route.prefix.trunc()
+                    || !route.legacy()
+                    || !route.direct_unicast()
+            })
+        {
+            return Err(invalid("invalid pending legacy route cleanup identity"));
+        }
+    }
+    Ok(VerifiedReceipt { record, pending })
 }

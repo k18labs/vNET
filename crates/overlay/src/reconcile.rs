@@ -42,6 +42,28 @@ pub fn reconcile<B: Backend>(
 
     // Quarantine withdrawn credentials before route conflicts can veto additions.
     let desired_by_key: BTreeMap<_, _> = peers.iter().map(|p| (&p.public_key, p)).collect();
+    // A withdrawal or endpoint reset destroys the kernel's AllowedIPs evidence.
+    // Keep it across restarts, including a handoff to a different desired peer.
+    let mut removed_prefixes = BTreeSet::new();
+    for peer in &current.peers {
+        if desired_by_key
+            .get(&peer.public_key)
+            .is_none_or(|replacement| peer.endpoint.is_some() && replacement.endpoint.is_none())
+        {
+            removed_prefixes.extend(peer.allowed_prefixes.iter().copied());
+        }
+    }
+    let claims: BTreeSet<_> = current
+        .routes
+        .iter()
+        .filter(|r| r.legacy() && removed_prefixes.contains(&r.prefix))
+        .cloned()
+        .collect();
+    if !claims.is_empty() {
+        backend
+            .retain_legacy_routes(&desired.context, &claims)
+            .map_err(ReconcileError::Backend)?;
+    }
     for peer in &current.peers {
         if !desired_by_key.contains_key(&peer.public_key) {
             backend

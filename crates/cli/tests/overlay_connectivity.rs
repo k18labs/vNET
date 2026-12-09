@@ -999,6 +999,124 @@ fn route_ownership_ambiguous_legacy_ipv4_preserves_all_candidates() {
                 .trim()
                 .is_empty()
         );
+        assert_overlay_error(command.output().unwrap(), "ambiguous");
+        assert_eq!(snapshot(), before);
+        router.exec(
+            "ip",
+            &[
+                "route", "del", prefix, "tos", "0x10", "dev", interface, "proto", "boot", "metric",
+                "17",
+            ],
+        );
+        run(&mut command);
+        assert!(snapshot().trim().is_empty());
+    });
+}
+
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn legacy_cleanup_receipt_retries_after_revocation_and_preserves_replacement() {
+    with_orphan_routes("retry", |router, interface, mut command| {
+        let owned = "10.254.3.0/24";
+        let changed = "10.254.4.0/24";
+        let local_conflict = "10.254.9.0/24";
+        let key = generate_key().public_key();
+        router.exec(
+            "wg",
+            &[
+                "set",
+                interface,
+                "peer",
+                key.as_str(),
+                "allowed-ips",
+                &format!("{owned},{changed}"),
+            ],
+        );
+        let route = |verb: &str, prefix: &str, proto: &str| {
+            router.exec(
+                "ip",
+                &["route", verb, prefix, "dev", interface, "proto", proto],
+            )
+        };
+        for prefix in [owned, changed] {
+            route("add", prefix, "boot");
+        }
+        router.exec("ip", &["route", "add", "blackhole", local_conflict]);
+        assert_overlay_error(command.output().unwrap(), "10.254.9.1");
+        assert!(
+            router
+                .exec("wg", &["show", interface, "peers"])
+                .trim()
+                .is_empty()
+        );
+        let show = |p: &str| router.exec("ip", &["route", "show", "exact", p]);
+        assert!(!show(owned).is_empty());
+        route("del", changed, "boot");
+        route("add", changed, "static");
+        let replacement = show(changed);
+        router.exec("ip", &["route", "del", "blackhole", local_conflict]);
+        run(&mut command);
+        assert!(
+            show(owned).is_empty(),
+            "the verified legacy route survived a retry"
+        );
+        assert_eq!(show(changed), replacement);
+        // Once the original row is gone, its receipt cannot claim a future lookalike.
+        route("del", changed, "static");
+        for prefix in [changed, owned] {
+            route("add", prefix, "boot");
+        }
+        run(&mut command);
+        assert!(!show(owned).is_empty());
+        assert!(!show(changed).is_empty());
+    });
+}
+
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn legacy_cleanup_receipt_rejects_malformed_or_foreign_entries_before_revocation() {
+    with_orphan_routes("receipt", |router, interface, mut command| {
+        let prefix = "10.254.3.0/24";
+        let peer = generate_key().public_key();
+        router.exec(
+            "wg",
+            &[
+                "set",
+                interface,
+                "peer",
+                peer.as_str(),
+                "allowed-ips",
+                prefix,
+            ],
+        );
+        router.exec(
+            "ip",
+            &["route", "add", prefix, "dev", interface, "proto", "boot"],
+        );
+        let path =
+            Path::new("/run/vnet-overlay-owners").join(format!("ns-{}.membership", router.0));
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for pending in [
+            serde_json::json!(null),
+            serde_json::json!([{
+                "prefix":prefix, "table":254, "device":"another0", "protocol":"3", "metric":null,
+                "route_type":"unicast", "scope":"link"
+            }]),
+        ] {
+            receipt["pending_legacy_cleanup"] = pending;
+            fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+            assert_overlay_error(command.output().unwrap(), "cleanup");
+            assert_eq!(
+                router.exec("wg", &["show", interface, "peers"]).trim(),
+                peer.as_str()
+            );
+            assert!(
+                !router
+                    .exec("ip", &["route", "show", "exact", prefix])
+                    .is_empty()
+            );
+        }
     });
 }
 
@@ -1234,6 +1352,13 @@ fn final_secondary_converges() {
 fn final_self_revocation_closes_owned_tunnel() {
     let test = TestOverlay::new("self-revoke");
     run(&mut test.command(&["192.0.2.2/24"]));
+    // Local revocation needs only the independently verified interface
+    // creation record, even if the route cleanup journal is unreadable.
+    let path =
+        Path::new("/run/vnet-overlay-owners").join(format!("ns-{}.membership", test.router.0));
+    let mut record: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["pending_legacy_cleanup"] = serde_json::Value::Null;
+    fs::write(path, serde_json::to_vec(&record).unwrap()).unwrap();
     test.store.revoke("local").unwrap();
     assert_overlay_error(
         test.command(&["192.0.2.2/24"])

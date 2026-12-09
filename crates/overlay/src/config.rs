@@ -109,8 +109,17 @@ impl fmt::Display for NodeIdentity {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String")]
 pub struct InterfaceName(String);
+impl TryFrom<String> for InterfaceName {
+    type Error = ConfigError;
+    fn try_from(name: String) -> Result<Self, ConfigError> {
+        Self::new(name)
+    }
+}
 impl InterfaceName {
     pub fn new(value: impl Into<String>) -> Result<Self, ConfigError> {
         let value = value.into();

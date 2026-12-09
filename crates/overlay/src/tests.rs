@@ -7,6 +7,9 @@ const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
 
 #[derive(Default)]
 struct MockBackend {
+    legacy_rows: BTreeSet<ObservedRoute>,
+    receipt: BTreeSet<ObservedRoute>,
+    fail_receipt: bool,
     conflict_after_inspect: Option<IpNet>,
     fail_peer_update: bool,
     state: BackendState,
@@ -14,8 +17,31 @@ struct MockBackend {
 }
 impl Backend for MockBackend {
     type Error = std::io::Error;
+    fn retain_legacy_routes(
+        &mut self,
+        _: &OverlayContext,
+        routes: &BTreeSet<ObservedRoute>,
+    ) -> Result<(), Self::Error> {
+        if self.fail_receipt {
+            return Err(std::io::Error::other("receipt write failed"));
+        }
+        self.receipt.extend(routes.iter().cloned());
+        Ok(())
+    }
     fn inspect(&mut self, _: &OverlayContext) -> Result<BackendState, Self::Error> {
-        let snapshot = self.state.clone();
+        let mut snapshot = self.state.clone();
+        for row in &self.legacy_rows {
+            if self.receipt.contains(row)
+                || snapshot
+                    .peers
+                    .iter()
+                    .any(|p| p.allowed_prefixes.contains(&row.prefix))
+            {
+                snapshot.routes.insert(row.clone());
+            } else {
+                snapshot.unclaimed_legacy_prefixes.insert(row.prefix);
+            }
+        }
         if let Some(prefix) = self.conflict_after_inspect.take() {
             self.state.reserved_prefixes.insert(prefix);
         }
@@ -74,7 +100,8 @@ impl Backend for MockBackend {
         route: &ObservedRoute,
     ) -> Result<(), Self::Error> {
         self.operations.push(format!("route-{}", route.prefix));
-        assert!(self.state.routes.remove(route));
+        assert!(self.legacy_rows.remove(route) || self.state.routes.remove(route));
+        self.receipt.remove(route);
         Ok(())
     }
 }
@@ -162,6 +189,7 @@ fn final_local_address_protects_other_kernel_tables() {
             &desired.context,
             "0.0.0.0/0",
             &BTreeSet::new(),
+            &BTreeSet::new(),
             &mut b.state,
         )
         .unwrap();
@@ -200,6 +228,41 @@ fn final_install_rechecks_overlaps() {
     };
     assert!(reconcile(&mut b, &desired).is_err());
     assert!(b.state.routes.is_empty());
+}
+
+#[test]
+fn legacy_revoke_retries_after_conflict_and_stops_on_receipt_failure() {
+    let old = config(vec![peer("old", KEY_B, &["10.0.0.1/32"])]);
+    let desired = config(vec![peer("new", KEY_A, &["10.1.0.0/24"])]);
+    for fail_receipt in [false, true] {
+        let mut b = MockBackend::default();
+        reconcile(&mut b, &old).unwrap();
+        let mut row = b.state.routes.pop_first().unwrap();
+        row.protocol = "3".into();
+        row.metric = None;
+        b.legacy_rows.insert(row);
+        b.state
+            .reserved_prefixes
+            .insert("10.1.0.2/32".parse().unwrap());
+        b.fail_receipt = fail_receipt;
+        let error = reconcile(&mut b, &desired).unwrap_err();
+        if fail_receipt {
+            assert!(matches!(error, ReconcileError::Backend(_)));
+            assert_eq!(b.state.peers.len(), 1);
+            assert_eq!(b.legacy_rows.len(), 1);
+        } else {
+            assert!(matches!(error, ReconcileError::RouteConflict(_)));
+            assert!(b.state.peers.is_empty());
+            assert_eq!(b.legacy_rows.len(), 1);
+            b.state.reserved_prefixes.clear();
+            reconcile(&mut b, &desired).unwrap();
+            assert!(
+                b.legacy_rows.is_empty(),
+                "retry orphaned a previously owned route"
+            );
+            assert!(b.receipt.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -249,6 +312,7 @@ fn final_delete_selector_equivalence() {
             &serde_json::json!([direct, foreign]).to_string(),
             &config(vec![]).context,
             default,
+            &BTreeSet::new(),
             &BTreeSet::new(),
             &mut state,
         )
@@ -528,6 +592,7 @@ fn route_inspection_accepts_named_and_numeric_connected_and_managed_rows() {
             &desired.context,
             default,
             &BTreeSet::new(),
+            &BTreeSet::new(),
             &mut backend.state,
         )
         .unwrap();
@@ -566,6 +631,7 @@ fn route_inspection_preserves_terminal_defaults_and_foreign_route_attributes() {
             &desired.context,
             "0.0.0.0/0",
             &BTreeSet::new(),
+            &BTreeSet::new(),
             &mut backend.state,
         )
         .unwrap();
@@ -594,6 +660,7 @@ fn ambiguous_deletion_selectors_stop_the_entire_batch() {
         &desired.context,
         "::/0",
         &BTreeSet::new(),
+        &BTreeSet::new(),
         &mut backend.state,
     )
     .unwrap();
@@ -619,6 +686,7 @@ fn deletion_selectors_include_expanded_ipv6_nexthop_objects() {
         &desired.context,
         "::/0",
         &BTreeSet::new(),
+        &BTreeSet::new(),
         &mut backend.state,
     )
     .unwrap();
@@ -642,6 +710,7 @@ fn deletion_selectors_distinguish_ipv4_scope_and_type() {
         rows,
         &desired.context,
         "0.0.0.0/0",
+        &BTreeSet::new(),
         &BTreeSet::new(),
         &mut backend.state,
     )
@@ -669,6 +738,7 @@ fn legacy_ipv4_wildcard_metric_keeps_the_broader_ambiguity_check() {
         &desired.context,
         "0.0.0.0/0",
         &["10.2.0.0/16".parse().unwrap()].into(),
+        &BTreeSet::new(),
         &mut backend.state,
     )
     .unwrap();
@@ -704,6 +774,7 @@ fn legacy_ipv4_wildcard_metric_counts_tos_and_nexthop_competitors() {
             &desired.context,
             "0.0.0.0/0",
             &[prefix].into(),
+            &BTreeSet::new(),
             &mut backend.state,
         )
         .unwrap();

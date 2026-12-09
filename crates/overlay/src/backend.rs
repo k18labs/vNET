@@ -46,7 +46,8 @@ pub struct RouteState {
 
 /// The kernel attributes used to identify a route in the inspected namespace.
 /// The Linux backend normalizes boot and kernel protocol names to their numbers.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedRoute {
     pub prefix: IpNet,
     pub table: u32,
@@ -62,7 +63,7 @@ impl ObservedRoute {
         self.protocol == OVERLAY_ROUTE_PROTOCOL && self.metric == Some(OVERLAY_ROUTE_METRIC)
     }
 
-    fn legacy(&self) -> bool {
+    pub(super) fn legacy(&self) -> bool {
         self.protocol == "3"
             && match self.prefix {
                 IpNet::V4(_) => self.metric.unwrap_or(0) == 0,
@@ -86,6 +87,13 @@ impl ObservedRoute {
 pub trait Backend {
     type Error: std::error::Error + Send + Sync + 'static;
     fn inspect(&mut self, context: &OverlayContext) -> Result<BackendState, Self::Error>;
+    /// Persist inspected legacy route identities before withdrawing their peer.
+    /// Future inspections must verify each exact row and retire absent claims.
+    fn retain_legacy_routes(
+        &mut self,
+        context: &OverlayContext,
+        routes: &BTreeSet<ObservedRoute>,
+    ) -> Result<(), Self::Error>;
     fn configure_interface(
         &mut self,
         context: &OverlayContext,
@@ -188,7 +196,7 @@ impl LinuxBackend {
             );
         }
         if Self::interface_is_up(target.namespace(), target.interface().as_str())?.is_some() {
-            ownership::verify(&target)?;
+            ownership::verify_link(&target)?;
             let mut del = Self::command(&target, "ip");
             del.args(["link", "del", "dev", target.interface().as_str()]);
             Self::checked(del)?;
@@ -252,9 +260,10 @@ impl Backend for LinuxBackend {
     fn inspect(&mut self, context: &OverlayContext) -> io::Result<BackendState> {
         ownership::verify_root(context)?;
         let mut state = BackendState::default();
+        let mut receipt = None;
         if let Some(up) = Self::interface_is_up(context.namespace(), context.interface().as_str())?
         {
-            ownership::verify(context)?;
+            receipt = Some(ownership::verify(context)?);
             let mut addresses = Self::command(context, "ip");
             addresses.args(["-o", "address", "show", "dev", context.interface().as_str()]);
             state.interface_configured = up;
@@ -266,16 +275,47 @@ impl Backend for LinuxBackend {
             .iter()
             .flat_map(|peer| peer.allowed_prefixes.iter().copied())
             .collect();
+        let empty = BTreeSet::new();
+        let pending = receipt.as_ref().map_or(&empty, |r| &r.pending);
         for (family, default) in [("-4", "0.0.0.0/0"), ("-6", "::/0")] {
             inspect_routes(
                 &route_dump(context, family, None)?,
                 context,
                 default,
                 &owners,
+                pending,
                 &mut state,
             )?;
         }
+        if let Some(receipt) = receipt {
+            // Both families have been inspected. A changed row cannot confer
+            // ownership on a later reappearance of the former identity.
+            let remaining = receipt
+                .pending
+                .intersection(&state.routes)
+                .cloned()
+                .collect();
+            receipt.store_pending(context, remaining)?;
+        }
         Ok(state)
+    }
+    fn retain_legacy_routes(
+        &mut self,
+        context: &OverlayContext,
+        routes: &BTreeSet<ObservedRoute>,
+    ) -> io::Result<()> {
+        let fresh = self.inspect(context)?;
+        let receipt = ownership::verify(context)?;
+        if routes
+            .iter()
+            .any(|r| !r.legacy() || !fresh.routes.contains(r))
+        {
+            return Err(invalid(
+                "legacy route changed before its cleanup claim was recorded",
+            ));
+        }
+        let pending = receipt.pending.union(routes).cloned().collect();
+        receipt.store_pending(context, pending)
     }
     fn configure_interface(
         &mut self,
@@ -433,7 +473,7 @@ impl Backend for LinuxBackend {
         Self::checked(c)
     }
     fn remove_route(&mut self, context: &OverlayContext, route: &ObservedRoute) -> io::Result<()> {
-        ownership::verify(context)?;
+        let receipt = ownership::verify(context)?;
         if &route.device != context.interface()
             || route.table != context.route_table()
             || !route.direct_unicast()
@@ -448,11 +488,21 @@ impl Backend for LinuxBackend {
             IpNet::V6(_) => ("-6", "::/0"),
         };
         let mut fresh = BackendState::default();
+        let owners = if route.legacy() && !receipt.pending.contains(route) {
+            inspect_wg(context)?
+                .2
+                .into_iter()
+                .flat_map(|p| p.allowed_prefixes)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         inspect_routes(
             &route_dump(context, family, Some(route.prefix))?,
             context,
             default,
-            &[route.prefix].into(),
+            &owners,
+            &receipt.pending,
             &mut fresh,
         )?;
         if fresh.ambiguous_routes.contains(route) || !fresh.routes.contains(route) {
@@ -479,7 +529,13 @@ impl Backend for LinuxBackend {
         }
         // iproute2 omits universe scope in its compact JSON output.
         c.args(["scope", route.scope.as_deref().unwrap_or("global")]);
-        Self::checked(c)
+        Self::checked(c)?;
+        if receipt.pending.contains(route) {
+            let mut pending = receipt.pending.clone();
+            pending.remove(route);
+            receipt.store_pending(context, pending)?;
+        }
+        Ok(())
     }
 }
 
@@ -662,6 +718,7 @@ pub(super) fn inspect_routes(
     context: &OverlayContext,
     default: &str,
     owners: &BTreeSet<IpNet>,
+    pending: &BTreeSet<ObservedRoute>,
     state: &mut BackendState,
 ) -> io::Result<()> {
     let rows: Vec<serde_json::Value> = serde_json::from_str(text).map_err(io::Error::other)?;
@@ -795,7 +852,9 @@ pub(super) fn inspect_routes(
                 state.connected_prefixes.insert(prefix);
                 continue;
             }
-            if route.tagged() || (route.legacy() && owners.contains(&prefix)) {
+            if route.tagged()
+                || (route.legacy() && (owners.contains(&prefix) || pending.contains(&route)))
+            {
                 state.routes.insert(route);
                 continue;
             }
