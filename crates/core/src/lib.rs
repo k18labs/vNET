@@ -339,11 +339,6 @@ fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(),
         return Ok(());
     }
 
-    if !gateway.nat {
-        return Err(ValidationError::InvalidGateway(
-            "enabled gateway requires NAT to be explicitly enabled".into(),
-        ));
-    }
     let uplink = gateway.uplink_interface.as_deref().ok_or_else(|| {
         ValidationError::InvalidGateway("enabled gateway requires an uplink interface".into())
     })?;
@@ -375,15 +370,17 @@ fn validate_gateway(gateway: &GatewaySpec, subnets: &[SubnetSpec]) -> Result<(),
         let Some(source) = subnets.iter().find(|subnet| subnet.name == rule.source) else {
             return Err(ValidationError::UnknownSubnet(rule.source.clone()));
         };
-        if !matches!(source.cidr, IpNet::V4(_)) {
+        let source_is_v4 = matches!(source.cidr, IpNet::V4(_));
+        let destination_is_v4 = matches!(rule.destination, IpNet::V4(_));
+        if source_is_v4 != destination_is_v4 {
             return Err(ValidationError::InvalidGateway(format!(
-                "egress rule `{}` source subnet must be IPv4",
+                "egress rule `{}` source and destination must use the same address family",
                 rule.name
             )));
         }
-        if !matches!(rule.destination, IpNet::V4(_)) {
+        if source_is_v4 && !gateway.nat {
             return Err(ValidationError::InvalidGateway(format!(
-                "egress rule `{}` destination must be IPv4",
+                "IPv4 egress rule `{}` requires NAT to be explicitly enabled",
                 rule.name
             )));
         }
@@ -484,6 +481,22 @@ mod tests {
             dns: None,
             gateway: None,
         }
+    }
+
+    fn ipv6_config() -> NetworkConfig {
+        let mut config = config();
+        config.network.cidr = IpNet::from_str("fd42:1::/32").unwrap();
+        config.subnets = vec![
+            SubnetSpec {
+                name: "frontend".into(),
+                cidr: IpNet::from_str("fd42:1:1::/64").unwrap(),
+            },
+            SubnetSpec {
+                name: "backend".into(),
+                cidr: IpNet::from_str("fd42:1:2::/64").unwrap(),
+            },
+        ];
+        config
     }
 
     #[test]
@@ -661,7 +674,7 @@ mod tests {
     }
 
     #[test]
-    fn gateway_egress_requires_known_source_and_ipv4_destination() {
+    fn gateway_egress_requires_known_source_and_matching_address_family() {
         let mut c = config();
         let mut gateway = valid_gateway();
         gateway.egress[0].source = "missing".into();
@@ -678,6 +691,46 @@ mod tests {
             validate_config(&c),
             Err(ValidationError::InvalidGateway(_))
         ));
+
+        let mut gateway = valid_gateway();
+        gateway.egress[0].destination = IpNet::from_str("2001:db8::/32").unwrap();
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+    }
+
+    #[test]
+    fn accepts_ipv6_gateway_egress_without_nat() {
+        let mut c = ipv6_config();
+        c.gateway = Some(GatewaySpec {
+            enabled: true,
+            nat: false,
+            uplink_interface: Some("eth0".into()),
+            egress: vec![EgressRuleSpec {
+                name: "web-egress".into(),
+                source: "frontend".into(),
+                destination: IpNet::from_str("2001:db8::/32").unwrap(),
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+            }],
+        });
+        assert!(validate_config(&c).is_ok());
+    }
+
+    #[test]
+    fn ipv4_gateway_egress_requires_nat() {
+        let mut c = config();
+        let mut gateway = valid_gateway();
+        gateway.nat = false;
+        c.gateway = Some(gateway);
+        assert!(matches!(
+            validate_config(&c),
+            Err(ValidationError::InvalidGateway(_))
+        ));
+        c.gateway.as_mut().unwrap().nat = true;
+        assert!(validate_config(&c).is_ok());
     }
 
     #[test]
