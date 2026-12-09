@@ -47,6 +47,13 @@ pub enum DataplaneError {
         activation: Box<DataplaneError>,
         rollback: Box<DataplaneError>,
     },
+    #[error(
+        "disabling router forwarding failed ({disable}); installing the emergency forwarding guard also failed ({guard})"
+    )]
+    ForwardingQuarantine {
+        disable: Box<DataplaneError>,
+        guard: Box<DataplaneError>,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -226,11 +233,8 @@ mod linux {
     fn dns_registry(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
+        dns: &vnet_core::DnsSpec,
     ) -> Result<Registry, DataplaneError> {
-        let dns = config
-            .dns
-            .as_ref()
-            .ok_or_else(|| DataplaneError::Dns("DNS is disabled".into()))?;
         let domain = dns.domain.trim_end_matches('.');
         let zone = Fqdn::parse(format!("{domain}."))
             .map_err(|error| DataplaneError::Dns(error.to_string()))?;
@@ -321,16 +325,15 @@ mod linux {
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         router: &str,
+        registry: Option<Registry>,
     ) -> Result<(), DataplaneError> {
-        let enabled = config.dns.as_ref().is_some_and(|dns| dns.enabled);
-        if !enabled {
+        let Some(registry) = registry else {
             stop_dns(&config.network.name);
             for endpoint in endpoints {
                 remove_resolver(endpoint)?;
             }
             return Ok(());
-        }
-        let registry = dns_registry(config, endpoints)?;
+        };
         let mut instances = dns_instances().lock().expect("DNS instance mutex poisoned");
         if let Some(instance) = instances.get(&config.network.name) {
             *instance
@@ -770,6 +773,9 @@ mod linux {
         }
     }
 
+    const CLEAR_FORWARDING_GUARD: &str =
+        "add table inet vnet_quarantine\ndelete table inet vnet_quarantine\n";
+
     fn firewall(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
@@ -777,8 +783,10 @@ mod linux {
     ) -> Result<(), DataplaneError> {
         // Rebuild the dedicated table in one nft transaction. Merely flushing
         // rules would preserve incorrect hooks and default policies after drift.
-        let mut script =
-            String::from("add table inet vnet\ndelete table inet vnet\nadd table inet vnet\n");
+        // Clear any emergency guard in the same transaction that installs the
+        // policy. Both forwarding sysctls are already disabled here.
+        let mut script = String::from(CLEAR_FORWARDING_GUARD);
+        script.push_str("add table inet vnet\ndelete table inet vnet\nadd table inet vnet\n");
         script.push_str("add chain inet vnet ingress { type filter hook prerouting priority raw; policy accept; }\n");
         script.push_str("add chain inet vnet forward { type filter hook forward priority filter; policy drop; }\n");
         script.push_str(
@@ -892,23 +900,47 @@ mod linux {
         Ok(())
     }
 
+    fn disable_forwarding(router: &str) -> Result<(), DataplaneError> {
+        let Err(disable) = set_forwarding(router, false) else {
+            return Ok(());
+        };
+        // A rejected sysctl can leave one or both families live. Keep existing
+        // policy intact and quarantine routed traffic through a separate hook.
+        let script = format!(
+            "{CLEAR_FORWARDING_GUARD}add table inet vnet_quarantine\nadd chain inet vnet_quarantine forward {{ type filter hook forward priority filter; policy drop; }}\n"
+        );
+        match checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], &script) {
+            Ok(_) => Err(disable),
+            Err(guard) => Err(DataplaneError::ForwardingQuarantine {
+                disable: Box::new(disable),
+                guard: Box::new(guard),
+            }),
+        }
+    }
+
     pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
         vnet_core::validate_config(config)
             .map_err(|e| DataplaneError::InvalidEndpoint(e.to_string()))?;
-        let _lock = network_writer_lock(&config.network.name)?;
         validate_endpoints(config, endpoints)?;
+        let registry = config
+            .dns
+            .as_ref()
+            .filter(|dns| dns.enabled)
+            .map(|dns| dns_registry(config, endpoints, dns))
+            .transpose()?;
+        let _lock = network_writer_lock(&config.network.name)?;
         let router = router_namespace_name(&config.network.name);
         ensure_namespace(&router)?;
-        set_forwarding(&router, false)?;
+        disable_forwarding(&router)?;
         firewall(config, endpoints, &router)?;
         for endpoint in endpoints {
             ensure_namespace(&endpoint_name(endpoint))?;
             ensure_link(endpoint, &router, config.network.cidr)?;
         }
-        reconcile_dns(config, endpoints, &router)?;
+        reconcile_dns(config, endpoints, &router, registry)?;
         if let Err(activation) = set_forwarding(&router, true) {
             // sysctl may have written one address family before returning an error.
-            return match set_forwarding(&router, false) {
+            return match disable_forwarding(&router) {
                 Ok(()) => Err(activation),
                 Err(rollback) => Err(DataplaneError::ForwardingRollback {
                     activation: Box::new(activation),
@@ -1096,7 +1128,7 @@ mod linux {
                 let root_before = forwarding(None);
                 ensure_namespace(&router).unwrap();
                 // Start with both protocols forwarding to cover a previously active router.
-                let setup_sysctl = if fault == "sysctl" {
+                let setup_sysctl = if fault == "sysctl" || fault == "disable" {
                     env::var("VNET_TEST_REAL_TOOL").unwrap()
                 } else {
                     "sysctl".into()
@@ -1118,13 +1150,62 @@ mod linux {
                 let router_after = forwarding(Some(&router));
                 let root_after = forwarding(None);
                 let endpoint_exists = ns_exists(&endpoint_name(&endpoint));
+                let guard = if fault == "disable" {
+                    Command::new("ip")
+                        .args([
+                            "netns",
+                            "exec",
+                            &router,
+                            "nft",
+                            "list",
+                            "chain",
+                            "inet",
+                            "vnet_quarantine",
+                            "forward",
+                        ])
+                        .output()
+                        .unwrap()
+                        .stdout
+                } else {
+                    Vec::new()
+                };
+                if fault == "disable" {
+                    // The injector affects only this child process. Restore its
+                    // real sysctl so the same router can recover on retry.
+                    let shim = env::split_paths(&env::var_os("PATH").unwrap())
+                        .next()
+                        .unwrap()
+                        .join("sysctl");
+                    fs::write(&shim, "#!/bin/sh\nexec \"$VNET_TEST_REAL_TOOL\" \"$@\"\n").unwrap();
+                    reconcile(&config, endpoints).unwrap();
+                    let tables =
+                        checked("ip", &["netns", "exec", &router, "nft", "list", "tables"])
+                            .unwrap();
+                    assert!(
+                        !String::from_utf8(tables.stdout)
+                            .unwrap()
+                            .contains("vnet_quarantine")
+                    );
+                    assert_eq!(forwarding(Some(&router)), "1\n1\n");
+                }
                 remove_network(&config.network.name, endpoints).unwrap();
                 assert!(error.contains("injected"), "{error}");
                 assert_eq!(root_after, root_before);
-                assert_eq!(
-                    router_after, "0\n0\n",
-                    "forwarding survived {fault:?} failure"
-                );
+                if fault == "disable" {
+                    assert_eq!(router_after, "0\n1\n", "fixture must leave IPv6 enabled");
+                    let rules = String::from_utf8(guard).unwrap();
+                    assert!(
+                        rules.contains("hook forward priority filter; policy drop;")
+                            && !rules.contains(" accept"),
+                        "partial disable must install a forwarding guard: {rules}"
+                    );
+                    assert!(!endpoint_exists);
+                } else {
+                    assert_eq!(
+                        router_after, "0\n0\n",
+                        "forwarding survived {fault:?} failure"
+                    );
+                }
                 if fault == "nft" {
                     assert!(
                         !endpoint_exists,
@@ -1140,6 +1221,19 @@ mod linux {
             )
             .unwrap();
             for (program, script) in [
+                (
+                    "disable",
+                    r#"#!/bin/sh
+for arg do
+    if [ "$arg" = 'net.ipv6.conf.all.forwarding=0' ]; then
+        "$VNET_TEST_REAL_TOOL" -qw net.ipv4.ip_forward=0 || exit 2
+        echo injected >&2
+        exit 1
+    fi
+done
+exec "$VNET_TEST_REAL_TOOL" "$@"
+"#,
+                ),
                 (
                     "nft",
                     "#!/bin/sh\nif [ \"$1\" = '-f' ]; then cat >/dev/null; echo injected >&2; exit 1; fi\nexec \"$VNET_TEST_REAL_TOOL\" \"$@\"\n",
@@ -1162,7 +1256,12 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
 "#,
                 ),
             ] {
-                let shim = dir.join(program);
+                let tool = if program == "disable" {
+                    "sysctl"
+                } else {
+                    program
+                };
+                let shim = dir.join(tool);
                 fs::write(&shim, script).unwrap();
                 fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
                 let result = Command::new(env::current_exe().unwrap())
@@ -1172,7 +1271,7 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
                         "linux::tests::linux_backend_quarantines_on_staging_and_activation_failures",
                     ])
                     .env("PATH", &path)
-                    .env("VNET_TEST_REAL_TOOL", command_path(program).unwrap())
+                    .env("VNET_TEST_REAL_TOOL", command_path(tool).unwrap())
                     .env(CASE, program)
                     .status()
                     .unwrap();
@@ -1183,6 +1282,27 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
                 }
             }
             fs::remove_dir(dir).unwrap();
+        }
+
+        #[test]
+        fn rejects_oversized_endpoint_dns_name_before_dataplane_operations() {
+            let (mut config, mut endpoint) =
+                fixture(format!("dns-preflight-{}", std::process::id()));
+            let label = "a".repeat(63);
+            config.dns = Some(vnet_core::DnsSpec {
+                enabled: true,
+                domain: [label.as_str(); 3].join("."),
+            });
+            endpoint.name = label;
+            vnet_core::validate_config(&config).unwrap();
+            vnet_core::validate_name(&endpoint.name).unwrap();
+            let error = reconcile(&config, std::slice::from_ref(&endpoint)).unwrap_err();
+            assert!(matches!(error, DataplaneError::Dns(_)), "{error}");
+            assert!(
+                !std::path::Path::new("/run/netns")
+                    .join(router_namespace_name(&config.network.name))
+                    .exists()
+            );
         }
 
         #[test]
