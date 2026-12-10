@@ -144,6 +144,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 chmod 755 "$tmp"
+install -o root -g root -m 644 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$tmp/helper_workload.py"
 router_ns="$(router_namespace "$network")"
 remote_router="$(router_namespace "$remote_network")"
 
@@ -278,7 +279,7 @@ if "unauthorized" not in json.dumps(reply).lower():
 PY
 chmod 644 "$tmp/deny-probe.py"
 runuser -u "$denied_user" -- python3 "$tmp/deny-probe.py" "$socket"
-runuser -u "$denied_user" -- python3 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" unauthorized
+runuser -u "$denied_user" -- python3 "$tmp/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" unauthorized
 
 # This authorized, unprivileged mutation proves that the helper UID allowlist,
 # shared DB permissions, bootstrap lock, host-netns check and dataplane path work.
@@ -294,7 +295,7 @@ ip netns exec "$router_ns" nft list table inet vnet >/dev/null
 phase="reject allowlisted peer outside the host network namespace"
 ip netns exec "$router_ns" runuser -u "$operator_user" -- env \
   VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
-  python3 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" unauthorized
+  python3 "$tmp/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" unauthorized
 
 # Exercise the public CLI path (not only the helper protocol probe) as the
 # allowlisted non-root operator. The CLI must preserve both output streams,
@@ -327,7 +328,7 @@ PY
 phase="supervise local workload streams and exact endpoint incarnations"
 run_probe() {
   runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
-    python3 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" "$@"
+    python3 "$tmp/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" "$@"
 }
 run_probe blocked-control
 run_probe atomic-intent
