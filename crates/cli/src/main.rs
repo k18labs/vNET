@@ -1024,6 +1024,32 @@ fn create_endpoint_held(
     Ok(endpoint)
 }
 
+fn run_workload_direct(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    network: &str,
+    subnet: &str,
+    name: &str,
+    command: &[String],
+) -> Result<i32> {
+    let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
+    let endpoint = create_endpoint_held(store, publisher, network, subnet, name, &writer)?;
+    // API desired-state updates can commit while the writer is held. A
+    // generation cannot reappear after deletion.
+    if !store
+        .endpoints(Some(network))?
+        .iter()
+        .any(|current| current.id == endpoint.id)
+    {
+        cleanup_incarnation(store, publisher, &endpoint, &writer)?;
+        anyhow::bail!("endpoint was removed before workload launch");
+    }
+    let result = writer.run(&endpoint, command);
+    let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
+    cleanup_incarnation(store, publisher, &endpoint, &writer)?;
+    Ok(result?)
+}
+
 fn cleanup_incarnation(
     store: &Store,
     publisher: &AuthorityPublisher,
@@ -1313,23 +1339,34 @@ fn main() -> Result<ExitCode> {
                 &store,
                 cli.publication_lock_gid,
             )?;
-            let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
-            let endpoint =
-                create_endpoint_held(&store, &publisher, &network, &subnet, &name, &writer)?;
-            // API desired-state updates can commit while the writer is held.
-            // A generation cannot reappear after deletion.
-            if !store
-                .endpoints(Some(&network))?
-                .iter()
-                .any(|current| current.id == endpoint.id)
-            {
-                cleanup_incarnation(&store, &publisher, &endpoint, &writer)?;
-                anyhow::bail!("endpoint was removed before workload launch");
+            if use_local_run_helper(publisher.identity.is_some()) {
+                use std::io::IsTerminal;
+                let workload = vnet_helper_protocol::RunWorkload {
+                    network: network.clone(),
+                    subnet: subnet.clone(),
+                    endpoint: name.clone(),
+                    argv: command.clone(),
+                    env: run_environment()?,
+                    cwd: std::env::current_dir()?
+                        .into_os_string()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("current directory is not valid UTF-8"))?,
+                    interactive: std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+                };
+                match helper_client::HelperClient::new(cli.helper_socket.clone()).run(workload) {
+                    Ok(status) => return Ok(ExitCode::from(status)),
+                    Err(error) if root_fallback_allowed(&error, effective_uid()) => {
+                        let status = run_workload_direct(
+                            &store, &publisher, &network, &subnet, &name, &command,
+                        )?;
+                        return Ok(ExitCode::from(status as u8));
+                    }
+                    Err(error) => return Err(error.into()),
+                }
             }
-            let result = writer.run(&endpoint, &command);
-            let writer = vnet_dataplane::NetworkWriter::acquire(&network)?;
-            cleanup_incarnation(&store, &publisher, &endpoint, &writer)?;
-            return Ok(ExitCode::from(result? as u8));
+            let status =
+                run_workload_direct(&store, &publisher, &network, &subnet, &name, &command)?;
+            return Ok(ExitCode::from(status as u8));
         }
         Command::Network {
             command: NetworkCommand::Delete { name },
@@ -1609,6 +1646,24 @@ fn local_network_available(checks: &[vnet_dataplane::Diagnostic]) -> bool {
         .all(|check| check.available || matches!(check.component, "wg" | "SO_PEERPIDFD"))
 }
 
+fn use_local_run_helper(remote_authority: bool) -> bool {
+    !remote_authority
+}
+
+fn run_environment() -> Result<Vec<(String, String)>> {
+    std::env::vars_os()
+        .map(|(name, value)| {
+            let name = name
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("environment variable name is not valid UTF-8"))?;
+            let value = value
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("environment variable `{name}` is not valid UTF-8"))?;
+            Ok((name, value))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1646,6 +1701,12 @@ mod tests {
         ] {
             assert!(!root_fallback_allowed(&error, 0));
         }
+    }
+
+    #[test]
+    fn local_run_uses_helper_and_remote_authority_keeps_existing_path() {
+        assert!(use_local_run_helper(false));
+        assert!(!use_local_run_helper(true));
     }
 
     fn config(name: &str) -> NetworkConfig {

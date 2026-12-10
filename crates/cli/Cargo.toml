@@ -35,6 +35,7 @@ vnet-helper-protocol = { path = "../helper-protocol" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+signal-hook = "0.3"
 vnet-overlay = { path = "../overlay" }
 
 [dev-dependencies]
