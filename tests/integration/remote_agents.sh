@@ -145,10 +145,13 @@ token="0123456789abcdef0123456789abcdef"; printf '%s\n' "$token" >"$tmp/token"; 
 
 nsrun() { nsenter -t "$1" -m -n -- "${@:2}"; }
 daemon_args=(--db "$tmp/control.db" --identity-db "$tmp/identity.db" --listen 198.18.77.254:18787 --tls-cert "$tmp/server.crt" --tls-key "$tmp/server.key" --client-ca "$tmp/ca.crt" --api-token-file "$tmp/token" --agent-controller-id emulated --agent-lease-seconds 12)
-"${target_bin_dir}/vnetd" "${daemon_args[@]}" >"$tmp/vnetd.log" 2>&1 & daemon_pid=$!
 admin=(curl -sS --cacert "$tmp/ca.crt" --cert "$tmp/admin.crt" --key "$tmp/admin.key" -H "Authorization: Bearer $token")
-for _ in $(seq 1 100); do "${admin[@]}" https://198.18.77.254:18787/healthz >/dev/null 2>&1 && break; sleep .1; done
-"${admin[@]}" -fsS https://198.18.77.254:18787/healthz >/dev/null
+start_daemon() {
+  "${target_bin_dir}/vnetd" "${daemon_args[@]}" >"$tmp/vnetd.log" 2>&1 & daemon_pid=$!
+  for _ in $(seq 1 100); do "${admin[@]}" https://198.18.77.254:18787/healthz >/dev/null 2>&1 && break; sleep .1; done
+  "${admin[@]}" -fsS https://198.18.77.254:18787/healthz >/dev/null
+}
+start_daemon
 
 net="remote${$}"
 cat >"$tmp/network.json" <<EOF
@@ -276,6 +279,36 @@ done
 wait_applied a
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null || { echo "cross-host traffic did not recover after WireGuard tunnel restoration" >&2; exit 1; }
 
+# Keep both agents running while the controller is unavailable. Existing
+# grants are bounded by the kernel timer, so the local gates must close without
+# a controller response and recover after the same controller state returns.
+expiry_a="$(status_json a | python3 -c 'import json,sys;print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')"
+expiry_b="$(status_json b | python3 -c 'import json,sys;print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')"
+outage_deadline=$(( (expiry_a > expiry_b ? expiry_a : expiry_b) + 2 ))
+kill "$daemon_pid"; wait "$daemon_pid" 2>/dev/null || true; daemon_pid=""
+for _ in $(seq 1 80); do
+  now="$(date +%s)"
+  (( now >= outage_deadline )) && break
+  sleep .25
+done
+(( "$(date +%s)" >= outage_deadline )) || { echo "controller outage lease deadline was not reached" >&2; exit 1; }
+kill -0 "$agent_a" 2>/dev/null && kill -0 "$agent_b" 2>/dev/null || { echo "agents exited during controller outage" >&2; exit 1; }
+for node in a b; do
+  workervar="worker_$node"; worker="${!workervar}"
+  router="$(nsrun "$worker" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
+  [[ -n "$router" ]] || { echo "remote router namespace missing during controller outage" >&2; exit 1; }
+  lease_map="$(nsrun "$worker" ip netns exec "$router" nft list map inet vnet_lease active_family 2>/dev/null || true)"
+  if grep -Eq 'ipv[46][[:space:]]+:[[:space:]]+accept' <<<"$lease_map"; then
+    echo "node-$node lease gate remained open during controller outage" >&2; exit 1
+  fi
+done
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then
+  echo "cross-host traffic passed after controller lease expiry" >&2; exit 1
+fi
+start_daemon
+wait_applied a; wait_applied b
+nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null || { echo "agents did not recover after controller restoration" >&2; exit 1; }
+
 # Stop the second agent, wait for controller grant expiry and verify local lease closure.
 kill "$agent_b"; wait "$agent_b" 2>/dev/null || true; agent_b=""
 expiry="$(status_json b | python3 -c 'import json,sys;print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')"
@@ -308,4 +341,4 @@ done
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then echo "revoked agent remained able to pass traffic" >&2; exit 1; fi
 
 kill "$http_pid" 2>/dev/null || true
-echo "remote agent emulation passed (initial apply, cross-host HTTP, policy propagation, tunnel loss and recovery, grant expiry, agent recovery, credential revocation)"
+echo "remote agent emulation passed (initial apply, cross-host HTTP, policy propagation, tunnel loss and recovery, controller outage and lease expiry, controller recovery, agent expiry/recovery, credential revocation)"
