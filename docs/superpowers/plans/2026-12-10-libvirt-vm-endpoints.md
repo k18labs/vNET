@@ -40,7 +40,7 @@
 **Interfaces:**
 - Add `EndpointAttachment::VmTap` serialized as `vm_tap`.
 - Extend `Endpoint` with optional MAC and optional libvirt domain UUID metadata; old rows and serialized endpoints default both to `None`.
-- Add a controller operation that transactionally creates a VM endpoint from network, subnet, endpoint name, domain UUID, MAC, and optional requested address. A domain may own multiple endpoints with distinct MACs; enforce uniqueness for `(network, MAC)` and `(domain UUID, MAC)`.
+- Add `Store::create_vm_endpoint(&self, network: &str, subnet: &str, name: &str, domain_uuid: &str, mac: &str, requested_address: Option<IpAddr>) -> Result<Endpoint, StoreError>`. A domain may own multiple endpoints with distinct MACs; enforce uniqueness for `(network, MAC)` and `(domain UUID, MAC)`. Repeat calls with the same `(network, name, domain_uuid, mac, requested_address)` return the existing endpoint; identity changes conflict.
 
 - [ ] **Step 1: Write failing migration and create tests**
 
@@ -65,12 +65,15 @@ Run: `cargo test --locked -p vnet-controller && cargo test --locked -p vnet-core
 **Files:**
 - Modify: `crates/dataplane/src/lib.rs`
 - Create: `crates/dataplane/src/vm_tap.rs`
-- Test: `crates/dataplane/src/vm_tap.rs` unit and privileged integration tests
+- Test: `crates/dataplane/src/vm_tap.rs` unit tests
+- Test: `crates/dataplane/tests/vm_tap.rs` privileged link/policy acceptance
 
 **Interfaces:**
-- Add `ensure_vm_tap_endpoint(endpoint: &Endpoint) -> Result<VmTapInfo, DataplaneError>` and `remove_vm_tap_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError>`.
-- `VmTapInfo` returns the deterministic TAP name, guest address, router gateway, and family-appropriate DNS address/domain.
+- Add `NetworkWriter::vm_tap_info(&self, config: &NetworkConfig, endpoint: &Endpoint) -> Result<VmTapInfo, DataplaneError>` to derive and verify attachment information while the caller holds the network writer lock.
+- Internal setup signature: `ensure_vm_tap_endpoint(config: &NetworkConfig, endpoint: &Endpoint) -> Result<(), DataplaneError>`; cleanup signature: `remove_vm_tap_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError>`.
+- `VmTapInfo` contains `tap_name: String`, `address: IpAddr`, `prefix_length: u8`, `gateway: IpAddr`, `dns_address: Option<IpAddr>`, and `dns_domain: Option<String>`.
 - Use a TAP, a one-VM bridge, and a veth pair; the bridge may contain only the owned TAP and owned veth host peer. The router veth gets a unique transit address and the existing `/32` or `/128` guest route.
+- Add an ingress anti-spoof rule for the VM router interface that allows only the persisted Ethernet source MAC, endpoint IPv4/IPv6 address, and documented link-local/ND exceptions.
 
 - [ ] **Step 1: Write failing tests for names, ownership, isolated bridge membership, and spoof filters**
 
@@ -86,9 +89,9 @@ Place VM link operations in `vm_tap.rs`. Route router-side traffic through exist
 
 - [ ] **Step 4: Run focused dataplane tests and the privileged VM link acceptance**
 
-Run: `cargo test --locked -p vnet-dataplane vm_tap -- --nocapture`
+Run: `cargo test --locked -p vnet-dataplane vm_tap -- --nocapture && sudo cargo test --locked -p vnet-dataplane --test vm_tap -- --test-threads=1`
 
-Expected: owned endpoint forwarding links are ready; foreign or mixed ownership is rejected; teardown removes only owned links.
+Expected: owned endpoint forwarding links are ready; foreign or mixed ownership is rejected; spoofed MAC/IP traffic is denied; teardown removes only owned links.
 
 - [ ] **Step 5: Commit the dataplane attachment**
 
@@ -99,11 +102,14 @@ Expected: owned endpoint forwarding links are ready; foreign or mixed ownership 
 - Modify: `crates/helper/src/main.rs`
 - Create: `crates/helper/src/linux/libvirt_vm.rs`
 - Modify: `crates/cli/src/helper_client.rs`
-- Test: `crates/helper/src/linux/libvirt_vm.rs` and protocol tests
+- Test: `crates/helper/src/linux/libvirt_vm.rs` unit tests and helper integration tests
 
 **Interfaces:**
 - Add bounded `VmAttach { network, subnet, endpoint, domain_uuid, mac, requested_address }` and `VmDetach { network, endpoint, domain_uuid }` helper operations. Detach checks the endpoint TAP/MAC pair and vNET VM operations are serialized; document that operators must not race them with external libvirt start/stop or interface-edit operations.
-- Add `inspect_system_domain(domain_uuid: &str) -> Result<LibvirtDomainState, VmAttachError>` using argument-vector calls to `/usr/bin/virsh -c qemu:///system`; never use a shell.
+- Add `HelperClient::vm_attach(request: VmAttach) -> Result<VmEndpointReceipt, HelperClientError>` and `HelperClient::vm_detach(request: VmDetach) -> Result<Receipt, HelperClientError>`.
+- Consume Task 1's `Store::create_vm_endpoint` and Task 2's `NetworkWriter::vm_tap_info` after applying desired state under the network writer and publication locks; copy its fields into `Receipt.vm_endpoint`.
+- Add `LibvirtDomainState { active: bool, interfaces: Vec<LibvirtInterface> }`, with `LibvirtInterface { tap_name: Option<String>, mac: Option<String> }`.
+- Add `inspect_system_domain(domain_uuid: &str) -> Result<LibvirtDomainState, VmAttachError>` using argument-vector calls to `/usr/bin/virsh -c qemu:///system`; never use a shell. Validate UUIDs as hexadecimal `8-4-4-4-12` syntax before invoking libvirt.
 - Extend `Receipt` with `#[serde(default, skip_serializing_if = "Option::is_none")] vm_endpoint: Option<VmEndpointReceipt>`. `VmEndpointReceipt` contains `tap_name`, `address`, `prefix_length`, `gateway`, optional `dns_address`, and optional `dns_domain`; non-VM receipts serialize as before.
 - Attach requires an existing inactive domain and rejects a MAC already assigned to one of its interfaces; it records the UUID with desired endpoint state. Detach requires the same UUID, an inactive domain, and no configured domain interface referencing the endpoint's TAP/MAC pair.
 
