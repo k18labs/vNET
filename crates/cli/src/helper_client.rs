@@ -280,6 +280,17 @@ mod linux {
         stdout: &mut dyn Write,
         stderr: &mut dyn Write,
     ) -> Result<u8, HelperClientError> {
+        run_session_with_io_and_signals(stream, actual_interactive, stdin_fd, stdout, stderr, None)
+    }
+
+    fn run_session_with_io_and_signals(
+        stream: &mut UnixStream,
+        actual_interactive: bool,
+        stdin_fd: i32,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+        injected_signals: Option<std::sync::mpsc::Receiver<i32>>,
+    ) -> Result<u8, HelperClientError> {
         use signal_hook::{
             consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH},
             iterator::Signals,
@@ -328,7 +339,11 @@ mod linux {
                 }
                 return Err(map_transport_error(error));
             }
-            for signal in signals.pending() {
+            let pending = injected_signals
+                .as_ref()
+                .map(|receiver| receiver.try_iter().collect::<Vec<_>>())
+                .unwrap_or_else(|| signals.pending().collect());
+            for signal in pending {
                 if let Some(signal) = signal_to_workload(signal) {
                     outgoing.push_back(encode_workload_frame(&WorkloadFrame::Signal(signal))?);
                 } else if signal == SIGWINCH
@@ -879,7 +894,7 @@ mod linux {
             server
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
-            let client_thread = unsafe { libc::pthread_self() };
+            let (signal_sender, signal_receiver) = std::sync::mpsc::channel();
             let responder = std::thread::spawn(move || {
                 vnet_helper_protocol::write_workload_frame(&mut server, &WorkloadFrame::Started)
                     .unwrap();
@@ -887,10 +902,7 @@ mod linux {
                     WorkloadFrame::StdinData(data) => assert_eq!(data.len(), MAX_WORKLOAD_CHUNK),
                     other => panic!("expected full stdin window, received {other:?}"),
                 }
-                assert_eq!(
-                    unsafe { libc::pthread_kill(client_thread, libc::SIGTERM) },
-                    0
-                );
+                signal_sender.send(libc::SIGTERM).unwrap();
                 loop {
                     match vnet_helper_protocol::read_workload_frame(&mut server).unwrap() {
                         WorkloadFrame::Signal(WorkloadSignal::Term) => break,
@@ -904,8 +916,15 @@ mod linux {
 
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
-            let status =
-                run_session_with_io(&mut client, false, fds[0], &mut stdout, &mut stderr).unwrap();
+            let status = run_session_with_io_and_signals(
+                &mut client,
+                false,
+                fds[0],
+                &mut stdout,
+                &mut stderr,
+                Some(signal_receiver),
+            )
+            .unwrap();
             unsafe { libc::close(fds[0]) };
             writer.join().unwrap();
             responder.join().unwrap();
