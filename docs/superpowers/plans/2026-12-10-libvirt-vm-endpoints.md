@@ -1,0 +1,187 @@
+# Libvirt VM Endpoints Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Attach local Linux system-libvirt QEMU/KVM guests to vNET as per-VM endpoints with independent TAP paths, normal endpoint policy, and safe lifecycle handling.
+
+**Architecture:** Persist a VM attachment kind, endpoint MAC, and system-libvirt domain UUID with existing endpoint desired state. The dataplane creates one owned TAP, isolated bridge, and router-facing veth path per VM endpoint; the helper verifies domain state and ownership before attach/detach; the CLI emits host-side XML and guest static network settings.
+
+**Tech Stack:** Rust workspace, SQLite, Linux `ip`/`nft`, root-owned Unix helper, libvirt `virsh` system connection, QEMU/KVM.
+
+**Spec:** [2026-12-10-libvirt-vm-endpoints-design.md](../specs/2026-12-10-libvirt-vm-endpoints-design.md)
+
+## Global Constraints
+
+- Support local Linux hosts with system libvirt at `qemu:///system` only.
+- Give every VM endpoint a dedicated TAP and bridge; do not create a shared guest L2 segment.
+- Preserve the endpoint's per-interface L3 policy and anti-spoof enforcement.
+- Require a libvirt domain UUID and refuse detach if the domain is active or references the endpoint TAP/MAC pair.
+- Print guest static IP, subnet gateway, DNS address/domain, and unmanaged libvirt XML; do not configure guest OS networking.
+- Never delete TAP, bridge, or veth objects without matching vNET ownership and topology evidence.
+- Keep current namespace and Docker endpoint serialization and behavior backward-compatible.
+
+## Review Focus
+
+- Existing or foreign TAP/bridge name collisions must fail without mutating the device. Test with matching names but wrong ownership alias or bridge ports.
+- Active or foreign libvirt domains must not allow detach. Test `qemu:///system` state and interface references, including command errors and malformed output.
+- Interrupted partial setup must either repair an entirely owned topology or fail closed on mixed/foreign topology. Inject failures after TAP, bridge, and veth creation.
+- MAC/IP spoofing at the guest TAP must be rejected. Test wrong source MAC, IPv4 and IPv6 addresses, and allowed source.
+- Duplicate `(domain UUID, MAC)`, `(network, MAC)`, or `(network, endpoint name)` must be rejected transactionally without leaking the address reservation or TAP; one VM domain may have distinct endpoint MACs.
+
+---
+
+### Task 1: Persist VM endpoint identity
+
+**Files:**
+- Modify: `crates/core/src/lib.rs`
+- Modify: `crates/controller/src/lib.rs`
+- Test: `crates/controller/src/lib.rs` unit tests
+
+**Interfaces:**
+- Add `EndpointAttachment::VmTap` serialized as `vm_tap`.
+- Extend `Endpoint` with optional MAC and optional libvirt domain UUID metadata; old rows and serialized endpoints default both to `None`.
+- Add a controller operation that transactionally creates a VM endpoint from network, subnet, endpoint name, domain UUID, MAC, and optional requested address. A domain may own multiple endpoints with distinct MACs; enforce uniqueness for `(network, MAC)` and `(domain UUID, MAC)`.
+
+- [ ] **Step 1: Write failing migration and create tests**
+
+Test that an existing schema database upgrades with prior endpoints still `namespace` and empty VM metadata; test that VM endpoints persist/reopen with selected UUID/MAC/address; test same domain with distinct MACs succeeds, duplicate `(domain UUID, MAC)` and duplicate `(network, MAC)` fail without consuming an address.
+
+- [ ] **Step 2: Run the focused tests and confirm they fail for missing VM metadata/creation**
+
+Run: `cargo test --locked -p vnet-controller vm_endpoint -- --nocapture`
+
+- [ ] **Step 3: Implement the enum, endpoint metadata, schema migration, and transactional VM endpoint creation**
+
+Use `(domain UUID, MAC)` as the stable VM NIC identity and enforce MAC uniqueness within a vNET network. Preserve existing namespace/Docker constructors with empty optional metadata.
+
+- [ ] **Step 4: Run the focused controller and core tests**
+
+Run: `cargo test --locked -p vnet-controller && cargo test --locked -p vnet-core`
+
+- [ ] **Step 5: Commit the endpoint persistence change**
+
+### Task 2: Create and reconcile owned per-VM TAP paths
+
+**Files:**
+- Modify: `crates/dataplane/src/lib.rs`
+- Create: `crates/dataplane/src/vm_tap.rs`
+- Test: `crates/dataplane/src/vm_tap.rs` unit and privileged integration tests
+
+**Interfaces:**
+- Add `ensure_vm_tap_endpoint(endpoint: &Endpoint) -> Result<VmTapInfo, DataplaneError>` and `remove_vm_tap_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError>`.
+- `VmTapInfo` returns the deterministic TAP name, guest address, router gateway, and family-appropriate DNS address/domain.
+- Use a TAP, a one-VM bridge, and a veth pair; the bridge may contain only the owned TAP and owned veth host peer. The router veth gets a unique transit address and the existing `/32` or `/128` guest route.
+
+- [ ] **Step 1: Write failing tests for names, ownership, isolated bridge membership, and spoof filters**
+
+Cover deterministic short interface names; foreign TAP and bridge rejection; exact bridge-port membership; allowed MAC/IP; denied forged MAC, IPv4, and IPv6; and restart repair of an owned partial path.
+
+- [ ] **Step 2: Run focused tests and confirm the VM TAP path is unsupported**
+
+Run: `cargo test --locked -p vnet-dataplane vm_tap -- --nocapture`
+
+- [ ] **Step 3: Implement ownership-checked TAP, bridge, and veth setup/cleanup**
+
+Place VM link operations in `vm_tap.rs`. Route router-side traffic through existing firewall policy; update `lib.rs` endpoint dispatch, readiness, DNS/gateway route selection, endpoint cleanup, and crash recovery for `VmTap`.
+
+- [ ] **Step 4: Run focused dataplane tests and the privileged VM link acceptance**
+
+Run: `cargo test --locked -p vnet-dataplane vm_tap -- --nocapture`
+
+Expected: owned endpoint forwarding links are ready; foreign or mixed ownership is rejected; teardown removes only owned links.
+
+- [ ] **Step 5: Commit the dataplane attachment**
+
+### Task 3: Add helper operations and libvirt lifecycle guards
+
+**Files:**
+- Modify: `crates/helper-protocol/src/lib.rs`
+- Modify: `crates/helper/src/main.rs`
+- Create: `crates/helper/src/linux/libvirt_vm.rs`
+- Modify: `crates/cli/src/helper_client.rs`
+- Test: `crates/helper/src/linux/libvirt_vm.rs` and protocol tests
+
+**Interfaces:**
+- Add bounded `VmAttach { network, subnet, endpoint, domain_uuid, mac, requested_address }` and `VmDetach { network, endpoint, domain_uuid }` helper operations. Detach checks the endpoint TAP/MAC pair and vNET VM operations are serialized; document that operators must not race them with external libvirt start/stop or interface-edit operations.
+- Add `inspect_system_domain(domain_uuid: &str) -> Result<LibvirtDomainState, VmAttachError>` using argument-vector calls to `/usr/bin/virsh -c qemu:///system`; never use a shell.
+- Extend `Receipt` with `#[serde(default, skip_serializing_if = "Option::is_none")] vm_endpoint: Option<VmEndpointReceipt>`. `VmEndpointReceipt` contains `tap_name`, `address`, `prefix_length`, `gateway`, optional `dns_address`, and optional `dns_domain`; non-VM receipts serialize as before.
+- Attach requires an existing inactive domain and rejects a MAC already assigned to one of its interfaces; it records the UUID with desired endpoint state. Detach requires the same UUID, an inactive domain, and no configured domain interface referencing the endpoint's TAP/MAC pair.
+
+- [ ] **Step 1: Write failing protocol validation and virsh output tests**
+
+Cover invalid UUID/MAC/network/name/address, bounded request frame, active/inactive/unknown domain states, matching/foreign TAP/MAC references, virsh unavailable/failure, and malformed output. Test multiple endpoints on one domain with distinct MACs. Use an injected command runner for deterministic tests.
+
+- [ ] **Step 2: Run focused protocol and helper tests to verify missing operations fail**
+
+Run: `cargo test --locked -p vnet-helper-protocol && cargo test --locked -p vnet-helper libvirt_vm -- --nocapture`
+
+- [ ] **Step 3: Implement helper authorization, system-libvirt inspection, and attach/detach lifecycle**
+
+Restrict the operations to the configured allowlisted local UID in the host network namespace. Reconcile only local networks; reject remote-owned state. Make attach idempotent for the same domain/name/MAC and reject identity changes until detach.
+
+- [ ] **Step 4: Run focused helper and protocol tests**
+
+Run: `cargo test --locked -p vnet-helper-protocol && cargo test --locked -p vnet-helper`
+
+- [ ] **Step 5: Commit helper lifecycle operations**
+
+### Task 4: Add `vnet vm attach` and `vnet vm detach`
+
+**Files:**
+- Modify: `crates/cli/src/main.rs`
+- Modify: `crates/cli/src/helper_client.rs`
+- Test: `crates/cli/tests/vm_endpoint.rs`
+
+**Interfaces:**
+- Add `vnet vm attach --domain UUID --network NAME --subnet NAME --name NAME --mac ADDRESS [--address IP] [--format text|json]`.
+- Add `vnet vm detach --domain UUID --network NAME --name NAME`.
+- Successful attach prints endpoint details, guest static network settings, and an XML stanza with `type='ethernet'`, fixed MAC, target device, and `managed='no'`.
+
+- [ ] **Step 1: Write CLI tests for JSON/text output, XML escaping/format, helper failures, and no direct fallback**
+
+Assert the generated XML references the deterministic owned TAP and exact MAC, and guest settings include the assigned address, subnet gateway, DNS address, and domain.
+
+- [ ] **Step 2: Run CLI VM tests and confirm the subcommand is unavailable**
+
+Run: `cargo test --locked -p vnet-cli --test vm_endpoint`
+
+- [ ] **Step 3: Implement command parsing, typed helper calls, and output**
+
+Send all privileged operations through the helper; do not add a root direct-dataplane fallback for VM operations.
+
+- [ ] **Step 4: Run CLI VM tests and all affected crate tests**
+
+Run: `cargo test --locked -p vnet-cli --test vm_endpoint && cargo test --locked -p vnet-cli`
+
+- [ ] **Step 5: Commit the CLI interface**
+
+### Task 5: Document and verify libvirt/QEMU acceptance
+
+**Files:**
+- Create: `docs/libvirt-vm-endpoints.md`
+- Modify: `docs/API.md`
+- Modify: `docs/IMPLEMENTATION_STATUS.md`
+- Modify: `.github/workflows/ci.yml`
+- Create: `tests/integration/libvirt_vm.sh`
+
+**Interfaces:**
+- Document system libvirt only, domain UUID binding, TAP XML, static guest settings, helper permissions, and attach-before-start/detach-after-stop order.
+- Add a privileged CI acceptance covering a libvirt domain and QEMU guest with allowed/denied traffic, DNS, active-detach rejection, restart recovery, and cleanup.
+
+- [ ] **Step 1: Write the integration harness and verify the missing behavior is exposed**
+
+Use a disposable system libvirt domain and a minimal guest image available in CI; ensure cleanup removes only the test domain and vNET-owned resources.
+
+- [ ] **Step 2: Install required CI packages and run the harness locally in WSL or Docker**
+
+Required tools: `libvirt-daemon-system`, `libvirt-clients`, `qemu-system-x86`, `iproute2`, `nftables`, and `conntrack`. Verify QEMU/KVM availability; if WSL lacks `/dev/kvm`, run QEMU TCG for the acceptance fixture.
+
+- [ ] **Step 3: Add the acceptance to privileged Linux CI and document verified platform limits**
+
+- [ ] **Step 4: Run formatting, Clippy, focused tests, and the full Linux integration suite**
+
+Run: `cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace`
+
+- [ ] **Step 5: Commit and push, then verify all PR checks**
+
+Run: `gh pr checks 1`
