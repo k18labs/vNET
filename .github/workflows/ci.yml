@@ -70,7 +70,7 @@ jobs:
       - name: Exercise manual overlay with workload policy and route recovery
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "VNET_HELPER_BIN=$PWD/target/debug/vnet-helper" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test overlay_connectivity -- --ignored --test-threads=1
       - name: Exercise encrypted IPv6 overlay policy
-        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test ipv6_overlay_connectivity -- --ignored --test-threads=1
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "VNET_HELPER_BIN=$PWD/target/debug/vnet-helper" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test ipv6_overlay_connectivity -- --ignored --test-threads=1
       - name: Exercise dataplane staging, endpoint crash recovery, and ingress exposure
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-dataplane --lib -- --ignored --test-threads=1
       - name: Exercise agent deletion ordering under the Linux writer lock

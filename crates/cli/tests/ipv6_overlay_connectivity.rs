@@ -6,8 +6,13 @@ use std::{
     net::UdpSocket,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
-    process::{Command, Output},
-    sync::atomic::{AtomicUsize, Ordering},
+    process::{Command, Output, Stdio},
+    sync::{
+        Mutex, Once, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
+    time::Duration,
 };
 use vnet_identity::IdentityStore;
 use vnet_overlay::PrivateKey;
@@ -25,7 +30,8 @@ impl TestDirectory {
             std::process::id(),
             SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        DirBuilder::new().mode(0o2770).create(&path).unwrap();
+        fs::set_permissions(&path, Permissions::from_mode(0o2770)).unwrap();
         Self(path)
     }
 }
@@ -114,7 +120,10 @@ action = "allow"
 
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_vnet"));
-        command.arg("--db").arg(&self.db);
+        command.arg("--db").arg(&self.db).env(
+            "VNET_PUBLICATION_LOCK_GID",
+            unsafe { libc::getegid() }.to_string(),
+        );
         command
     }
 
@@ -233,24 +242,102 @@ fn overlay_command(
     port: u16,
     interface: Option<&str>,
 ) -> Command {
+    static NEXT_HELPER: AtomicUsize = AtomicUsize::new(0);
+    static HELPERS: OnceLock<Mutex<Vec<std::process::Child>>> = OnceLock::new();
+    static REGISTER_CLEANUP: Once = Once::new();
+
+    extern "C" fn stop_helpers() {
+        if let Some(helpers) = HELPERS.get()
+            && let Ok(mut helpers) = helpers.lock()
+        {
+            for helper in helpers.iter_mut() {
+                let _ = helper.kill();
+                let _ = helper.wait();
+            }
+        }
+    }
+
+    let sequence = NEXT_HELPER.fetch_add(1, Ordering::Relaxed);
+    let directory = db.parent().expect("test database has parent");
+    let identity_db = db.with_extension("identity.db");
+    let profile = directory.join(format!("overlay-{sequence}.toml"));
+    let socket_dir = directory.join(format!("helper-{sequence}"));
+    fs::create_dir(&socket_dir).unwrap();
+    fs::set_permissions(&socket_dir, Permissions::from_mode(0o750)).unwrap();
+    let socket = socket_dir.join("helper.sock");
+    fs::write(
+        &profile,
+        format!(
+            "[[overlays]]\nnetwork = \"{network}\"\nidentity = \"{identity}\"\nprivate_key_file = \"{}\"\naddresses = [\"{address}\"]\nlisten_port = {port}\ninterface = \"{}\"\nmtu = 1500\n",
+            key_file.display(),
+            interface.unwrap_or("vnet-wg0")
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&profile, Permissions::from_mode(0o644)).unwrap();
+    let helper = std::env::var_os("VNET_HELPER_BIN")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::current_exe().ok().and_then(|executable| {
+                executable
+                    .ancestors()
+                    .find(|ancestor| ancestor.file_name().is_some_and(|name| name == "debug"))
+                    .map(|debug| debug.join("vnet-helper"))
+            })
+        })
+        .expect("could not locate the helper test binary");
+    assert!(
+        helper.is_file(),
+        "missing helper test binary: {}",
+        helper.display()
+    );
+    let uid = unsafe { libc::geteuid() };
+    let gid = unsafe { libc::getegid() };
+    let mut child = Command::new(helper)
+        .args([
+            "--database",
+            db.to_str().unwrap(),
+            "--identity-database",
+            identity_db.to_str().unwrap(),
+            "--overlay-config",
+            profile.to_str().unwrap(),
+            "--socket",
+            socket.to_str().unwrap(),
+            "--socket-gid",
+        ])
+        .arg(gid.to_string())
+        .args(["--allow-uid"])
+        .arg(uid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    for _ in 0..200 {
+        if socket.exists() {
+            break;
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!("vnet-helper exited before creating its socket: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(socket.exists(), "vnet-helper did not create its socket");
+    REGISTER_CLEANUP.call_once(|| unsafe {
+        libc::atexit(stop_helpers);
+    });
+    HELPERS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap()
+        .push(child);
+
     let mut command = Command::new(env!("CARGO_BIN_EXE_vnet"));
     command
         .arg("--db")
         .arg(db)
-        .args([
-            "overlay",
-            "reconcile",
-            "--network",
-            network,
-            "--identity",
-            identity,
-        ])
-        .arg("--private-key-file")
-        .arg(key_file)
-        .args(["--address", address, "--listen-port", &port.to_string()]);
-    if let Some(interface) = interface {
-        command.args(["--interface", interface]);
-    }
+        .arg("--helper-socket")
+        .arg(socket)
+        .args(["overlay", "reconcile", "--network", network]);
     command
 }
 
@@ -318,7 +405,6 @@ fn ipv6_workload_traffic_uses_encrypted_overlay_and_denies_reverse_initiation() 
         left_endpoint.port(),
         None,
     );
-    left_overlay.args(["--mtu", "1500"]);
     successful_output(&mut left_overlay);
     let mut right_overlay = overlay_command(
         &right_db,
@@ -329,7 +415,6 @@ fn ipv6_workload_traffic_uses_encrypted_overlay_and_denies_reverse_initiation() 
         right_endpoint.port(),
         Some(&suffix_interface),
     );
-    right_overlay.args(["--mtu", "1500"]);
     successful_output(&mut right_overlay);
 
     let route = left.exec("ip", &["-6", "route", "get", &right_address]);
