@@ -321,9 +321,9 @@ nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b
 # Keep one TCP flow active across revocation and record application-level echo
 # success, server receives, and conntrack state on both routers. The server
 # accepts repeated connections so readiness checks cannot consume its slot.
-nsrun "$worker_a" ip netns exec "$epns_a" python3 -u "$tmp/traffic_client.py" "$addr_b" 18083 "$tmp/traffic-client.csv" 12 \
+nsrun "$worker_a" ip netns exec "$epns_a" python3 -u "$tmp/traffic_client.py" "$addr_b" 18083 "$tmp/traffic-client.csv" 24 \
   >"$tmp/traffic-client.log" 2>&1 & traffic_pid=$!
-for _ in $(seq 1 60); do
+for _ in $(seq 1 120); do
   if python3 - "$tmp/traffic-client.csv" <<'PY'
 import csv,sys
 try:
