@@ -1,0 +1,62 @@
+# vNET Docker Network Plugin Design
+
+## Intent
+
+Add a first-party Docker Engine network driver so containers can attach to an existing vNET network and subnet. vNET remains responsible for endpoint identity, IP allocation, routing, DNS policy and firewall enforcement. Docker remains responsible for container lifecycle and moving the workload side of the veth into its sandbox.
+
+## Goals
+
+- Support ordinary local Docker Engine networks on Linux through `docker network create --driver vnet --ipam-driver vnet` and `docker run --network <network>`.
+- Keep vNET SQLite desired state as the authoritative endpoint/IPAM inventory. Docker address allocation must not conflict with native `vnet endpoint create` or `vnet run` endpoints.
+- Attach the endpoint veth through Docker's NetworkDriver Join contract; do not trust a PID or namespace path from an untrusted CLI.
+- Apply and remove endpoints through the existing per-network writer lock and reconciliation path. Partial failures must remove the exact endpoint incarnation or leave a durable cleanup record.
+- Preserve default-deny policy, host-state invariance and the existing helper trust boundary.
+- Exercise the implementation with Docker Engine in WSL using two containers and allowed/denied flows.
+
+## Non-goals for the first adapter
+
+- Docker Swarm global networks, Windows containers, Docker rootless Engine, Kubernetes, or generic CNI support.
+- VM TAP attachment, multi-controller coordination, or changing Docker daemon authorization.
+- Treating a container as a filesystem/process sandbox beyond Docker's own controls.
+- Independently validating cross-kernel or physical multi-host WireGuard behavior; containers on one Docker Engine share a kernel.
+
+## Approaches considered
+
+1. **Docker Engine remote network plugin (selected):** Docker calls a standard network-driver protocol and moves the workload veth returned by `Join` into its sandbox. This gives native Docker network lifecycle and avoids accepting arbitrary container PIDs or namespace paths. It requires driver and IPAM protocol support, plus a bounded HTTP listener/socket.
+2. **CNI plugin:** A standard for several Linux runtimes, but Docker Engine does not use CNI natively. It would not directly satisfy the requested Docker workflow.
+3. **`vnet container attach` command:** Smaller initial surface, but users and automation must coordinate container start, namespace identity, teardown and recovery themselves; it does not make Docker lifecycle own the attachment.
+
+## Architecture and contracts
+
+- Implement a root-owned HTTP/JSON plugin endpoint implementing both `NetworkDriver` and `IpamDriver`. It is separate from the helper's bounded framed operator socket and uses a dedicated Docker plugin-discovery socket under `/run/docker/plugins`. The first version is local-scope only; Swarm/global scope is rejected.
+- Docker network and IPAM options must name an existing vNET network and subnet. `RequestPool` returns that exact subnet. `CreateNetwork` accepts exactly one IPAM pool for one address family, checks the returned pool against vNET configuration, and rejects unexpected gateway/auxiliary reservations, multiple pools, conflicting options and unsupported dual-stack networks. Docker CIDRs never create or mutate vNET network configuration.
+- The driver advertises `GwAllocChecker`. Its response skips Docker's network-wide gateway allocation for the configured family: vNET has a per-endpoint point-to-point gateway, not one shared address inside the workload subnet. `Join` returns the endpoint's router-side transit address as Docker's gateway. Before Docker moves it, the peer veth already carries the matching transit `/31` or `/127` address. Docker assigns the workload `/32` or `/128` separately. The router installs the exact endpoint host route. A default route through this per-endpoint gateway remains subject to vNET's default-deny forwarding and explicit gateway rules.
+- IPAM `RequestPool`/`ReleasePool` maintain durable, idempotent pool references. `RequestAddress` reserves an address in a durable lease table that shares uniqueness with native endpoint allocation. Docker gateway allocation is skipped and auxiliary addresses are rejected, so address leases correspond to workload endpoints. `CreateEndpoint` atomically binds a matching lease to the Docker `EndpointID` and creates the stable vNET endpoint before dataplane setup. `DeleteEndpoint` releases it only after exact-incarnation cleanup succeeds. `ReleaseAddress` marks a bound lease for release; if cleanup is incomplete, the address remains reserved. Pending unbound leases remain reserved and operator-visible rather than silently reused. Pool/lease state is persisted in the vNET database, so request replay is disabled; repeated calls must be idempotent.
+- The dataplane creates one veth pair. Its router side is moved into the private router namespace and receives the transit address and exact endpoint route. Its peer remains in the host namespace, with the matching transit address, for Docker to move into the sandbox during `Join`. Docker then assigns the leased workload address and uses the gateway returned by `Join`. Anti-spoof and default-deny policy use the exact vNET endpoint address. vNET never changes host forwarding or host firewall rules.
+- The plugin HTTP listener is separate from the operator socket, bounds request bodies, connections and operation time, and is root-owned for local Docker daemon access. Plugin requests use Docker's trusted local daemon boundary; they cannot choose an executable, PID, namespace path, interface name, arbitrary route, database path or host sysctl. All privileged mutations go through the helper's trusted store/dataplane path with the per-network writer lock held.
+- Docker's remote `Join` response has no DNS field. When vNET DNS is enabled, documentation requires each container to use `--dns` with its per-endpoint vNET transit gateway (the router's private DNS listener). Otherwise Docker's resolver configuration is left untouched. The plugin does not claim network-wide DNS configuration.
+- Docker network and endpoint records are keyed by Docker IDs and persisted. A Docker daemon restart must reuse those IDs and persisted mappings. Missing or ambiguous mappings fail closed; cleanup never guesses by display name. Docker's own network metadata loss or sandbox deletion can require explicit operator cleanup.
+
+## Acceptance
+
+- Docker protocol unit tests cover activation for both driver types, capabilities and gateway-allocation checks, network and pool creation/deletion, address allocation/release and durable lease binding, endpoint create/delete idempotence, join/leave, malformed requests and unknown methods.
+- WSL Docker acceptance creates a single-family network from an existing vNET network/subnet, attaches two containers, verifies assigned vNET addresses and per-endpoint gateway setup, configures the documented per-container DNS address when enabled, proves an allowed flow succeeds and a denied flow fails, then removes one container/network and verifies endpoint/address cleanup.
+- Tests inject failure between allocation, veth creation, router installation and Join. Recovery must not leak an address or remove a replacement endpoint.
+- Host forwarding and normalized host nftables state remain unchanged. The private router firewall stays default-deny during partial failure.
+- Documentation identifies Docker Engine/Linux prerequisites, network creation options, local-only scope, lifecycle/recovery behavior, and the WSL shared-kernel limitation.
+
+## Security and operational limits
+
+Docker administrators already control the Engine and can request privileged containers; the plugin does not reduce that authority. It must never interpret Docker endpoint names or options as shell commands. Interface names are derived internally from validated vNET IDs. Its network-facing API is the dedicated local plugin socket, while helper mutations remain behind the existing authenticated local service. Docker's remote network protocol and plugin discovery are validated against a recorded Engine version; unsupported protocol features fail explicitly.
+
+## Builder decisions
+
+- Docker driver and IPAM are local-scope only for the first version.
+- vNET configuration and IPAM are authoritative; Docker cannot choose addresses outside the vNET subnet.
+- Exactly one IP address family is supported on a Docker network until the vNET endpoint model can hold multiple workload addresses atomically.
+- Docker owns sandbox lifecycle; the helper owns vNET endpoint allocation and router-side resources.
+- The helper's existing trust boundary is reused rather than exposing a raw dataplane API.
+
+## Protocol references
+
+The plugin follows Docker's [remote network driver protocol](https://github.com/moby/moby/blob/master/daemon/libnetwork/docs/remote.md) and its separate [IPAM driver protocol](https://github.com/moby/moby/blob/master/daemon/libnetwork/docs/ipam.md). `Join` supplies interface names for Docker to move, while pool and address reservations arrive in separate IPAM calls.
