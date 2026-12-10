@@ -238,13 +238,21 @@ cat >"$tmp/echo_server.py" <<'PY'
 import socket,sys,time
 host,port,log=sys.argv[1],int(sys.argv[2]),sys.argv[3]
 server=socket.socket(); server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); server.bind((host,port)); server.listen(4)
+def read_exact(conn, size):
+    data=bytearray()
+    while len(data)<size:
+        chunk=conn.recv(size-len(data))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data)
 with open(log,"a",buffering=1) as out:
     while True:
         conn,_=server.accept()
         with conn:
             while True:
-                data=conn.recv(4)
-                if not data: break
+                data=read_exact(conn,4)
+                if data is None: break
                 seq=int.from_bytes(data,"big")
                 out.write(f"{time.monotonic():.6f},{seq}\n")
                 conn.sendall(data)
@@ -252,6 +260,14 @@ PY
 cat >"$tmp/traffic_client.py" <<'PY'
 import socket,sys,time
 host,port,log,duration=sys.argv[1],int(sys.argv[2]),sys.argv[3],float(sys.argv[4])
+def read_exact(conn, size):
+    data=bytearray()
+    while len(data)<size:
+        chunk=conn.recv(size-len(data))
+        if not chunk:
+            return None
+        data.extend(chunk)
+    return bytes(data)
 sock=socket.create_connection((host,port),timeout=3); sock.settimeout(.12)
 deadline=time.monotonic()+duration; seq=0
 with open(log,"a",buffering=1) as out:
@@ -259,7 +275,7 @@ with open(log,"a",buffering=1) as out:
         payload=seq.to_bytes(4,"big"); ok=0
         try:
             sock.sendall(payload)
-            response=sock.recv(4)
+            response=read_exact(sock,4)
             ok=int(response==payload)
         except (OSError,TimeoutError):
             pass
