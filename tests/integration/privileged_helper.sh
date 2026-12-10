@@ -289,6 +289,39 @@ if ! run_operator apply "$tmp/allowed.toml" >"$tmp/apply-output.txt" 2>&1; then
 fi
 ip netns exec "$router_ns" nft list table inet vnet >/dev/null
 
+# An otherwise authorized UID must still be rejected when its socket peer is
+# in a non-host network namespace.
+phase="reject allowlisted peer outside the host network namespace"
+ip netns exec "$router_ns" runuser -u "$operator_user" -- env \
+  VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+  python3 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" unauthorized
+
+# Exercise the public CLI path (not only the helper protocol probe) as the
+# allowlisted non-root operator. The CLI must preserve both output streams,
+# workload environment/cwd, and a nonzero exit status while the helper owns
+# endpoint creation, namespace entry, and teardown.
+phase="run a local workload through the public CLI as the allowlisted operator"
+install -d -o "$operator_user" -g "$operator_gid" -m 700 "$tmp/cli-run-cwd"
+(
+  cd "$tmp/cli-run-cwd"
+  export VNET_RUN_MARKER=ok
+  set +e
+  run_operator run --network "$network" --subnet workloads --name cli-run \
+    -- /bin/sh -c 'printf "stdout:%s:%s\\n" "$VNET_RUN_MARKER" "$PWD"; printf "stderr\\n" >&2; exit 23' \
+    >"$tmp/cli-run.stdout" 2>"$tmp/cli-run.stderr"
+  printf '%s\n' "$?" >"$tmp/cli-run.status"
+)
+cli_run_status="$(cat "$tmp/cli-run.status")"
+[[ "$cli_run_status" == 23 ]] || { echo "vnet run returned $cli_run_status instead of 23" >&2; exit 1; }
+grep -Fx "stdout:ok:$tmp/cli-run-cwd" "$tmp/cli-run.stdout" >/dev/null
+grep -Fx "stderr" "$tmp/cli-run.stderr" >/dev/null
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM endpoints WHERE name='cli-run'").fetchone()
+    assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
+PY
+
 # Overlay reconciliation is routed through the helper using its root-owned
 # profile, and fails closed when the configured local identity is not enrolled.
 phase="supervise local workload streams and exact endpoint incarnations"

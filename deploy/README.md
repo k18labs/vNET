@@ -37,6 +37,16 @@ account. The helper unit also needs the operator group ID and socket settings
 from `vnet-helper.env.example`. Run the helper only after provisioning its
 database; it refuses to initialize or adopt an unowned database.
 
+The helper also serves local `vnet run` for the allowlisted operator. Enable it
+before starting non-root workloads. The CLI streams stdin/stdout/stderr, or uses
+a PTY when stdin and stdout are terminals; it forwards signals, returns the
+workload status, and restores terminal settings. Active workload sessions do
+not have an absolute timeout. On helper restart, saved launch intents are
+reconciled before the socket begins accepting requests. If a matching process
+thread group is still alive, startup fails closed; otherwise the saved endpoint
+incarnation is cleaned before normal operation. A missing helper permits direct
+run fallback only for root.
+
 For local WireGuard overlays, configure `VNET_HELPER_IDENTITY_DATABASE` to the
 operator-owned identity database in the same trusted data directory and
 `VNET_HELPER_OVERLAY_CONFIG` to a root-owned TOML file based on

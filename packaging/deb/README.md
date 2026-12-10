@@ -15,7 +15,11 @@ owner-only API token at `/etc/vnet/api.token`. The API binds to loopback by
 default. The `vnetd` and local agent units are enabled and started by package
 installation when systemd is available. The privileged helper is installed but
 is not enabled automatically; provision and verify its database before enabling
-`vnet-helper.service`.
+`vnet-helper.service`. Enable it to use non-root local `vnet run`; root can use
+the direct path when the helper is unavailable. Local workload streams use pipes
+or a PTY, preserve process status, and remain open until the workload exits or
+the connection fails. Startup recovery cleans saved endpoint incarnations and
+refuses to start if a recorded process thread group is still alive.
 
 Configuration under `/etc/default` is preserved by dpkg upgrades. Inspect it
 before enabling a non-loopback API listener or remote agent authority. Runtime
