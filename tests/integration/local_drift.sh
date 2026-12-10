@@ -108,8 +108,11 @@ ip netns exec "$router" nft delete table inet vnet
 wait_for firewall_ready
 wait_for forwarding_enabled
 
-# Direct forwarding drift without a revision change is detected and repaired.
+# Direct IPv4 and IPv6 forwarding drift without a revision change is detected
+# together and repaired. The agent's staged reconciliation disables both
+# private forwarding families before it rebuilds policy.
 ip netns exec "$router" sysctl -q -w net.ipv4.ip_forward=0
+ip netns exec "$router" sysctl -q -w net.ipv6.conf.all.forwarding=0
 wait_for forwarding_enabled
 
 # Link state, assigned workload address, router host route and endpoint subnet
@@ -134,4 +137,4 @@ wait_for endpoint_route_ready
 nft -s list ruleset >"$tmp/host-firewall.after"
 cmp -s "$host_firewall" "$tmp/host-firewall.after" || { echo "agent changed host firewall state" >&2; exit 1; }
 
-echo "local same-revision drift integration passed (firewall, forwarding, endpoint link/address/routes; unchanged host state)"
+echo "local same-revision drift integration passed (firewall, dual-stack forwarding, endpoint link/address/routes; unchanged host state)"
