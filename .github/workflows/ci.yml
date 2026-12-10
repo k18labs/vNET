@@ -57,6 +57,8 @@ jobs:
         run: sudo bash tests/integration/private_dns.sh target/debug/vnet
       - name: Build controller and remote agent
         run: cargo build --locked -p vnet-cli -p vnet-agent
+      - name: Exercise local same-revision drift repair
+        run: sudo bash tests/integration/local_drift.sh target/debug/vnet target/debug/vnet-agent
       - name: Exercise two-agent remote authority and lease recovery
         run: sudo bash tests/integration/remote_agents.sh
       - name: Exercise bilateral peering routes and policy revocation

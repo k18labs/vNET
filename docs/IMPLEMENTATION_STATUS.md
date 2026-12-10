@@ -50,7 +50,7 @@ The Linux `vnet-agent` can pull and validate controller snapshots over mTLS, per
 
 ## Verification evidence
 
-The CI workflow runs formatting, Clippy with warnings denied, Rust tests, and privileged Linux namespace integrations, including same-kernel two-agent lifecycle and peering harnesses. The automated coverage below also includes privileged CLI tests run locally.
+The CI workflow runs formatting, Clippy with warnings denied, Rust tests, privileged Linux namespace integrations, the resident-agent local same-revision drift harness, and same-kernel two-agent lifecycle and peering harnesses. The automated coverage below also includes privileged CLI tests run locally.
 
 Current Ubuntu WSL acceptance also passes `tests/integration/local_drift.sh`, which holds a resident agent's applied-revision cache and verifies repair of firewall, IPv4/IPv6 forwarding, endpoint link, address, and route drift without changing desired state or host firewall/forwarding. `tests/integration/remote_agents.sh` covers initial apply, cross-router traffic, policy propagation, tunnel loss reporting and recovery, grant expiry, agent recovery, and credential revocation. `tests/integration/remote_peering.sh` passes pending approval, direct route installation, bilateral policy, destination deny, and active-flow route/conntrack withdrawal after both-agent acknowledgment. These are shared-kernel namespace emulations and do not satisfy physical multi-host acceptance.
 
