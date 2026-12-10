@@ -1109,7 +1109,7 @@ mod linux {
             IpNet::V4(subnet) => {
                 let value = u32::from(subnet.network()) + 1;
                 let address = IpAddr::V4(value.into());
-                if !vnet_core::address_in_subnet(address, IpNet::V4(subnet)).is_ok()
+                if vnet_core::address_in_subnet(address, IpNet::V4(subnet)).is_err()
                     || address == IpAddr::V4(subnet.broadcast())
                 {
                     return Err(DataplaneError::InvalidEndpoint(
@@ -1120,7 +1120,7 @@ mod linux {
             }
             IpNet::V6(subnet) => {
                 let address = IpAddr::V6((u128::from(subnet.network()) + 1).into());
-                if !vnet_core::address_in_subnet(address, IpNet::V6(subnet)).is_ok() {
+                if vnet_core::address_in_subnet(address, IpNet::V6(subnet)).is_err() {
                     return Err(DataplaneError::InvalidEndpoint(
                         "subnet has no gateway address".into(),
                     ));
