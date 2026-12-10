@@ -2727,7 +2727,19 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
             let ens = endpoint_name(&endpoint);
 
             reconcile(&config, std::slice::from_ref(&endpoint)).unwrap();
-            checked("ip", &["-n", &router, "link", "set", &rif, "netns", "1"]).unwrap();
+            checked(
+                "ip",
+                &[
+                    "-n",
+                    &router,
+                    "link",
+                    "set",
+                    &rif,
+                    "netns",
+                    &std::process::id().to_string(),
+                ],
+            )
+            .unwrap();
             assert!(!link_exists(Some(&router), &rif));
             assert!(link_exists(Some(&ens), "eth0"));
 
