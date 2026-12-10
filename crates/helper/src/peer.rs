@@ -17,6 +17,10 @@ pub(crate) struct PeerIdentity {
 }
 
 impl PeerIdentity {
+    pub(crate) fn credentials(&self) -> (u32, u32, &[u32]) {
+        (self.uid, self.gid, &self.groups)
+    }
+
     pub(crate) fn capture(stream: &UnixStream, allowed_uids: &[u32]) -> io::Result<Self> {
         let cred = peer_credentials(stream)?;
         if !allowed_uids.contains(&cred.uid) || cred.pid <= 0 {
@@ -194,7 +198,7 @@ fn require_host_netns(peer: NamespaceId, expected: NamespaceId) -> io::Result<()
     Ok(())
 }
 
-fn require_unchanged_credentials(
+pub(crate) fn require_unchanged_credentials(
     status: &[u8],
     uid: u32,
     gid: u32,

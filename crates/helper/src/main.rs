@@ -1,16 +1,25 @@
 #[cfg(target_os = "linux")]
+mod deadline;
+#[cfg(target_os = "linux")]
 mod peer;
+#[cfg(target_os = "linux")]
+#[allow(
+    dead_code,
+    reason = "parent API is consumed by the upcoming workload handler"
+)]
+mod trampoline;
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use crate::peer::PeerIdentity;
+    use crate::{
+        deadline::{read_deadline, write_deadline},
+        peer::PeerIdentity,
+    };
     use clap::Parser;
     use ipnet::IpNet;
     use serde::Deserialize;
     use std::{
-        fs,
-        io::{self, Read, Write},
-        os::fd::AsRawFd,
+        fs, io,
         os::unix::{
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
             net::{UnixListener, UnixStream},
@@ -644,89 +653,6 @@ mod linux {
         write_deadline(stream, &body, deadline)
     }
 
-    fn wait_fd(stream: &UnixStream, events: i16, deadline: Instant) -> io::Result<()> {
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "helper request deadline expired",
-                ));
-            }
-            let millis = remaining
-                .as_millis()
-                .saturating_add(1)
-                .min(i32::MAX as u128) as i32;
-            let mut descriptor = libc::pollfd {
-                fd: stream.as_raw_fd(),
-                events,
-                revents: 0,
-            };
-            let ready = unsafe { libc::poll(&mut descriptor, 1, millis) };
-            if ready > 0 {
-                return Ok(());
-            }
-            if ready == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "helper request deadline expired",
-                ));
-            }
-            let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
-            }
-        }
-    }
-
-    fn read_deadline(stream: &UnixStream, bytes: &mut [u8], deadline: Instant) -> io::Result<()> {
-        let mut offset = 0;
-        while offset < bytes.len() {
-            wait_fd(stream, libc::POLLIN, deadline)?;
-            match (&*stream).read(&mut bytes[offset..]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "short helper frame",
-                    ));
-                }
-                Ok(count) => offset += count,
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::Interrupted =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
-    fn write_deadline(stream: &UnixStream, bytes: &[u8], deadline: Instant) -> io::Result<()> {
-        let mut offset = 0;
-        while offset < bytes.len() {
-            wait_fd(stream, libc::POLLOUT, deadline)?;
-            match (&*stream).write(&bytes[offset..]) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "short helper response",
-                    ));
-                }
-                Ok(count) => offset += count,
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::Interrupted =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(())
-    }
-
     fn read_request_frame(stream: &UnixStream) -> io::Result<Vec<u8>> {
         read_request_frame_until(stream, Instant::now() + IO_TIMEOUT)
     }
@@ -748,6 +674,9 @@ mod linux {
 
     pub fn run() -> io::Result<()> {
         root_only()?;
+        if crate::trampoline::internal_mode() {
+            return crate::trampoline::enter();
+        }
         // Keep SQLite WAL/SHM sidecars writable by the trusted operator group,
         // while preventing access by other local users. The DB parent is setgid.
         unsafe {
@@ -796,6 +725,7 @@ mod linux {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use std::io::Write;
 
         fn network_config(name: &str) -> vnet_core::NetworkConfig {
             vnet_core::NetworkConfig {

@@ -26,3 +26,7 @@ ipnet.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[[test]]
+name = "privileged_trampoline"
+harness = false

@@ -20,11 +20,15 @@ ExecStartPre=/usr/bin/install -d -o root -g ${VNET_OPERATOR_GID} -m 0750 /run/vn
 Restart=on-failure
 RestartSec=2s
 NoNewPrivileges=yes
-# Do not enable systemd mount-namespace sandboxing here: dataplane-created
-# /run/netns bind mounts must propagate to the host and other vNET processes.
+KillMode=control-group
+# ProtectControlGroups creates a mount namespace and prevents new /run/netns
+# bind mounts from propagating to the host. Keep the unit cgroup root-owned.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_NET_BIND_SERVICE
+# SYS_PTRACE grants cross-UID process inspection for verifying the peer and
+# trampoline netns. KILL permits signaling the workload after its UID drop.
+# The helper verifies all five workload capability sets before acknowledging exec.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE CAP_KILL
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE CAP_KILL
 
 [Install]
 WantedBy=multi-user.target
