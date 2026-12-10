@@ -68,10 +68,21 @@ field in `Join`. When vNET DNS is enabled, configure each IPv4 container with
 `--dns 192.0.2.53` or each IPv6 container with `--dns 2001:db8::53`; these
 stable private listener addresses are reported in endpoint operational info
 and reserved from vNET subnets. Endpoint operational info also reports the
-fully qualified vNET DNS record name as `DNSName`; `docker network inspect
---verbose` displays that data for each endpoint. The listener serves private
-vNET records and refuses out-of-zone queries. The WSL acceptance shares one
-kernel and does not establish physical multi-host behavior.
+fully qualified vNET DNS record name as `DNSName`. Docker Engine versions that
+surface driver operational data include it in verbose network inspection. The
+listener serves private vNET records and refuses out-of-zone queries. The WSL
+acceptance shares one kernel and does not establish physical multi-host behavior.
+
+Run the local Docker acceptance as root after building the CLI and helper:
+
+```sh
+sudo bash tests/integration/docker_plugin.sh target/debug/vnet target/debug/vnet-helper
+```
+
+It creates a temporary vNET network, starts the helper with a uniquely named
+Docker plugin socket, attaches BusyBox containers, and checks private DNS,
+allowed TCP/8080, and denied TCP/8081. It requires Docker Engine, `curl`,
+`python3`, and the `busybox:1.37` image (downloaded by Docker if needed).
 
 For local WireGuard overlays, configure `VNET_HELPER_IDENTITY_DATABASE` to the
 operator-owned identity database in the same trusted data directory and
