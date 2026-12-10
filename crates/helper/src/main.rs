@@ -95,6 +95,8 @@ mod linux {
         identity_store: Option<IdentityStore>,
         overlays: Vec<OverlayProfile>,
         workload_slots: [std::sync::Mutex<()>; CONNECTION_WORKERS - 1],
+        #[cfg(test)]
+        skip_dataplane_reconcile: bool,
     }
 
     fn root_only() -> io::Result<()> {
@@ -303,6 +305,18 @@ mod linux {
 
     impl Service {
         fn reconcile(&self, network: &str) -> Result<Receipt, ProtocolError> {
+            #[cfg(test)]
+            if self.skip_dataplane_reconcile {
+                let state = current_desired_state(&self.store, network)?;
+                validate_desired_state(network, &state)?;
+                return Ok(Receipt {
+                    revision: state.revision(),
+                    status: match state {
+                        DesiredState::Present(_) => ReconcileStatus::Applied,
+                        DesiredState::Removed(_) => ReconcileStatus::Removed,
+                    },
+                });
+            }
             let writer = match vnet_dataplane::NetworkWriter::acquire(network) {
                 Ok(writer) => writer,
                 Err(error) => {
@@ -945,6 +959,8 @@ mod linux {
             identity_store,
             overlays,
             workload_slots: Default::default(),
+            #[cfg(test)]
+            skip_dataplane_reconcile: false,
         });
         service.recover_runs()?;
         let listener = prepare_socket(&args.socket, args.socket_gid)?;
@@ -1030,6 +1046,8 @@ mod linux {
                 identity_store: None,
                 overlays: Vec::new(),
                 workload_slots: Default::default(),
+                #[cfg(test)]
+                skip_dataplane_reconcile: false,
             };
             let slots: Vec<_> = service
                 .workload_slots

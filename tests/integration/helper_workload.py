@@ -262,7 +262,7 @@ elif case == "unauthorized":
     assert receive(request(["/bin/true"])) == (2, b"\x03")
 elif case == "invalid-state":
     with sqlite3.connect(db) as store:
-        store.execute("INSERT INTO endpoints VALUES(?,?,?,?,?)",
+        store.execute("INSERT INTO endpoints(id,network,subnet,name,address) VALUES(?,?,?,?,?)",
                       ("fixture", network, "missing-subnet", "invalid-worker", "10.249.1.4"))
     before = rows("select revision from networks")
     try:

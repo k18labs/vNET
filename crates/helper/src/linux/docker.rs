@@ -903,6 +903,7 @@ mod tests {
             identity_store: None,
             overlays: Vec::new(),
             workload_slots: Default::default(),
+            skip_dataplane_reconcile: true,
         })
     }
 
