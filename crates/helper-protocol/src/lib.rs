@@ -81,6 +81,9 @@ fn contains_nul(value: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorkloadFrame {
+    /// Grants an initial stdin window of MAX_WORKLOAD_CHUNK bytes. The client
+    /// deducts each StdinData length and pauses stdin when credit reaches zero.
+    /// StdinEof, Signal and WindowSize are independent of the stdin window.
     Started,
     StartError(WorkloadError),
     StdinData(Vec<u8>),
@@ -95,6 +98,11 @@ pub enum WorkloadFrame {
     /// Process exit code, or 128 plus the terminating signal number.
     Exit(u8),
     SessionError(WorkloadError),
+    /// Helper-to-client replenishment after accepting bytes into child stdin,
+    /// or discarding them after the child closed its input. Add to remaining
+    /// credit, rejecting totals above MAX_WORKLOAD_CHUNK. Credits already in
+    /// flight may arrive after the client has sent StdinEof.
+    StdinCredit(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +281,9 @@ pub fn read_workload_frame<T: Read>(reader: &mut T) -> Result<WorkloadFrame, Fra
             let [code] = read_fixed(reader, length)?;
             SessionError(code.try_into()?)
         }
+        11 => StdinCredit(validate_credit(u32::from_be_bytes(read_fixed(
+            reader, length,
+        )?))?),
         _ => return Err(FrameError::InvalidWorkloadFrame),
     };
     Ok(frame)
@@ -307,6 +318,7 @@ pub fn write_workload_frame<T: Write>(
     use WorkloadFrame::*;
 
     let window;
+    let credit;
     let (kind, payload): (u8, &[u8]) = match frame {
         Started => (1, &[]),
         StartError(error) => (2, &[*error as u8]),
@@ -324,6 +336,10 @@ pub fn write_workload_frame<T: Write>(
         StderrData(data) => (8, data),
         Exit(code) => (9, std::slice::from_ref(code)),
         SessionError(error) => (10, &[*error as u8]),
+        StdinCredit(n) => {
+            credit = validate_credit(*n)?.to_be_bytes();
+            (11, &credit)
+        }
     };
     if payload.len() > MAX_WORKLOAD_CHUNK {
         return Err(FrameError::Length);
@@ -340,6 +356,14 @@ fn validate_window_size(rows: u16, cols: u16) -> Result<(), FrameError> {
         return Err(FrameError::InvalidWorkloadFrame);
     }
     Ok(())
+}
+
+fn validate_credit(n: u32) -> Result<u32, FrameError> {
+    if n == 0 || n > MAX_WORKLOAD_CHUNK as u32 {
+        Err(FrameError::InvalidWorkloadFrame)
+    } else {
+        Ok(n)
+    }
 }
 
 pub fn read_frame<T: Read>(reader: &mut T) -> Result<Vec<u8>, FrameError> {
@@ -583,7 +607,8 @@ mod tests {
     #[test]
     fn workload_frames_round_trip_with_stable_wire_values() {
         use WorkloadFrame::*;
-        let cases: [(WorkloadFrame, &[u8]); 10] = [
+        let cases: [(WorkloadFrame, &[u8]); 11] = [
+            (StdinCredit(65536), &[11, 0, 0, 0, 4, 0, 1, 0, 0]),
             (Started, &[1, 0, 0, 0, 0]),
             (StartError(WorkloadError::ExecFailed), &[2, 0, 0, 0, 1, 9]),
             (StdinData(vec![0xff]), &[3, 0, 0, 0, 1, 0xff]),
@@ -646,11 +671,30 @@ mod tests {
 
     #[test]
     fn workload_frames_check_control_lengths_before_reading_payloads() {
-        for (kind, length) in [(1, 1), (2, 0), (4, 1), (5, 2), (6, 3), (9, 2), (10, 0)] {
+        for (kind, length) in [
+            (1, 1),
+            (2, 0),
+            (4, 1),
+            (5, 2),
+            (6, 3),
+            (9, 2),
+            (10, 0),
+            (11, 3),
+        ] {
             assert!(matches!(
                 read_workload_frame(&mut Cursor::new([kind, 0, 0, 0, length])),
                 Err(FrameError::Length)
             ));
+        }
+    }
+
+    #[test]
+    fn stdin_credit_must_be_positive_and_fit_the_window() {
+        for n in [0_u32, 65537, u32::MAX] {
+            assert!(write_workload_frame(&mut Vec::new(), &WorkloadFrame::StdinCredit(n)).is_err());
+            let mut bytes = vec![11, 0, 0, 0, 4];
+            bytes.extend(n.to_be_bytes());
+            assert!(read_workload_frame(&mut bytes.as_slice()).is_err());
         }
     }
 

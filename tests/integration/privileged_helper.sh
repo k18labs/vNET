@@ -207,8 +207,10 @@ phase="start privileged helper"
 # The trampoline verifies the owner and mode of the running helper image.
 install -o root -g root -m 755 "$helper_bin" "$tmp/vnet-helper"
 helper_bin="$tmp/vnet-helper"
+install -d -m 755 "$tmp/bin"
+install -o root -g root -m 755 "$(command -v sysctl)" "$tmp/bin/sysctl"
 start_helper() {
-( umask 0002; exec "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >>"$tmp/helper.log" 2>&1 &
+( umask 0002; export PATH="$tmp/bin:$PATH"; exec setsid "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >>"$tmp/helper.log" 2>&1 &
 helper_pid=$!
 for _ in $(seq 1 100); do
   if [[ -S "$socket" && -e "$db.publication.lock" ]] && ss -xlH | grep -F -- "$socket" >/dev/null; then break; fi
@@ -294,9 +296,44 @@ run_probe() {
   runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
     python3 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" "$@"
 }
+run_probe blocked-control
+run_probe atomic-intent
 run_probe relay
 run_probe invalid-state
 run_probe remote-authority
+
+phase="recover after helper death during first reconcile, before trampoline creation"
+# Gate reconciliation's first namespace-local forwarding change at open_exec.
+# The allocation and childless cleanup intent are already visible in one commit.
+python3 - "$tmp/bin/sysctl" "$tmp/lease-ready" "$helper_pid" "$db" <<'PY' &
+import fcntl, os, pathlib, signal, sqlite3, sys
+image, ready, helper, database = sys.argv[1:]
+helper = int(helper)
+assert os.getpgid(helper) == helper
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+with open(image, "rb") as fd:
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+    pathlib.Path(ready).touch()
+    assert signal.sigtimedwait({signal.SIGIO}, 20)
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT r.child_pid,r.child_start_time,r.boot_id,e.name "
+                          "FROM run_sessions r JOIN endpoints e ON e.id=r.endpoint_id").fetchall() == [
+                              (None,None,None,"supervised-worker")]
+    os.killpg(helper, signal.SIGKILL)
+PY
+lease_pid=$!
+for _ in $(seq 1 100); do [[ ! -e "$tmp/lease-ready" ]] || break; sleep 0.05; done
+[[ -e "$tmp/lease-ready" ]]
+run_probe prelaunch-crash
+wait "$lease_pid"
+wait "$helper_pid" 2>/dev/null || true
+start_helper
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    for table in ("run_sessions", "removed_endpoints", "endpoints"):
+        assert not db.execute("SELECT 1 FROM " + table).fetchone(), table
+PY
 
 phase="preserve workload status and retry failed endpoint acknowledgment on restart"
 run_probe cleanup-failure
@@ -338,12 +375,20 @@ else:
 PY
 # Model leftover kernel state after its normal tombstone was acknowledged.
 ip netns add "$recovery_ns"
-setsid sleep 120 &
+setsid python3 -c 'import ctypes,threading,time; threading.Thread(target=time.sleep,args=(120,)).start(); ctypes.CDLL(None).pthread_exit(None)' &
 sentinel_pid=$!
 python3 - "$db" "$sentinel_pid" <<'PY'
-import pathlib, sqlite3, sys
+import pathlib, sqlite3, sys, time
 pid = int(sys.argv[2])
-start = int(pathlib.Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
+proc = pathlib.Path(f"/proc/{pid}")
+for _ in range(200):
+    stat = (proc/"stat").read_bytes().rsplit(b")", 1)[1].split()
+    if stat[0] == b"Z" and len(list((proc/"task").iterdir())) > 1:
+        break
+    time.sleep(.01)
+else:
+    sys.exit("fixture leader did not exit with a live thread")
+start = int(stat[19])
 with sqlite3.connect(sys.argv[1]) as db:
     assert not db.execute("SELECT 1 FROM removed_endpoints").fetchone()
     assert db.execute("UPDATE run_sessions SET child_pid=?, child_start_time=?", (pid, start.to_bytes(8, "big"))).rowcount == 1

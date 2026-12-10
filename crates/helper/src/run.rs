@@ -1,5 +1,6 @@
 use crate::deadline::write_deadline;
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::{self, BufRead, Cursor, Read, Write},
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
@@ -7,8 +8,7 @@ use std::{
     process::{Child, Stdio},
     time::{Duration, Instant},
 };
-use vnet_controller::RunSession;
-use vnet_core::Endpoint;
+use vnet_controller::{RunProcess, RunSession};
 use vnet_helper_protocol::{
     MAX_WORKLOAD_CHUNK, WorkloadError, WorkloadFrame, read_workload_frame, write_workload_frame,
 };
@@ -52,24 +52,48 @@ fn boot_id() -> io::Result<String> {
 }
 
 pub(crate) fn recorded_child_alive(session: &RunSession) -> io::Result<bool> {
-    if boot_id()? != session.boot_id {
+    let Some(process) = &session.process else {
+        return Ok(false);
+    };
+    if boot_id()? != process.boot_id {
         return Ok(false);
     }
-    match proc_identity(session.child_pid) {
-        Ok((state, start)) => {
-            Ok(start == session.child_start_time && !matches!(state, b'Z' | b'X'))
-        }
+    let matches_start = || match proc_identity(process.child_pid) {
+        Ok((_, start)) => Ok(start == process.child_start_time),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err(err),
+    };
+    if !matches_start()? {
+        return Ok(false);
+    }
+    // A leader can become a zombie while other threads still execute. A
+    // process pidfd (flags=0) becomes readable only when the group exits.
+    let pidfd = match process_fd(process.child_pid as u32) {
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+        result => result?,
+    };
+    if !matches_start()? {
+        return Ok(false);
+    }
+    let mut fd = pollfd(Some(&pidfd), libc::POLLIN);
+    loop {
+        match number(unsafe { libc::poll(&mut fd, 1, 0) }) {
+            Ok(0) => return Ok(true),
+            Ok(_) if fd.revents & (libc::POLLIN | libc::POLLHUP) != 0 => return Ok(false),
+            Ok(_) => return Err(io::Error::other("invalid recovery pidfd poll result")),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
     }
 }
 
-pub(crate) fn session(endpoint: &Endpoint, pid: u32) -> io::Result<RunSession> {
-    Ok(RunSession {
-        invocation_id: fs::read_to_string("/proc/sys/kernel/random/uuid")?
-            .trim()
-            .to_owned(),
-        endpoint: endpoint.clone(),
+fn process_fd(pid: u32) -> io::Result<OwnedFd> {
+    let fd = number(unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as i32)?;
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+pub(crate) fn process_identity(pid: u32) -> io::Result<RunProcess> {
+    Ok(RunProcess {
         child_pid: i64::from(pid),
         child_start_time: proc_identity(i64::from(pid))?.1,
         boot_id: boot_id()?,
@@ -196,7 +220,11 @@ struct Incoming {
 }
 
 impl Incoming {
-    fn read(&mut self, stream: &mut UnixStream) -> io::Result<Option<WorkloadFrame>> {
+    fn read(
+        &mut self,
+        stream: &mut UnixStream,
+        credit: usize,
+    ) -> io::Result<Option<WorkloadFrame>> {
         let mut target = 5;
         if self.bytes.len() >= 5 {
             target += u32::from_be_bytes(self.bytes[1..5].try_into().unwrap()) as usize;
@@ -214,19 +242,23 @@ impl Incoming {
         let length = u32::from_be_bytes(self.bytes[1..5].try_into().unwrap()) as usize;
         // Reject impossible client headers immediately, even without a payload.
         let valid = match self.bytes[0] {
-            3 => length <= MAX_WORKLOAD_CHUNK,
+            3 => length <= credit,
             4 => length == 0,
             5 => length == 1,
             6 => length == 4,
             _ => false,
         };
         if !valid {
-            return Err(io::Error::other("invalid workload input header"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid workload input header or stdin credit exceeded",
+            ));
         }
         if self.bytes.len() < 5 + length {
             return Ok(None);
         }
-        let frame = read_workload_frame(&mut self.bytes.as_slice()).map_err(io::Error::other)?;
+        let frame = read_workload_frame(&mut self.bytes.as_slice())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         self.bytes.clear();
         Ok(Some(frame))
     }
@@ -242,24 +274,63 @@ fn pollfd(file: Option<&impl AsRawFd>, events: i16) -> libc::pollfd {
 
 struct Input {
     frame: Incoming,
-    pending: Cursor<Vec<u8>>,
+    pending: VecDeque<u8>,
+    credit: usize,
     eof: bool,
 }
 
 impl Input {
+    fn refund(&self) -> usize {
+        if self.eof {
+            0
+        } else {
+            MAX_WORKLOAD_CHUNK - self.credit - self.pending.len()
+        }
+    }
+
+    fn feed(&mut self, streams: &mut Streams) -> io::Result<()> {
+        let Some(file) = &mut streams.input else {
+            return Ok(());
+        };
+        match file.write(self.pending.as_slices().0) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => {
+                self.pending.drain(..n);
+            }
+            Err(err)
+                if err.kind() == io::ErrorKind::BrokenPipe
+                    || err.raw_os_error() == Some(libc::EIO) =>
+            {
+                streams.input = None;
+                self.pending.clear();
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            Err(err) => return Err(err),
+        }
+        if self.eof && self.pending.is_empty() {
+            streams.input = None;
+        }
+        Ok(())
+    }
+
     fn receive(
         &mut self,
         stream: &mut UnixStream,
         streams: &mut Streams,
         child: &Child,
     ) -> io::Result<()> {
-        let Some(frame) = self.frame.read(stream)? else {
+        let Some(frame) = self.frame.read(stream, self.credit)? else {
             return Ok(());
         };
         match frame {
             WorkloadFrame::StdinData(data) if !self.eof => {
+                self.credit -= data.len();
                 if streams.input.is_some() {
-                    self.pending = Cursor::new(data);
+                    self.pending.extend(data);
                 }
             }
             WorkloadFrame::StdinEof if !self.eof => {
@@ -269,9 +340,9 @@ impl Input {
                 {
                     let mut termios = std::mem::MaybeUninit::uninit();
                     number(unsafe { libc::tcgetattr(master.as_raw_fd(), termios.as_mut_ptr()) })?;
-                    self.pending =
-                        Cursor::new(vec![unsafe { termios.assume_init() }.c_cc[libc::VEOF]]);
-                } else {
+                    self.pending
+                        .push_back(unsafe { termios.assume_init() }.c_cc[libc::VEOF]);
+                } else if self.pending.is_empty() {
                     streams.input = None;
                 }
             }
@@ -287,26 +358,31 @@ impl Input {
                     number(unsafe { libc::ioctl(master.as_raw_fd(), libc::TIOCSWINSZ, &size) })?;
                 }
             }
-            _ => return Err(io::Error::other("unexpected workload input frame")),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected workload input frame",
+                ));
+            }
         }
         Ok(())
     }
 }
 
 fn relay(stream: &mut UnixStream, child: &Child, streams: &mut Streams) -> io::Result<()> {
-    let pidfd = number(unsafe { libc::syscall(libc::SYS_pidfd_open, child.id(), 0) } as i32)?;
-    let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+    let pidfd = process_fd(child.id())?;
     let mut exited = false;
     let mut remaining = [usize::MAX; 2];
     let mut input = Input {
         frame: Incoming::default(),
-        pending: Cursor::default(),
+        pending: VecDeque::new(),
+        credit: MAX_WORKLOAD_CHUNK,
         eof: false,
     };
     let mut output: Cursor<Vec<u8>> = Cursor::default();
     loop {
         let writing = !output.fill_buf()?.is_empty();
-        let feeding = !input.pending.fill_buf()?.is_empty();
+        let feeding = !input.pending.is_empty();
         if exited && !writing && streams.outputs.iter().all(Option::is_none) {
             return Ok(());
         }
@@ -314,7 +390,7 @@ fn relay(stream: &mut UnixStream, child: &Child, streams: &mut Streams) -> io::R
         if writing {
             events |= libc::POLLOUT;
         }
-        if !exited && !feeding {
+        if !exited {
             events |= libc::POLLIN;
         }
         let mut fds = [
@@ -333,7 +409,14 @@ fn relay(stream: &mut UnixStream, child: &Child, streams: &mut Streams) -> io::R
                 libc::POLLIN,
             ),
         ];
-        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) } < 0 {
+        // A pending credit can unblock the client even when every descriptor
+        // is idle. Also collect readable output before queuing that credit.
+        let timeout = if !exited && !writing && input.refund() > 0 {
+            0
+        } else {
+            -1
+        };
+        if unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, timeout) } < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -365,22 +448,17 @@ fn relay(stream: &mut UnixStream, child: &Child, streams: &mut Streams) -> io::R
         if fds[0].revents & libc::POLLOUT != 0 {
             flush_ready(stream, &mut output)?;
         }
-        if fds[2].revents != 0
-            && let Some(file) = &mut streams.input
-        {
-            match flush_ready(file, &mut input.pending) {
-                Err(err)
-                    if err.kind() == io::ErrorKind::BrokenPipe
-                        || err.raw_os_error() == Some(libc::EIO) =>
-                {
-                    streams.input = None;
-                    input.pending = Cursor::default();
-                }
-                result => result?,
-            }
+        if fds[2].revents != 0 && !exited {
+            input.feed(streams)?;
         }
         if !writing {
             let mut bytes = Vec::new();
+            let refund = input.refund();
+            if !exited && refund > 0 {
+                write_workload_frame(&mut bytes, &WorkloadFrame::StdinCredit(refund as u32))
+                    .map_err(io::Error::other)?;
+                input.credit += refund;
+            }
             for (i, item) in streams.outputs.iter_mut().enumerate() {
                 if fds[i + 3].revents == 0 {
                     continue;
@@ -451,11 +529,13 @@ pub(crate) fn supervise(
             stream,
             &WorkloadFrame::SessionError(WorkloadError::CleanupFailed),
         )?;
-    } else if result.is_err() {
-        send(
-            stream,
-            &WorkloadFrame::SessionError(WorkloadError::IoFailed),
-        )?;
+    } else if let Err(error) = result {
+        let code = if error.kind() == io::ErrorKind::InvalidData {
+            WorkloadError::InvalidRequest
+        } else {
+            WorkloadError::IoFailed
+        };
+        send(stream, &WorkloadFrame::SessionError(code))?;
     }
     send(stream, &WorkloadFrame::Exit(code))
 }
@@ -464,6 +544,7 @@ pub(crate) fn supervise(
 mod tests {
     use super::*;
     use std::{os::unix::process::CommandExt, process::Command};
+    use vnet_core::Endpoint;
 
     fn endpoint() -> Endpoint {
         Endpoint {
@@ -475,19 +556,46 @@ mod tests {
         }
     }
 
+    fn session(endpoint: &Endpoint, pid: u32) -> io::Result<RunSession> {
+        Ok(RunSession {
+            invocation_id: "fixture".into(),
+            endpoint: endpoint.clone(),
+            process: Some(process_identity(pid)?),
+        })
+    }
+
+    #[test]
+    fn recovery_blocks_when_zombie_leader_has_a_live_thread() {
+        let mut child = Command::new("/usr/bin/python3").args(["-c",
+            "import ctypes,threading,time; threading.Thread(target=time.sleep,args=(15,)).start(); ctypes.CDLL(None).pthread_exit(None)"]).spawn().unwrap();
+        let active = session(&endpoint(), child.id()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while proc_identity(i64::from(child.id())).unwrap().0 != b'Z' {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let alive = recorded_child_alive(&active).unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(
+            alive,
+            "group leader exited while another workload thread was alive"
+        );
+    }
+
     #[test]
     fn recovery_requires_a_live_child_from_the_same_boot_and_start_time() {
         let active = session(&endpoint(), std::process::id()).unwrap();
         assert!(recorded_child_alive(&active).unwrap());
         let mut stale = active.clone();
-        stale.child_start_time += 1;
+        stale.process.as_mut().unwrap().child_start_time += 1;
         assert!(!recorded_child_alive(&stale).unwrap());
         stale = active;
-        stale.boot_id = "previous-boot".into();
+        stale.process.as_mut().unwrap().boot_id = "previous-boot".into();
         assert!(!recorded_child_alive(&stale).unwrap());
         let mut child = Command::new("/bin/true").spawn().unwrap();
         let dead = session(&endpoint(), child.id()).unwrap();
-        while proc_identity(dead.child_pid).unwrap().0 != b'Z' {
+        while proc_identity(i64::from(child.id())).unwrap().0 != b'Z' {
             std::thread::yield_now();
         }
         assert!(!recorded_child_alive(&dead).unwrap());
@@ -533,14 +641,14 @@ mod tests {
         )
         .unwrap();
         client.write_all(&[3, 0]).unwrap();
-        assert_eq!(
-            read_workload_frame(&mut client).unwrap(),
-            WorkloadFrame::StdoutData(b"complete".to_vec())
-        );
-        assert_eq!(
-            read_workload_frame(&mut client).unwrap(),
-            WorkloadFrame::Exit(23)
-        );
+        let mut next = || loop {
+            let frame = read_workload_frame(&mut client).unwrap();
+            if !matches!(frame, WorkloadFrame::StdinCredit(_)) {
+                break frame;
+            }
+        };
+        assert_eq!(next(), WorkloadFrame::StdoutData(b"complete".to_vec()));
+        assert_eq!(next(), WorkloadFrame::Exit(23));
         worker.join().unwrap().unwrap();
     }
 }

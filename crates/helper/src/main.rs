@@ -420,21 +420,47 @@ mod linux {
                 .publication
                 .acquire()
                 .map_err(|_| WorkloadError::CleanupFailed)?;
-            self.cleanup_locked(endpoint, &writer)?;
+            self.finish_locked(session, &writer)
+        }
+
+        fn finish_locked(
+            &self,
+            session: &RunSession,
+            writer: &NetworkWriter<'_>,
+        ) -> Result<(), WorkloadError> {
+            self.cleanup_locked(&session.endpoint, writer)?;
             self.store
                 .clear_run_session(&session.invocation_id)
                 .map_err(|_| WorkloadError::CleanupFailed)
         }
 
         fn recover_runs(&self) -> io::Result<()> {
-            for session in self.store.active_run_sessions().map_err(io::Error::other)? {
+            for observed in self.store.active_run_sessions().map_err(io::Error::other)? {
+                let writer =
+                    NetworkWriter::acquire(&observed.endpoint.network).map_err(io::Error::other)?;
+                let _publication = self.publication.acquire()?;
+                // An existing helper can attach a child while a competing
+                // startup waits for its launch writer. Re-read under both locks.
+                let Some(session) = self
+                    .store
+                    .run_session(&observed.invocation_id)
+                    .map_err(io::Error::other)?
+                else {
+                    continue;
+                };
+                if session.endpoint != observed.endpoint {
+                    return Err(io::Error::other(
+                        "run intent changed endpoint during recovery",
+                    ));
+                }
                 if crate::run::recorded_child_alive(&session)? {
                     return Err(io::Error::other(format!(
                         "workload for invocation {} is still alive",
                         session.invocation_id
                     )));
                 }
-                self.cleanup_session(&session).map_err(io::Error::other)?;
+                self.finish_locked(&session, &writer)
+                    .map_err(io::Error::other)?;
             }
             Ok(())
         }
@@ -475,16 +501,17 @@ mod linux {
             vnet_dataplane::validate_endpoints(&present.config, &present.endpoints)
                 .map_err(|_| InvalidDesiredState)?;
             peer.revalidate().map_err(|_| Unauthorized)?;
-            let endpoint = self
+            let id = fs::read_to_string("/proc/sys/kernel/random/uuid").map_err(|_| Internal)?;
+            let mut session = self
                 .store
-                .create_endpoint(&run.network, &run.subnet, &run.endpoint)
+                .create_endpoint_for_run(&run.network, &run.subnet, &run.endpoint, id.trim().into())
                 .map_err(|_| InvalidRequest)?;
-            let mut recorded = None;
             let launch = (|| {
                 self.reconcile_locked(&run.network, &writer)
                     .map_err(|_| ReconcileFailed)?;
                 let namespace = fs::File::open(
-                    Path::new("/run/netns").join(vnet_dataplane::endpoint_namespace(&endpoint)),
+                    Path::new("/run/netns")
+                        .join(vnet_dataplane::endpoint_namespace(&session.endpoint)),
                 )
                 .map_err(|_| LaunchFailed)?;
                 let (streams, stdio) =
@@ -494,28 +521,26 @@ mod linux {
                         eprintln!("vnet-helper: could not prepare workload: {err}");
                         LaunchFailed
                     })?;
-                let session =
-                    crate::run::session(&endpoint, prepared.id()).map_err(|_| LaunchFailed)?;
+                let process =
+                    crate::run::process_identity(prepared.id()).map_err(|_| LaunchFailed)?;
                 self.store
-                    .record_run_session(&session)
+                    .attach_run_process(&session, &process)
                     .map_err(|_| Internal)?;
-                recorded = Some(session.invocation_id.clone());
+                session.process = Some(process);
                 let child = prepared.start().map_err(|_| ExecFailed)?;
-                Ok(crate::run::StartedWorkload {
+                Ok((child, streams))
+            })();
+            match launch {
+                Ok((child, streams)) => Ok(crate::run::StartedWorkload {
                     child,
                     streams,
                     session,
-                })
-            })();
-            if launch.is_err() {
-                self.cleanup_locked(&endpoint, &writer)?;
-                if let Some(id) = recorded {
-                    self.store
-                        .clear_run_session(&id)
-                        .map_err(|_| CleanupFailed)?;
+                }),
+                Err(err) => {
+                    self.finish_locked(&session, &writer)?;
+                    Err(err)
                 }
             }
-            launch
         }
 
         fn run_workload(

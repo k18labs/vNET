@@ -42,7 +42,7 @@ def exact(conn, count):
 
 def receive(conn):
     kind, size = struct.unpack("!BI", exact(conn, 5))
-    assert kind in (1, 2, 7, 8, 9, 10), f"expected typed workload response, got {kind}"
+    assert kind in (1, 2, 7, 8, 9, 10, 11), f"expected typed workload response, got {kind}"
     assert size <= 65536
     return kind, exact(conn, size)
 
@@ -65,7 +65,9 @@ def finish(conn):
         if kind == 9:
             conn.close()
             return bytes(out), bytes(err), failures, data[0]
-        if kind == 10:
+        if kind == 11:
+            assert 0 < struct.unpack("!I", data)[0] <= 65536
+        elif kind == 10:
             failures.append(data[0])
         else:
             assert kind in (7, 8), kind
@@ -88,7 +90,48 @@ def run_cli(*args):
     return subprocess.check_output([cli, "--db", db, *args], timeout=20)
 
 
-if case == "relay":
+if case == "atomic-intent":
+    before = rows("select revision from networks")
+    with sqlite3.connect(db) as store:
+        store.execute("CREATE TRIGGER reject_intent BEFORE INSERT ON run_sessions BEGIN SELECT RAISE(ABORT, 'intent unavailable'); END")
+    try:
+        assert receive(request(["/bin/true"]))[0] == 2
+        assert rows("select revision from networks") == before, "endpoint allocation committed before intent"
+        assert not rows("select 1 from endpoints")
+    finally:
+        with sqlite3.connect(db) as store:
+            store.execute("DROP TRIGGER reject_intent")
+elif case == "blocked-control":
+    for interactive in (False, True):
+        conn = started(["/usr/bin/python3", "-c", """
+import fcntl,os,signal,sys,time,tty
+if os.isatty(0):
+    tty.setraw(0)
+    signal.signal(signal.SIGWINCH, lambda *_: print(*os.get_terminal_size(), flush=True))
+else:
+    fcntl.fcntl(0, fcntl.F_SETPIPE_SZ, 4096)
+print("ready",flush=True)
+time.sleep(6)
+"""], interactive)
+        assert receive(conn) == (7, b"ready\n")
+        send(conn, 3, bytes(65536))
+        if interactive:
+            send(conn, 6, struct.pack("!HH", 55, 101))
+            while True:
+                kind, data = receive(conn)
+                if kind != 11:
+                    assert (kind, data) == (7, b"101 55\n"), (kind, data)
+                    break
+        send(conn, 5, bytes([signal.SIGTERM]))
+        assert finish(conn)[-1] == 143, "signal stranded behind blocked stdin"
+    conn = started(["/usr/bin/python3", "-c",
+                    "import fcntl,time; fcntl.fcntl(0,fcntl.F_SETPIPE_SZ,4096); print('ready',flush=True); time.sleep(60)"])
+    assert receive(conn) == (7, b"ready\n")
+    send(conn, 3, bytes(65536))
+    # A second full window cannot have been granted on this unread 4 KiB pipe.
+    conn.sendall(struct.pack("!BI", 3, 65536))
+    assert finish(conn)[-2:] == ([2], 143)
+elif case == "relay":
     script = """
 import os, sys
 assert sys.argv[1:] == ['with spaces', '', '$HOME']
@@ -99,10 +142,18 @@ sys.stderr.write('distinct stderr')
 sys.exit(37)
 """
     conn = started(["/usr/bin/python3", "-c", script, "with spaces", "", "$HOME"])
-    for _ in range(8):
-        send(conn, 3, b"pipe\x00data" * 1000)
+    credit = 65536
+    chunk = b"pipe\x00data" * 1000
+    for _ in range(32):
+        while credit < len(chunk):
+            kind, amount = receive(conn)
+            assert kind == 11
+            credit += struct.unpack("!I", amount)[0]
+            assert credit <= 65536
+        send(conn, 3, chunk)
+        credit -= len(chunk)
     send(conn, 4)
-    assert finish(conn) == (b"pipe\x00data" * 8000, b"distinct stderr", [], 37)
+    assert finish(conn) == (chunk * 32, b"distinct stderr", [], 37)
     assert receive(request(["/no/such/executable"])) == (2, b"\x09")
     conn = started(["/bin/sleep", "60"])
     send(conn, 5, bytes([signal.SIGTERM]))
@@ -186,6 +237,8 @@ time.sleep(60)
         assert receive(conn) == (1, b"")
         assert finish(conn) == (b"", b"", [], 0)
 
+elif case == "prelaunch-crash":
+    assert request(["/bin/true"]).recv(1) == b""
 elif case == "crash":
     conn = started(["/bin/sleep", "60"])
     print(rows("select child_pid from run_sessions")[0][0], flush=True)
