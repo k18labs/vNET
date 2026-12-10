@@ -2,7 +2,7 @@ use crate::DataplaneError;
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::net::{IpAddr, SocketAddr};
-use vnet_core::{Endpoint, NetworkConfig, Protocol};
+use vnet_core::{Endpoint, EndpointAttachment, NetworkConfig, Protocol};
 
 #[derive(Clone, Debug)]
 pub(super) struct GatewayPlan {
@@ -558,7 +558,10 @@ pub(super) fn reconcile_endpoint_routes(
     plan: Option<&GatewayPlan>,
     endpoints: &[Endpoint],
 ) -> Result<(), DataplaneError> {
-    for endpoint in endpoints {
+    for endpoint in endpoints
+        .iter()
+        .filter(|endpoint| endpoint.attachment == EndpointAttachment::Namespace)
+    {
         let namespace = super::endpoint_name(endpoint);
         let (router, _, _) = super::transit_pair(endpoint)?;
         for (ipv4, family) in [(true, "-4"), (false, "-6")] {
@@ -757,6 +760,7 @@ mod tests {
             subnet: subnet.into(),
             name: id.into(),
             address: IpAddr::from_str(address).unwrap(),
+            attachment: vnet_core::EndpointAttachment::Namespace,
         };
         (
             config,
@@ -1469,6 +1473,7 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
             subnet: "workloads".into(),
             name: "client".into(),
             address: "2001:db8:42:1::2".parse().unwrap(),
+            attachment: vnet_core::EndpointAttachment::Namespace,
         };
         let config = NetworkConfig {
             network: vnet_core::NetworkSpec {

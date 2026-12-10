@@ -15,7 +15,7 @@
 - Linux Docker Engine only; local scope only; Docker Swarm and rootless Docker are rejected.
 - A Docker network binds exactly one existing vNET network and subnet, with one IP family per Docker network.
 - The exact Docker option keys are `vnet.network` and `vnet.subnet` in both network-driver and IPAM options.
-- `RequestPool` returns the configured vNET subnet; Docker gateway allocation is skipped; auxiliary reservations, multiple pools, and dual-stack are rejected.
+- `RequestPool` returns the configured vNET subnet; Docker gateway allocation is skipped; vNET reserves the first usable address as the subnet gateway; auxiliary reservations, multiple pools, and dual-stack are rejected.
 - IPAM advertises `RequiresMACAddress=true` and `RequiresRequestReplay=false`; pending allocation replay is keyed by pool and endpoint MAC, with leases persisted in vNET SQLite.
 - Workload addresses use `/32` or `/128`; the veth peer has the matching point-to-point `/31` or `/127` transit address before Docker moves it into the sandbox.
 - Docker IDs are opaque mapping keys; cleanup always targets exact endpoint incarnations and never display names.
@@ -42,7 +42,7 @@
 **Interfaces:**
 - Add `EndpointAttachment::{Namespace, Docker}`; `Namespace` is the serde and database default for existing records.
 - Add `attachment: EndpointAttachment` to `Endpoint`.
-- Add persisted Docker network and endpoint ID mappings without placing display names in the identity key.
+- Add persisted Docker network and endpoint ID mappings without placing display names in the identity key. The mapping must survive the active-endpoint row moving to a removal tombstone; delete it only after exact dataplane cleanup is acknowledged, so it must not cascade on `endpoints` row deletion.
 
 - [ ] **Step 1: Write migration and serde regression tests**
   - Verify an endpoint JSON record without `attachment` loads as `Namespace`.
@@ -81,6 +81,7 @@ git commit -m "Persist Docker endpoint attachment identity"
 - Add `DockerPool { pool_id, network, subnet, family }` and `DockerAddressLease { pool_id, network, subnet, address, endpoint_mac, endpoint_id }`.
 - Add `Store::request_docker_pool(network, subnet, family) -> Result<DockerPool, StoreError>`; issue a fresh opaque pool token per call because Docker supplies no stable request ID.
 - Add `Store::release_docker_pool(pool_id) -> Result<(), StoreError>`; exact-token release is idempotent and refuses while leases remain.
+- Docker calls IPAM `ReleasePool` before NetworkDriver `DeleteNetwork`; release clears that exact pool token from the network mapping before deleting it, then driver deletion removes the mapping after verifying no endpoints or leases remain.
 - Add `Store::request_docker_address(pool_id, requested, endpoint_mac) -> Result<DockerAddressLease, StoreError>`.
 - Add `Store::release_docker_address(pool_id, address) -> Result<(), StoreError>`.
 - Add `Store::create_docker_endpoint(docker_network_id, docker_endpoint_id, endpoint_mac, address) -> Result<Endpoint, StoreError>`; it resolves the persisted network/subnet mapping, verifies the pending lease, binds IDs, and inserts an `EndpointAttachment::Docker` endpoint in one immediate transaction.
@@ -135,7 +136,7 @@ git commit -m "Add durable Docker IPAM leases"
 
 - [ ] **Step 1: Write tests for host-side Docker veth placement**
   - A Docker endpoint creates its router-side veth in the private router namespace and leaves the workload peer in the host namespace.
-  - The router side receives the transit address and exact endpoint host route; the workload side receives only the transit address before `Join`.
+  - The router side receives the transit address and exact endpoint host route; Docker installs the router gateway route and workload /32 or /128 on the sandbox interface.
   - `docker_join_info` returns internally derived interface and gateway values, not request-supplied names.
 - [ ] **Step 2: Write tests for ordinary reconciliation and teardown**
   - Reconciliation retains Docker attachment kind and does not create a private endpoint namespace or resolver file for it.
@@ -301,7 +302,7 @@ git commit -m "Implement durable Docker IPAM protocol"
   - Snapshot host forwarding sysctls and normalized host nftables state before starting.
   - Create a vNET network/subnet with explicit allow and default-deny policies, then launch the helper's Docker plugin socket.
   - Create a Docker network using `--driver vnet --ipam-driver vnet`, both `vnet.network`/`vnet.subnet` option sets, and the configured subnet.
-  - Start two containers; verify `/32` IPv4 addresses, the installed default route, transit address and gateway reachability, DNS via explicit `--dns`, allowed HTTP success, and denied-port failure.
+  - Start two containers; verify `/32` IPv4 addresses, the installed default route, router gateway reachability, DNS via explicit `--dns`, allowed HTTP success, and denied-port failure.
   - Restart the plugin and Docker with the network retained; verify the same IDs and leases remain.
   - Remove containers and the Docker network; verify exact endpoint/lease cleanup and unchanged host settings.
 - [ ] **Step 2: Run the harness and confirm it fails before completion**

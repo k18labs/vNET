@@ -9,6 +9,9 @@ mod trampoline;
 
 #[cfg(target_os = "linux")]
 mod linux {
+    #[path = "docker.rs"]
+    mod docker;
+
     use crate::{
         deadline::{read_deadline, write_deadline},
         peer::PeerIdentity,
@@ -45,6 +48,8 @@ mod linux {
         database: PathBuf,
         #[arg(long)]
         socket: PathBuf,
+        #[arg(long, env = "VNET_HELPER_DOCKER_SOCKET")]
+        docker_socket: Option<PathBuf>,
         #[arg(long, env = "VNET_HELPER_IDENTITY_DATABASE")]
         identity_database: Option<PathBuf>,
         #[arg(long, env = "VNET_HELPER_OVERLAY_CONFIG")]
@@ -934,15 +939,39 @@ mod linux {
         // Create and validate the shared sidecar before unprivileged CLI writers
         // can attempt their first mutation. Keep the lock file persistent.
         drop(publication.acquire()?);
-        let service = Service {
+        let service = std::sync::Arc::new(Service {
             store,
             publication,
             identity_store,
             overlays,
             workload_slots: Default::default(),
-        };
+        });
         service.recover_runs()?;
         let listener = prepare_socket(&args.socket, args.socket_gid)?;
+        if let Some(path) = &args.docker_socket {
+            let docker_listener = docker::prepare_docker_socket(path)?;
+            let docker_service = std::sync::Arc::clone(&service);
+            std::thread::Builder::new()
+                .name("vnet-docker-plugin".into())
+                .spawn(move || {
+                    let runtime = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime,
+                        Err(error) => {
+                            eprintln!("vnet-helper: Docker runtime failed: {error}");
+                            std::process::exit(1);
+                        }
+                    };
+                    if let Err(error) =
+                        runtime.block_on(docker::serve(docker_listener, docker_service))
+                    {
+                        eprintln!("vnet-helper: Docker listener failed: {error}");
+                        std::process::exit(1);
+                    }
+                })?;
+        }
         // Bound simultaneous requests, including partial initial frames. Each
         // worker remains the Linux parent thread of its trampoline until reap.
         std::thread::scope(|scope| {

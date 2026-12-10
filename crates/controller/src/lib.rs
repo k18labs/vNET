@@ -40,6 +40,20 @@ pub enum StoreError {
     EndpointAssigned { endpoint: String, node: String },
     #[error("endpoint `{0}` already exists")]
     EndpointExists(String),
+    #[error("Docker endpoint `{endpoint}` in network `{network}` was not found")]
+    DockerEndpointNotFound { network: String, endpoint: String },
+    #[error(
+        "Docker endpoint mapping `{endpoint}` in network `{network}` conflicts with another vNET endpoint"
+    )]
+    DockerEndpointMappingConflict { network: String, endpoint: String },
+    #[error("invalid Docker {0} ID")]
+    InvalidDockerId(&'static str),
+    #[error("invalid Docker endpoint MAC address")]
+    InvalidDockerMac,
+    #[error("Docker IPAM request is invalid: {0}")]
+    DockerIpam(String),
+    #[error("Docker IPAM pool `{0}` still has address leases")]
+    DockerPoolInUse(String),
     #[error("endpoint `{name}` was not found in network `{network}`")]
     EndpointNotFound { network: String, name: String },
     #[error("network peering cannot connect a network to itself")]
@@ -179,6 +193,24 @@ pub struct AuthorityAssignment {
     pub revision: Option<i64>,
     pub dirty: bool,
     pub generation: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockerPool {
+    pub pool_id: String,
+    pub network: String,
+    pub subnet: String,
+    pub family: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockerAddressLease {
+    pub pool_id: String,
+    pub network: String,
+    pub subnet: String,
+    pub address: IpAddr,
+    pub endpoint_mac: String,
+    pub endpoint_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,7 +397,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
-            CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY, network TEXT NOT NULL REFERENCES networks(name) ON DELETE CASCADE, subnet TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, UNIQUE(network,name), UNIQUE(network,address));
+            CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY, network TEXT NOT NULL REFERENCES networks(name) ON DELETE CASCADE, subnet TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, attachment TEXT NOT NULL DEFAULT 'namespace' CHECK(attachment IN ('namespace','docker')), UNIQUE(network,name), UNIQUE(network,address));
             CREATE TABLE IF NOT EXISTS removed_endpoints(network TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, endpoint TEXT NOT NULL, PRIMARY KEY(network,id));
             CREATE TABLE IF NOT EXISTS removed_networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, endpoints TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS reconciliation_status(network TEXT PRIMARY KEY, desired_revision INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -377,6 +409,65 @@ impl Store {
             CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL, completed_at INTEGER, request_id TEXT NOT NULL, actor_fingerprint TEXT NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, response_status INTEGER);")?;
         tx.execute_batch(CREATE_RUN_SESSIONS)?;
+        migrate_endpoint_attachment(&tx)?;
+        // Keep the Docker mapping after its endpoint moves to the tombstone
+        // table. The exact Docker IDs are needed to retry cleanup until the
+        // dataplane acknowledges removal; cleanup owns deleting this row.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS docker_endpoint_mappings(
+                docker_network_id TEXT NOT NULL,
+                docker_endpoint_id TEXT NOT NULL,
+                endpoint_id TEXT NOT NULL UNIQUE,
+                PRIMARY KEY(docker_network_id,docker_endpoint_id)
+            );",
+        )?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS docker_network_mappings(
+                docker_network_id TEXT PRIMARY KEY,
+                network TEXT NOT NULL,
+                subnet TEXT NOT NULL,
+                pool_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS docker_ipam_pools(
+                pool_id TEXT PRIMARY KEY,
+                network TEXT NOT NULL,
+                subnet TEXT NOT NULL,
+                family INTEGER NOT NULL CHECK(family IN (4,6))
+            );
+            CREATE TABLE IF NOT EXISTS docker_address_leases(
+                pool_id TEXT NOT NULL REFERENCES docker_ipam_pools(pool_id) ON DELETE CASCADE,
+                network TEXT NOT NULL,
+                subnet TEXT NOT NULL,
+                address TEXT NOT NULL,
+                endpoint_mac TEXT NOT NULL,
+                endpoint_id TEXT,
+                release_requested INTEGER NOT NULL DEFAULT 0 CHECK(release_requested IN (0,1)),
+                PRIMARY KEY(pool_id,endpoint_mac),
+                UNIQUE(network,address)
+            );",
+        )?;
+        let has_docker_pool_id: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('docker_network_mappings') WHERE name='pool_id')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_docker_pool_id {
+            tx.execute(
+                "ALTER TABLE docker_network_mappings ADD COLUMN pool_id TEXT",
+                [],
+            )?;
+        }
+        let has_release_requested: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('docker_address_leases') WHERE name='release_requested')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_release_requested {
+            tx.execute(
+                "ALTER TABLE docker_address_leases ADD COLUMN release_requested INTEGER NOT NULL DEFAULT 0 CHECK(release_requested IN (0,1))",
+                [],
+            )?;
+        }
         let has_generation: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('authority_assignments') WHERE name='generation')",
             [],
@@ -483,6 +574,28 @@ impl Store {
             });
         }
         if old.is_some() {
+            let prior_raw: String = tx.query_row(
+                "SELECT config FROM networks WHERE name=?1",
+                [&config.network.name],
+                |r| r.get(0),
+            )?;
+            let prior: NetworkConfig =
+                serde_json::from_str(&prior_raw).map_err(|e| StoreError::Stored(e.to_string()))?;
+            let mut pool_stmt =
+                tx.prepare("SELECT subnet,family FROM docker_ipam_pools WHERE network=?1")?;
+            let pools = pool_stmt.query_map([&config.network.name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?))
+            })?;
+            for pool in pools {
+                let (subnet_name, family) = pool?;
+                let previous = prior.subnets.iter().find(|s| s.name == subnet_name);
+                let updated = config.subnets.iter().find(|s| s.name == subnet_name);
+                let family_matches =
+                    updated.is_some_and(|s| (family == 4) == matches!(s.cidr, IpNet::V4(_)));
+                if previous.map(|s| s.cidr) != updated.map(|s| s.cidr) || !family_matches {
+                    return Err(StoreError::NetworkInUse(config.network.name.clone()));
+                }
+            }
             let mut stmt = tx.prepare("SELECT subnet,address FROM endpoints WHERE network=?1")?;
             let rows = stmt.query_map([&config.network.name], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -500,6 +613,24 @@ impl Store {
                 };
                 if vnet_core::address_in_subnet(address, subnet.cidr).is_err()
                     || reserved == Some(address)
+                {
+                    return Err(StoreError::NetworkInUse(config.network.name.clone()));
+                }
+            }
+            let mut stmt =
+                tx.prepare("SELECT subnet,address FROM docker_address_leases WHERE network=?1")?;
+            let rows = stmt.query_map([&config.network.name], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (subnet_name, address) = row?;
+                let Some(subnet) = config.subnets.iter().find(|s| s.name == subnet_name) else {
+                    return Err(StoreError::NetworkInUse(config.network.name.clone()));
+                };
+                let address =
+                    IpAddr::from_str(&address).map_err(|e| StoreError::Stored(e.to_string()))?;
+                if vnet_core::address_in_subnet(address, subnet.cidr).is_err()
+                    || !is_assignable_host(address, subnet.cidr)
                 {
                     return Err(StoreError::NetworkInUse(config.network.name.clone()));
                 }
@@ -1016,7 +1147,7 @@ impl Store {
         validate_authority_text(network, "network")?;
         let guard = self.0.lock().expect("database mutex poisoned");
         let mut statement = guard.prepare(
-            "SELECT e.id,e.network,e.subnet,e.name,e.address
+            "SELECT e.id,e.network,e.subnet,e.name,e.address,e.attachment
              FROM agent_endpoint_assignments a JOIN endpoints e ON e.id=a.endpoint_id
              WHERE a.node=?1 AND a.network=?2 ORDER BY e.name",
         )?;
@@ -1471,8 +1602,10 @@ impl Store {
             return Err(StoreError::EndpointDeletionPending(name.to_owned()));
         }
         let mut used = std::collections::HashSet::new();
-        let mut stmt =
-            tx.prepare("SELECT address FROM endpoints WHERE network=?1 AND subnet=?2")?;
+        let mut stmt = tx.prepare(
+            "SELECT address FROM endpoints WHERE network=?1 AND subnet=?2
+             UNION SELECT address FROM docker_address_leases WHERE network=?1 AND subnet=?2",
+        )?;
         for row in stmt.query_map(params![network, subnet_name], |r| r.get::<_, String>(0))? {
             used.insert(IpAddr::from_str(&row?).map_err(|e| StoreError::Stored(e.to_string()))?);
         }
@@ -1491,7 +1624,7 @@ impl Store {
             next_id(tx)?
         };
         tx.execute(
-            "INSERT INTO endpoints(id,network,subnet,name,address) VALUES(?1,?2,?3,?4,?5)",
+            "INSERT INTO endpoints(id,network,subnet,name,address,attachment) VALUES(?1,?2,?3,?4,?5,'namespace')",
             params![id, network, subnet_name, name, address.to_string()],
         )?;
         tx.execute(
@@ -1504,6 +1637,7 @@ impl Store {
             subnet: subnet_name.into(),
             name: name.into(),
             address,
+            attachment: vnet_core::EndpointAttachment::Namespace,
         })
     }
 
@@ -1511,19 +1645,567 @@ impl Store {
         let guard = self.0.lock().expect("database mutex poisoned");
         let mut out = Vec::new();
         if let Some(network) = network {
-            let mut stmt = guard.prepare("SELECT id,network,subnet,name,address FROM endpoints WHERE network=?1 ORDER BY name")?;
+            let mut stmt = guard.prepare("SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE network=?1 ORDER BY name")?;
             for r in stmt.query_map([network], map_endpoint)? {
                 out.push(r?);
             }
         } else {
             let mut stmt = guard.prepare(
-                "SELECT id,network,subnet,name,address FROM endpoints ORDER BY network,name",
+                "SELECT id,network,subnet,name,address,attachment FROM endpoints ORDER BY network,name",
             )?;
             for r in stmt.query_map([], map_endpoint)? {
                 out.push(r?);
             }
         }
         Ok(out)
+    }
+
+    pub fn bind_docker_network_mapping(
+        &self,
+        docker_network_id: &str,
+        network: &str,
+        subnet: &str,
+    ) -> Result<(), StoreError> {
+        validate_docker_id(docker_network_id, "network")?;
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        configured_subnet(&tx, network, subnet)?;
+        tx.execute(
+            "INSERT INTO docker_network_mappings(docker_network_id,network,subnet,pool_id) VALUES(?1,?2,?3,NULL)
+             ON CONFLICT(docker_network_id) DO NOTHING",
+            params![docker_network_id, network, subnet],
+        )?;
+        let existing: (String, String) = tx.query_row(
+            "SELECT network,subnet FROM docker_network_mappings WHERE docker_network_id=?1",
+            [docker_network_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if existing.0 != network || existing.1 != subnet {
+            return Err(StoreError::DockerIpam(
+                "Docker network ID is already bound to a different vNET subnet".into(),
+            ));
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A new token is returned for every Docker RequestPool invocation. Tokens
+    /// are durable because Docker may retry later with the exact pool ID.
+    pub fn request_docker_pool(
+        &self,
+        network: &str,
+        subnet_name: &str,
+        family: i32,
+    ) -> Result<DockerPool, StoreError> {
+        if family != 4 && family != 6 {
+            return Err(StoreError::DockerIpam(
+                "address family must be 4 or 6".into(),
+            ));
+        }
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cidr = configured_subnet(&tx, network, subnet_name)?;
+        if (family == 4) != matches!(cidr, IpNet::V4(_)) {
+            return Err(StoreError::DockerIpam(
+                "requested address family does not match subnet".into(),
+            ));
+        }
+        let pool_id = format!("vnet-{}", random_endpoint_id(&tx)?);
+        tx.execute(
+            "INSERT INTO docker_ipam_pools(pool_id,network,subnet,family) VALUES(?1,?2,?3,?4)",
+            params![pool_id, network, subnet_name, family],
+        )?;
+        tx.commit()?;
+        Ok(DockerPool {
+            pool_id,
+            network: network.into(),
+            subnet: subnet_name.into(),
+            family,
+        })
+    }
+
+    pub fn release_docker_pool(&self, pool_id: &str) -> Result<(), StoreError> {
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM docker_ipam_pools WHERE pool_id=?1)",
+            [pool_id],
+            |r| r.get(0),
+        )?;
+        if !exists {
+            tx.commit()?;
+            return Ok(());
+        }
+        let leases: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM docker_address_leases WHERE pool_id=?1)",
+            [pool_id],
+            |r| r.get(0),
+        )?;
+        if leases {
+            return Err(StoreError::DockerPoolInUse(pool_id.into()));
+        }
+        tx.execute(
+            "UPDATE docker_network_mappings SET pool_id=NULL WHERE pool_id=?1",
+            [pool_id],
+        )?;
+        tx.execute("DELETE FROM docker_ipam_pools WHERE pool_id=?1", [pool_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn docker_pool(&self, pool_id: &str) -> Result<DockerPool, StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        docker_pool_in_tx(&guard, pool_id)
+    }
+
+    pub fn docker_network_pool(&self, docker_network_id: &str) -> Result<DockerPool, StoreError> {
+        validate_docker_id(docker_network_id, "network")?;
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let pool_id: Option<String> = guard
+            .query_row(
+                "SELECT pool_id FROM docker_network_mappings WHERE docker_network_id=?1",
+                [docker_network_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        docker_pool_in_tx(
+            &guard,
+            &pool_id
+                .ok_or_else(|| StoreError::DockerIpam("Docker network has no bound pool".into()))?,
+        )
+    }
+
+    pub fn delete_docker_network_mapping(&self, docker_network_id: &str) -> Result<(), StoreError> {
+        validate_docker_id(docker_network_id, "network")?;
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mapped: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM docker_network_mappings WHERE docker_network_id=?1)",
+            [docker_network_id],
+            |r| r.get(0),
+        )?;
+        if mapped {
+            let active: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM docker_endpoint_mappings d JOIN endpoints e ON e.id=d.endpoint_id WHERE d.docker_network_id=?1)
+                 OR EXISTS(SELECT 1 FROM docker_endpoint_mappings d JOIN removed_endpoints r ON r.id=d.endpoint_id WHERE d.docker_network_id=?1)
+                 OR EXISTS(SELECT 1 FROM docker_network_mappings m JOIN docker_address_leases l ON l.network=m.network AND l.subnet=m.subnet WHERE m.docker_network_id=?1)",
+                [docker_network_id],
+                |r| r.get(0),
+            )?;
+            if active {
+                return Err(StoreError::DockerIpam(
+                    "Docker network mapping still has endpoint cleanup state".into(),
+                ));
+            }
+        }
+        tx.execute(
+            "DELETE FROM docker_network_mappings WHERE docker_network_id=?1",
+            [docker_network_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn request_docker_address(
+        &self,
+        pool_id: &str,
+        requested: Option<IpAddr>,
+        endpoint_mac: &str,
+    ) -> Result<DockerAddressLease, StoreError> {
+        let endpoint_mac = normalize_mac(endpoint_mac)?;
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (network, subnet_name, family): (String, String, i32) = tx
+            .query_row(
+                "SELECT network,subnet,family FROM docker_ipam_pools WHERE pool_id=?1",
+                [pool_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::DockerIpam("unknown pool token".into()))?;
+        let cidr = configured_subnet(&tx, &network, &subnet_name)?;
+        let existing: Option<(String, Option<String>, bool)> = tx
+            .query_row(
+                "SELECT address,endpoint_id,release_requested FROM docker_address_leases WHERE pool_id=?1 AND endpoint_mac=?2",
+                params![pool_id, endpoint_mac],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((address, endpoint_id, release_requested)) = existing {
+            if release_requested {
+                return Err(StoreError::DockerIpam(
+                    "endpoint MAC lease is pending release".into(),
+                ));
+            }
+            let address =
+                IpAddr::from_str(&address).map_err(|e| StoreError::Stored(e.to_string()))?;
+            if requested.is_some_and(|requested| requested != address) {
+                return Err(StoreError::DockerIpam(
+                    "MAC retry requested a different address".into(),
+                ));
+            }
+            tx.commit()?;
+            return Ok(DockerAddressLease {
+                pool_id: pool_id.into(),
+                network,
+                subnet: subnet_name,
+                address,
+                endpoint_mac,
+                endpoint_id,
+            });
+        }
+        let router = Some(docker_gateway_address(cidr));
+        let address = if let Some(address) = requested {
+            if (family == 4) != address.is_ipv4()
+                || vnet_core::address_in_subnet(address, cidr).is_err()
+                || Some(address) == router
+                || !is_assignable_host(address, cidr)
+            {
+                return Err(StoreError::DockerIpam(
+                    "requested address is outside the pool or reserved".into(),
+                ));
+            }
+            address
+        } else {
+            let hosts = docker_address_hosts(cidr);
+            let mut selected = None;
+            for candidate in hosts {
+                if !docker_address_in_use(&tx, &network, candidate)? {
+                    selected = Some(candidate);
+                    break;
+                }
+            }
+            selected.ok_or_else(|| StoreError::Exhausted(subnet_name.clone()))?
+        };
+        if docker_address_in_use(&tx, &network, address)? {
+            return Err(StoreError::DockerIpam(
+                "address is already allocated".into(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO docker_address_leases(pool_id,network,subnet,address,endpoint_mac) VALUES(?1,?2,?3,?4,?5)",
+            params![pool_id, network, subnet_name, address.to_string(), endpoint_mac],
+        )?;
+        tx.commit()?;
+        Ok(DockerAddressLease {
+            pool_id: pool_id.into(),
+            network,
+            subnet: subnet_name,
+            address,
+            endpoint_mac,
+            endpoint_id: None,
+        })
+    }
+
+    pub fn release_docker_address(&self, pool_id: &str, address: IpAddr) -> Result<(), StoreError> {
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let lease: Option<Option<String>> = tx
+            .query_row(
+                "SELECT endpoint_id FROM docker_address_leases WHERE pool_id=?1 AND address=?2",
+                params![pool_id, address.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if matches!(lease, Some(Some(_))) {
+            tx.execute(
+                "UPDATE docker_address_leases SET release_requested=1 WHERE pool_id=?1 AND address=?2",
+                params![pool_id, address.to_string()],
+            )?;
+            tx.commit()?;
+            return Ok(());
+        }
+        tx.execute(
+            "DELETE FROM docker_address_leases WHERE pool_id=?1 AND address=?2",
+            params![pool_id, address.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn create_docker_endpoint(
+        &self,
+        docker_network_id: &str,
+        docker_endpoint_id: &str,
+        endpoint_mac: &str,
+        address: IpAddr,
+    ) -> Result<Endpoint, StoreError> {
+        validate_docker_id(docker_network_id, "network")?;
+        validate_docker_id(docker_endpoint_id, "endpoint")?;
+        let endpoint_mac = normalize_mac(endpoint_mac)?;
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_id: Option<String> = tx
+            .query_row(
+                "SELECT endpoint_id FROM docker_endpoint_mappings WHERE docker_network_id=?1 AND docker_endpoint_id=?2",
+                params![docker_network_id, docker_endpoint_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(existing_id) = existing_id {
+            let active = tx
+                .query_row(
+                    "SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE id=?1",
+                    [&existing_id],
+                    map_endpoint,
+                )
+                .optional()?;
+            let Some(endpoint) = active else {
+                return Err(StoreError::DockerIpam(
+                    "Docker endpoint cleanup is pending for this identity".into(),
+                ));
+            };
+            let existing_lease: Option<(String, bool)> = tx
+                .query_row(
+                    "SELECT endpoint_mac,release_requested FROM docker_address_leases WHERE endpoint_id=?1",
+                    [&existing_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if endpoint.address != address
+                || existing_lease
+                    .as_ref()
+                    .is_none_or(|(mac, release_requested)| {
+                        mac != &endpoint_mac || *release_requested
+                    })
+            {
+                return Err(StoreError::DockerEndpointMappingConflict {
+                    network: docker_network_id.into(),
+                    endpoint: docker_endpoint_id.into(),
+                });
+            }
+            tx.commit()?;
+            return Ok(endpoint);
+        }
+        let (network, subnet): (String, String) = tx
+            .query_row(
+                "SELECT network,subnet FROM docker_network_mappings WHERE docker_network_id=?1",
+                [docker_network_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::DockerIpam("unknown Docker network mapping".into()))?;
+        let leases: Vec<(String, String, bool)> = {
+            let mut stmt = tx.prepare(
+                "SELECT subnet,endpoint_mac,release_requested FROM docker_address_leases WHERE network=?1 AND address=?2 AND endpoint_id IS NULL",
+            )?;
+            stmt.query_map(params![network, address.to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        let lease = leases
+            .into_iter()
+            .find(|(lease_subnet, lease_mac, release_requested)| {
+                lease_subnet == &subnet && lease_mac == &endpoint_mac && !release_requested
+            });
+        let Some((lease_subnet, lease_mac, release_requested)) = lease else {
+            return Err(StoreError::DockerIpam(
+                "address has no pending lease".into(),
+            ));
+        };
+        if lease_subnet != subnet || lease_mac != endpoint_mac || release_requested {
+            return Err(StoreError::DockerIpam(
+                "address lease subnet or MAC does not match".into(),
+            ));
+        }
+        let (revision, raw): (i64, String) = tx
+            .query_row(
+                "SELECT revision,config FROM networks WHERE name=?1",
+                [&network],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(network.clone()))?;
+        let cfg: NetworkConfig =
+            serde_json::from_str(&raw).map_err(|e| StoreError::Stored(e.to_string()))?;
+        let cidr = cfg
+            .subnets
+            .iter()
+            .find(|s| s.name == subnet)
+            .map(|s| s.cidr)
+            .ok_or_else(|| StoreError::SubnetNotFound {
+                network: network.clone(),
+                subnet: subnet.clone(),
+            })?;
+        if vnet_core::address_in_subnet(address, cidr).is_err() {
+            return Err(StoreError::DockerIpam(
+                "leased address is outside configured subnet".into(),
+            ));
+        }
+        let id = if address.is_ipv4() {
+            let used_slots = used_ipv4_transit_slots(&tx, &network)?;
+            select_ipv4_endpoint_id(&network, &used_slots, || random_endpoint_id(&tx))?
+        } else {
+            random_endpoint_id(&tx)?
+        };
+        let name = format!("docker-{id}");
+        tx.execute("INSERT INTO endpoints(id,network,subnet,name,address,attachment) VALUES(?1,?2,?3,?4,?5,'docker')", params![id,network,subnet,name,address.to_string()])?;
+        tx.execute("INSERT INTO docker_endpoint_mappings(docker_network_id,docker_endpoint_id,endpoint_id) VALUES(?1,?2,?3)", params![docker_network_id,docker_endpoint_id,id])?;
+        tx.execute("UPDATE docker_address_leases SET endpoint_id=?1 WHERE network=?2 AND address=?3 AND endpoint_id IS NULL", params![id,network,address.to_string()])?;
+        tx.execute(
+            "UPDATE networks SET revision=?2,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
+            params![network, revision + 1],
+        )?;
+        tx.commit()?;
+        Ok(Endpoint {
+            id,
+            network,
+            subnet,
+            name,
+            address,
+            attachment: vnet_core::EndpointAttachment::Docker,
+        })
+    }
+
+    /// Retire Docker identity and its bound address lease after exact dataplane cleanup.
+    pub fn acknowledge_docker_endpoint_cleanup(
+        &self,
+        docker_network_id: &str,
+        docker_endpoint_id: &str,
+        endpoint_id: &str,
+    ) -> Result<(), StoreError> {
+        validate_docker_id(docker_network_id, "network")?;
+        validate_docker_id(docker_endpoint_id, "endpoint")?;
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mapped: Option<String> = tx
+            .query_row(
+                "SELECT endpoint_id FROM docker_endpoint_mappings WHERE docker_network_id=?1 AND docker_endpoint_id=?2",
+                params![docker_network_id, docker_endpoint_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match mapped {
+            None => {
+                tx.commit()?;
+                return Ok(());
+            }
+            Some(mapped_id) if mapped_id != endpoint_id => {
+                return Err(StoreError::DockerEndpointMappingConflict {
+                    network: docker_network_id.into(),
+                    endpoint: docker_endpoint_id.into(),
+                });
+            }
+            Some(_) => {}
+        }
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM endpoints WHERE id=?1)",
+            [endpoint_id],
+            |r| r.get(0),
+        )?;
+        if active {
+            return Err(StoreError::DockerIpam(
+                "endpoint cleanup cannot be acknowledged while the exact endpoint remains active"
+                    .into(),
+            ));
+        }
+        tx.execute(
+            "DELETE FROM docker_endpoint_mappings WHERE docker_network_id=?1 AND docker_endpoint_id=?2 AND endpoint_id=?3",
+            params![docker_network_id, docker_endpoint_id, endpoint_id],
+        )?;
+        let release_requested: Option<bool> = tx
+            .query_row(
+                "SELECT release_requested FROM docker_address_leases WHERE endpoint_id=?1",
+                [endpoint_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if release_requested == Some(true) {
+            tx.execute(
+                "DELETE FROM docker_address_leases WHERE endpoint_id=?1",
+                [endpoint_id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE docker_address_leases SET endpoint_id=NULL WHERE endpoint_id=?1",
+                [endpoint_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Bind Docker's opaque endpoint identity to one active Docker-attached vNET endpoint.
+    /// Replaying the same binding is idempotent; a Docker ID cannot be rebound to a
+    /// different vNET incarnation.
+    pub fn bind_docker_endpoint_mapping(
+        &self,
+        docker_network_id: &str,
+        docker_endpoint_id: &str,
+        endpoint_id: &str,
+    ) -> Result<Endpoint, StoreError> {
+        validate_docker_id(docker_network_id, "network")?;
+        validate_docker_id(docker_endpoint_id, "endpoint")?;
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let endpoint = tx
+            .query_row(
+                "SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE id=?1",
+                [endpoint_id],
+                map_endpoint,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::DockerEndpointNotFound {
+                network: docker_network_id.into(),
+                endpoint: docker_endpoint_id.into(),
+            })?;
+        if endpoint.attachment != vnet_core::EndpointAttachment::Docker {
+            return Err(StoreError::DockerEndpointMappingConflict {
+                network: docker_network_id.into(),
+                endpoint: docker_endpoint_id.into(),
+            });
+        }
+        tx.execute(
+            "INSERT INTO docker_endpoint_mappings(docker_network_id,docker_endpoint_id,endpoint_id) VALUES(?1,?2,?3) ON CONFLICT(docker_network_id,docker_endpoint_id) DO NOTHING",
+            params![docker_network_id, docker_endpoint_id, endpoint_id],
+        )?;
+        let bound_id: String = tx.query_row(
+            "SELECT endpoint_id FROM docker_endpoint_mappings WHERE docker_network_id=?1 AND docker_endpoint_id=?2",
+            params![docker_network_id, docker_endpoint_id],
+            |row| row.get(0),
+        )?;
+        if bound_id != endpoint_id {
+            return Err(StoreError::DockerEndpointMappingConflict {
+                network: docker_network_id.into(),
+                endpoint: docker_endpoint_id.into(),
+            });
+        }
+        tx.commit()?;
+        Ok(endpoint)
+    }
+
+    /// Resolve an endpoint by Docker's durable IDs, including a pending removal snapshot.
+    pub fn docker_endpoint(
+        &self,
+        docker_network_id: &str,
+        docker_endpoint_id: &str,
+    ) -> Result<Endpoint, StoreError> {
+        validate_docker_id(docker_network_id, "network")?;
+        validate_docker_id(docker_endpoint_id, "endpoint")?;
+        let guard = self.0.lock().expect("database mutex poisoned");
+        guard
+            .query_row(
+                "SELECT e.id,e.network,e.subnet,e.name,e.address,e.attachment
+                 FROM docker_endpoint_mappings d JOIN endpoints e ON e.id=d.endpoint_id
+                 WHERE d.docker_network_id=?1 AND d.docker_endpoint_id=?2
+                 UNION ALL
+                 SELECT json_extract(r.endpoint,'$.id'),json_extract(r.endpoint,'$.network'),
+                        json_extract(r.endpoint,'$.subnet'),json_extract(r.endpoint,'$.name'),
+                        json_extract(r.endpoint,'$.address'),json_extract(r.endpoint,'$.attachment')
+                 FROM docker_endpoint_mappings d JOIN removed_endpoints r ON r.id=d.endpoint_id
+                 WHERE d.docker_network_id=?1 AND d.docker_endpoint_id=?2
+                   AND NOT EXISTS (SELECT 1 FROM endpoints e WHERE e.id=d.endpoint_id)
+                 LIMIT 1",
+                params![docker_network_id, docker_endpoint_id],
+                map_endpoint,
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::DockerEndpointNotFound {
+                network: docker_network_id.into(),
+                endpoint: docker_endpoint_id.into(),
+            })
     }
 
     pub fn remove_endpoint(&self, network: &str, name: &str) -> Result<Endpoint, StoreError> {
@@ -1601,14 +2283,14 @@ impl Store {
             .optional()?;
         let current = current.ok_or_else(|| StoreError::NotFound(network.into()))?;
         check_revision(network, current, expected_revision)?;
-        let raw: Option<(String, String, String, String)> = tx
+        let raw: Option<(String, String, String, String, String)> = tx
             .query_row(
-                "SELECT id,subnet,name,address FROM endpoints WHERE network=?1 AND name=?2",
+                "SELECT id,subnet,name,address,attachment FROM endpoints WHERE network=?1 AND name=?2",
                 params![network, name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
-        let Some((id, subnet, name, address)) = raw else {
+        let Some((id, subnet, name, address, attachment)) = raw else {
             if resume_pending && let Some(removed) = pending_endpoint(tx, network, name)? {
                 return Ok(removed);
             }
@@ -1623,6 +2305,7 @@ impl Store {
             subnet,
             name,
             address: IpAddr::from_str(&address).map_err(|e| StoreError::Stored(e.to_string()))?,
+            attachment: parse_endpoint_attachment(&attachment)?,
         };
         compact_acknowledged_retirements(tx, network, None)?;
         tx.execute(
@@ -1714,7 +2397,7 @@ impl Store {
         )?;
         let mut endpoints = Vec::new();
         {
-            let mut stmt = tx.prepare("SELECT id,network,subnet,name,address FROM endpoints WHERE network=?1 ORDER BY name")?;
+            let mut stmt = tx.prepare("SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE network=?1 ORDER BY name")?;
             for row in stmt.query_map([network], map_endpoint)? {
                 endpoints.push(row?);
             }
@@ -2053,7 +2736,7 @@ fn read_desired(conn: &Connection, network: &str) -> Result<Option<DesiredState>
         let config =
             serde_json::from_str(&config).map_err(|e| StoreError::Stored(e.to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT id,network,subnet,name,address FROM endpoints WHERE network=?1 ORDER BY name",
+            "SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE network=?1 ORDER BY name",
         )?;
         let endpoints = stmt
             .query_map([network], map_endpoint)?
@@ -2125,8 +2808,163 @@ fn secure_database_file(_: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+fn migrate_endpoint_attachment(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let has_attachment: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('endpoints') WHERE name='attachment')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_attachment {
+        tx.execute_batch(
+            "ALTER TABLE endpoints ADD COLUMN attachment TEXT NOT NULL DEFAULT 'namespace' CHECK(attachment IN ('namespace','docker'))",
+        )?;
+    }
+    Ok(())
+}
+
+fn parse_endpoint_attachment(value: &str) -> Result<vnet_core::EndpointAttachment, StoreError> {
+    match value {
+        "namespace" => Ok(vnet_core::EndpointAttachment::Namespace),
+        "docker" => Ok(vnet_core::EndpointAttachment::Docker),
+        _ => Err(StoreError::Stored("invalid endpoint attachment".into())),
+    }
+}
+
+fn validate_docker_id(value: &str, label: &'static str) -> Result<(), StoreError> {
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err(StoreError::InvalidDockerId(label));
+    }
+    Ok(())
+}
+
+fn normalize_mac(value: &str) -> Result<String, StoreError> {
+    let bytes = value.split(':').collect::<Vec<_>>();
+    if bytes.len() != 6
+        || bytes
+            .iter()
+            .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(StoreError::InvalidDockerMac);
+    }
+    Ok(bytes.join(":").to_ascii_lowercase())
+}
+
+fn configured_subnet(
+    conn: &Connection,
+    network: &str,
+    subnet_name: &str,
+) -> Result<IpNet, StoreError> {
+    let raw: String = conn
+        .query_row(
+            "SELECT config FROM networks WHERE name=?1",
+            [network],
+            |r| r.get(0),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(network.into()))?;
+    let config: NetworkConfig =
+        serde_json::from_str(&raw).map_err(|e| StoreError::Stored(e.to_string()))?;
+    config
+        .subnets
+        .iter()
+        .find(|subnet| subnet.name == subnet_name)
+        .map(|subnet| subnet.cidr)
+        .ok_or_else(|| StoreError::SubnetNotFound {
+            network: network.into(),
+            subnet: subnet_name.into(),
+        })
+}
+
+fn docker_address_in_use(
+    conn: &Connection,
+    network: &str,
+    address: IpAddr,
+) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM endpoints WHERE network=?1 AND address=?2)
+         OR EXISTS(SELECT 1 FROM docker_address_leases WHERE network=?1 AND address=?2)",
+        params![network, address.to_string()],
+        |r| r.get(0),
+    )?)
+}
+
+fn is_assignable_host(address: IpAddr, subnet: IpNet) -> bool {
+    if !subnet.contains(&address) || address == subnet.network() {
+        return false;
+    }
+    match (address, subnet) {
+        (IpAddr::V4(address), IpNet::V4(subnet)) => address != subnet.broadcast(),
+        (IpAddr::V6(address), IpNet::V6(_)) => address != docker_gateway_address(subnet),
+        _ => false,
+    }
+}
+
+fn docker_gateway_address(subnet: IpNet) -> IpAddr {
+    match subnet {
+        IpNet::V4(_) => subnet.hosts().next().unwrap_or(subnet.network()),
+        IpNet::V6(subnet) => {
+            let mut octets = subnet.network().octets();
+            for byte in octets.iter_mut().rev() {
+                let (next, overflow) = byte.overflowing_add(1);
+                *byte = next;
+                if !overflow {
+                    break;
+                }
+            }
+            IpAddr::V6(octets.into())
+        }
+    }
+}
+
+fn docker_address_hosts(subnet: IpNet) -> Box<dyn Iterator<Item = IpAddr>> {
+    match subnet {
+        IpNet::V4(_) => Box::new(subnet.hosts().skip(1)),
+        IpNet::V6(subnet) => {
+            let gateway = docker_gateway_address(IpNet::V6(subnet));
+            let mut next = match gateway {
+                IpAddr::V6(address) => address.octets(),
+                IpAddr::V4(_) => unreachable!(),
+            };
+            for byte in next.iter_mut().rev() {
+                let (value, overflow) = byte.overflowing_add(1);
+                *byte = value;
+                if !overflow {
+                    break;
+                }
+            }
+            let start = std::net::Ipv6Addr::from(next);
+            Box::new(
+                IpNet::V6(subnet)
+                    .hosts()
+                    .filter(move |address| *address >= IpAddr::V6(start)),
+            )
+        }
+    }
+}
+
+fn docker_pool_in_tx(conn: &Connection, pool_id: &str) -> Result<DockerPool, StoreError> {
+    conn.query_row(
+        "SELECT pool_id,network,subnet,family FROM docker_ipam_pools WHERE pool_id=?1",
+        [pool_id],
+        |r| {
+            Ok(DockerPool {
+                pool_id: r.get(0)?,
+                network: r.get(1)?,
+                subnet: r.get(2)?,
+                family: r.get(3)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| StoreError::DockerIpam("unknown pool token".into()))
+}
+
 fn map_endpoint(r: &rusqlite::Row<'_>) -> rusqlite::Result<Endpoint> {
     let address: String = r.get(4)?;
+    let raw_attachment: String = r.get(5)?;
+    let attachment = parse_endpoint_attachment(&raw_attachment).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(error))
+    })?;
     Ok(Endpoint {
         id: r.get(0)?,
         network: r.get(1)?,
@@ -2135,6 +2973,7 @@ fn map_endpoint(r: &rusqlite::Row<'_>) -> rusqlite::Result<Endpoint> {
         address: IpAddr::from_str(&address).map_err(|e| {
             rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
         })?,
+        attachment,
     })
 }
 
@@ -2244,7 +3083,9 @@ fn ipnet_overlaps(left: IpNet, right: IpNet) -> bool {
 mod tests {
     use super::*;
     use std::str::FromStr;
-    use vnet_core::{NetworkSpec, SubnetSpec};
+    use vnet_core::{
+        EndpointAttachment, NetworkSpec, PolicyAction, PolicySpec, Protocol, SubnetSpec,
+    };
 
     fn run_endpoint(id: &str) -> Endpoint {
         Endpoint {
@@ -2253,7 +3094,329 @@ mod tests {
             subnet: "workers".into(),
             name: "same-name".into(),
             address: "10.1.1.5".parse().unwrap(),
+            attachment: EndpointAttachment::Namespace,
         }
+    }
+
+    #[test]
+    fn legacy_endpoint_rows_migrate_with_namespace_attachment() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-legacy-endpoint-attachment-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let config = config();
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL);
+             CREATE TABLE endpoints(id TEXT PRIMARY KEY, network TEXT NOT NULL, subnet TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, UNIQUE(network,name), UNIQUE(network,address));",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO networks(name,revision,config) VALUES(?1,17,?2)",
+            params!["production", serde_json::to_string(&config).unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO endpoints(id,network,subnet,name,address) VALUES('legacy-id','production','frontend','worker','10.100.1.5')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = Store::open_existing(&path).unwrap();
+        let endpoint = store.endpoints(Some("production")).unwrap().remove(0);
+        assert_eq!(endpoint.id, "legacy-id");
+        assert_eq!(endpoint.address, "10.100.1.5".parse::<IpAddr>().unwrap());
+        assert_eq!(endpoint.attachment, EndpointAttachment::Namespace);
+        assert_eq!(store.get_network("production").unwrap().0, 17);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn docker_endpoint_mapping_survives_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-docker-endpoint-mapping-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        store.apply(&config()).unwrap();
+        let mut endpoint = store
+            .create_endpoint("production", "frontend", "docker-ephemeral")
+            .unwrap();
+        endpoint.attachment = EndpointAttachment::Docker;
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE endpoints SET attachment='docker' WHERE id=?1",
+                [&endpoint.id],
+            )
+            .unwrap();
+        store
+            .bind_docker_endpoint_mapping("docker-network-id", "docker-endpoint-id", &endpoint.id)
+            .unwrap();
+        drop(store);
+
+        let reopened = Store::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened
+                .docker_endpoint("docker-network-id", "docker-endpoint-id")
+                .unwrap(),
+            endpoint
+        );
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn docker_ipam_pool_tokens_leases_and_native_allocator_are_durable() {
+        let path =
+            std::env::temp_dir().join(format!("vnet-docker-ipam-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        store.apply(&config()).unwrap();
+        let pool_a = store
+            .request_docker_pool("production", "frontend", 4)
+            .unwrap();
+        let pool_b = store
+            .request_docker_pool("production", "frontend", 4)
+            .unwrap();
+        assert_ne!(pool_a.pool_id, pool_b.pool_id);
+        let lease = store
+            .request_docker_address(&pool_a.pool_id, None, "02:00:00:00:00:01")
+            .unwrap();
+        assert_eq!(lease.address, IpAddr::from_str("10.100.1.2").unwrap());
+        assert_eq!(
+            store
+                .request_docker_address(&pool_a.pool_id, None, "02:00:00:00:00:01")
+                .unwrap(),
+            lease
+        );
+        assert!(
+            store
+                .request_docker_address(&pool_b.pool_id, Some(lease.address), "02:00:00:00:00:02")
+                .is_err()
+        );
+        assert!(store.release_docker_pool(&pool_a.pool_id).is_err());
+        let native = store
+            .create_endpoint("production", "frontend", "native")
+            .unwrap();
+        assert_eq!(native.address, IpAddr::from_str("10.100.1.3").unwrap());
+        drop(store);
+
+        let reopened = Store::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened
+                .request_docker_address(&pool_a.pool_id, None, "02:00:00:00:00:01")
+                .unwrap(),
+            lease
+        );
+        reopened
+            .release_docker_address(&pool_a.pool_id, lease.address)
+            .unwrap();
+        reopened
+            .release_docker_address(&pool_a.pool_id, lease.address)
+            .unwrap();
+        reopened.release_docker_pool(&pool_a.pool_id).unwrap();
+        reopened.release_docker_pool(&pool_a.pool_id).unwrap();
+        drop(reopened);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn docker_ipv6_leases_reserve_the_first_usable_subnet_gateway() {
+        let store = Store::in_memory().unwrap();
+        let config = second_config("v6", "fd42:6b18:1::/48", "fd42:6b18:1:1::/64");
+        store.apply(&config).unwrap();
+        let pool = store.request_docker_pool("v6", "frontend", 6).unwrap();
+        let gateway = IpAddr::from_str("fd42:6b18:1:1::1").unwrap();
+        assert!(
+            store
+                .request_docker_address(&pool.pool_id, Some(gateway), "02:00:00:00:00:01")
+                .is_err()
+        );
+        let lease = store
+            .request_docker_address(&pool.pool_id, None, "02:00:00:00:00:02")
+            .unwrap();
+        assert_eq!(lease.address, IpAddr::from_str("fd42:6b18:1:1::2").unwrap());
+    }
+
+    #[test]
+    fn docker_pool_preserves_subnet_cidr_but_allows_policy_updates() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let _pool = store
+            .request_docker_pool("production", "frontend", 4)
+            .unwrap();
+
+        let mut changed_cidr = config();
+        changed_cidr.subnets[0].cidr = IpNet::from_str("10.100.2.0/24").unwrap();
+        assert!(matches!(
+            store.apply(&changed_cidr),
+            Err(StoreError::NetworkInUse(_))
+        ));
+
+        let mut policy_only = config();
+        policy_only.policies.push(PolicySpec {
+            name: "allow-https".into(),
+            source: "frontend".into(),
+            destination: "frontend".into(),
+            protocol: Protocol::Tcp,
+            ports: vec![443],
+            action: PolicyAction::Allow,
+        });
+        assert!(store.apply(&policy_only).is_ok());
+    }
+
+    #[test]
+    fn create_docker_endpoint_atomically_binds_mapping_and_lease() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let pool = store
+            .request_docker_pool("production", "frontend", 4)
+            .unwrap();
+        store
+            .bind_docker_network_mapping("docker-net", "production", "frontend")
+            .unwrap();
+        let native = store
+            .create_endpoint("production", "frontend", "native")
+            .unwrap();
+        let lease = store
+            .request_docker_address(&pool.pool_id, None, "02:00:00:00:00:03")
+            .unwrap();
+        assert!(store.release_docker_pool(&pool.pool_id).is_err());
+        assert!(store.delete_docker_network_mapping("docker-net").is_err());
+        let endpoint = store
+            .create_docker_endpoint(
+                "docker-net",
+                "docker-endpoint",
+                "02:00:00:00:00:03",
+                lease.address,
+            )
+            .unwrap();
+        assert_eq!(endpoint.attachment, EndpointAttachment::Docker);
+        assert_ne!(
+            vnet_core::ipv4_transit_slot(&native.id),
+            vnet_core::ipv4_transit_slot(&endpoint.id)
+        );
+        let native_after_docker = store
+            .create_endpoint("production", "frontend", "native-after-docker")
+            .unwrap();
+        assert_ne!(
+            vnet_core::ipv4_transit_slot(&native_after_docker.id),
+            vnet_core::ipv4_transit_slot(&endpoint.id)
+        );
+        assert_eq!(
+            store
+                .docker_endpoint("docker-net", "docker-endpoint")
+                .unwrap(),
+            endpoint
+        );
+        assert_eq!(
+            store
+                .request_docker_address(&pool.pool_id, None, "02:00:00:00:00:03")
+                .unwrap()
+                .endpoint_id
+                .as_deref(),
+            Some(endpoint.id.as_str())
+        );
+        assert_eq!(
+            store
+                .create_docker_endpoint(
+                    "docker-net",
+                    "docker-endpoint",
+                    "02:00:00:00:00:03",
+                    lease.address
+                )
+                .unwrap(),
+            endpoint
+        );
+        assert!(
+            store
+                .create_docker_endpoint(
+                    "docker-net",
+                    "other-endpoint",
+                    "02:00:00:00:00:04",
+                    lease.address
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .create_docker_endpoint(
+                    "docker-net",
+                    "docker-endpoint",
+                    "02:00:00:00:00:ff",
+                    lease.address,
+                )
+                .is_err()
+        );
+        store
+            .release_docker_address(&pool.pool_id, lease.address)
+            .unwrap();
+        assert!(
+            store
+                .request_docker_address(&pool.pool_id, None, "02:00:00:00:00:03")
+                .is_err()
+        );
+        assert!(
+            store
+                .create_docker_endpoint(
+                    "docker-net",
+                    "docker-endpoint",
+                    "02:00:00:00:00:03",
+                    lease.address,
+                )
+                .is_err()
+        );
+        assert!(
+            store
+                .bind_docker_network_mapping("docker-net", "production", "frontend")
+                .is_ok()
+        );
+        assert!(
+            store
+                .bind_docker_network_mapping("docker-net", "production", "frontend-other")
+                .is_err()
+        );
+        assert_eq!(store.docker_pool(&pool.pool_id).unwrap(), pool);
+        assert!(store.docker_network_pool("docker-net").is_err());
+        assert!(store.delete_docker_network_mapping("docker-net").is_err());
+        store.remove_endpoint("production", &endpoint.name).unwrap();
+        assert!(
+            store
+                .create_docker_endpoint(
+                    "docker-net",
+                    "docker-endpoint",
+                    "02:00:00:00:00:03",
+                    lease.address,
+                )
+                .is_err()
+        );
+        store
+            .acknowledge_docker_endpoint_cleanup("docker-net", "docker-endpoint", &endpoint.id)
+            .unwrap();
+        assert!(
+            store
+                .docker_endpoint("docker-net", "docker-endpoint")
+                .is_err()
+        );
+        store
+            .release_docker_address(&pool.pool_id, lease.address)
+            .unwrap();
+        store.release_docker_pool(&pool.pool_id).unwrap();
+        assert!(store.docker_network_pool("docker-net").is_err());
+        store.delete_docker_network_mapping("docker-net").unwrap();
     }
 
     #[test]

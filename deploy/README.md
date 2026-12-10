@@ -47,6 +47,30 @@ thread group is still alive, startup fails closed; otherwise the saved endpoint
 incarnation is cleaned before normal operation. A missing helper permits direct
 run fallback only for root.
 
+The helper systemd unit also exposes the Docker Engine remote network and IPAM
+drivers at the root-only `/run/docker/plugins/vnet.sock`. Keep Docker Engine
+enabled on Linux and start `vnet-helper.service` before `docker.service` so the
+daemon discovers the plugin socket. Build and install the current helper before
+creating Docker networks. Docker networks bind exactly one existing vNET
+network and subnet, with matching driver and IPAM options:
+
+```sh
+docker network create --driver vnet --ipam-driver vnet \
+  --opt vnet.network=blue --opt vnet.subnet=apps \
+  --ipam-opt vnet.network=blue --ipam-opt vnet.subnet=apps \
+  --subnet 10.100.1.0/24 blue-apps
+```
+
+The CIDR must match the selected vNET subnet. Docker Swarm, rootless Docker,
+dual-stack networks, Docker gateway/auxiliary reservations, and published-port
+programming are not supported. Docker's remote network protocol has no DNS
+field in `Join`. When vNET DNS is enabled, configure each IPv4 container with
+`--dns 192.0.2.53` or each IPv6 container with `--dns 2001:db8::53`; these
+stable private listener addresses are reported in endpoint operational info
+and reserved from vNET subnets. The listener serves private vNET records and
+refuses out-of-zone queries. The WSL acceptance shares one kernel and does
+not establish physical multi-host behavior.
+
 For local WireGuard overlays, configure `VNET_HELPER_IDENTITY_DATABASE` to the
 operator-owned identity database in the same trusted data directory and
 `VNET_HELPER_OVERLAY_CONFIG` to a root-owned TOML file based on

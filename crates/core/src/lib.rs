@@ -2,7 +2,11 @@
 
 use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, net::IpAddr, str::FromStr};
+use std::{
+    collections::HashSet,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    str::FromStr,
+};
 use thiserror::Error;
 
 pub const API_VERSION: &str = "v1";
@@ -30,6 +34,10 @@ pub fn dataplane_hash(parts: &[&str]) -> u64 {
 
 /// Number of distinct /31 point-to-point links in the router's 169.254.0.0/16.
 pub const IPV4_TRANSIT_SLOTS: u16 = 32_768;
+/// Stable router-local DNS targets for clients without per-endpoint DNS data
+/// in their attachment protocol (currently Docker's remote network driver).
+pub const DOCKER_DNS_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
+pub const DOCKER_DNS_IPV6: Ipv6Addr = Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 0x53);
 
 pub fn ipv4_transit_slot(endpoint_id: &str) -> u16 {
     (dataplane_hash(&[endpoint_id]) % u64::from(IPV4_TRANSIT_SLOTS)) as u16
@@ -45,6 +53,8 @@ pub enum ValidationError {
     HostBits(IpNet),
     #[error("network CIDR {network} overlaps vNET's reserved local link prefix {reserved}")]
     ReservedPrefix { network: IpNet, reserved: IpNet },
+    #[error("subnet {subnet} contains reserved Docker DNS service address {address}")]
+    ReservedDockerDnsAddress { subnet: IpNet, address: IpAddr },
     #[error("subnet {subnet} is outside network {network}")]
     SubnetOutside { subnet: IpNet, network: IpNet },
     #[error("subnets {first} and {second} overlap")]
@@ -346,6 +356,18 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
     }
     if let Some(dns) = &config.dns {
         validate_dns_domain(&dns.domain)?;
+        if dns.enabled {
+            for subnet in &config.subnets {
+                for address in [IpAddr::V4(DOCKER_DNS_IPV4), IpAddr::V6(DOCKER_DNS_IPV6)] {
+                    if subnet.cidr.contains(&address) {
+                        return Err(ValidationError::ReservedDockerDnsAddress {
+                            subnet: subnet.cidr,
+                            address,
+                        });
+                    }
+                }
+            }
+        }
     }
     if let Some(gateway) = &config.gateway {
         validate_gateway(gateway, config)?;
@@ -597,12 +619,27 @@ pub struct ApplyResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointAttachment {
+    Namespace,
+    Docker,
+}
+
+impl Default for EndpointAttachment {
+    fn default() -> Self {
+        Self::Namespace
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub id: String,
     pub network: String,
     pub subnet: String,
     pub name: String,
     pub address: IpAddr,
+    #[serde(default)]
+    pub attachment: EndpointAttachment,
 }
 
 #[cfg(test)]
@@ -649,6 +686,46 @@ mod tests {
             },
         ];
         config
+    }
+
+    #[test]
+    fn enabled_dns_reserves_stable_docker_service_addresses() {
+        let mut ipv4 = config();
+        ipv4.dns = Some(DnsSpec {
+            enabled: true,
+            domain: "test.vnet.internal".into(),
+        });
+        assert!(validate_config(&ipv4).is_ok());
+        ipv4.subnets = vec![SubnetSpec {
+            name: "frontend".into(),
+            cidr: IpNet::from_str("192.0.2.0/24").unwrap(),
+        }];
+        ipv4.network.cidr = IpNet::from_str("192.0.0.0/16").unwrap();
+        assert!(matches!(
+            validate_config(&ipv4),
+            Err(ValidationError::ReservedDockerDnsAddress {
+                address: IpAddr::V4(DOCKER_DNS_IPV4),
+                ..
+            })
+        ));
+
+        let mut ipv6 = ipv6_config();
+        ipv6.dns = Some(DnsSpec {
+            enabled: true,
+            domain: "test.vnet.internal".into(),
+        });
+        ipv6.subnets = vec![SubnetSpec {
+            name: "frontend".into(),
+            cidr: IpNet::from_str("2001:db8::/64").unwrap(),
+        }];
+        ipv6.network.cidr = IpNet::from_str("2001:db8::/32").unwrap();
+        assert!(matches!(
+            validate_config(&ipv6),
+            Err(ValidationError::ReservedDockerDnsAddress {
+                address: IpAddr::V6(DOCKER_DNS_IPV6),
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1209,5 +1286,18 @@ mod tests {
         assert!(validate_name("Bad_Name").is_err());
         assert!(validate_name("-bad").is_err());
         assert!(validate_name("ok-1").is_ok());
+    }
+
+    #[test]
+    fn endpoint_attachment_defaults_to_namespace_for_legacy_json() {
+        let endpoint: Endpoint = serde_json::from_str(
+            r#"{"id":"endpoint-a","network":"blue","subnet":"apps","name":"web","address":"10.0.0.2"}"#,
+        )
+        .unwrap();
+        assert_eq!(endpoint.attachment, EndpointAttachment::Namespace);
+        assert_eq!(
+            serde_json::to_value(&endpoint).unwrap()["attachment"],
+            "namespace"
+        );
     }
 }

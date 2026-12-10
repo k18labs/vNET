@@ -8,7 +8,7 @@
 #[cfg(target_os = "linux")]
 use std::process::Command;
 use thiserror::Error;
-use vnet_core::{Endpoint, NetworkConfig};
+use vnet_core::{Endpoint, EndpointAttachment, NetworkConfig};
 
 mod utility_command;
 pub use utility_command::network_command;
@@ -74,6 +74,13 @@ pub struct PolicyCounter {
     pub policy: String,
     pub packets: u64,
     pub bytes: u64,
+}
+
+/// Interface and router address Docker needs when it joins an endpoint sandbox.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DockerJoinInfo {
+    pub source_interface: String,
+    pub gateway: std::net::IpAddr,
 }
 
 #[cfg(target_os = "linux")]
@@ -287,6 +294,64 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    /// Return the internally derived interface and gateway for a Docker endpoint.
+    pub fn docker_join_info(&self, endpoint: &Endpoint) -> Result<DockerJoinInfo, DataplaneError> {
+        self.check_scope(&endpoint.network)?;
+        if endpoint.attachment != EndpointAttachment::Docker {
+            return Err(DataplaneError::InvalidEndpoint(
+                "Docker join requested for a namespace endpoint".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let (gateway, _, _) = linux::transit_pair(endpoint)?;
+            linux::docker_join_info(endpoint, gateway)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    /// Reconcile desired state and prepare a Docker endpoint's host-side veth.
+    pub fn attach_docker_endpoint(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        endpoint: &Endpoint,
+    ) -> Result<DockerJoinInfo, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        self.check_scope(&endpoint.network)?;
+        if endpoint.attachment != EndpointAttachment::Docker
+            || !endpoints.iter().any(|candidate| candidate == endpoint)
+        {
+            return Err(DataplaneError::InvalidEndpoint(
+                "Docker endpoint must be present in the desired snapshot".into(),
+            ));
+        }
+        for candidate in endpoints {
+            self.check_scope(&candidate.network)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::reconcile_held(config, endpoints, &[], &[])?;
+            let subnet = config
+                .subnets
+                .iter()
+                .find(|subnet| subnet.name == endpoint.subnet)
+                .ok_or_else(|| {
+                    DataplaneError::InvalidEndpoint("Docker endpoint subnet is missing".into())
+                })?;
+            let gateway = linux::subnet_gateway_address(subnet.cidr)?;
+            linux::docker_join_info(endpoint, gateway)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     pub fn endpoint_network_routes_ready(
         &self,
         config: &NetworkConfig,
@@ -354,6 +419,7 @@ mod linux {
     mod dns_owner;
     mod gateway;
     use super::*;
+    use ipnet::IpNet;
     use std::{
         collections::HashSet,
         env, fs,
@@ -562,6 +628,70 @@ mod linux {
         }
     }
 
+    fn docker_dns_address(config: &NetworkConfig) -> IpAddr {
+        match config.network.cidr {
+            IpNet::V4(_) => IpAddr::V4(vnet_core::DOCKER_DNS_IPV4),
+            IpNet::V6(_) => IpAddr::V6(vnet_core::DOCKER_DNS_IPV6),
+        }
+    }
+
+    fn docker_dns_address_present(
+        config: &NetworkConfig,
+        router: &str,
+    ) -> Result<bool, DataplaneError> {
+        let address = docker_dns_address(config);
+        let family = if address.is_ipv4() { "-4" } else { "-6" };
+        let output = checked(
+            "ip",
+            &["-j", family, "-n", router, "addr", "show", "dev", "lo"],
+        )?;
+        let links: Vec<serde_json::Value> =
+            serde_json::from_slice(&output.stdout).map_err(|e| {
+                DataplaneError::InvalidEndpoint(format!(
+                    "invalid router DNS address inventory: {e}"
+                ))
+            })?;
+        Ok(links
+            .iter()
+            .filter_map(|link| link.get("addr_info").and_then(serde_json::Value::as_array))
+            .flatten()
+            .any(|item| {
+                item.get("local").and_then(serde_json::Value::as_str)
+                    == Some(address.to_string().as_str())
+            }))
+    }
+
+    fn reconcile_docker_dns_address(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        router: &str,
+    ) -> Result<(), DataplaneError> {
+        let wanted = config.dns.as_ref().is_some_and(|dns| dns.enabled)
+            && endpoints
+                .iter()
+                .any(|endpoint| endpoint.attachment == EndpointAttachment::Docker);
+        let address = docker_dns_address(config);
+        let cidr = format!("{}/{}", address, if address.is_ipv4() { 32 } else { 128 });
+        if wanted {
+            checked("ip", &["-n", router, "addr", "replace", &cidr, "dev", "lo"])?;
+        } else if docker_dns_address_present(config, router)? {
+            checked("ip", &["-n", router, "addr", "del", &cidr, "dev", "lo"])?;
+        }
+        Ok(())
+    }
+
+    fn docker_dns_address_ready(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        router: &str,
+    ) -> Result<bool, DataplaneError> {
+        let wanted = config.dns.as_ref().is_some_and(|dns| dns.enabled)
+            && endpoints
+                .iter()
+                .any(|endpoint| endpoint.attachment == EndpointAttachment::Docker);
+        Ok(docker_dns_address_present(config, router)? == wanted)
+    }
+
     pub(super) use dns_owner::owns as owns_dns;
 
     pub(super) fn dns_ready(config: &NetworkConfig) -> Result<bool, DataplaneError> {
@@ -599,10 +729,18 @@ mod linux {
         )
     }
 
+    fn namespace_endpoint(endpoint: &Endpoint) -> bool {
+        endpoint.attachment == EndpointAttachment::Namespace
+    }
+
     pub(super) fn dns_state_ready(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
     ) -> Result<bool, DataplaneError> {
+        let router = router_namespace_name(&config.network.name);
+        if !namespace_names()?.contains(&router) {
+            return Ok(false);
+        }
         for endpoint in endpoints {
             if endpoint.network != config.network.name {
                 return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
@@ -610,14 +748,23 @@ mod linux {
         }
         let enabled = config.dns.as_ref().is_some_and(|dns| dns.enabled);
         if !enabled {
-            return Ok(
-                !owns_dns(&config.network.name) && endpoints.iter().all(resolver_file_absent)
-            );
+            return Ok(docker_dns_address_ready(config, endpoints, &router)?
+                && !owns_dns(&config.network.name)
+                && endpoints
+                    .iter()
+                    .filter(|endpoint| namespace_endpoint(endpoint))
+                    .all(resolver_file_absent));
         }
         if !dns_ready(config)? {
             return Ok(false);
         }
+        if !docker_dns_address_ready(config, endpoints, &router)? {
+            return Ok(false);
+        }
         for endpoint in endpoints {
+            if !namespace_endpoint(endpoint) {
+                continue;
+            }
             let (resolver, _, _) = transit_pair(endpoint)?;
             let expected = format!("nameserver {resolver}\noptions attempts:1 timeout:1\n");
             if !resolver_file_matches(&resolver_path(endpoint), &expected) {
@@ -636,14 +783,20 @@ mod linux {
         let network = &config.network.name;
         let Some(registry) = registry else {
             dns_owner::stop(network)?;
-            for endpoint in endpoints {
+            for endpoint in endpoints
+                .iter()
+                .filter(|endpoint| namespace_endpoint(endpoint))
+            {
                 remove_resolver(endpoint)?;
             }
             return Ok(());
         };
         let bind = dns_bind(config);
         dns_owner::replace(network, router, bind, registry)?;
-        for endpoint in endpoints {
+        for endpoint in endpoints
+            .iter()
+            .filter(|endpoint| namespace_endpoint(endpoint))
+        {
             let (resolver, _, _) = transit_pair(endpoint)?;
             let path = resolver_path(endpoint);
             fs::create_dir_all(path.parent().expect("resolver path has parent"))
@@ -680,6 +833,358 @@ mod linux {
             "p{:012x}",
             hash(&[&endpoint.network, &endpoint.name]) & 0x0000_ffff_ffff_ffff
         )
+    }
+
+    fn docker_link_alias(endpoint: &Endpoint) -> String {
+        format!(
+            "vnet-docker-{:016x}",
+            hash(&[&endpoint.network, &endpoint.id])
+        )
+    }
+
+    fn docker_link_info(
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<Option<serde_json::Value>, DataplaneError> {
+        if !link_exists(namespace, name) {
+            return Ok(None);
+        }
+        let output = match namespace {
+            Some(namespace) => checked(
+                "ip",
+                &["-j", "-d", "-n", namespace, "link", "show", "dev", name],
+            )?,
+            None => checked("ip", &["-j", "-d", "link", "show", "dev", name])?,
+        };
+        let links: Vec<serde_json::Value> =
+            serde_json::from_slice(&output.stdout).map_err(|error| {
+                DataplaneError::InvalidEndpoint(format!("invalid Docker veth inventory: {error}"))
+            })?;
+        Ok(links.into_iter().next())
+    }
+
+    fn docker_link_owned(link: &serde_json::Value, endpoint: &Endpoint) -> bool {
+        link.get("ifalias").and_then(serde_json::Value::as_str)
+            == Some(docker_link_alias(endpoint).as_str())
+            && link
+                .get("linkinfo")
+                .and_then(|info| info.get("info_kind"))
+                .and_then(serde_json::Value::as_str)
+                == Some("veth")
+    }
+
+    fn docker_link_addresses_match(
+        endpoint: &Endpoint,
+        addresses: &[u8],
+        include_workload: bool,
+    ) -> Result<bool, DataplaneError> {
+        let links: Vec<serde_json::Value> = serde_json::from_slice(addresses).map_err(|error| {
+            DataplaneError::InvalidEndpoint(format!(
+                "invalid Docker veth address inventory: {error}"
+            ))
+        })?;
+        let Some(link) = links.first() else {
+            return Ok(false);
+        };
+        let Some(items) = link.get("addr_info").and_then(serde_json::Value::as_array) else {
+            return Ok(false);
+        };
+        let (_, peer, prefix) = transit_pair(endpoint)?;
+        let has = |address: IpAddr, prefix: u8| {
+            items.iter().any(|item| {
+                item.get("local").and_then(serde_json::Value::as_str)
+                    == Some(address.to_string().as_str())
+                    && item.get("prefixlen").and_then(serde_json::Value::as_u64)
+                        == Some(u64::from(prefix))
+            })
+        };
+        let transit = has(peer, prefix);
+        let host_prefix = if endpoint.address.is_ipv4() { 32 } else { 128 };
+        let workload = has(endpoint.address, host_prefix);
+        Ok(transit
+            && if include_workload {
+                workload
+            } else {
+                !workload
+            })
+    }
+
+    fn docker_router_ready(endpoint: &Endpoint) -> Result<bool, DataplaneError> {
+        let router = router_namespace_name(&endpoint.network);
+        let rif = router_if(endpoint);
+        let Some(link) = docker_link_info(Some(&router), &rif)? else {
+            return Ok(false);
+        };
+        if !docker_link_owned(&link, endpoint) {
+            return Err(DataplaneError::InvalidEndpoint(format!(
+                "router interface {rif} is not owned by Docker endpoint {}",
+                endpoint.id
+            )));
+        }
+        let router_index = link.get("ifindex").and_then(serde_json::Value::as_u64);
+        let peer_index = link.get("link_index").and_then(serde_json::Value::as_u64);
+        let up = link
+            .get("flags")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("UP")));
+        if !up || peer_index.is_none() || peer_index == router_index {
+            return Ok(false);
+        }
+        let addresses = checked("ip", &["-j", "-n", &router, "addr", "show", "dev", &rif])?;
+        let (router_address, _, prefix) = transit_pair(endpoint)?;
+        let links: Vec<serde_json::Value> =
+            serde_json::from_slice(&addresses.stdout).map_err(|error| {
+                DataplaneError::InvalidEndpoint(format!(
+                    "invalid Docker router address inventory: {error}"
+                ))
+            })?;
+        let has_router_address = links
+            .first()
+            .and_then(|item| item.get("addr_info"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.get("local").and_then(serde_json::Value::as_str)
+                        == Some(router_address.to_string().as_str())
+                        && item.get("prefixlen").and_then(serde_json::Value::as_u64)
+                            == Some(u64::from(prefix))
+                })
+            });
+        if !has_router_address {
+            return Ok(false);
+        }
+        if let Some(host_peer) = docker_link_info(None, &peer_if(endpoint))? {
+            if !docker_link_owned(&host_peer, endpoint)
+                || host_peer
+                    .get("link_index")
+                    .and_then(serde_json::Value::as_u64)
+                    != router_index
+                || host_peer.get("ifindex").and_then(serde_json::Value::as_u64) != peer_index
+            {
+                return Ok(false);
+            }
+            let up = host_peer
+                .get("flags")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|flags| flags.iter().any(|flag| flag.as_str() == Some("UP")));
+            let addresses = checked("ip", &["-j", "addr", "show", "dev", &peer_if(endpoint)])?;
+            if !up || !docker_link_addresses_match(endpoint, &addresses.stdout, false)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn ensure_docker_link(
+        endpoint: &Endpoint,
+        dns_source: Option<IpAddr>,
+    ) -> Result<(), DataplaneError> {
+        let router = router_namespace_name(&endpoint.network);
+        let host = host_if(endpoint);
+        let peer = peer_if(endpoint);
+        let rif = router_if(endpoint);
+        let alias = docker_link_alias(endpoint);
+        if let Some(existing) = docker_link_info(Some(&router), &rif)? {
+            if !docker_link_owned(&existing, endpoint) {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "router interface {rif} has unexpected ownership"
+                )));
+            }
+            if let Some(host_peer) = docker_link_info(None, &peer)?
+                && !docker_link_owned(&host_peer, endpoint)
+            {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "host interface {peer} has unexpected ownership"
+                )));
+            }
+        } else {
+            // A fully created veth remains in the router when Docker moves its
+            // peer into the sandbox. A host peer without its router half is a
+            // pre-move crash residue; only remove it when its alias proves
+            // ownership.
+            for (name, label) in [(&host, "temporary host interface"), (&peer, "Docker peer")] {
+                if let Some(existing) = docker_link_info(None, name)? {
+                    if !docker_link_owned(&existing, endpoint) {
+                        return Err(DataplaneError::InvalidEndpoint(format!(
+                            "{label} {name} has unexpected ownership"
+                        )));
+                    }
+                    remove_link(None, name)?;
+                }
+            }
+            checked(
+                "ip",
+                &["link", "add", &host, "type", "veth", "peer", "name", &peer],
+            )?;
+            let configure_host = (|| {
+                checked("ip", &["link", "set", "dev", &host, "alias", &alias])?;
+                checked("ip", &["link", "set", "dev", &peer, "alias", &alias])?;
+                checked("ip", &["link", "set", &host, "netns", &router])?;
+                checked("ip", &["-n", &router, "link", "set", &host, "name", &rif])?;
+                Ok::<(), DataplaneError>(())
+            })();
+            if let Err(error) = configure_host {
+                let _ = remove_docker_endpoint_links(endpoint);
+                return Err(error);
+            }
+        }
+
+        let (router_address, peer_address, prefix) = transit_pair(endpoint)?;
+        let endpoint_prefix = if endpoint.address.is_ipv4() { 32 } else { 128 };
+        checked("ip", &["-n", &router, "link", "set", &rif, "up"])?;
+        checked(
+            "ip",
+            &[
+                "-n",
+                &router,
+                "addr",
+                "replace",
+                &address_cidr(router_address, prefix),
+                "dev",
+                &rif,
+            ],
+        )?;
+        let mut route = vec![
+            "-n".to_owned(),
+            router.clone(),
+            "route".into(),
+            "replace".into(),
+            address_cidr(endpoint.address, endpoint_prefix),
+            "dev".into(),
+            rif.clone(),
+        ];
+        if let Some(source) =
+            dns_source.filter(|source| source.is_ipv4() == endpoint.address.is_ipv4())
+        {
+            route.extend(["src".into(), source.to_string()]);
+        }
+        checked("ip", &route.iter().map(String::as_str).collect::<Vec<_>>())?;
+        if link_exists(None, &peer) {
+            checked("ip", &["link", "set", &peer, "up"])?;
+            let peer_cidr = address_cidr(peer_address, prefix);
+            let mut args = vec!["addr", "replace", &peer_cidr, "dev", &peer];
+            if peer_address.is_ipv6() {
+                args.push("nodad");
+            }
+            checked("ip", &args)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn docker_join_info(
+        endpoint: &Endpoint,
+        gateway: IpAddr,
+    ) -> Result<DockerJoinInfo, DataplaneError> {
+        if !docker_router_ready(endpoint)? {
+            return Err(DataplaneError::InvalidEndpoint(format!(
+                "Docker endpoint {} is not ready to join a sandbox",
+                endpoint.id
+            )));
+        }
+        // Join must return a source interface that exists in the host
+        // namespace. After Docker moves it into a sandbox, a repeated Join
+        // cannot safely return the stale name; Docker must tear down that
+        // sandbox and retry endpoint attachment.
+        let peer = peer_if(endpoint);
+        let Some(host_peer) = docker_link_info(None, &peer)? else {
+            return Err(DataplaneError::InvalidEndpoint(format!(
+                "Docker endpoint {} peer has moved into a sandbox; tear down the sandbox before retrying Join",
+                endpoint.id
+            )));
+        };
+        if !docker_link_owned(&host_peer, endpoint) {
+            return Err(DataplaneError::InvalidEndpoint(format!(
+                "Docker endpoint {} host peer is not owned by this endpoint",
+                endpoint.id
+            )));
+        }
+        Ok(DockerJoinInfo {
+            source_interface: peer,
+            gateway,
+        })
+    }
+
+    pub(super) fn subnet_gateway_address(cidr: IpNet) -> Result<IpAddr, DataplaneError> {
+        match cidr {
+            IpNet::V4(subnet) => {
+                let value = u32::from(subnet.network()) + 1;
+                let address = IpAddr::V4(value.into());
+                if !vnet_core::address_in_subnet(address, IpNet::V4(subnet)).is_ok()
+                    || address == IpAddr::V4(subnet.broadcast())
+                {
+                    return Err(DataplaneError::InvalidEndpoint(
+                        "subnet has no gateway address".into(),
+                    ));
+                }
+                Ok(address)
+            }
+            IpNet::V6(subnet) => {
+                let address = IpAddr::V6((u128::from(subnet.network()) + 1).into());
+                if !vnet_core::address_in_subnet(address, IpNet::V6(subnet)).is_ok() {
+                    return Err(DataplaneError::InvalidEndpoint(
+                        "subnet has no gateway address".into(),
+                    ));
+                }
+                Ok(address)
+            }
+        }
+    }
+
+    fn reconcile_docker_subnet_gateways(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        router: &str,
+    ) -> Result<(), DataplaneError> {
+        let subnets: HashSet<_> = endpoints
+            .iter()
+            .filter(|endpoint| endpoint.attachment == EndpointAttachment::Docker)
+            .map(|endpoint| endpoint.subnet.as_str())
+            .collect();
+        for name in subnets {
+            let subnet = config
+                .subnets
+                .iter()
+                .find(|subnet| subnet.name == name)
+                .ok_or_else(|| {
+                    DataplaneError::InvalidEndpoint("Docker endpoint subnet is missing".into())
+                })?;
+            let address = subnet_gateway_address(subnet.cidr)?;
+            replace_address(
+                router,
+                address,
+                if address.is_ipv4() { 32 } else { 128 },
+                "lo",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn remove_docker_endpoint_links(endpoint: &Endpoint) -> Result<(), DataplaneError> {
+        let router = router_namespace_name(&endpoint.network);
+        let rif = router_if(endpoint);
+        let alias = docker_link_alias(endpoint);
+        if let Some(link) = docker_link_info(Some(&router), &rif)? {
+            if !docker_link_owned(&link, endpoint) {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "refusing to remove unowned router interface {rif}"
+                )));
+            }
+            checked("ip", &["-n", &router, "link", "del", "dev", &rif])?;
+        }
+        for name in [peer_if(endpoint), host_if(endpoint)] {
+            if let Some(link) = docker_link_info(None, &name)? {
+                if !docker_link_owned(&link, endpoint)
+                    || link.get("ifalias").and_then(serde_json::Value::as_str)
+                        != Some(alias.as_str())
+                {
+                    return Err(DataplaneError::InvalidEndpoint(format!(
+                        "refusing to remove unowned Docker interface {name}"
+                    )));
+                }
+                remove_link(None, &name)?;
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn policy_counters(network: &str) -> Result<Vec<PolicyCounter>, DataplaneError> {
@@ -928,7 +1433,9 @@ mod linux {
         Ok(())
     }
 
-    fn transit_pair(endpoint: &Endpoint) -> Result<(IpAddr, IpAddr, u8), DataplaneError> {
+    pub(super) fn transit_pair(
+        endpoint: &Endpoint,
+    ) -> Result<(IpAddr, IpAddr, u8), DataplaneError> {
         match endpoint.address {
             IpAddr::V4(_) => {
                 // 169.254.0.0/16 is isolated inside each router namespace. Use
@@ -1630,6 +2137,8 @@ mod linux {
         let router = router_namespace_name(&config.network.name);
         ensure_namespace(&router)?;
         disable_forwarding(&router)?;
+        reconcile_docker_dns_address(config, endpoints, &router)?;
+        reconcile_docker_subnet_gateways(config, endpoints, &router)?;
         let gateway = gateway::build(config, endpoints)?;
         if let Some(gateway) = &gateway {
             gateway::attest(&router, &config.network.name, gateway)?;
@@ -1639,11 +2148,33 @@ mod linux {
         }
         firewall(config, endpoints, &router, gateway.as_ref(), peers)?;
         for endpoint in endpoints {
-            ensure_namespace(&endpoint_name(endpoint))?;
-            ensure_link(endpoint, &router, config.network.cidr)?;
-            reconcile_peering_endpoint_routes(endpoint, peers)?;
+            match endpoint.attachment {
+                EndpointAttachment::Namespace => {
+                    ensure_namespace(&endpoint_name(endpoint))?;
+                    ensure_link(endpoint, &router, config.network.cidr)?;
+                    reconcile_peering_endpoint_routes(endpoint, peers)?;
+                }
+                EndpointAttachment::Docker => {
+                    let dns_source =
+                        config.dns.as_ref().is_some_and(|dns| dns.enabled).then(|| {
+                            if endpoint.address.is_ipv4() {
+                                IpAddr::V4(vnet_core::DOCKER_DNS_IPV4)
+                            } else {
+                                IpAddr::V6(vnet_core::DOCKER_DNS_IPV6)
+                            }
+                        });
+                    ensure_docker_link(endpoint, dns_source)?
+                }
+            }
         }
-        gateway::reconcile_endpoint_routes(gateway.as_ref(), endpoints)?;
+        gateway::reconcile_endpoint_routes(
+            gateway.as_ref(),
+            &endpoints
+                .iter()
+                .filter(|endpoint| namespace_endpoint(endpoint))
+                .cloned()
+                .collect::<Vec<_>>(),
+        )?;
         reconcile_dns(config, endpoints, &router, registry)?;
         if let Err(activation) = set_forwarding(&router, true) {
             // sysctl may have written one address family before returning an error.
@@ -1724,6 +2255,12 @@ mod linux {
             if endpoint.network != network {
                 return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
             }
+            if endpoint.attachment == EndpointAttachment::Docker {
+                if !docker_router_ready(endpoint)? {
+                    return Ok(false);
+                }
+                continue;
+            }
             let namespace = endpoint_name(endpoint);
             if !namespaces.contains(&namespace) {
                 return Ok(false);
@@ -1741,6 +2278,23 @@ mod linux {
         endpoints: &[Endpoint],
     ) -> Result<bool, DataplaneError> {
         for endpoint in endpoints {
+            if endpoint.attachment == EndpointAttachment::Docker {
+                if !docker_router_ready(endpoint)? {
+                    return Ok(false);
+                }
+                // After Join, Docker owns the sandbox-side link and its
+                // workload address. We attest the router half here; the
+                // remote driver protocol does not give vNET a safe, durable
+                // namespace handle for auditing the container half.
+                if link_exists(None, &peer_if(endpoint)) {
+                    let addresses =
+                        checked("ip", &["-j", "addr", "show", "dev", &peer_if(endpoint)])?;
+                    if !docker_link_addresses_match(endpoint, &addresses.stdout, false)? {
+                        return Ok(false);
+                    }
+                }
+                continue;
+            }
             let namespace = endpoint_name(endpoint);
             if !namespace_names()?.contains(&namespace) {
                 return Ok(false);
@@ -1822,6 +2376,9 @@ mod linux {
         for endpoint in endpoints {
             if endpoint.network != config.network.name {
                 return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
+            }
+            if endpoint.attachment == EndpointAttachment::Docker {
+                continue;
             }
             let namespace = endpoint_name(endpoint);
             let family = if endpoint.address.is_ipv4() {
@@ -1932,14 +2489,20 @@ mod linux {
     }
 
     pub(super) fn remove_endpoint_locked(endpoint: &Endpoint) -> Result<(), DataplaneError> {
-        remove_resolver(endpoint)?;
-        let ns = endpoint_name(endpoint);
         let mounts = std::path::Path::new("/run/netns");
-        if mounts.join(&ns).try_exists()? {
-            checked("ip", &["netns", "del", &ns])?;
+        if endpoint.attachment == EndpointAttachment::Docker {
+            remove_docker_endpoint_links(endpoint)?;
+        } else {
+            remove_resolver(endpoint)?;
+            let ns = endpoint_name(endpoint);
+            if mounts.join(&ns).try_exists()? {
+                checked("ip", &["netns", "del", &ns])?;
+            }
         }
         let router = router_namespace_name(&endpoint.network);
-        if mounts.join(&router).try_exists()? {
+        if endpoint.attachment == EndpointAttachment::Namespace
+            && mounts.join(&router).try_exists()?
+        {
             // A workload may still pin the deleted endpoint namespace. Query
             // the full link list so an inventory error cannot look like absence.
             let rif = router_if(endpoint);
@@ -2007,6 +2570,11 @@ mod linux {
         endpoint: &Endpoint,
         command: &[String],
     ) -> Result<i32, DataplaneError> {
+        if endpoint.attachment != EndpointAttachment::Namespace {
+            return Err(DataplaneError::InvalidEndpoint(
+                "vnet run cannot launch into a Docker-managed sandbox".into(),
+            ));
+        }
         use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
         use signal_hook::iterator::Signals;
         use std::{
@@ -2151,7 +2719,10 @@ exec "$@""#,
         use super::*;
         use ipnet::IpNet;
         use std::{net::IpAddr, str::FromStr};
-        use vnet_core::{NetworkSpec, PolicyAction, PolicySpec, Protocol, SubnetSpec};
+        use vnet_core::{
+            DnsSpec, EndpointAttachment, NetworkSpec, PolicyAction, PolicySpec, Protocol,
+            SubnetSpec,
+        };
 
         #[test]
         #[ignore = "requires the packaged helper capability profile and the test ip shim"]
@@ -2189,6 +2760,7 @@ exec "$@""#,
                 subnet: "workload".into(),
                 name: "worker".into(),
                 address: IpAddr::from_str("10.211.1.2").unwrap(),
+                attachment: EndpointAttachment::Namespace,
             };
             (config, endpoint)
         }
@@ -2242,6 +2814,139 @@ exec "$@""#,
                 endpoint_network_route_matches(&endpoint, network, expected.as_bytes()).unwrap()
             );
             assert!(!endpoint_network_route_matches(&endpoint, network, b"[]").unwrap());
+        }
+
+        #[test]
+        fn docker_attachment_requires_exact_snapshot_membership_and_returns_derived_info() {
+            let (config, mut endpoint) = fixture("docker-contract".into());
+            endpoint.attachment = EndpointAttachment::Docker;
+            let expected = DockerJoinInfo {
+                source_interface: peer_if(&endpoint),
+                gateway: transit_pair(&endpoint).unwrap().0,
+            };
+            assert_eq!(expected.source_interface, peer_if(&endpoint));
+            assert_eq!(expected.gateway, transit_pair(&endpoint).unwrap().0);
+            assert_ne!(expected.source_interface, endpoint.name);
+            assert_ne!(expected.gateway, endpoint.address);
+
+            let namespace_endpoint = Endpoint {
+                attachment: EndpointAttachment::Namespace,
+                ..endpoint.clone()
+            };
+            assert_ne!(namespace_endpoint, endpoint);
+            assert!(validate_endpoints(&config, &[endpoint.clone()]).is_ok());
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, nftables, and network namespace support"]
+        fn docker_attachment_reconciles_and_removes_peer_after_sandbox_move() {
+            let network = format!("docker-attach-{}", std::process::id());
+            let (mut config, mut endpoint) = fixture(network.clone());
+            config.dns = Some(DnsSpec {
+                enabled: true,
+                domain: "test.vnet.internal".into(),
+            });
+            endpoint.attachment = EndpointAttachment::Docker;
+            let endpoints = [endpoint.clone()];
+            let host_forwarding = forwarding(None);
+            let host_firewall = checked("nft", &["-s", "list", "ruleset"]).unwrap().stdout;
+            let router = router_namespace_name(&network);
+            let rif = router_if(&endpoint);
+            let peer = peer_if(&endpoint);
+
+            let writer = NetworkWriter::acquire(&network).unwrap();
+            assert!(
+                writer
+                    .attach_docker_endpoint(&config, &[], &endpoint)
+                    .is_err()
+            );
+            let join = writer
+                .attach_docker_endpoint(&config, &endpoints, &endpoint)
+                .unwrap();
+            assert_eq!(join.source_interface, peer);
+            assert_eq!(
+                join.gateway,
+                subnet_gateway_address(config.subnets[0].cidr).unwrap()
+            );
+            let dns_source_route = checked(
+                "ip",
+                &[
+                    "-4",
+                    "-n",
+                    &router,
+                    "route",
+                    "show",
+                    "to",
+                    &endpoint.address.to_string(),
+                ],
+            )
+            .unwrap();
+            assert!(String::from_utf8_lossy(&dns_source_route.stdout).contains("src 192.0.2.53"));
+            assert!(link_exists(Some(&router), &rif));
+            assert!(link_exists(None, &peer));
+            assert!(!ns_exists(&endpoint_name(&endpoint)));
+            let host_addresses = checked("ip", &["-j", "addr", "show", "dev", &peer]).unwrap();
+            assert!(docker_link_addresses_match(&endpoint, &host_addresses.stdout, false).unwrap());
+            assert!(writer.endpoints_ready(&endpoints).unwrap());
+            assert!(writer.dns_state_ready(&config, &endpoints).unwrap());
+            let subnet_gateway = checked(
+                "ip",
+                &["-j", "-4", "-n", &router, "addr", "show", "dev", "lo"],
+            )
+            .unwrap();
+            assert!(
+                String::from_utf8_lossy(&subnet_gateway.stdout).contains(&join.gateway.to_string())
+            );
+            let dns_address = checked(
+                "ip",
+                &["-j", "-4", "-n", &router, "addr", "show", "dev", "lo"],
+            )
+            .unwrap();
+            assert!(
+                String::from_utf8_lossy(&dns_address.stdout)
+                    .contains(&vnet_core::DOCKER_DNS_IPV4.to_string())
+            );
+            assert!(
+                writer
+                    .endpoint_addresses_ready(&config, &endpoints)
+                    .unwrap()
+            );
+            assert!(writer.endpoint_routes_ready(&endpoints).unwrap());
+            drop(writer);
+            let anti_spoof = firewall_script(&config, &endpoints, None, &[]).unwrap();
+            assert!(anti_spoof.contains(&format!(
+                "iifname {} ip saddr != {}",
+                nft_quote(&rif),
+                endpoint.address
+            )));
+
+            let holding_name = format!("docker-hold-{}", std::process::id());
+            checked("ip", &["netns", "add", &holding_name]).unwrap();
+            let holding = TestNamespace(holding_name);
+            checked("ip", &["link", "set", &peer, "netns", &holding.0]).unwrap();
+            checked(
+                "ip",
+                &["-n", &holding.0, "link", "set", &peer, "name", "eth0"],
+            )
+            .unwrap();
+
+            let writer = NetworkWriter::acquire(&network).unwrap();
+            assert!(writer.endpoints_ready(&endpoints).unwrap());
+            assert!(writer.docker_join_info(&endpoint).is_err());
+            drop(writer);
+
+            reconcile(&config, &endpoints).unwrap();
+            assert!(link_exists(Some(&router), &rif));
+            remove_endpoint(&endpoint).unwrap();
+            assert!(!link_exists(Some(&router), &rif));
+            assert!(!link_exists(Some(&holding.0), "eth0"));
+            remove_network(&network, &[]).unwrap();
+            assert_eq!(forwarding(None), host_forwarding);
+            assert_eq!(
+                checked("nft", &["-s", "list", "ruleset"]).unwrap().stdout,
+                host_firewall,
+                "Docker dataplane must not change host nftables"
+            );
         }
 
         #[test]

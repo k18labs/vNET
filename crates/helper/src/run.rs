@@ -553,6 +553,7 @@ mod tests {
             subnet: "sub".into(),
             name: "worker".into(),
             address: "10.1.1.3".parse().unwrap(),
+            attachment: vnet_core::EndpointAttachment::Namespace,
         }
     }
 
