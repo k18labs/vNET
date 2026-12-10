@@ -435,10 +435,14 @@ fn backup_state(
             databases: checksums,
         };
         let path = output.join("manifest.json");
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        let mut manifest_options = fs::OpenOptions::new();
+        manifest_options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            manifest_options.mode(0o600);
+        }
+        let mut file = manifest_options.open(&path)?;
         use std::io::Write;
         serde_json::to_writer_pretty(&mut file, &manifest)?;
         file.write_all(b"\n")?;
