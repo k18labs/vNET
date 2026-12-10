@@ -342,8 +342,25 @@ PY
 # Overlay reconciliation is routed through the helper using its root-owned
 # profile, and fails closed when the configured local identity is not enrolled.
 phase="supervise local workload streams and exact endpoint incarnations"
+write_lock_identities() {
+  python3 - "$db" "$network" "$tmp/lock-identities" <<'PY'
+import hashlib, os, sys
+database, network, output = sys.argv[1:]
+digest = hashlib.sha256(len(network.encode()).to_bytes(8, "big") + network.encode()).hexdigest()
+paths = [database + ".publication.lock", "/run/vnet-writers/vnet-r-" + digest[:16]]
+with open(output, "w") as stream:
+    for path in paths:
+        stat = os.stat(path)
+        stream.write(f"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}:{stat.st_ino}\n")
+PY
+  chmod 644 "$tmp/lock-identities"
+}
 run_probe() {
+  if [[ "$1" == relay ]]; then
+    write_lock_identities
+  fi
   runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+    VNET_TEST_LOCK_IDENTITIES="$tmp/lock-identities" \
     python3 "$tmp/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" "$@"
 }
 run_probe blocked-control

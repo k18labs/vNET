@@ -1,7 +1,6 @@
 """Wire-level helper acceptance, run as the authenticated operator."""
 
 import fcntl
-import hashlib
 import json
 import os
 import signal
@@ -228,13 +227,11 @@ time.sleep(60)
             assert signal.sigtimedwait({signal.SIGIO}, 20), "exec did not reach the leased image"
             assert not select.select([conn], [], [], 0)[0], "Started before exec completion"
             assert len(rows("select 1 from run_sessions")) == 1
-            digest = hashlib.sha256(len(network).to_bytes(8, "big") + network.encode()).hexdigest()
+            with open(os.environ["VNET_TEST_LOCK_IDENTITIES"]) as identities:
+                expected_locks = {line.strip() for line in identities if line.strip()}
             with open("/proc/locks") as locks:
                 ids = {line.split()[5] for line in locks if "FLOCK" in line and "WRITE" in line}
-            for name in (db + ".publication.lock", "/run/vnet-writers/vnet-r-" + digest[:16]):
-                stat = os.stat(name)
-                lock = f"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}:{stat.st_ino}"
-                assert lock in ids, (name, ids)
+            assert expected_locks <= ids, (expected_locks, ids)
             fcntl.fcntl(image, fcntl.F_SETLEASE, fcntl.F_UNLCK)
         signal.pthread_sigmask(signal.SIG_SETMASK, oldmask)
         assert receive(conn) == (1, b"")
