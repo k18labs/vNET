@@ -1403,7 +1403,8 @@ mod linux {
         Ok(script)
     }
 
-    fn validate_endpoints(
+    /// Validate endpoint allocations without changing network state.
+    pub fn validate_endpoints(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
     ) -> Result<(), DataplaneError> {
@@ -2525,7 +2526,7 @@ pub use linux::remove_network;
 #[cfg(target_os = "linux")]
 pub use linux::{
     doctor, endpoint_namespace, network_writer_lock, reconcile, remove_endpoint,
-    router_namespace_name, run_in_endpoint,
+    router_namespace_name, run_in_endpoint, validate_endpoints,
 };
 
 #[cfg(not(target_os = "linux"))]

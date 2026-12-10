@@ -28,6 +28,8 @@ socket_dir="/run/vnet-helper-it-$tag"
 socket="$socket_dir/helper.sock"
 socket_dir_created=false
 helper_pid=""
+sentinel_pid=""
+recovery_ns=""
 group_created=false
 operator_created=false
 denied_created=false
@@ -69,6 +71,8 @@ cleanup() {
     fi
   fi
   if [[ -n "$marker_path" ]]; then rm -f -- "$marker_path"; fi
+  if [[ -n "$sentinel_pid" ]]; then kill "$sentinel_pid" 2>/dev/null || true; wait "$sentinel_pid" 2>/dev/null || true; fi
+  if [[ -n "$recovery_ns" ]] && netns_reference_exists "$recovery_ns"; then ip netns del "$recovery_ns" || true; fi
   if [[ -n "$helper_pid" ]]; then
     runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
       "$cli_bin" --db "$db" network delete "$remote_network" >/dev/null 2>&1 || true
@@ -131,7 +135,7 @@ PY
   if [[ "$remote_marker_dir_created" == true ]]; then rmdir /var/lib/vnet/remote-routers 2>/dev/null || true; fi
   if [[ "$vnet_dir_created" == true ]]; then rmdir /var/lib/vnet 2>/dev/null || true; fi
   if [[ "$status" == 0 ]]; then
-    echo "privileged helper integration passed (allowlisted and denied UID, local apply, drift repair, remote-owned rejection, deletion, unchanged host forwarding/firewall)"
+    echo "privileged helper integration passed (workload relay, exec locking, disconnect, recovery, reconciliation, unchanged host forwarding/firewall)"
   fi
   exit "$status"
 }
@@ -200,10 +204,14 @@ fi
 
 operator_uid="$(id -u "$operator_user")"
 phase="start privileged helper"
-( umask 0002; exec "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >"$tmp/helper.log" 2>&1 &
+# The trampoline verifies the owner and mode of the running helper image.
+install -o root -g root -m 755 "$helper_bin" "$tmp/vnet-helper"
+helper_bin="$tmp/vnet-helper"
+start_helper() {
+( umask 0002; exec "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >>"$tmp/helper.log" 2>&1 &
 helper_pid=$!
 for _ in $(seq 1 100); do
-  if [[ -S "$socket" && -e "$db.publication.lock" ]]; then break; fi
+  if [[ -S "$socket" && -e "$db.publication.lock" ]] && ss -xlH | grep -F -- "$socket" >/dev/null; then break; fi
   if ! kill -0 "$helper_pid" 2>/dev/null; then
     cat "$tmp/helper.log" >&2
     echo "vnet-helper exited before becoming ready" >&2
@@ -211,7 +219,9 @@ for _ in $(seq 1 100); do
   fi
   sleep 0.1
 done
-[[ -S "$socket" && -e "$db.publication.lock" ]] || { cat "$tmp/helper.log" >&2; echo "vnet-helper did not become ready" >&2; exit 1; }
+ss -xlH | grep -F -- "$socket" >/dev/null || { cat "$tmp/helper.log" >&2; echo "vnet-helper did not become ready" >&2; exit 1; }
+}
+start_helper
 
 cat >"$tmp/allowed.toml" <<EOF
 [network]
@@ -266,6 +276,7 @@ if "unauthorized" not in json.dumps(reply).lower():
 PY
 chmod 644 "$tmp/deny-probe.py"
 runuser -u "$denied_user" -- python3 "$tmp/deny-probe.py" "$socket"
+runuser -u "$denied_user" -- python3 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" unauthorized
 
 # This authorized, unprivileged mutation proves that the helper UID allowlist,
 # shared DB permissions, bootstrap lock, host-netns check and dataplane path work.
@@ -278,6 +289,89 @@ ip netns exec "$router_ns" nft list table inet vnet >/dev/null
 
 # Overlay reconciliation is routed through the helper using its root-owned
 # profile, and fails closed when the configured local identity is not enrolled.
+phase="supervise local workload streams and exact endpoint incarnations"
+run_probe() {
+  runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+    python3 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" "$@"
+}
+run_probe relay
+run_probe invalid-state
+run_probe remote-authority
+
+phase="preserve workload status and retry failed endpoint acknowledgment on restart"
+run_probe cleanup-failure
+kill "$helper_pid"
+wait "$helper_pid" || true
+start_helper
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    for table in ("run_sessions", "removed_endpoints", "endpoints"):
+        assert not db.execute("SELECT 1 FROM " + table).fetchone(), table
+PY
+
+phase="recover the saved incarnation after parent death and tombstone acknowledgment"
+run_probe crash >"$tmp/crash-pid" &
+probe_pid=$!
+for _ in $(seq 1 150); do [[ ! -s "$tmp/crash-pid" ]] || break; sleep 0.1; done
+[[ -s "$tmp/crash-pid" ]]
+child_pid=$(cat "$tmp/crash-pid")
+recovery_ns=$(run_operator endpoint namespace "$network" supervised-worker)
+run_operator endpoint delete "$network" supervised-worker >/dev/null
+[[ ! -e "/run/netns/$recovery_ns" ]]
+kill -KILL "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+wait "$probe_pid"
+python3 - "$child_pid" <<'PY'
+import pathlib, sys, time
+for _ in range(100):
+    try:
+        state = pathlib.Path(f"/proc/{int(sys.argv[1])}/stat").read_bytes().rsplit(b")", 1)[1].split()[0]
+    except FileNotFoundError:
+        break
+    if state in (b"Z", b"X"):
+        break
+    time.sleep(.02)
+else:
+    sys.exit("parent-death signal did not terminate the workload")
+PY
+# Model leftover kernel state after its normal tombstone was acknowledged.
+ip netns add "$recovery_ns"
+setsid sleep 120 &
+sentinel_pid=$!
+python3 - "$db" "$sentinel_pid" <<'PY'
+import pathlib, sqlite3, sys
+pid = int(sys.argv[2])
+start = int(pathlib.Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM removed_endpoints").fetchone()
+    assert db.execute("UPDATE run_sessions SET child_pid=?, child_start_time=?", (pid, start.to_bytes(8, "big"))).rowcount == 1
+PY
+if timeout 10 "$helper_bin" --database "$db" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" >"$tmp/recovery-denial" 2>&1; then
+  echo "accepted a still-live recorded child" >&2; exit 1
+fi
+grep -q 'is still alive' "$tmp/recovery-denial"
+kill -0 "$sentinel_pid"
+[[ -e "/run/netns/$recovery_ns" ]]
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("UPDATE run_sessions SET child_start_time=zeroblob(8)").rowcount == 1
+PY
+start_helper
+kill -0 "$sentinel_pid"
+[[ ! -e "/run/netns/$recovery_ns" ]]
+recovery_ns=""
+kill "$sentinel_pid"
+wait "$sentinel_pid" || true
+sentinel_pid=""
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
+PY
+
 phase="reject un-enrolled local overlay identity"
 if run_operator overlay reconcile --network "$network" >"$tmp/overlay-output.txt" 2>&1; then
   echo "overlay reconciliation unexpectedly succeeded for an un-enrolled identity" >&2
@@ -336,6 +430,7 @@ grep -qi 'RemoteOwned\|remote-owned' "$tmp/remote-output.txt" || {
   echo "remote-owned reconciliation failed for an unexpected reason" >&2
   exit 1
 }
+( network="$remote_network"; run_probe remote-marker )
 rm -f -- "$marker_path"
 marker_path=""
 

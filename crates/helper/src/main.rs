@@ -3,10 +3,8 @@ mod deadline;
 #[cfg(target_os = "linux")]
 mod peer;
 #[cfg(target_os = "linux")]
-#[allow(
-    dead_code,
-    reason = "parent API is consumed by the upcoming workload handler"
-)]
+mod run;
+#[cfg(target_os = "linux")]
 mod trampoline;
 
 #[cfg(target_os = "linux")]
@@ -28,14 +26,17 @@ mod linux {
         time::{Duration, Instant},
     };
     use vnet_api::PublicationLock;
-    use vnet_controller::{DesiredState, Store};
+    use vnet_controller::{DesiredState, RunSession, Store};
+    use vnet_core::Endpoint;
+    use vnet_dataplane::NetworkWriter;
     use vnet_helper_protocol::{
-        Operation, ProtocolError, Receipt, ReconcileStatus, Request, Response, VERSION,
-        decode_request, encode_response,
+        Operation, ProtocolError, Receipt, ReconcileStatus, Request, Response, RunWorkload,
+        VERSION, WorkloadError, WorkloadFrame, decode_request, encode_response,
     };
     use vnet_identity::IdentityStore;
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
+    const CONNECTION_WORKERS: usize = 16;
 
     #[derive(Debug, Parser)]
     #[command(about = "Root-owned local vNET reconciliation helper")]
@@ -88,6 +89,7 @@ mod linux {
         publication: PublicationLock,
         identity_store: Option<IdentityStore>,
         overlays: Vec<OverlayProfile>,
+        workload_slots: [std::sync::Mutex<()>; CONNECTION_WORKERS - 1],
     }
 
     fn root_only() -> io::Result<()> {
@@ -309,6 +311,14 @@ mod linux {
                 .publication
                 .acquire()
                 .map_err(|_| ProtocolError::Internal)?;
+            self.reconcile_locked(network, &writer)
+        }
+
+        fn reconcile_locked(
+            &self,
+            network: &str,
+            writer: &NetworkWriter<'_>,
+        ) -> Result<Receipt, ProtocolError> {
             let state = current_desired_state(&self.store, network)?;
             validate_desired_state(network, &state)?;
             let revision = state.revision();
@@ -350,6 +360,188 @@ mod linux {
             }
             .map_err(|_| ProtocolError::Internal)?;
             Ok(Receipt { revision, status })
+        }
+
+        fn require_local(&self) -> Result<(), WorkloadError> {
+            if self
+                .store
+                .authority_controller()
+                .map_err(|_| WorkloadError::Internal)?
+                .is_some()
+            {
+                return Err(WorkloadError::RemoteOwned);
+            }
+            Ok(())
+        }
+
+        fn cleanup_locked(
+            &self,
+            endpoint: &Endpoint,
+            writer: &NetworkWriter<'_>,
+        ) -> Result<(), WorkloadError> {
+            self.require_local()?;
+            if self
+                .store
+                .request_removal_if_incarnation(endpoint)
+                .map_err(|_| WorkloadError::CleanupFailed)?
+            {
+                self.reconcile_locked(&endpoint.network, writer)
+                    .map_err(|_| WorkloadError::CleanupFailed)?;
+                return Ok(());
+            }
+            // Namespace, resolver and link names are derived from network/name.
+            // A replacement may own them even if it is already pending deletion.
+            let replaced =
+                |other: &Endpoint| other.name == endpoint.name && other.id != endpoint.id;
+            let state = self
+                .store
+                .desired_state(&endpoint.network)
+                .map_err(|_| WorkloadError::CleanupFailed)?;
+            let replacement = match state {
+                Some(DesiredState::Present(s)) => {
+                    s.endpoints.iter().chain(&s.removed_endpoints).any(replaced)
+                }
+                Some(DesiredState::Removed(s)) => s.endpoints.iter().any(replaced),
+                None => false,
+            };
+            if !replacement {
+                writer
+                    .remove_endpoint(endpoint)
+                    .map_err(|_| WorkloadError::CleanupFailed)?;
+            }
+            Ok(())
+        }
+
+        fn cleanup_session(&self, session: &RunSession) -> Result<(), WorkloadError> {
+            let endpoint = &session.endpoint;
+            let writer = NetworkWriter::acquire(&endpoint.network)
+                .map_err(|_| WorkloadError::CleanupFailed)?;
+            let _publication = self
+                .publication
+                .acquire()
+                .map_err(|_| WorkloadError::CleanupFailed)?;
+            self.cleanup_locked(endpoint, &writer)?;
+            self.store
+                .clear_run_session(&session.invocation_id)
+                .map_err(|_| WorkloadError::CleanupFailed)
+        }
+
+        fn recover_runs(&self) -> io::Result<()> {
+            for session in self.store.active_run_sessions().map_err(io::Error::other)? {
+                if crate::run::recorded_child_alive(&session)? {
+                    return Err(io::Error::other(format!(
+                        "workload for invocation {} is still alive",
+                        session.invocation_id
+                    )));
+                }
+                self.cleanup_session(&session).map_err(io::Error::other)?;
+            }
+            Ok(())
+        }
+
+        fn launch(
+            &self,
+            peer: &PeerIdentity,
+            run: &RunWorkload,
+        ) -> Result<crate::run::StartedWorkload, WorkloadError> {
+            use WorkloadError::*;
+            if ![&run.network, &run.subnet, &run.endpoint]
+                .into_iter()
+                .all(|n| valid_network(n))
+                || !Path::new(&run.cwd).is_absolute()
+            {
+                return Err(InvalidRequest);
+            }
+            let writer =
+                NetworkWriter::acquire(&run.network).map_err(|err| {
+                    match map_writer_error(err) {
+                        ProtocolError::RemoteOwned => RemoteOwned,
+                        _ => ReconcileFailed,
+                    }
+                })?;
+            let _publication = self.publication.acquire().map_err(|_| Internal)?;
+            self.require_local()?;
+            let state = self
+                .store
+                .desired_state(&run.network)
+                .map_err(|_| InvalidDesiredState)?;
+            let Some(state) = state else {
+                return Err(NetworkAbsent);
+            };
+            let DesiredState::Present(present) = &state else {
+                return Err(NetworkAbsent);
+            };
+            validate_desired_state(&run.network, &state).map_err(|_| InvalidDesiredState)?;
+            vnet_dataplane::validate_endpoints(&present.config, &present.endpoints)
+                .map_err(|_| InvalidDesiredState)?;
+            peer.revalidate().map_err(|_| Unauthorized)?;
+            let endpoint = self
+                .store
+                .create_endpoint(&run.network, &run.subnet, &run.endpoint)
+                .map_err(|_| InvalidRequest)?;
+            let mut recorded = None;
+            let launch = (|| {
+                self.reconcile_locked(&run.network, &writer)
+                    .map_err(|_| ReconcileFailed)?;
+                let namespace = fs::File::open(
+                    Path::new("/run/netns").join(vnet_dataplane::endpoint_namespace(&endpoint)),
+                )
+                .map_err(|_| LaunchFailed)?;
+                let (streams, stdio) =
+                    crate::run::Streams::open(run.interactive).map_err(|_| LaunchFailed)?;
+                let prepared =
+                    crate::trampoline::prepare(peer, &namespace, run, stdio).map_err(|err| {
+                        eprintln!("vnet-helper: could not prepare workload: {err}");
+                        LaunchFailed
+                    })?;
+                let session =
+                    crate::run::session(&endpoint, prepared.id()).map_err(|_| LaunchFailed)?;
+                self.store
+                    .record_run_session(&session)
+                    .map_err(|_| Internal)?;
+                recorded = Some(session.invocation_id.clone());
+                let child = prepared.start().map_err(|_| ExecFailed)?;
+                Ok(crate::run::StartedWorkload {
+                    child,
+                    streams,
+                    session,
+                })
+            })();
+            if launch.is_err() {
+                self.cleanup_locked(&endpoint, &writer)?;
+                if let Some(id) = recorded {
+                    self.store
+                        .clear_run_session(&id)
+                        .map_err(|_| CleanupFailed)?;
+                }
+            }
+            launch
+        }
+
+        fn run_workload(
+            &self,
+            stream: &mut UnixStream,
+            peer: &PeerIdentity,
+            run: RunWorkload,
+        ) -> io::Result<()> {
+            // Keep a worker available to reconcile endpoints while long-running
+            // workloads occupy the other workers.
+            let Some(_slot) = self
+                .workload_slots
+                .iter()
+                .find_map(|slot| slot.try_lock().ok())
+            else {
+                return crate::run::send(
+                    stream,
+                    &WorkloadFrame::StartError(WorkloadError::LaunchFailed),
+                );
+            };
+            match self.launch(peer, &run) {
+                Ok(started) => {
+                    crate::run::supervise(stream, started, |session| self.cleanup_session(session))
+                }
+                Err(error) => crate::run::send(stream, &WorkloadFrame::StartError(error)),
+            }
         }
 
         fn reconcile_overlay(&self, network: &str) -> Result<Receipt, ProtocolError> {
@@ -432,8 +624,7 @@ mod linux {
         fn handle(&self, stream: &mut UnixStream, allowed: &[u32]) -> io::Result<()> {
             stream.set_nonblocking(true)?;
             // Read the bounded frame before replying so a client cannot receive an
-            // early denial while it is still writing. Authentication still gates
-            // parsing and every stateful operation below.
+            // early denial while it is still writing.
             let body = match read_request_frame(stream) {
                 Ok(body) => body,
                 Err(_) => {
@@ -443,23 +634,35 @@ mod linux {
                     );
                 }
             };
-            let peer = match PeerIdentity::capture(stream, allowed) {
-                Ok(peer) => peer,
-                Err(_) => {
-                    return send(
-                        stream,
-                        response(String::new(), Err(ProtocolError::Unauthorized)),
-                    );
-                }
-            };
-            // Recheck the peer after the complete frame is read and before any mutation.
-            if peer.revalidate().is_err() {
+            let peer = PeerIdentity::capture(stream, allowed).and_then(|peer| {
+                peer.revalidate()?;
+                Ok(peer)
+            });
+            let request = decode_request(&body);
+            if let Ok(Request {
+                version,
+                request_id,
+                operation: Operation::RunWorkload(run),
+            }) = request
+            {
+                let error = if peer.is_err() {
+                    WorkloadError::Unauthorized
+                } else if version != VERSION {
+                    WorkloadError::UnsupportedVersion
+                } else if !valid_request_id(&request_id) {
+                    WorkloadError::InvalidRequest
+                } else {
+                    return self.run_workload(stream, &peer?, run);
+                };
+                return crate::run::send(stream, &WorkloadFrame::StartError(error));
+            }
+            if peer.is_err() {
                 return send(
                     stream,
                     response(String::new(), Err(ProtocolError::Unauthorized)),
                 );
             }
-            let request: Request = match decode_request(&body) {
+            let request: Request = match request {
                 Ok(request) => request,
                 Err(_) => {
                     return send(
@@ -470,10 +673,7 @@ mod linux {
             };
             let result = if request.version != VERSION {
                 Err(ProtocolError::UnsupportedVersion)
-            } else if request.request_id.is_empty()
-                || request.request_id.len() > 128
-                || request.request_id.chars().any(char::is_control)
-            {
+            } else if !valid_request_id(&request.request_id) {
                 Err(ProtocolError::InvalidRequest)
             } else {
                 match request.operation {
@@ -492,6 +692,10 @@ mod linux {
 
     fn valid_network(network: &str) -> bool {
         vnet_core::validate_name(network).is_ok()
+    }
+
+    fn valid_request_id(id: &str) -> bool {
+        !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control)
     }
 
     fn read_private_key(path: &Path) -> io::Result<vnet_overlay::PrivateKey> {
@@ -705,21 +909,34 @@ mod linux {
         // Create and validate the shared sidecar before unprivileged CLI writers
         // can attempt their first mutation. Keep the lock file persistent.
         drop(publication.acquire()?);
-        let listener = prepare_socket(&args.socket, args.socket_gid)?;
         let service = Service {
             store,
             publication,
             identity_store,
             overlays,
+            workload_slots: Default::default(),
         };
-        for connection in listener.incoming() {
-            match connection {
-                Ok(mut stream) => {
-                    let _ = service.handle(&mut stream, &args.allowed_uids);
-                }
-                Err(error) => eprintln!("vnet-helper: socket accept failed: {error}"),
+        service.recover_runs()?;
+        let listener = prepare_socket(&args.socket, args.socket_gid)?;
+        // Bound simultaneous requests, including partial initial frames. Each
+        // worker remains the Linux parent thread of its trampoline until reap.
+        std::thread::scope(|scope| {
+            for _ in 0..CONNECTION_WORKERS {
+                scope.spawn(|| {
+                    for connection in listener.incoming() {
+                        match connection {
+                            Ok(mut stream) => {
+                                if let Err(error) = service.handle(&mut stream, &args.allowed_uids)
+                                {
+                                    eprintln!("vnet-helper: connection failed: {error}");
+                                }
+                            }
+                            Err(error) => eprintln!("vnet-helper: socket accept failed: {error}"),
+                        }
+                    }
+                });
             }
-        }
+        });
         Ok(())
     }
 
@@ -749,6 +966,46 @@ mod linux {
             assert!(valid_network("blue-net"));
             assert!(!valid_network("../etc"));
             assert!(!valid_network(""));
+        }
+
+        #[test]
+        fn workload_admission_keeps_one_worker_for_reconciliation() {
+            let service = Service {
+                store: Store::in_memory().unwrap(),
+                publication: PublicationLock::default(),
+                identity_store: None,
+                overlays: Vec::new(),
+                workload_slots: Default::default(),
+            };
+            let slots: Vec<_> = service
+                .workload_slots
+                .iter()
+                .map(|s| s.lock().unwrap())
+                .collect();
+            let probe = || {
+                let (mut client, mut server) = UnixStream::pair().unwrap();
+                let peer = PeerIdentity::capture(&server, &[unsafe { libc::geteuid() }]).unwrap();
+                let run = RunWorkload {
+                    network: "/invalid".into(),
+                    subnet: "subnet".into(),
+                    endpoint: "worker".into(),
+                    argv: vec!["true".into()],
+                    env: Vec::new(),
+                    cwd: "/".into(),
+                    interactive: false,
+                };
+                service.run_workload(&mut server, &peer, run).unwrap();
+                vnet_helper_protocol::read_workload_frame(&mut client).unwrap()
+            };
+            assert_eq!(
+                probe(),
+                WorkloadFrame::StartError(WorkloadError::LaunchFailed)
+            );
+            drop(slots);
+            assert_eq!(
+                probe(),
+                WorkloadFrame::StartError(WorkloadError::InvalidRequest)
+            );
         }
 
         #[test]

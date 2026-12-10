@@ -85,7 +85,7 @@ pub struct Store(Arc<Mutex<Connection>>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunSession {
     pub invocation_id: String,
-    pub endpoint_id: String,
+    pub endpoint: Endpoint,
     pub child_pid: i64,
     pub child_start_time: u64,
     pub boot_id: String,
@@ -253,15 +253,16 @@ impl Store {
     pub fn record_run_session(&self, session: &RunSession) -> Result<(), StoreError> {
         let guard = self.0.lock().expect("database mutex poisoned");
         guard.execute(
-            "INSERT INTO run_sessions (invocation_id, endpoint_id, child_pid, child_start_time, boot_id)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO run_sessions (invocation_id, endpoint_id, child_pid, child_start_time, boot_id, endpoint)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 session.invocation_id,
-                session.endpoint_id,
+                session.endpoint.id,
                 session.child_pid,
                 // SQLite INTEGER is signed. Use eight bytes to preserve the full u64.
                 session.child_start_time.to_be_bytes(),
                 session.boot_id,
+                serde_json::to_string(&session.endpoint).map_err(|e| StoreError::Stored(e.to_string()))?,
             ],
         )?;
         Ok(())
@@ -270,19 +271,28 @@ impl Store {
     pub fn active_run_sessions(&self) -> Result<Vec<RunSession>, StoreError> {
         let guard = self.0.lock().expect("database mutex poisoned");
         let mut stmt = guard.prepare(
-            "SELECT invocation_id, endpoint_id, child_pid, child_start_time, boot_id
+            "SELECT invocation_id, endpoint_id, child_pid, child_start_time, boot_id, endpoint
              FROM run_sessions ORDER BY invocation_id",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(RunSession {
+        let mut rows = stmt.query([])?;
+        let mut sessions = Vec::new();
+        while let Some(row) = rows.next()? {
+            let endpoint: Endpoint = serde_json::from_str(&row.get::<_, String>(5)?)
+                .map_err(|e| StoreError::Stored(e.to_string()))?;
+            if endpoint.id != row.get::<_, String>(1)? {
+                return Err(StoreError::Stored(
+                    "run session endpoint ID mismatch".into(),
+                ));
+            }
+            sessions.push(RunSession {
                 invocation_id: row.get(0)?,
-                endpoint_id: row.get(1)?,
+                endpoint,
                 child_pid: row.get(2)?,
                 child_start_time: u64::from_be_bytes(row.get(3)?),
                 boot_id: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            });
+        }
+        Ok(sessions)
     }
 
     /// Clear an invocation after its exact-incarnation cleanup succeeds.
@@ -311,7 +321,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS authority_grants(grant_id INTEGER PRIMARY KEY, challenge TEXT NOT NULL, node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, issued_at INTEGER NOT NULL, UNIQUE(node,network,challenge), FOREIGN KEY(node,network,revision) REFERENCES authority_snapshots(node,network,revision));
             CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);
             CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL, completed_at INTEGER, request_id TEXT NOT NULL, actor_fingerprint TEXT NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, response_status INTEGER);
-            CREATE TABLE IF NOT EXISTS run_sessions(invocation_id TEXT NOT NULL PRIMARY KEY, endpoint_id TEXT NOT NULL, child_pid INTEGER NOT NULL, child_start_time BLOB NOT NULL CHECK(typeof(child_start_time)='blob' AND length(child_start_time)=8), boot_id TEXT NOT NULL);")?;
+            CREATE TABLE IF NOT EXISTS run_sessions(invocation_id TEXT NOT NULL PRIMARY KEY, endpoint_id TEXT NOT NULL, child_pid INTEGER NOT NULL, child_start_time BLOB NOT NULL CHECK(typeof(child_start_time)='blob' AND length(child_start_time)=8), boot_id TEXT NOT NULL, endpoint TEXT NOT NULL);")?;
         let has_generation: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('authority_assignments') WHERE name='generation')",
             [],
@@ -325,6 +335,20 @@ impl Store {
         }
         migrate_authority_status(&tx)?;
         migrate_endpoint_retirements(&tx)?;
+        // The first run-record schema stored only an ID. Restore snapshots where
+        // possible. An unidentifiable legacy row must still fail closed on recovery.
+        if !tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('run_sessions') WHERE name='endpoint')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            tx.execute_batch("ALTER TABLE run_sessions ADD COLUMN endpoint TEXT;
+                UPDATE run_sessions SET endpoint = COALESCE(
+                  (SELECT json_object('id',id,'network',network,'subnet',subnet,'name',name,'address',address) FROM endpoints WHERE id=run_sessions.endpoint_id),
+                  (SELECT endpoint FROM removed_endpoints WHERE id=run_sessions.endpoint_id),
+                  (SELECT e.value FROM removed_networks, json_each(removed_networks.endpoints) e
+                   WHERE json_extract(e.value,'$.id')=run_sessions.endpoint_id));")?;
+        }
         tx.commit()?;
         Ok(Self(Arc::new(Mutex::new(conn))))
     }
@@ -2121,6 +2145,16 @@ mod tests {
     use std::str::FromStr;
     use vnet_core::{NetworkSpec, SubnetSpec};
 
+    fn run_endpoint(id: &str) -> Endpoint {
+        Endpoint {
+            id: id.into(),
+            network: "local".into(),
+            subnet: "workers".into(),
+            name: "same-name".into(),
+            address: "10.1.1.5".parse().unwrap(),
+        }
+    }
+
     #[test]
     fn run_sessions_survive_reopen_until_the_exact_invocation_is_cleared() {
         let path =
@@ -2131,14 +2165,14 @@ mod tests {
         assert!(store.active_run_sessions().unwrap().is_empty());
         let first = RunSession {
             invocation_id: "first".into(),
-            endpoint_id: "endpoint-one".into(),
+            endpoint: run_endpoint("endpoint-one"),
             child_pid: 4312,
             child_start_time: 58_700,
             boot_id: "boot-one".into(),
         };
         let second = RunSession {
             invocation_id: "second".into(),
-            endpoint_id: "endpoint-two".into(),
+            endpoint: run_endpoint("endpoint-two"),
             child_pid: 4312,
             child_start_time: u64::MAX,
             boot_id: "boot-two".into(),
@@ -2171,18 +2205,48 @@ mod tests {
         let store = Store::in_memory().unwrap();
         let original = RunSession {
             invocation_id: "duplicate".into(),
-            endpoint_id: "original-endpoint".into(),
+            endpoint: run_endpoint("original-endpoint"),
             child_pid: 4312,
             child_start_time: 58_700,
             boot_id: "boot-one".into(),
         };
         let replacement = RunSession {
-            endpoint_id: "replacement-endpoint".into(),
+            endpoint: run_endpoint("replacement-endpoint"),
             ..original.clone()
         };
         store.record_run_session(&original).unwrap();
         assert!(store.record_run_session(&replacement).is_err());
         assert_eq!(store.active_run_sessions().unwrap(), [original]);
+    }
+
+    #[test]
+    fn legacy_id_only_session_recovers_its_endpoint_from_the_tombstone() {
+        let path =
+            std::env::temp_dir().join(format!("vnet-legacy-run-{}.sqlite", std::process::id()));
+        let store = Store::open(&path).unwrap();
+        store.apply(&config()).unwrap();
+        let endpoint = store
+            .create_endpoint("production", "frontend", "old")
+            .unwrap();
+        store.request_removal_if_incarnation(&endpoint).unwrap();
+        drop(store);
+        let db = Connection::open(&path).unwrap();
+        db.execute("ALTER TABLE run_sessions DROP COLUMN endpoint", [])
+            .unwrap();
+        db.execute(
+            "INSERT INTO run_sessions(invocation_id,endpoint_id,child_pid,child_start_time,boot_id)
+                    VALUES ('legacy',?1,100,zeroblob(8),'old-boot')",
+            [&endpoint.id],
+        )
+        .unwrap();
+        drop(db);
+        let reopened = Store::open_existing(&path).unwrap();
+        assert_eq!(
+            reopened.active_run_sessions().unwrap()[0].endpoint,
+            endpoint
+        );
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

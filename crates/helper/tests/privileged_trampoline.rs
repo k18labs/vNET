@@ -150,6 +150,17 @@ for directory in [Path('/sys/fs/cgroup') / path.lstrip('/'), Path('/sys/fs/cgrou
     running.kill()?;
     assert!(!running.wait()?.success());
 
+    // Linux ties PDEATHSIG to the spawning thread. The helper process and
+    // authenticated peer stay alive while this deliberately short worker exits.
+    let mut orphan = std::thread::scope(|scope| {
+        scope
+            .spawn(|| prepare(&namespace, &request)?.start())
+            .join()
+            .unwrap()
+    })?;
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(orphan.wait()?.signal(), Some(libc::SIGKILL));
+
     let marker = directory.join("operator/workload-ran");
     request.argv = vec!["/usr/bin/touch".into(), marker.display().to_string()];
     let waiting = prepare(&namespace, &request)?;
