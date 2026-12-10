@@ -16,6 +16,10 @@ pub struct BackendState {
     pub mtu: Option<u32>,
     pub local_addresses: BTreeSet<IpNet>,
     pub peers: BTreeSet<PeerState>,
+    /// Latest successful WireGuard handshake timestamp by peer, in Unix seconds.
+    /// A missing handshake is represented by `None` and is distinct from a
+    /// missing peer configuration.
+    pub latest_handshakes: BTreeMap<PublicKey, Option<u64>>,
     /// Managed direct routes, including tagged routes whose peer has disappeared.
     pub routes: BTreeSet<ObservedRoute>,
     /// Destinations occupied by foreign or protected routes in this table.
@@ -336,7 +340,11 @@ impl Backend for LinuxBackend {
             state.interface_configured = up;
             state.mtu = Self::interface_mtu(context.namespace(), context.interface().as_str())?;
             state.local_addresses = parse_addresses(&Self::checked_text(addresses)?)?;
-            (state.local_public_key, state.listen_port, state.peers) = inspect_wg(context)?;
+            let wireguard = inspect_wg(context)?;
+            state.local_public_key = wireguard.local_public_key;
+            state.listen_port = wireguard.listen_port;
+            state.peers = wireguard.peers;
+            state.latest_handshakes = wireguard.latest_handshakes;
         }
         let owners = state
             .peers
@@ -594,7 +602,7 @@ impl Backend for LinuxBackend {
         let mut fresh = BackendState::default();
         let owners = if route.legacy() && !receipt.pending.contains(route) {
             inspect_wg(context)?
-                .2
+                .peers
                 .into_iter()
                 .flat_map(|p| p.allowed_prefixes)
                 .collect()
@@ -647,9 +655,14 @@ impl Backend for LinuxBackend {
 
 mod ownership;
 
-fn inspect_wg(
-    context: &OverlayContext,
-) -> io::Result<(Option<PublicKey>, Option<u16>, BTreeSet<PeerState>)> {
+struct WireGuardInspection {
+    local_public_key: Option<PublicKey>,
+    listen_port: Option<u16>,
+    peers: BTreeSet<PeerState>,
+    latest_handshakes: BTreeMap<PublicKey, Option<u64>>,
+}
+
+fn inspect_wg(context: &OverlayContext) -> io::Result<WireGuardInspection> {
     fn query(context: &OverlayContext, field: &str) -> io::Result<String> {
         let mut c = LinuxBackend::command(context, "wg");
         c.args(["show", context.interface().as_str(), field]);
@@ -668,7 +681,9 @@ fn inspect_wg(
     let endpoints = parse_peer_values(&query(context, "endpoints")?);
     let allowed = parse_peer_values(&query(context, "allowed-ips")?);
     let keepalives = parse_peer_values(&query(context, "persistent-keepalive")?);
+    let handshakes = parse_peer_values(&query(context, "latest-handshakes")?);
     let mut peers = BTreeSet::new();
+    let mut latest_handshakes = BTreeMap::new();
     for line in query(context, "peers")?
         .lines()
         .filter(|line| !line.is_empty())
@@ -690,6 +705,16 @@ fn inspect_wg(
             .and_then(|v| v.split_whitespace().next())
             .and_then(|v| v.parse::<u16>().ok())
             .filter(|v| *v != 0);
+        let latest_handshake = handshakes
+            .get(line)
+            .map(|value| {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| invalid("invalid wg latest handshake timestamp"))
+            })
+            .transpose()?
+            .filter(|timestamp| *timestamp != 0);
+        latest_handshakes.insert(key.clone(), latest_handshake);
         peers.insert(PeerState {
             public_key: key,
             endpoint,
@@ -697,7 +722,12 @@ fn inspect_wg(
             persistent_keepalive: keepalive,
         });
     }
-    Ok((local_public_key, (raw_port != 0).then_some(raw_port), peers))
+    Ok(WireGuardInspection {
+        local_public_key,
+        listen_port: (raw_port != 0).then_some(raw_port),
+        peers,
+        latest_handshakes,
+    })
 }
 fn parse_peer_values(text: &str) -> BTreeMap<String, String> {
     text.lines()

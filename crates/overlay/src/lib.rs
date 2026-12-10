@@ -15,7 +15,7 @@ pub use config::{
     ConfigError, InterfaceName, NamespaceName, NodeIdentity, OverlayConfig, OverlayContext,
     PeerConfig, PrivateKey, PublicKey, SocketNamespace,
 };
-pub use reconcile::{ReconcileError, is_applied, reconcile};
+pub use reconcile::{ReconcileError, is_applied, reconcile, tunnel_healthy};
 
 #[cfg(test)]
 mod tests;

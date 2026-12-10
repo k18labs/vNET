@@ -78,6 +78,7 @@ struct Router {
     during_apply: Cell<u64>,
     ttl: Cell<Option<Duration>>,
     owns_dns: Cell<bool>,
+    tunnel_health: Cell<Option<bool>>,
     dns_state: RefCell<VecDeque<bool>>,
     endpoint_routes: RefCell<VecDeque<bool>>,
 }
@@ -106,6 +107,42 @@ impl Router {
         )
     }
 }
+
+#[test]
+fn same_revision_tunnel_loss_reports_degraded_and_recovers_without_reapply() {
+    let f = Fixture::new();
+    let router = Router::default();
+    let mut session = Session::default();
+    let response = f.response(5);
+
+    assert_eq!(
+        router.run(&f, &mut session, &response).unwrap(),
+        ReportStatus::Applied
+    );
+    router.events.borrow_mut().clear();
+    router.tunnel_health.set(Some(false));
+    assert_eq!(
+        router.run(&f, &mut session, &response).unwrap(),
+        ReportStatus::Degraded
+    );
+    assert_eq!(session.applied_revision, Some(5));
+    assert!(
+        router.open.get(),
+        "tunnel loss must not enable plaintext fallback"
+    );
+    let degraded_events = std::mem::take(&mut *router.events.borrow_mut());
+    assert!(!degraded_events.contains(&"close"));
+    assert!(!degraded_events.contains(&"policy"));
+    assert!(!degraded_events.contains(&"overlay"));
+
+    router.tunnel_health.set(Some(true));
+    assert_eq!(
+        router.run(&f, &mut session, &response).unwrap(),
+        ReportStatus::Applied
+    );
+    assert!(router.open.get());
+}
+
 impl RouterWriter for Router {
     fn close(&self) -> Result<(), RemoteAgentError> {
         self.open.set(false);
@@ -166,6 +203,10 @@ impl RouterWriter for Router {
     }
     fn inspect_overlay(&self, _: &OverlayConfig) -> Result<bool, RemoteAgentError> {
         self.step("inspect-overlay").map(|_| true)
+    }
+    fn tunnel_healthy(&self, _: &OverlayConfig, _: Duration) -> Result<bool, RemoteAgentError> {
+        self.step("tunnel-health")?;
+        Ok(self.tunnel_health.get().unwrap_or(true))
     }
     fn endpoint_routes_ready(&self, _: &[Endpoint]) -> Result<bool, RemoteAgentError> {
         self.step("endpoint-routes")?;

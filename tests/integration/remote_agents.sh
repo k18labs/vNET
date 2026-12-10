@@ -54,6 +54,7 @@ http_pid=""
 cleanup() {
   local result=$?
   set +e
+  nft delete table inet vnet_test_tunnel_loss 2>/dev/null
   if (( result != 0 )); then
     for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log; do
       if [[ -f "$log" ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
@@ -253,6 +254,28 @@ rev="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | ta
 wait_applied a; wait_applied b
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null
 
+# Block the WireGuard underlay and verify the agent reports degradation without
+# opening a plaintext path. Restore UDP and require status plus encrypted traffic
+# to recover after a fresh handshake.
+nft add table inet vnet_test_tunnel_loss
+nft 'add chain inet vnet_test_tunnel_loss output { type filter hook output priority -10; policy accept; }'
+nft add rule inet vnet_test_tunnel_loss output udp dport 51821 drop
+for _ in $(seq 1 240); do
+  if status_json a | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if r.get("status")=="degraded" else 1)' 2>/dev/null; then break; fi
+  sleep 1
+done
+status_json a | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if r.get("status")=="degraded" else 1)' || { echo "agent did not report tunnel loss as degraded" >&2; exit 1; }
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null 2>&1; then
+  echo "cross-host traffic passed while the WireGuard underlay was blocked" >&2; exit 1
+fi
+nft delete table inet vnet_test_tunnel_loss
+for _ in $(seq 1 90); do
+  if status_json a | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if r.get("status")=="applied" else 1)' 2>/dev/null && nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+wait_applied a
+nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null || { echo "cross-host traffic did not recover after WireGuard tunnel restoration" >&2; exit 1; }
+
 # Stop the second agent, wait for controller grant expiry and verify local lease closure.
 kill "$agent_b"; wait "$agent_b" 2>/dev/null || true; agent_b=""
 expiry="$(status_json b | python3 -c 'import json,sys;print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')"
@@ -285,4 +308,4 @@ done
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then echo "revoked agent remained able to pass traffic" >&2; exit 1; fi
 
 kill "$http_pid" 2>/dev/null || true
-echo "remote agent emulation passed (initial apply, cross-host HTTP, policy propagation, grant expiry, agent recovery, credential revocation)"
+echo "remote agent emulation passed (initial apply, cross-host HTTP, policy propagation, tunnel loss and recovery, grant expiry, agent recovery, credential revocation)"

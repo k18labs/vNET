@@ -10,7 +10,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use vnet_core::{Endpoint, NetworkConfig};
 use vnet_dataplane::{LeaseGateState, RemoteNetworkWriter, router_namespace_name};
@@ -271,12 +271,13 @@ fn overlay_config(
                 "invalid or overlapping peer authorization".into(),
             ));
         }
+        let keepalive = peer.endpoint.map(|_| 25);
         desired.push(PeerConfig::new(
             NodeIdentity::new(peer.identity)?,
             PublicKey::parse(peer.tunnel_public_key)?,
             peer.endpoint,
             peer.allowed_prefixes.into_iter().collect(),
-            None,
+            keepalive,
         )?);
     }
     Ok(
@@ -304,7 +305,10 @@ pub(super) struct Session {
     accepted: Option<AcceptedAuthority>,
     // A disk watermark alone is never evidence of an applied data plane.
     policy_fingerprint: Option<String>,
+    overlay_configured_at: Option<Instant>,
 }
+
+const OVERLAY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ProcessLifetime {
@@ -325,6 +329,11 @@ pub(super) trait RouterWriter {
     ) -> Result<(), Error>;
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error>;
     fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error>;
+    fn tunnel_healthy(
+        &self,
+        desired: &OverlayConfig,
+        configured_for: Duration,
+    ) -> Result<bool, Error>;
     fn endpoint_routes_ready(&self, endpoints: &[Endpoint]) -> Result<bool, Error>;
     fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error>;
     fn gateway_ready(
@@ -383,6 +392,23 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
     }
     fn inspect_overlay(&self, desired: &OverlayConfig) -> Result<bool, Error> {
         Ok(vnet_overlay::is_applied(&mut LinuxBackend::new(), desired)?)
+    }
+    fn tunnel_healthy(
+        &self,
+        desired: &OverlayConfig,
+        configured_for: Duration,
+    ) -> Result<bool, Error> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Error::Config("system clock is before the Unix epoch"))?
+            .as_secs();
+        Ok(vnet_overlay::tunnel_healthy(
+            &mut LinuxBackend::new(),
+            desired,
+            configured_for,
+            now,
+            OVERLAY_HANDSHAKE_TIMEOUT,
+        )?)
     }
     fn endpoint_routes_ready(&self, endpoints: &[Endpoint]) -> Result<bool, Error> {
         Ok(RemoteNetworkWriter::endpoint_routes_ready(self, endpoints)?)
@@ -584,8 +610,17 @@ pub(super) fn apply(
                         .policy_health(&node_network_config)
                         .is_ok_and(|actual| actual == *policy)
                 {
+                    let configured_for = session
+                        .overlay_configured_at
+                        .map(|configured| configured.elapsed())
+                        .unwrap_or_default();
+                    let tunnel_healthy = writer.tunnel_healthy(&desired, configured_for)?;
                     arm()?;
-                    return Ok(ReportStatus::Applied);
+                    return Ok(if tunnel_healthy {
+                        ReportStatus::Applied
+                    } else {
+                        ReportStatus::Degraded
+                    });
                 }
             }
             writer.close()?;
@@ -599,6 +634,7 @@ pub(super) fn apply(
                 &direct_peers,
             )?;
             writer.overlay(&desired)?;
+            session.overlay_configured_at = Some(Instant::now());
             let gate = writer.gate()?;
             if !gate.installed
                 || gate.open_ipv4

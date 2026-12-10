@@ -520,6 +520,34 @@ fn overlapping_prefixes_are_allowed_in_independent_contexts() {
 }
 
 #[test]
+fn tunnel_health_requires_recent_handshake_after_initial_grace() {
+    let desired = config(vec![peer("remote", KEY_B, &["10.1.0.0/24"])]);
+    let key = PublicKey::parse(KEY_B).unwrap();
+    let mut backend = MockBackend::default();
+    backend.state.latest_handshakes.insert(key.clone(), None);
+    let timeout = std::time::Duration::from_secs(180);
+    assert!(
+        tunnel_healthy(
+            &mut backend,
+            &desired,
+            std::time::Duration::ZERO,
+            1_000,
+            timeout
+        )
+        .unwrap()
+    );
+    assert!(!tunnel_healthy(&mut backend, &desired, timeout, 1_000, timeout).unwrap());
+
+    backend.state.latest_handshakes.insert(key, Some(950));
+    assert!(tunnel_healthy(&mut backend, &desired, timeout, 1_000, timeout).unwrap());
+    backend
+        .state
+        .latest_handshakes
+        .insert(PublicKey::parse(KEY_B).unwrap(), Some(819));
+    assert!(!tunnel_healthy(&mut backend, &desired, timeout, 1_000, timeout).unwrap());
+}
+
+#[test]
 fn reconcile_removes_stale_state_before_installing_authorized_route() {
     let desired = config(vec![peer("new", KEY_A, &["10.1.0.0/24"])]);
     let stale_peer = PeerState {

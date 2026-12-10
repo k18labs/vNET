@@ -1,6 +1,7 @@
 use crate::{Backend, BackendState, OverlayConfig, PeerState, RouteState};
 use ipnet::IpNet;
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -49,6 +50,36 @@ pub fn is_applied<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Resul
             == prefixes
         && current.ambiguous_routes.is_empty()
         && check_destinations::<B::Error>(&current, desired, &prefixes).is_ok())
+}
+
+/// Report whether every configured remote peer has handshaken recently.
+/// Peers without an explicit endpoint are not actively probeable and are
+/// excluded. A newly configured peer gets `handshake_grace` to establish its
+/// first session; after that, missing or stale handshakes are unhealthy.
+pub fn tunnel_healthy<B: Backend>(
+    backend: &mut B,
+    desired: &OverlayConfig,
+    configured_for: Duration,
+    now_unix_seconds: u64,
+    handshake_timeout: Duration,
+) -> Result<bool, B::Error> {
+    let current = backend.inspect(&desired.context)?;
+    for peer in desired.peers.iter().filter(|peer| peer.endpoint.is_some()) {
+        let Some(handshake) = current.latest_handshakes.get(&peer.public_key) else {
+            return Ok(false);
+        };
+        match handshake {
+            Some(timestamp) if timestamp <= &now_unix_seconds => {
+                if now_unix_seconds.saturating_sub(*timestamp) > handshake_timeout.as_secs() {
+                    return Ok(false);
+                }
+            }
+            Some(_) => return Ok(false),
+            None if configured_for >= handshake_timeout => return Ok(false),
+            None => {}
+        }
+    }
+    Ok(true)
 }
 
 pub fn reconcile<B: Backend>(
