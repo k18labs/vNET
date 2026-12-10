@@ -72,6 +72,11 @@ jobs:
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test -p vnet-overlay --lib linux_backend_establishes_encrypted_connectivity_between_namespaces -- --ignored
       - name: Exercise IPv6 PMTU handling across a routed underlay
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-overlay --lib linux_backend_propagates_ipv6_packet_too_big_from_routed_underlay -- --ignored --test-threads=1
+      - name: Exercise remote lease dispatch timing and expiry
+        run: |
+          for test in lease_arm_reserves_command_dispatch_and_kernel_inspection_time command_dispatch_delay_is_subtracted_before_kernel_install lease_expiry_during_arm_dispatch_or_verification_closes_both_families; do
+            sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-dataplane --lib "authority::tests::$test" -- --ignored --test-threads=1
+          done
       - name: Exercise privileged trampoline capability confinement
         run: |
           cargo test --locked -p vnet-helper --test privileged_trampoline --no-run

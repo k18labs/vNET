@@ -185,12 +185,31 @@ impl<'a> RemoteNetworkWriter<'a> {
         &self,
         remaining: impl Fn() -> Option<Duration>,
     ) -> Result<(), DataplaneError> {
+        self.arm_with_hook(remaining, || Ok(()))
+    }
+
+    fn arm_with_hook(
+        &self,
+        remaining: impl Fn() -> Option<Duration>,
+        after_spawn: impl FnOnce() -> Result<(), DataplaneError>,
+    ) -> Result<(), DataplaneError> {
         let router = super::linux::router_namespace_name(self.inner.network);
         let result = (|| {
             ensure_guard_exists(&router)?;
-            super::linux::checked_stdin_with(
+            super::linux::checked_stdin_with_after_spawn(
                 "ip",
                 &["netns", "exec", &router, "nft", "-f", "-"],
+                || {
+                    // This reserve starts only after the ip/nft command has
+                    // been spawned. Time spent queueing before dispatch must
+                    // not be allowed to age the timeout before nft receives it.
+                    after_spawn()?;
+                    remaining()
+                        .and_then(|time| time.checked_sub(Duration::from_millis(25)))
+                        .filter(|time| time.as_millis() > 0)
+                        .map(|_| ())
+                        .ok_or(DataplaneError::LeaseExpired)
+                },
                 || {
                     let time = remaining().ok_or(DataplaneError::LeaseExpired)?;
                     if time > MAX_LEASE {
@@ -198,11 +217,11 @@ impl<'a> RemoteNetworkWriter<'a> {
                             "lease exceeds the supported maximum".into(),
                         ));
                     }
-                    // Reserve dispatch and inspection time. Readback below checks
-                    // the observed expiry even when scheduling takes longer.
+                    // Keep the reserve out of the installed timeout too. The
+                    // kernel readback below confirms it fits the grant clock.
                     let milliseconds = time
                         .checked_sub(Duration::from_millis(25))
-                        .filter(|t| t.as_millis() > 0)
+                        .filter(|time| time.as_millis() > 0)
                         .ok_or(DataplaneError::LeaseExpired)?
                         .as_millis();
                     Ok(format!("flush map inet vnet_lease active_family
@@ -230,7 +249,12 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
         if result.is_err() {
             // Revoke the lease first. Leave normal forwarding ready for a
             // future validated grant if the empty map can be confirmed.
-            self.close()?;
+            self.close().map_err(|close_error| {
+                DataplaneError::Authority(format!(
+                    "lease arm failed ({}) and closing the lease gate failed ({close_error})",
+                    result.as_ref().unwrap_err()
+                ))
+            })?;
         }
         result
     }
@@ -697,18 +721,36 @@ mod tests {
     }
     impl TestRouter {
         fn new(prefix: &str) -> Self {
-            let network = format!("{prefix}-{}", std::process::id());
+            let network = format!("{prefix}-{}-{}", std::process::id(), fresh_test_suffix());
             let router = super::super::linux::router_namespace_name(&network);
             assert!(!namespace_present(&router).unwrap());
             assert!(read_owner(&network).unwrap().is_none());
             Self { network, router }
         }
     }
+
+    fn fresh_test_suffix() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
     impl Drop for TestRouter {
         fn drop(&mut self) {
             if namespace_present(&self.router).unwrap_or(false) {
                 let _ = super::super::linux::checked("ip", &["netns", "del", &self.router]);
             }
+            // WSL and some containerized test hosts retain the namespace's
+            // nsfs bind mount after `ip netns del`; remove only this fixture's
+            // uniquely named path so repeated lease tests can recreate it.
+            let namespace_path = Path::new("/run/netns").join(&self.router);
+            if fs::symlink_metadata(&namespace_path)
+                .is_ok_and(|metadata| metadata.file_type().is_file())
+            {
+                let _ = std::process::Command::new("umount")
+                    .arg(&namespace_path)
+                    .status();
+            }
+            let _ = fs::remove_file(namespace_path);
             let _ = fs::remove_file(marker_path(&self.network));
         }
     }
@@ -752,23 +794,54 @@ mod tests {
 
     #[test]
     #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
-    fn deadline_lost_during_arm_verification_closes_both_families() {
+    fn lease_expiry_during_arm_dispatch_or_verification_closes_both_families() {
         let fixture = TestRouter::new("vnet-arm-deadline");
         let network = &fixture.network;
         let writer = RemoteNetworkWriter::claim(network, "controller-test", "node-test").unwrap();
-        for verified_remaining in [None, Some(Duration::from_millis(100))] {
-            let first = std::cell::Cell::new(true);
-            let result = writer.arm_with_remaining(|| {
-                if first.replace(false) {
-                    Some(Duration::from_secs(2))
+        for expired_during in ["before_spawn", "after_spawn", "after_verification"] {
+            let calls = std::cell::Cell::new(0);
+            let remaining = || {
+                let call = calls.get() + 1;
+                calls.set(call);
+                if (expired_during == "before_spawn" && call == 1)
+                    || (expired_during == "after_verification" && call >= 3)
+                {
+                    None
                 } else {
-                    verified_remaining
+                    Some(Duration::from_secs(2))
                 }
-            });
+            };
+            let result = if expired_during == "after_spawn" {
+                writer.arm_with_hook(remaining, || Err(DataplaneError::LeaseExpired))
+            } else {
+                writer.arm_with_remaining(remaining)
+            };
             let gate = writer.inspect().unwrap();
             assert!(matches!(result, Err(DataplaneError::LeaseExpired)));
             assert!(gate.installed && !gate.open_ipv4 && !gate.open_ipv6);
         }
+    }
+
+    #[test]
+    #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
+    fn command_dispatch_delay_is_subtracted_before_kernel_install() {
+        let fixture = TestRouter::new("vnet-arm-delay");
+        let network = &fixture.network;
+        let writer = RemoteNetworkWriter::claim(network, "controller-test", "node-test").unwrap();
+        let start = std::time::Instant::now();
+        let remaining = || Some(Duration::from_secs(60).saturating_sub(start.elapsed()));
+        let result = writer.arm_with_hook(remaining, || {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(())
+        });
+        assert!(result.is_ok(), "lease arm failed: {result:?}");
+        let (_, ttl) = inspect_guard_expiry(&fixture.router).unwrap();
+        let left = remaining().unwrap();
+        assert!(
+            ttl.checked_add(Duration::from_millis(1))
+                .is_some_and(|ttl| ttl <= left)
+        );
+        writer.close().unwrap();
     }
 
     #[test]

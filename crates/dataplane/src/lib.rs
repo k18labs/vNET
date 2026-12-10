@@ -1333,6 +1333,15 @@ mod linux {
         args: &[&str],
         input: impl FnOnce() -> Result<T, DataplaneError>,
     ) -> Result<Output, DataplaneError> {
+        checked_stdin_with_after_spawn(program, args, || Ok(()), input)
+    }
+
+    pub(super) fn checked_stdin_with_after_spawn<T: AsRef<str>>(
+        program: &str,
+        args: &[&str],
+        after_spawn: impl FnOnce() -> Result<(), DataplaneError>,
+        input: impl FnOnce() -> Result<T, DataplaneError>,
+    ) -> Result<Output, DataplaneError> {
         let mut child = network_command(program)
             .args(args)
             .stdin(Stdio::piped())
@@ -1354,7 +1363,7 @@ mod linux {
         // Generate time-sensitive input after spawn. Close stdin and reap
         // the child even when the deadline elapsed or the pipe failed.
         let mut stdin = child.stdin.take().expect("stdin was piped");
-        let written = input().and_then(|input| {
+        let written = after_spawn().and_then(|()| input()).and_then(|input| {
             stdin
                 .write_all(input.as_ref().as_bytes())
                 .map_err(|e| DataplaneError::Command {
