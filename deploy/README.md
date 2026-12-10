@@ -67,9 +67,11 @@ programming are not supported. Docker's remote network protocol has no DNS
 field in `Join`. When vNET DNS is enabled, configure each IPv4 container with
 `--dns 192.0.2.53` or each IPv6 container with `--dns 2001:db8::53`; these
 stable private listener addresses are reported in endpoint operational info
-and reserved from vNET subnets. The listener serves private vNET records and
-refuses out-of-zone queries. The WSL acceptance shares one kernel and does
-not establish physical multi-host behavior.
+and reserved from vNET subnets. Endpoint operational info also reports the
+fully qualified vNET DNS record name as `DNSName`; `docker network inspect
+--verbose` displays that data for each endpoint. The listener serves private
+vNET records and refuses out-of-zone queries. The WSL acceptance shares one
+kernel and does not establish physical multi-host behavior.
 
 For local WireGuard overlays, configure `VNET_HELPER_IDENTITY_DATABASE` to the
 operator-owned identity database in the same trusted data directory and

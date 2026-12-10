@@ -542,12 +542,21 @@ async fn endpoint_oper_info(
         if let Some(vnet_controller::DesiredState::Present(state)) = desired
             && state.config.dns.as_ref().is_some_and(|dns| dns.enabled)
         {
+            let dns_spec = state.config.dns.as_ref().expect("enabled DNS is present");
             let dns = if endpoint.address.is_ipv4() {
                 vnet_core::DOCKER_DNS_IPV4.to_string()
             } else {
                 vnet_core::DOCKER_DNS_IPV6.to_string()
             };
             value.insert("DNS".into(), Value::String(dns));
+            value.insert(
+                "DNSName".into(),
+                Value::String(format!(
+                    "{}.{}.",
+                    endpoint.name,
+                    dns_spec.domain.trim_end_matches('.')
+                )),
+            );
         }
         Ok(json!({"Value": value}))
     })
@@ -1081,7 +1090,7 @@ mod tests {
             .store
             .request_docker_address(&pool.pool_id, None, "02:00:00:00:00:03")
             .unwrap();
-        service
+        let endpoint = service
             .store
             .create_docker_endpoint(
                 "docker-net",
@@ -1101,6 +1110,10 @@ mod tests {
         assert_eq!(
             response["Value"]["DNS"],
             vnet_core::DOCKER_DNS_IPV4.to_string()
+        );
+        assert_eq!(
+            response["Value"]["DNSName"],
+            format!("{}.test.vnet.internal.", endpoint.name)
         );
     }
 
