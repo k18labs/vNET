@@ -14,6 +14,7 @@ fi
 if [[ "$helper_bin" != /* ]]; then
   helper_bin="$PWD/$helper_bin"
 fi
+chmod 755 "$cli_bin"
 for binary in "$cli_bin" "$helper_bin"; do
   [[ -x "$binary" ]] || { echo "binary is missing or not executable: $binary" >&2; exit 2; }
 done
