@@ -678,37 +678,66 @@ mod linux {
                 "identity database must have one hard link",
             ));
         }
+        // IdentityStore tightens existing WAL/SHM permissions while opening the
+        // database. Validate them first so a hard link cannot make that chmod
+        // modify an unrelated file before the helper rejects the sidecar.
+        validate_identity_sidecars(&database, operator_gid, allowed_uids)?;
         let store = IdentityStore::open(&database).map_err(|e| io::Error::other(e.to_string()))?;
         // IdentityStore secures SQLite's WAL files to 0600. Preserve operator ownership so
         // the CLI can reopen the same database after the root helper initializes WAL mode.
+        validate_identity_sidecars(&database, operator_gid, allowed_uids)?;
         for suffix in ["-wal", "-shm"] {
             let mut sidecar_name = database.as_os_str().to_os_string();
             sidecar_name.push(suffix);
             let sidecar = PathBuf::from(sidecar_name);
-            if let Ok(sidecar_meta) = fs::symlink_metadata(&sidecar) {
-                if !sidecar_meta.file_type().is_file()
-                    || sidecar_meta.nlink() != 1
-                    || (!allowed_uids.contains(&sidecar_meta.uid()) && sidecar_meta.uid() != 0)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "identity database sidecar must be a single-link operator or root-owned regular file",
-                    ));
+            match fs::symlink_metadata(&sidecar) {
+                Ok(_) => {
+                    let cpath = std::ffi::CString::new(sidecar.as_os_str().as_encoded_bytes())
+                        .map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "invalid identity database path",
+                            )
+                        })?;
+                    if unsafe { libc::chown(cpath.as_ptr(), meta.uid(), meta.gid()) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))?;
                 }
-                let cpath = std::ffi::CString::new(sidecar.as_os_str().as_encoded_bytes())
-                    .map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "invalid identity database path",
-                        )
-                    })?;
-                if unsafe { libc::chown(cpath.as_ptr(), meta.uid(), meta.gid()) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))?;
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
             }
         }
         Ok(store)
+    }
+
+    fn validate_identity_sidecars(
+        database: &Path,
+        operator_gid: u32,
+        allowed_uids: &[u32],
+    ) -> io::Result<()> {
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar_name = database.as_os_str().to_os_string();
+            sidecar_name.push(suffix);
+            let sidecar = PathBuf::from(sidecar_name);
+            match fs::symlink_metadata(&sidecar) {
+                Ok(metadata)
+                    if metadata.file_type().is_file()
+                        && metadata.nlink() == 1
+                        && (allowed_uids.contains(&metadata.uid()) || metadata.uid() == 0)
+                        && metadata.gid() == operator_gid
+                        && metadata.mode() & 0o7777 == 0o600 => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "identity database sidecar must be a single-link, mode 0600 operator or root-owned regular file in the operator group",
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
 
     fn send(stream: &mut UnixStream, response: Response) -> io::Result<()> {
@@ -1016,6 +1045,39 @@ mod linux {
             assert!(!valid_database_permissions(0o100644));
             assert!(!valid_database_permissions(0o100604));
             assert!(!valid_database_permissions(0o104600));
+        }
+
+        #[test]
+        fn rejects_a_hard_linked_identity_sidecar_before_opening_the_store() {
+            let dir = std::env::temp_dir().join(format!(
+                "vnet-helper-identity-sidecar-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            let database = dir.join("identity.db");
+            let target = dir.join("unrelated");
+            fs::write(&target, b"leave this file alone").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            let mut sidecar_name = database.as_os_str().to_os_string();
+            sidecar_name.push("-wal");
+            let sidecar = PathBuf::from(sidecar_name);
+            fs::hard_link(&target, &sidecar).unwrap();
+
+            assert!(
+                validate_identity_sidecars(
+                    &database,
+                    unsafe { libc::getegid() },
+                    &[unsafe { libc::geteuid() }]
+                )
+                .is_err()
+            );
+            assert_eq!(
+                fs::metadata(&target).unwrap().mode() & 0o777,
+                0o644,
+                "preflight must not change the linked target's permissions"
+            );
+            fs::remove_dir_all(dir).unwrap();
         }
 
         #[test]

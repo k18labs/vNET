@@ -859,7 +859,7 @@ fn secure_database_file(_: &Path) -> Result<(), std::io::Error> {
 #[cfg(unix)]
 fn secure_sidecars(path: &Path) -> Result<(), std::io::Error> {
     use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     for suffix in ["-wal", "-shm"] {
         let mut sidecar_name = path.as_os_str().to_os_string();
         sidecar_name.push(suffix);
@@ -869,6 +869,12 @@ fn secure_sidecars(path: &Path) -> Result<(), std::io::Error> {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "identity database sidecar must not be a symbolic link",
+                ));
+            }
+            Ok(metadata) if !metadata.file_type().is_file() || metadata.nlink() != 1 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "identity database sidecar must be a single-link regular file",
                 ));
             }
             Ok(_) => fs::set_permissions(sidecar, Permissions::from_mode(0o600))?,
@@ -1507,5 +1513,35 @@ mod tests {
             sidecar_name.push(suffix);
             let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar_name));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hard_linked_sidecar_before_chmodding_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "vnet-identity-hardlink-{}-{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let database = base.with_extension("sqlite");
+        let victim = base.with_extension("victim");
+        std::fs::write(&victim, b"preserve permissions").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut sidecar_name = database.as_os_str().to_os_string();
+        sidecar_name.push("-wal");
+        let sidecar = std::path::PathBuf::from(sidecar_name);
+        std::fs::hard_link(&victim, &sidecar).unwrap();
+
+        assert!(IdentityStore::open(&database).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let _ = std::fs::remove_file(&database);
+        let _ = std::fs::remove_file(&sidecar);
+        let _ = std::fs::remove_file(&victim);
     }
 }
