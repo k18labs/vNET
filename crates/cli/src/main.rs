@@ -353,6 +353,8 @@ fn backup_state(
     output: &Path,
     lock: &vnet_api::PublicationLock,
 ) -> Result<()> {
+    require_existing_regular_file(controller_database, "controller")?;
+    require_existing_regular_file(identity_database, "identity")?;
     let _guard = lock
         .acquire()
         .context("failed to acquire state publication lock for backup")?;
@@ -450,6 +452,18 @@ fn backup_state(
     if let Err(error) = write_result {
         let _ = fs::remove_dir_all(output);
         return Err(error);
+    }
+    Ok(())
+}
+
+fn require_existing_regular_file(path: &Path, label: &str) -> Result<()> {
+    let metadata = fs::symlink_metadata(path)
+        .with_context(|| format!("{label} database `{}` is unavailable", path.display()))?;
+    if !metadata.file_type().is_file() {
+        anyhow::bail!(
+            "{label} database `{}` must be a regular non-symlink file",
+            path.display()
+        );
     }
     Ok(())
 }
@@ -2079,6 +2093,31 @@ mod tests {
         drop(restored_controller);
         drop(identity);
         drop(controller);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn state_backup_rejects_missing_database_without_creating_it() {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "vnet-backup-missing-{}-{suffix}",
+            std::process::id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let controller = root.join("controller.sqlite");
+        let identity = root.join("identity.sqlite");
+        let lock = vnet_api::PublicationLock::new(root.join("controller.lock"));
+        assert!(backup_state(&controller, &identity, &root.join("snapshot"), &lock).is_err());
+        assert!(!controller.exists());
+        assert!(!identity.exists());
+        assert!(!root.join("snapshot").exists());
         let _ = fs::remove_dir_all(root);
     }
 
