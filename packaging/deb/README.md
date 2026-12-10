@@ -6,6 +6,13 @@ Build a local package from the locked Rust workspace:
 bash packaging/deb/build.sh
 ```
 
+Verify archive contents and maintainer-script syntax with
+`bash packaging/deb/verify.sh target/packages/vnet_*.deb`. Exercise first
+install, upgrade preservation, systemd helper calls, removal, and purge inside
+a disposable Debian container with
+`sudo bash packaging/deb/lifecycle.sh target/packages/vnet_*.deb`. The lifecycle
+check requires Docker and pulls `debian:bookworm-slim` if it is not present.
+
 The builder supports native Debian `amd64` and `arm64` hosts; CI currently emits
 an `amd64` artifact only. It installs the CLI, controller,
 local agent, optional privileged helper, systemd units, and default configuration.

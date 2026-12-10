@@ -20,6 +20,11 @@ jobs:
           package="$(find target/packages -maxdepth 1 -name '*.deb' -print -quit)"
           test -n "$package"
           bash packaging/deb/verify.sh "$package"
+      - name: Exercise Debian package install, upgrade, and removal
+        run: |
+          package="$(find target/packages -maxdepth 1 -name '*.deb' -print -quit)"
+          test -n "$package"
+          bash packaging/deb/lifecycle.sh "$package"
       - uses: actions/upload-artifact@v4
         with:
           name: vnet-debian-amd64
