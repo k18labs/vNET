@@ -34,4 +34,4 @@
 - [x] Add direct tests for capacity behavior and same-principal limits.
 - [x] Run API tests, Clippy and formatting.
 - [x] Update rate-limit documentation and implementation status.
-- [ ] Commit and push the change; verify GitHub checks.
+- [x] Commit and push the change; verify GitHub checks.

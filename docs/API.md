@@ -154,6 +154,8 @@ Endpoint unassignment records cleanup in the same transaction as the assignment 
 
 Errors use a JSON object with a stable error code and message. A missing required revision returns `428`; a stale revision returns `412` with the current revision and ETag. Writes use transactional SQLite state and are validated before persistence.
 
+Each network supports at most 1,024 endpoint records across native endpoints, `vnet run`, and Docker attachments. Active endpoints and endpoints awaiting dataplane cleanup both count toward this ceiling. Unbound Docker IPAM address leases do not count until Docker binds them to an endpoint. An allocation above the ceiling fails with `409 endpoint_limit_exceeded`; delete cleanup frees capacity only after its tombstone is acknowledged.
+
 ## Explicit gateway ingress and egress
 
 An enabled `[gateway]` requires `enabled = true`, `uplink_interface`, and at least one explicit ingress or egress rule. IPv4 egress rules require `nat = true` and match an IPv4 source subnet to an IPv4 destination CIDR. IPv6 egress rules match an IPv6 source subnet to an IPv6 destination CIDR and do not use NAT; their source prefix must be routable back through the uplink. Both families require explicit protocol and (for TCP/UDP) destination ports. NAT does not itself authorize traffic. An endpoint receives a default route only for an address family covered by an egress rule or an active ingress exposure, and the router firewall enforces the configured tuples.

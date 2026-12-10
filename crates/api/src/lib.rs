@@ -1946,6 +1946,7 @@ impl axum::response::IntoResponse for ApiError {
             | StoreError::EndpointDeletionPending(_)
             | StoreError::Exhausted(_)
             | StoreError::TransitSlotsExhausted(_)
+            | StoreError::EndpointLimitExceeded { .. }
             | StoreError::DeletionPending(_)
             | StoreError::NetworkInUse(_)
             | StoreError::PeerPrefixOverlap
@@ -1956,9 +1957,16 @@ impl axum::response::IntoResponse for ApiError {
             StoreError::RevisionMismatch { .. } => unreachable!(),
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
+        let code = if matches!(error, StoreError::EndpointLimitExceeded { .. }) {
+            "endpoint_limit_exceeded"
+        } else if status == PRECONDITION_REQUIRED {
+            "precondition_required"
+        } else {
+            "request_failed"
+        };
         (
             status,
-            Json(serde_json::json!({"error":{"code":if status == PRECONDITION_REQUIRED {"precondition_required"} else {"request_failed"},"message":error.to_string()}})),
+            Json(serde_json::json!({"error":{"code":code,"message":error.to_string()}})),
         )
             .into_response()
     }
@@ -2748,6 +2756,19 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn endpoint_resource_limit_uses_a_stable_conflict_error() {
+        let response = ApiError::Store(StoreError::EndpointLimitExceeded {
+            network: "production".into(),
+            limit: vnet_controller::MAX_ENDPOINTS_PER_NETWORK,
+        })
+        .into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "endpoint_limit_exceeded");
     }
 
     #[test]

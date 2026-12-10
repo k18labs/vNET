@@ -1,7 +1,7 @@
 //! Durable desired-state store and transactional endpoint address allocation.
 
 use ipnet::IpNet;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::{
     net::IpAddr,
@@ -30,6 +30,8 @@ pub enum StoreError {
     SubnetNotFound { network: String, subnet: String },
     #[error("network `{0}` has no free IPv4 transit slots")]
     TransitSlotsExhausted(String),
+    #[error("network `{network}` has reached the endpoint limit of {limit}")]
+    EndpointLimitExceeded { network: String, limit: usize },
     #[error("subnet `{0}` has no free addresses")]
     Exhausted(String),
     #[error("endpoint `{0}` is pending dataplane deletion")]
@@ -93,6 +95,9 @@ pub enum StoreError {
 
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
+
+/// Maximum active or pending-cleanup endpoint records in one network.
+pub const MAX_ENDPOINTS_PER_NETWORK: usize = 1024;
 
 /// Exact workload and endpoint incarnations needed for helper restart recovery.
 /// The record survives endpoint deletion until the helper clears the invocation.
@@ -1834,6 +1839,7 @@ impl Store {
         if pending_endpoint(tx, network, name)?.is_some() {
             return Err(StoreError::EndpointDeletionPending(name.to_owned()));
         }
+        ensure_endpoint_capacity(tx, network)?;
         let mut used = std::collections::HashSet::new();
         let mut stmt = tx.prepare(
             "SELECT address FROM endpoints WHERE network=?1 AND subnet=?2
@@ -2267,6 +2273,7 @@ impl Store {
                 "leased address is outside configured subnet".into(),
             ));
         }
+        ensure_endpoint_capacity(&tx, &network)?;
         let id = if address.is_ipv4() {
             let used_slots = used_ipv4_transit_slots(&tx, &network)?;
             select_ipv4_endpoint_id(&network, &used_slots, || random_endpoint_id(&tx))?
@@ -2885,6 +2892,22 @@ fn migrate_endpoint_retirements(tx: &rusqlite::Transaction<'_>) -> Result<(), St
         INSERT OR IGNORE INTO agent_endpoint_retirements(node,network,id,endpoint)
         SELECT a.node,a.network,json_extract(e.value,'$.id'),e.value FROM removed_networks r
         JOIN authority_assignments a ON a.network=r.name,json_each(r.endpoints) e")?;
+    Ok(())
+}
+
+fn ensure_endpoint_capacity(tx: &Transaction<'_>, network: &str) -> Result<(), StoreError> {
+    let count: i64 = tx.query_row(
+        "SELECT (SELECT COUNT(*) FROM endpoints WHERE network=?1) +
+                (SELECT COUNT(*) FROM removed_endpoints WHERE network=?1)",
+        [network],
+        |row| row.get(0),
+    )?;
+    if count >= MAX_ENDPOINTS_PER_NETWORK as i64 {
+        return Err(StoreError::EndpointLimitExceeded {
+            network: network.to_owned(),
+            limit: MAX_ENDPOINTS_PER_NETWORK,
+        });
+    }
     Ok(())
 }
 
@@ -5049,6 +5072,89 @@ mod tests {
             store.create_endpoint("production", "frontend", "web"),
             Err(StoreError::EndpointExists(_))
         ));
+    }
+
+    #[test]
+    fn endpoint_limit_is_atomic_and_includes_pending_cleanup_but_not_unbound_docker_leases() {
+        let store = Store::in_memory().unwrap();
+        let mut cfg = config();
+        cfg.network.cidr = IpNet::from_str("fd42:100:1::/48").unwrap();
+        cfg.subnets[0].cidr = IpNet::from_str("fd42:100:1:1::/64").unwrap();
+        store.apply(&cfg).unwrap();
+
+        for index in 0..1023 {
+            store
+                .create_endpoint("production", "frontend", &format!("host-{index}"))
+                .unwrap();
+        }
+
+        let pool = store
+            .request_docker_pool("production", "frontend", 6)
+            .unwrap();
+        store
+            .bind_docker_network_mapping("docker-network-limit", "production", "frontend")
+            .unwrap();
+        let lease = store
+            .request_docker_address(&pool.pool_id, None, "02:00:00:ff:ff:01")
+            .unwrap();
+
+        let left = store.clone();
+        let right = store.clone();
+        let first =
+            std::thread::spawn(move || left.create_endpoint("production", "frontend", "race-left"));
+        let second = std::thread::spawn(move || {
+            right.create_endpoint("production", "frontend", "race-right")
+        });
+        let results = [first.join().unwrap(), second.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter_map(|result| result.as_ref().err())
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            ["network `production` has reached the endpoint limit of 1024"]
+        );
+
+        assert_eq!(store.endpoints(Some("production")).unwrap().len(), 1024);
+
+        store.remove_endpoint("production", "host-0").unwrap();
+        assert_eq!(
+            store
+                .create_endpoint("production", "frontend", "after-tombstone")
+                .unwrap_err()
+                .to_string(),
+            "network `production` has reached the endpoint limit of 1024"
+        );
+        assert_eq!(
+            store
+                .create_endpoint_for_run(
+                    "production",
+                    "frontend",
+                    "run-over-limit",
+                    "over-limit-invocation".into(),
+                )
+                .unwrap_err()
+                .to_string(),
+            "network `production` has reached the endpoint limit of 1024"
+        );
+        assert_eq!(
+            store
+                .create_docker_endpoint(
+                    "docker-network-limit",
+                    "docker-endpoint-limit",
+                    "02:00:00:ff:ff:01",
+                    lease.address,
+                )
+                .unwrap_err()
+                .to_string(),
+            "network `production` has reached the endpoint limit of 1024"
+        );
+        let still_pending = store
+            .request_docker_address(&pool.pool_id, None, "02:00:00:ff:ff:01")
+            .unwrap();
+        assert_eq!(still_pending.address, lease.address);
+        assert_eq!(still_pending.endpoint_id, None);
     }
 
     #[test]
