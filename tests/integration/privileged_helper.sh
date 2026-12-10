@@ -313,7 +313,14 @@ install -d -o "$operator_user" -g "$operator_gid" -m 700 "$tmp/cli-run-cwd"
   printf '%s\n' "$?" >"$tmp/cli-run.status"
 )
 cli_run_status="$(cat "$tmp/cli-run.status")"
-[[ "$cli_run_status" == 23 ]] || { echo "vnet run returned $cli_run_status instead of 23" >&2; exit 1; }
+if [[ "$cli_run_status" != 23 ]]; then
+  echo "vnet run returned $cli_run_status instead of 23" >&2
+  echo "CLI stdout:" >&2
+  cat "$tmp/cli-run.stdout" >&2
+  echo "CLI stderr:" >&2
+  cat "$tmp/cli-run.stderr" >&2
+  exit 1
+fi
 grep -Fx "stdout:ok:$tmp/cli-run-cwd" "$tmp/cli-run.stdout" >/dev/null
 grep -Fx "stderr" "$tmp/cli-run.stderr" >/dev/null
 python3 - "$db" <<'PY'
