@@ -2193,6 +2193,14 @@ exec "$@""#,
             (config, endpoint)
         }
 
+        struct TestNamespace(String);
+
+        impl Drop for TestNamespace {
+            fn drop(&mut self) {
+                let _ = Command::new("ip").args(["netns", "del", &self.0]).status();
+            }
+        }
+
         #[test]
         fn endpoint_route_health_requires_exact_host_route_on_managed_veth() {
             let (_, endpoint) = fixture("route-health".into());
@@ -2725,19 +2733,14 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
             let router = router_namespace_name(&network);
             let rif = router_if(&endpoint);
             let ens = endpoint_name(&endpoint);
+            let holding = format!("recovery-hold-{}", std::process::id());
 
             reconcile(&config, std::slice::from_ref(&endpoint)).unwrap();
+            checked("ip", &["netns", "add", &holding]).unwrap();
+            let holding = TestNamespace(holding);
             checked(
                 "ip",
-                &[
-                    "-n",
-                    &router,
-                    "link",
-                    "set",
-                    &rif,
-                    "netns",
-                    &std::process::id().to_string(),
-                ],
+                &["-n", &router, "link", "set", &rif, "netns", &holding.0],
             )
             .unwrap();
             assert!(!link_exists(Some(&router), &rif));
@@ -2755,6 +2758,7 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
             let repaired = link_exists(Some(&router), &rif)
                 && link_exists(Some(&ens), "eth0")
                 && recovery.is_ok();
+            drop(holding);
             remove_network(&network, std::slice::from_ref(&endpoint)).unwrap();
             assert!(
                 repaired,
