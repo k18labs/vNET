@@ -59,6 +59,8 @@ mod linux {
     };
 
     const CLIENT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+    // A started workload lives until it exits or the operator disconnects.
+    const ACTIVE_WORKLOAD_TIMEOUT: Option<Duration> = None;
     static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
     impl HelperClient {
@@ -293,10 +295,10 @@ mod linux {
         let mut started = false;
         let mut eof_sent = false;
         let mut session_error = None;
-        let deadline = Instant::now() + CLIENT_TIMEOUT;
+        let deadline = ACTIVE_WORKLOAD_TIMEOUT.map(|timeout| Instant::now() + timeout);
 
         loop {
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(HelperClientError::Timeout);
             }
             let want_stdin = started && !eof_sent && stdin_credit > 0;
@@ -682,6 +684,17 @@ mod linux {
             assert_eq!(
                 add_stdin_credit(true, 0, 0),
                 Err(HelperClientError::InvalidResponse)
+            );
+        }
+
+        #[test]
+        fn active_workloads_have_no_absolute_session_deadline() {
+            assert_eq!(ACTIVE_WORKLOAD_TIMEOUT, None);
+            let started_at = Instant::now();
+            assert!(
+                !ACTIVE_WORKLOAD_TIMEOUT
+                    .map(|timeout| started_at + timeout <= Instant::now())
+                    .unwrap_or(false)
             );
         }
 
