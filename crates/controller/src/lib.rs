@@ -1916,12 +1916,12 @@ impl Store {
             return Err(StoreError::EndpointDeletionPending(name.to_owned()));
         }
         if let Some(vm) = vm
-            && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM endpoints WHERE network=?1 AND mac=?3)
-                     OR EXISTS(SELECT 1 FROM endpoints WHERE domain_uuid=?2 AND mac=?3)",
-                params![network, vm.domain_uuid, vm.mac],
-                |r| r.get::<_, bool>(0),
-            )?
+            && (vm_identity_reserved(tx, network, &vm.mac, Some(&vm.domain_uuid))?
+                || tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM docker_address_leases WHERE network=?1 AND endpoint_mac=?2)",
+                    params![network, vm.mac],
+                    |r| r.get::<_, bool>(0),
+                )?)
         {
             return Err(StoreError::VmEndpointIdentityConflict {
                 network: network.into(),
@@ -2212,6 +2212,11 @@ impl Store {
                 endpoint_mac,
                 endpoint_id,
             });
+        }
+        if vm_identity_reserved(&tx, &network, &endpoint_mac, None)? {
+            return Err(StoreError::DockerIpam(
+                "endpoint MAC is reserved by a VM endpoint".into(),
+            ));
         }
         let router = Some(docker_gateway_address(cidr));
         let address = if let Some(address) = requested {
@@ -3290,6 +3295,29 @@ fn configured_subnet(
         })
 }
 
+fn vm_identity_reserved(
+    conn: &Connection,
+    network: &str,
+    mac: &str,
+    domain_uuid: Option<&str>,
+) -> Result<bool, StoreError> {
+    // Network removal carries forward any outstanding endpoint cleanup records.
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM endpoints WHERE network=?1 AND mac=?2)
+             OR EXISTS(SELECT 1 FROM endpoints WHERE domain_uuid=?3 AND mac=?2)
+             OR EXISTS(SELECT 1 FROM removed_endpoints
+                       WHERE json_extract(endpoint,'$.attachment')='vm_tap'
+                         AND json_extract(endpoint,'$.mac')=?2
+                         AND (network=?1 OR json_extract(endpoint,'$.domain_uuid')=?3))
+             OR EXISTS(SELECT 1 FROM removed_networks r, json_each(r.endpoints) e
+                       WHERE json_extract(e.value,'$.attachment')='vm_tap'
+                         AND json_extract(e.value,'$.mac')=?2
+                         AND (r.name=?1 OR json_extract(e.value,'$.domain_uuid')=?3))",
+        params![network, mac, domain_uuid],
+        |r| r.get(0),
+    )?)
+}
+
 fn docker_address_in_use(
     conn: &Connection,
     network: &str,
@@ -3840,6 +3868,139 @@ mod tests {
             )
             .unwrap();
         assert_eq!(other_domain.address, address);
+    }
+
+    #[test]
+    fn vm_endpoint_mac_stays_reserved_until_endpoint_cleanup() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .apply(&second_config("green", "10.200.0.0/16", "10.200.1.0/24"))
+            .unwrap();
+        store
+            .create_vm_endpoint("production", "frontend", "guest", VM_DOMAIN, VM_MAC, None)
+            .unwrap();
+        store.remove_endpoint("production", "guest").unwrap();
+        let revision = store.get_network("production").unwrap().0;
+
+        for (network, domain) in [("production", SECOND_VM_DOMAIN), ("green", VM_DOMAIN)] {
+            assert!(matches!(
+                store.create_vm_endpoint(network, "frontend", "replacement", domain, VM_MAC, None),
+                Err(StoreError::VmEndpointIdentityConflict { .. })
+            ));
+        }
+        store
+            .acknowledge_present("production", revision - 1)
+            .unwrap();
+        assert!(
+            store
+                .create_vm_endpoint("green", "frontend", "replacement", VM_DOMAIN, VM_MAC, None)
+                .is_err()
+        );
+        store.acknowledge_present("production", revision).unwrap();
+        store
+            .create_vm_endpoint(
+                "production",
+                "frontend",
+                "replacement",
+                SECOND_VM_DOMAIN,
+                VM_MAC,
+                None,
+            )
+            .unwrap();
+        store
+            .create_vm_endpoint("green", "frontend", "replacement", VM_DOMAIN, VM_MAC, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn vm_endpoint_mac_stays_reserved_until_network_cleanup() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .apply(&second_config("green", "10.200.0.0/16", "10.200.1.0/24"))
+            .unwrap();
+        store
+            .create_vm_endpoint("production", "frontend", "guest", VM_DOMAIN, VM_MAC, None)
+            .unwrap();
+        let removed = store.request_network_removal("production").unwrap();
+
+        assert!(matches!(
+            store.create_vm_endpoint("green", "frontend", "replacement", VM_DOMAIN, VM_MAC, None),
+            Err(StoreError::VmEndpointIdentityConflict { .. })
+        ));
+        store
+            .acknowledge_removed("production", removed.revision)
+            .unwrap();
+        store
+            .create_vm_endpoint("green", "frontend", "replacement", VM_DOMAIN, VM_MAC, None)
+            .unwrap();
+    }
+
+    #[test]
+    fn vm_endpoint_mac_cannot_use_a_docker_lease() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let pool = store
+            .request_docker_pool("production", "frontend", 4)
+            .unwrap();
+        let lease = store
+            .request_docker_address(&pool.pool_id, None, VM_MAC)
+            .unwrap();
+
+        assert!(matches!(
+            store.create_vm_endpoint("production", "frontend", "guest", VM_DOMAIN, VM_MAC, None),
+            Err(StoreError::VmEndpointIdentityConflict { .. })
+        ));
+        assert_eq!(
+            store
+                .request_docker_address(
+                    &pool.pool_id,
+                    Some(lease.address),
+                    &VM_MAC.to_ascii_uppercase()
+                )
+                .unwrap(),
+            lease
+        );
+        store
+            .release_docker_address(&pool.pool_id, lease.address)
+            .unwrap();
+        assert_eq!(
+            store
+                .create_vm_endpoint("production", "frontend", "guest", VM_DOMAIN, VM_MAC, None)
+                .unwrap()
+                .address,
+            lease.address
+        );
+    }
+
+    #[test]
+    fn vm_endpoint_mac_blocks_docker_leases_through_cleanup() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let pool = store
+            .request_docker_pool("production", "frontend", 4)
+            .unwrap();
+        let vm = store
+            .create_vm_endpoint("production", "frontend", "guest", VM_DOMAIN, VM_MAC, None)
+            .unwrap();
+
+        assert!(matches!(
+            store.request_docker_address(&pool.pool_id, None, VM_MAC),
+            Err(StoreError::DockerIpam(_))
+        ));
+        store.remove_endpoint("production", "guest").unwrap();
+        assert!(matches!(
+            store.request_docker_address(&pool.pool_id, None, VM_MAC),
+            Err(StoreError::DockerIpam(_))
+        ));
+        store
+            .acknowledge_present("production", store.get_network("production").unwrap().0)
+            .unwrap();
+        let lease = store
+            .request_docker_address(&pool.pool_id, None, VM_MAC)
+            .unwrap();
+        assert_eq!(lease.address, vm.address);
     }
 
     #[test]
