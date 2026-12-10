@@ -19,6 +19,8 @@
 - Print guest static IP, subnet gateway, DNS address/domain, and unmanaged libvirt XML; do not configure guest OS networking.
 - Never delete TAP, bridge, or veth objects without matching vNET ownership and topology evidence.
 - Keep current namespace and Docker endpoint serialization and behavior backward-compatible.
+- Reject assignment of VM TAP endpoints to remote agents until they can enforce the same TAP ownership and readiness checks.
+- Reserve a VM MAC against both active Docker allocations and pending endpoint/network cleanup tombstones until exact cleanup acknowledgment.
 
 ## Review Focus
 
@@ -35,30 +37,36 @@
 **Files:**
 - Modify: `crates/core/src/lib.rs`
 - Modify: `crates/controller/src/lib.rs`
+- Modify: `crates/dataplane/src/lib.rs`
+- Modify: `crates/dataplane/src/gateway.rs`
+- Modify: `crates/dataplane/src/tests/dns_process.rs`
+- Modify: `crates/helper/src/run.rs`
+- Modify: `crates/api/src/lib.rs`
 - Test: `crates/controller/src/lib.rs` unit tests
+- Test: `crates/api/src/lib.rs` API tests
 
 **Interfaces:**
 - Add `EndpointAttachment::VmTap` serialized as `vm_tap`.
 - Extend `Endpoint` with optional MAC and optional libvirt domain UUID metadata; old rows and serialized endpoints default both to `None`.
-- Add `Store::create_vm_endpoint(&self, network: &str, subnet: &str, name: &str, domain_uuid: &str, mac: &str, requested_address: Option<IpAddr>) -> Result<Endpoint, StoreError>`. A domain may own multiple endpoints with distinct MACs; enforce uniqueness for `(network, MAC)` and `(domain UUID, MAC)`. Repeat calls with the same `(network, name, domain_uuid, mac, requested_address)` return the existing endpoint; identity changes conflict.
+- Add `Store::create_vm_endpoint(&self, network: &str, subnet: &str, name: &str, domain_uuid: &str, mac: &str, requested_address: Option<IpAddr>) -> Result<Endpoint, StoreError>`. A domain may own multiple endpoints with distinct MACs; enforce uniqueness for `(network, MAC)` and `(domain UUID, MAC)`. Repeat calls with the same `(network, subnet, name, domain_uuid, mac, requested_address)` return the existing endpoint; any of those values changing for the same endpoint name conflicts.
 
-- [ ] **Step 1: Write failing migration and create tests**
+- [x] **Step 1: Write failing migration and create tests**
 
-Test that an existing schema database upgrades with prior endpoints still `namespace` and empty VM metadata; test that VM endpoints persist/reopen with selected UUID/MAC/address; test same domain with distinct MACs succeeds, duplicate `(domain UUID, MAC)` and duplicate `(network, MAC)` fail without consuming an address.
+Test that an existing schema database upgrades with prior endpoints still `namespace` and empty VM metadata; test that VM endpoints persist/reopen with selected UUID/MAC/address; test same domain with distinct MACs succeeds, duplicate `(domain UUID, MAC)`, duplicate `(network, MAC)`, and identity retry with changed subnet fail without consuming an address. Test MAC conflicts in both Docker/VM allocation orders; pending endpoint and network cleanup tombstones block reuse until exact cleanup acknowledgment, then permit reuse. Test remote agent assignment of a VM endpoint is rejected and leaves assignment state unchanged, with the API returning HTTP 409.
 
-- [ ] **Step 2: Run the focused tests and confirm they fail for missing VM metadata/creation**
+- [x] **Step 2: Run the focused tests and confirm they fail for missing VM metadata/creation**
 
 Run: `cargo test --locked -p vnet-controller vm_endpoint -- --nocapture`
 
-- [ ] **Step 3: Implement the enum, endpoint metadata, schema migration, and transactional VM endpoint creation**
+- [x] **Step 3: Implement the enum, endpoint metadata, schema migration, and transactional VM endpoint creation**
 
-Use `(domain UUID, MAC)` as the stable VM NIC identity and enforce MAC uniqueness within a vNET network. Preserve existing namespace/Docker constructors with empty optional metadata.
+Use `(domain UUID, MAC)` as the stable VM NIC identity and enforce MAC uniqueness within a vNET network across VM endpoints and Docker IPAM leases. Keep endpoint and network cleanup tombstones reserved until exact cleanup acknowledgment. Preserve existing namespace/Docker constructors with empty optional metadata. Reject remote agent assignment of `VmTap`. Add a temporary explicit fail-closed `VmTap` dataplane arm; Task 2 replaces it with the real implementation.
 
-- [ ] **Step 4: Run the focused controller and core tests**
+- [x] **Step 4: Run the focused controller and core tests**
 
-Run: `cargo test --locked -p vnet-controller && cargo test --locked -p vnet-core`
+Run: `cargo test --locked -p vnet-controller && cargo test --locked -p vnet-core && cargo test --locked --workspace`
 
-- [ ] **Step 5: Commit the endpoint persistence change**
+- [x] **Step 5: Commit the endpoint persistence change**
 
 ### Task 2: Create and reconcile owned per-VM TAP paths
 
