@@ -52,7 +52,7 @@ if grep -Eq '^ExecStartPre=' "$unit"; then
     echo "unexpected helper pre-start executable" >&2
     exit 1
 fi
-grep -Fxq 'RuntimeDirectory=vnet-helper' "$unit"
+grep '^RuntimeDirectory=' "$unit" | cut -d= -f2- | tr ' ' '\n' | grep -Fxq 'vnet-helper'
 grep -Fxq 'RuntimeDirectoryMode=0750' "$unit"
 grep -Fxq 'Group=vnet-operators' "$unit"
 install -m 755 -o root -g root "$fixture" "$directory/fixture"
