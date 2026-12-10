@@ -2034,6 +2034,7 @@ dependencies = [
  "ipnet",
  "libc",
  "rcgen",
+ "rusqlite",
  "rustls",
  "serde",
  "serde_json",

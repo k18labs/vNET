@@ -102,10 +102,25 @@ enum Command {
         #[command(subcommand)]
         command: IdentityCommand,
     },
+    /// Back up controller and identity state for offline recovery.
+    State {
+        #[command(subcommand)]
+        command: StateCommand,
+    },
     /// Manage a network's WireGuard overlay.
     Overlay {
         #[command(subcommand)]
         command: OverlayCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum StateCommand {
+    /// Create an online SQLite snapshot in a new directory.
+    Backup {
+        /// New directory where the snapshot and manifest will be written.
+        #[arg(long)]
+        output: PathBuf,
     },
 }
 
@@ -322,6 +337,129 @@ fn publication_lock(database: &Path, group_gid: Option<u32>) -> Result<vnet_api:
     }
     vnet_api::PublicationLock::for_database(database)
         .context("failed to resolve controller publication lock")
+}
+
+#[derive(serde::Serialize)]
+struct BackupManifest {
+    version: u32,
+    created_at_unix_seconds: u64,
+    controller_identity: Option<String>,
+    databases: std::collections::BTreeMap<String, String>,
+}
+
+fn backup_state(
+    controller_database: &Path,
+    identity_database: &Path,
+    output: &Path,
+    lock: &vnet_api::PublicationLock,
+) -> Result<()> {
+    let _guard = lock
+        .acquire()
+        .context("failed to acquire state publication lock for backup")?;
+    let controller = Store::open_existing(controller_database).with_context(|| {
+        format!(
+            "failed to open controller database `{}`",
+            controller_database.display()
+        )
+    })?;
+    let identity = IdentityStore::open(identity_database).with_context(|| {
+        format!(
+            "failed to open identity database `{}`",
+            identity_database.display()
+        )
+    })?;
+    let controller_identity = controller.authority_controller()?;
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        anyhow::bail!(
+            "backup parent `{}` does not exist or is not a directory",
+            parent.display()
+        );
+    }
+    if fs::symlink_metadata(output).is_ok() {
+        anyhow::bail!("backup destination `{}` already exists", output.display());
+    }
+    fs::create_dir(output).with_context(|| {
+        format!(
+            "failed to create new backup directory `{}`",
+            output.display()
+        )
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(output, fs::Permissions::from_mode(0o700))?;
+    }
+    let write_result = (|| -> Result<()> {
+        let mut checksums = std::collections::BTreeMap::new();
+        for (name, source) in [
+            ("controller.sqlite", controller_database),
+            ("identity.sqlite", identity_database),
+        ] {
+            let destination = output.join(name);
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            drop(options.open(&destination)?);
+            rusqlite::Connection::open(source)?
+                .backup(
+                    rusqlite::MAIN_DB,
+                    &destination,
+                    None::<fn(rusqlite::backup::Progress)>,
+                )
+                .with_context(|| format!("failed to create online backup for `{name}`"))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
+            }
+            let bytes = fs::read(&destination)?;
+            checksums.insert(name.to_owned(), format!("sha256:{}", hex_sha256(&bytes)));
+        }
+        let created_at_unix_seconds = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        let manifest = BackupManifest {
+            version: 1,
+            created_at_unix_seconds,
+            controller_identity,
+            databases: checksums,
+        };
+        let path = output.join("manifest.json");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        use std::io::Write;
+        serde_json::to_writer_pretty(&mut file, &manifest)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        #[cfg(unix)]
+        fs::File::open(output)?.sync_all()?;
+        Ok(())
+    })();
+    drop(identity);
+    drop(controller);
+    if let Err(error) = write_result {
+        let _ = fs::remove_dir_all(output);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn hex_sha256(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[derive(Clone, Default)]
@@ -1760,6 +1898,17 @@ fn main() -> Result<ExitCode> {
                 println!("updated WireGuard endpoint for {identity} to {address}");
             }
         },
+        Command::State {
+            command: StateCommand::Backup { output },
+        } => {
+            backup_state(
+                &cli.db,
+                &identity_db,
+                &output,
+                &publication_lock(&cli.db, cli.publication_lock_gid)?,
+            )?;
+            println!("state backup written to {}", output.display());
+        }
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -1831,6 +1980,106 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn state_backup_isolated_restore_preserves_revocations_and_controller_identity() {
+        use std::{
+            fs,
+            time::{SystemTime, UNIX_EPOCH},
+        };
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("vnet-backup-{}-{suffix}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let controller_path = root.join("controller.sqlite");
+        let identity_path = root.join("identity.sqlite");
+        let output = root.join("snapshot");
+        let controller = Store::open(&controller_path).unwrap();
+        controller
+            .set_authority_controller("restore-drill-controller")
+            .unwrap();
+        controller.apply(&config("backup-net")).unwrap();
+        let identity = IdentityStore::open(&identity_path).unwrap();
+        let token = identity
+            .issue_enrollment(
+                "backup-net",
+                "revoked-node",
+                &["10.90.0.0/24".parse().unwrap()],
+                2_000_000_000,
+            )
+            .unwrap();
+        identity
+            .enroll(
+                &token.secret,
+                &vnet_overlay::PrivateKey::parse("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")
+                    .unwrap()
+                    .public_key()
+                    .to_string(),
+                1_900_000_000,
+            )
+            .unwrap();
+        identity.revoke("revoked-node").unwrap();
+
+        backup_state(
+            &controller_path,
+            &identity_path,
+            &output,
+            &publication_lock(&controller_path, None).unwrap(),
+        )
+        .unwrap();
+
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(manifest["controller_identity"], "restore-drill-controller");
+        for db in ["controller.sqlite", "identity.sqlite"] {
+            let bytes = fs::read(output.join(db)).unwrap();
+            assert_eq!(
+                manifest["databases"][db],
+                format!("sha256:{}", hex_sha256(&bytes))
+            );
+        }
+        let restored_controller = Store::open_existing(output.join("controller.sqlite")).unwrap();
+        assert_eq!(
+            restored_controller
+                .authority_controller()
+                .unwrap()
+                .as_deref(),
+            Some("restore-drill-controller")
+        );
+        assert!(
+            restored_controller
+                .networks()
+                .unwrap()
+                .iter()
+                .any(|(name, _, _)| name == "backup-net")
+        );
+        let restored_identity = IdentityStore::open(output.join("identity.sqlite")).unwrap();
+        assert!(
+            restored_identity
+                .authorized_peers("backup-net")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            backup_state(
+                &controller_path,
+                &identity_path,
+                &output,
+                &publication_lock(&controller_path, None).unwrap()
+            )
+            .is_err()
+        );
+
+        drop(restored_identity);
+        drop(restored_controller);
+        drop(identity);
+        drop(controller);
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

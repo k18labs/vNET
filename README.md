@@ -53,6 +53,12 @@ Use `vnet validate network.toml` to check configuration, or `vnet apply --dry-ru
 
 Identity operations use a separate identity database. The management API binds to loopback by default. Remote access requires the configured mutual TLS and bearer-token controls.
 
+### Backing up and restoring state
+
+Back up both SQLite databases with `vnet --db /var/lib/vnet/controller.db --identity-db /var/lib/vnet/identity.db state backup --output /secure/backups/vnet-2026-12-10`. The destination must be a new directory. On Unix, vNET creates it with mode `0700` and stores database and manifest files with mode `0600`. The versioned `manifest.json` records the pinned controller identity and SHA-256 checksums. The backup uses SQLite's online backup API while holding the shared authority publication lock, so do not move or remove lock files during the operation.
+
+For a recovery drill, verify the manifest checksums, then copy both database files into a restricted isolated directory and run `vnet --db /restore-test/controller.sqlite --identity-db /restore-test/identity.sqlite status` and the appropriate read-only `vnet nodes list`, `vnet routes list`, and `vnet audit` commands. Keep the restored environment disconnected from forwarding until you have reviewed the controller identity and authority state and completed the documented recovery procedure. Opening a restored controller database does not reactivate its authority; changing its pinned identity requires explicit authority recovery. Never copy live `-wal` or `-shm` files as a backup. The backup command does not install snapshots into production.
+
 For DNS to stay available to endpoints created with `vnet endpoint create`, keep `vnet-agent` running. Its DNS service lifetime matches the agent process. A `vnet run` workload gets DNS for the lifetime of that command. The agent uses the same desired-state database as `vnetd` and needs Linux networking privileges.
 
 ```sh
