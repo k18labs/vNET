@@ -59,7 +59,8 @@ impl RunWorkload {
         let mut env_bytes = 0;
         let mut names = HashSet::new();
         for (name, value) in &self.env {
-            env_bytes += name.len() + value.len();
+            // Account for the '=' separator and terminating NUL in NAME=VALUE.
+            env_bytes += name.len() + value.len() + 2;
             if env_bytes > MAX_ENV_BYTES
                 || name.is_empty()
                 || name.as_bytes().contains(&b'=')
@@ -553,11 +554,11 @@ mod tests {
     }
 
     #[test]
-    fn workload_request_limits_environment_name_and_value_bytes() {
+    fn workload_request_limits_process_environment_bytes() {
         let mut request = workload_request();
         workload_mut(&mut request).env = vec![
-            ("A".into(), "x".repeat(128 * 1024 - 1)),
-            ("B".into(), "x".repeat(128 * 1024 - 1)),
+            ("A".into(), "x".repeat(128 * 1024 - b"A=\0".len())),
+            ("B".into(), "x".repeat(128 * 1024 - b"B=\0".len())),
         ];
         assert!(decode_request(&encode_request(&request).unwrap()).is_ok());
         workload_mut(&mut request).env[0].1.push('x');
