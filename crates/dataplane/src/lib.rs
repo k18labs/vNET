@@ -2154,6 +2154,11 @@ mod linux {
                         });
                     ensure_docker_link(endpoint, dns_source)?
                 }
+                EndpointAttachment::VmTap => {
+                    return Err(DataplaneError::InvalidEndpoint(
+                        "VM TAP reconciliation is not supported yet".into(),
+                    ));
+                }
             }
         }
         gateway::reconcile_endpoint_routes(
@@ -2478,6 +2483,11 @@ mod linux {
     }
 
     pub(super) fn remove_endpoint_locked(endpoint: &Endpoint) -> Result<(), DataplaneError> {
+        if endpoint.attachment == EndpointAttachment::VmTap {
+            return Err(DataplaneError::InvalidEndpoint(
+                "VM TAP removal is not supported yet".into(),
+            ));
+        }
         let mounts = std::path::Path::new("/run/netns");
         if endpoint.attachment == EndpointAttachment::Docker {
             remove_docker_endpoint_links(endpoint)?;
@@ -2750,6 +2760,8 @@ exec "$@""#,
                 name: "worker".into(),
                 address: IpAddr::from_str("10.211.1.2").unwrap(),
                 attachment: EndpointAttachment::Namespace,
+                mac: None,
+                domain_uuid: None,
             };
             (config, endpoint)
         }

@@ -10,7 +10,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use thiserror::Error;
-use vnet_core::{ApplyResult, Endpoint, NetworkConfig, validate_config};
+use vnet_core::{ApplyResult, Endpoint, EndpointAttachment, NetworkConfig, validate_config};
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -40,6 +40,8 @@ pub enum StoreError {
     InvalidEndpointAssignment,
     #[error("endpoint `{endpoint}` is already assigned to node `{node}`")]
     EndpointAssigned { endpoint: String, node: String },
+    #[error("VM endpoint `{endpoint}` cannot be assigned to a remote node")]
+    VmEndpointAssignmentUnsupported { endpoint: String },
     #[error("endpoint `{0}` already exists")]
     EndpointExists(String),
     #[error("Docker endpoint `{endpoint}` in network `{network}` was not found")]
@@ -52,6 +54,18 @@ pub enum StoreError {
     InvalidDockerId(&'static str),
     #[error("invalid Docker endpoint MAC address")]
     InvalidDockerMac,
+    #[error("invalid VM endpoint MAC address")]
+    InvalidVmMac,
+    #[error("invalid libvirt domain UUID")]
+    InvalidVmDomainUuid,
+    #[error("VM endpoint MAC `{mac}` conflicts in network `{network}` or domain `{domain_uuid}`")]
+    VmEndpointIdentityConflict {
+        network: String,
+        domain_uuid: String,
+        mac: String,
+    },
+    #[error("address `{address}` is unavailable for a VM endpoint on subnet `{subnet}`")]
+    VmEndpointAddressUnavailable { address: IpAddr, subnet: String },
     #[error("Docker IPAM request is invalid: {0}")]
     DockerIpam(String),
     #[error("Docker IPAM pool `{0}` still has address leases")]
@@ -95,6 +109,12 @@ pub enum StoreError {
 
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
+
+struct VmEndpointIdentity {
+    domain_uuid: String,
+    mac: String,
+    requested_address: Option<IpAddr>,
+}
 
 /// Maximum active or pending-cleanup endpoint records in one network.
 pub const MAX_ENDPOINTS_PER_NETWORK: usize = 1024;
@@ -552,11 +572,11 @@ impl Store {
     }
 
     fn from_connection(mut conn: Connection) -> Result<Self, StoreError> {
-        conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        migrate_endpoints(&mut conn)?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch("CREATE TABLE IF NOT EXISTS networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
-            CREATE TABLE IF NOT EXISTS endpoints(id TEXT PRIMARY KEY, network TEXT NOT NULL REFERENCES networks(name) ON DELETE CASCADE, subnet TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, attachment TEXT NOT NULL DEFAULT 'namespace' CHECK(attachment IN ('namespace','docker')), UNIQUE(network,name), UNIQUE(network,address));
             CREATE TABLE IF NOT EXISTS removed_endpoints(network TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, endpoint TEXT NOT NULL, PRIMARY KEY(network,id));
             CREATE TABLE IF NOT EXISTS removed_networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, endpoints TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS reconciliation_status(network TEXT PRIMARY KEY, desired_revision INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
@@ -568,7 +588,6 @@ impl Store {
             CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);")?;
         migrate_audit_events(&tx)?;
         tx.execute_batch(CREATE_RUN_SESSIONS)?;
-        migrate_endpoint_attachment(&tx)?;
         // Keep the Docker mapping after its endpoint moves to the tombstone
         // table. The exact Docker IDs are needed to retry cleanup until the
         // dataplane acknowledges removal; cleanup owns deleting this row.
@@ -649,7 +668,9 @@ impl Store {
         )? {
             tx.execute_batch("ALTER TABLE run_sessions ADD COLUMN endpoint TEXT;
                 UPDATE run_sessions SET endpoint = COALESCE(
-                  (SELECT json_object('id',id,'network',network,'subnet',subnet,'name',name,'address',address) FROM endpoints WHERE id=run_sessions.endpoint_id),
+                  (SELECT json_object('id',id,'network',network,'subnet',subnet,'name',name,'address',address,
+                                      'attachment',attachment,'mac',mac,'domain_uuid',domain_uuid)
+                   FROM endpoints WHERE id=run_sessions.endpoint_id),
                   (SELECT endpoint FROM removed_endpoints WHERE id=run_sessions.endpoint_id),
                   (SELECT e.value FROM removed_networks, json_each(removed_networks.endpoints) e
                    WHERE json_extract(e.value,'$.id')=run_sessions.endpoint_id));")?;
@@ -1274,19 +1295,24 @@ impl Store {
         }
 
         for endpoint_id in &requested {
-            let endpoint_network: Option<String> = tx
+            let attachment: Option<String> = tx
                 .query_row(
-                    "SELECT network FROM endpoints WHERE id=?1",
-                    [endpoint_id],
+                    "SELECT attachment FROM endpoints WHERE id=?1 AND network=?2",
+                    params![endpoint_id, network],
                     |row| row.get(0),
                 )
                 .optional()?;
-            if endpoint_network.as_deref() != Some(network) {
+            let Some(attachment) = attachment else {
                 // A missing ID and an ID from another network have the same
                 // response so a scoped caller does not learn foreign IDs.
                 return Err(StoreError::EndpointNotFound {
                     network: network.into(),
                     name: endpoint_id.clone(),
+                });
+            };
+            if parse_endpoint_attachment(&attachment)? == EndpointAttachment::VmTap {
+                return Err(StoreError::VmEndpointAssignmentUnsupported {
+                    endpoint: endpoint_id.clone(),
                 });
             }
             let assigned: Option<String> = tx
@@ -1341,7 +1367,8 @@ impl Store {
         )?;
         tx.execute(
             "INSERT OR REPLACE INTO agent_endpoint_retirements(node,network,id,endpoint)
-             SELECT a.node,e.network,e.id,json_object('id',e.id,'network',e.network,'subnet',e.subnet,'name',e.name,'address',e.address)
+             SELECT a.node,e.network,e.id,json_object('id',e.id,'network',e.network,'subnet',e.subnet,'name',e.name,'address',e.address,
+                                                    'attachment',e.attachment,'mac',e.mac,'domain_uuid',e.domain_uuid)
              FROM agent_endpoint_assignments a JOIN endpoints e ON e.id=a.endpoint_id
              WHERE a.node=?1 AND a.network=?2",
             params![node,network],
@@ -1385,7 +1412,7 @@ impl Store {
         validate_authority_text(network, "network")?;
         let guard = self.0.lock().expect("database mutex poisoned");
         let mut statement = guard.prepare(
-            "SELECT e.id,e.network,e.subnet,e.name,e.address,e.attachment
+            "SELECT e.id,e.network,e.subnet,e.name,e.address,e.attachment,e.mac,e.domain_uuid
              FROM agent_endpoint_assignments a JOIN endpoints e ON e.id=a.endpoint_id
              WHERE a.node=?1 AND a.network=?2 ORDER BY e.name",
         )?;
@@ -1769,8 +1796,15 @@ impl Store {
     ) -> Result<Endpoint, StoreError> {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let endpoint =
-            Self::allocate_endpoint(&tx, network, subnet_name, name, expected_revision, next_id)?;
+        let endpoint = Self::allocate_endpoint(
+            &tx,
+            network,
+            subnet_name,
+            name,
+            expected_revision,
+            next_id,
+            None,
+        )?;
         tx.commit()?;
         Ok(endpoint)
     }
@@ -1786,7 +1820,7 @@ impl Store {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let endpoint =
-            Self::allocate_endpoint(&tx, network, subnet, name, None, random_endpoint_id)?;
+            Self::allocate_endpoint(&tx, network, subnet, name, None, random_endpoint_id, None)?;
         let session = RunSession {
             invocation_id,
             endpoint,
@@ -1797,6 +1831,37 @@ impl Store {
         Ok(session)
     }
 
+    /// Persist one libvirt network interface and its address in the same transaction.
+    pub fn create_vm_endpoint(
+        &self,
+        network: &str,
+        subnet: &str,
+        name: &str,
+        domain_uuid: &str,
+        mac: &str,
+        requested_address: Option<IpAddr>,
+    ) -> Result<Endpoint, StoreError> {
+        let vm = VmEndpointIdentity {
+            domain_uuid: normalize_hex_groups(domain_uuid, '-', &[8, 4, 4, 4, 12])
+                .ok_or(StoreError::InvalidVmDomainUuid)?,
+            mac: normalize_hex_groups(mac, ':', &[2; 6]).ok_or(StoreError::InvalidVmMac)?,
+            requested_address,
+        };
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let endpoint = Self::allocate_endpoint(
+            &tx,
+            network,
+            subnet,
+            name,
+            None,
+            random_endpoint_id,
+            Some(&vm),
+        )?;
+        tx.commit()?;
+        Ok(endpoint)
+    }
+
     fn allocate_endpoint(
         tx: &rusqlite::Transaction<'_>,
         network: &str,
@@ -1804,6 +1869,7 @@ impl Store {
         name: &str,
         expected_revision: Option<i64>,
         mut next_id: impl FnMut(&Connection) -> Result<String, StoreError>,
+        vm: Option<&VmEndpointIdentity>,
     ) -> Result<Endpoint, StoreError> {
         vnet_core::validate_name(name)?;
         let row: Option<(i64, String)> = tx
@@ -1826,18 +1892,42 @@ impl Store {
                 network: network.into(),
                 subnet: subnet_name.into(),
             })?;
-        let existing: Option<String> = tx
+        let existing: Option<(Endpoint, bool)> = tx
             .query_row(
-                "SELECT address FROM endpoints WHERE network=?1 AND name=?2",
+                "SELECT id,network,subnet,name,address,attachment,mac,domain_uuid,address_requested
+                 FROM endpoints WHERE network=?1 AND name=?2",
                 params![network, name],
-                |r| r.get(0),
+                |r| Ok((map_endpoint(r)?, r.get(8)?)),
             )
             .optional()?;
-        if existing.is_some() {
+        if let Some((endpoint, address_requested)) = existing {
+            if let Some(vm) = vm
+                && endpoint.attachment == EndpointAttachment::VmTap
+                && endpoint.subnet == subnet_name
+                && endpoint.mac.as_deref() == Some(&vm.mac)
+                && endpoint.domain_uuid.as_deref() == Some(&vm.domain_uuid)
+                && address_requested.then_some(endpoint.address) == vm.requested_address
+            {
+                return Ok(endpoint);
+            }
             return Err(StoreError::EndpointExists(name.into()));
         }
         if pending_endpoint(tx, network, name)?.is_some() {
             return Err(StoreError::EndpointDeletionPending(name.to_owned()));
+        }
+        if let Some(vm) = vm
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM endpoints WHERE network=?1 AND mac=?3)
+                     OR EXISTS(SELECT 1 FROM endpoints WHERE domain_uuid=?2 AND mac=?3)",
+                params![network, vm.domain_uuid, vm.mac],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::VmEndpointIdentityConflict {
+                network: network.into(),
+                domain_uuid: vm.domain_uuid.clone(),
+                mac: vm.mac.clone(),
+            });
         }
         ensure_endpoint_capacity(tx, network)?;
         let mut used = std::collections::HashSet::new();
@@ -1849,12 +1939,29 @@ impl Store {
             used.insert(IpAddr::from_str(&row?).map_err(|e| StoreError::Stored(e.to_string()))?);
         }
         drop(stmt);
-        // Reserve the first usable address for the network's isolated router.
-        let address = subnet
-            .hosts()
-            .skip(1)
-            .find(|ip| !used.contains(ip))
-            .ok_or_else(|| StoreError::Exhausted(subnet_name.into()))?;
+        let vm_gateway = vm.map(|_| docker_gateway_address(subnet));
+        let is_available = |address: &IpAddr| {
+            !used.contains(address)
+                && vm_gateway.is_none_or(|gateway| {
+                    *address != gateway && is_assignable_host(*address, subnet)
+                })
+        };
+        let requested_address = vm.and_then(|vm| vm.requested_address);
+        let address = match requested_address {
+            Some(address) if is_available(&address) => address,
+            Some(address) => {
+                return Err(StoreError::VmEndpointAddressUnavailable {
+                    address,
+                    subnet: subnet_name.into(),
+                });
+            }
+            // Reserve the first usable address for the network's isolated router.
+            None => subnet
+                .hosts()
+                .skip(1)
+                .find(is_available)
+                .ok_or_else(|| StoreError::Exhausted(subnet_name.into()))?,
+        };
         // A fresh identity also distinguishes workloads that reuse a deleted name.
         let id = if address.is_ipv4() {
             let used_slots = used_ipv4_transit_slots(tx, network)?;
@@ -1862,9 +1969,19 @@ impl Store {
         } else {
             next_id(tx)?
         };
+        let (attachment, stored_attachment, mac, domain_uuid) = match vm {
+            Some(vm) => (
+                EndpointAttachment::VmTap,
+                "vm_tap",
+                Some(vm.mac.clone()),
+                Some(vm.domain_uuid.clone()),
+            ),
+            None => (EndpointAttachment::Namespace, "namespace", None, None),
+        };
         tx.execute(
-            "INSERT INTO endpoints(id,network,subnet,name,address,attachment) VALUES(?1,?2,?3,?4,?5,'namespace')",
-            params![id, network, subnet_name, name, address.to_string()],
+            "INSERT INTO endpoints(id,network,subnet,name,address,attachment,mac,domain_uuid,address_requested)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![id, network, subnet_name, name, address.to_string(), stored_attachment, mac, domain_uuid, requested_address.is_some()],
         )?;
         tx.execute(
             "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
@@ -1876,7 +1993,9 @@ impl Store {
             subnet: subnet_name.into(),
             name: name.into(),
             address,
-            attachment: vnet_core::EndpointAttachment::Namespace,
+            attachment,
+            mac,
+            domain_uuid,
         })
     }
 
@@ -1884,13 +2003,13 @@ impl Store {
         let guard = self.0.lock().expect("database mutex poisoned");
         let mut out = Vec::new();
         if let Some(network) = network {
-            let mut stmt = guard.prepare("SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE network=?1 ORDER BY name")?;
+            let mut stmt = guard.prepare("SELECT id,network,subnet,name,address,attachment,mac,domain_uuid FROM endpoints WHERE network=?1 ORDER BY name")?;
             for r in stmt.query_map([network], map_endpoint)? {
                 out.push(r?);
             }
         } else {
             let mut stmt = guard.prepare(
-                "SELECT id,network,subnet,name,address,attachment FROM endpoints ORDER BY network,name",
+                "SELECT id,network,subnet,name,address,attachment,mac,domain_uuid FROM endpoints ORDER BY network,name",
             )?;
             for r in stmt.query_map([], map_endpoint)? {
                 out.push(r?);
@@ -2185,7 +2304,7 @@ impl Store {
         if let Some(existing_id) = existing_id {
             let active = tx
                 .query_row(
-                    "SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE id=?1",
+                    "SELECT id,network,subnet,name,address,attachment,mac,domain_uuid FROM endpoints WHERE id=?1",
                     [&existing_id],
                     map_endpoint,
                 )
@@ -2296,6 +2415,8 @@ impl Store {
             name,
             address,
             attachment: vnet_core::EndpointAttachment::Docker,
+            mac: None,
+            domain_uuid: None,
         })
     }
 
@@ -2382,7 +2503,7 @@ impl Store {
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let endpoint = tx
             .query_row(
-                "SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE id=?1",
+                "SELECT id,network,subnet,name,address,attachment,mac,domain_uuid FROM endpoints WHERE id=?1",
                 [endpoint_id],
                 map_endpoint,
             )
@@ -2427,13 +2548,14 @@ impl Store {
         let guard = self.0.lock().expect("database mutex poisoned");
         guard
             .query_row(
-                "SELECT e.id,e.network,e.subnet,e.name,e.address,e.attachment
+                "SELECT e.id,e.network,e.subnet,e.name,e.address,e.attachment,e.mac,e.domain_uuid
                  FROM docker_endpoint_mappings d JOIN endpoints e ON e.id=d.endpoint_id
                  WHERE d.docker_network_id=?1 AND d.docker_endpoint_id=?2
                  UNION ALL
                  SELECT json_extract(r.endpoint,'$.id'),json_extract(r.endpoint,'$.network'),
                         json_extract(r.endpoint,'$.subnet'),json_extract(r.endpoint,'$.name'),
-                        json_extract(r.endpoint,'$.address'),json_extract(r.endpoint,'$.attachment')
+                        json_extract(r.endpoint,'$.address'),json_extract(r.endpoint,'$.attachment'),
+                        json_extract(r.endpoint,'$.mac'),json_extract(r.endpoint,'$.domain_uuid')
                  FROM docker_endpoint_mappings d JOIN removed_endpoints r ON r.id=d.endpoint_id
                  WHERE d.docker_network_id=?1 AND d.docker_endpoint_id=?2
                    AND NOT EXISTS (SELECT 1 FROM endpoints e WHERE e.id=d.endpoint_id)
@@ -2523,14 +2645,14 @@ impl Store {
             .optional()?;
         let current = current.ok_or_else(|| StoreError::NotFound(network.into()))?;
         check_revision(network, current, expected_revision)?;
-        let raw: Option<(String, String, String, String, String)> = tx
+        let endpoint = tx
             .query_row(
-                "SELECT id,subnet,name,address,attachment FROM endpoints WHERE network=?1 AND name=?2",
+                "SELECT id,network,subnet,name,address,attachment,mac,domain_uuid FROM endpoints WHERE network=?1 AND name=?2",
                 params![network, name],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                map_endpoint,
             )
             .optional()?;
-        let Some((id, subnet, name, address, attachment)) = raw else {
+        let Some(endpoint) = endpoint else {
             if resume_pending && let Some(removed) = pending_endpoint(tx, network, name)? {
                 return Ok(removed);
             }
@@ -2538,14 +2660,6 @@ impl Store {
                 network: network.into(),
                 name: name.into(),
             });
-        };
-        let endpoint = Endpoint {
-            id,
-            network: network.into(),
-            subnet,
-            name,
-            address: IpAddr::from_str(&address).map_err(|e| StoreError::Stored(e.to_string()))?,
-            attachment: parse_endpoint_attachment(&attachment)?,
         };
         compact_acknowledged_retirements(tx, network, None)?;
         tx.execute(
@@ -2637,7 +2751,7 @@ impl Store {
         )?;
         let mut endpoints = Vec::new();
         {
-            let mut stmt = tx.prepare("SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE network=?1 ORDER BY name")?;
+            let mut stmt = tx.prepare("SELECT id,network,subnet,name,address,attachment,mac,domain_uuid FROM endpoints WHERE network=?1 ORDER BY name")?;
             for row in stmt.query_map([network], map_endpoint)? {
                 endpoints.push(row?);
             }
@@ -2992,7 +3106,7 @@ fn read_desired(conn: &Connection, network: &str) -> Result<Option<DesiredState>
         let config =
             serde_json::from_str(&config).map_err(|e| StoreError::Stored(e.to_string()))?;
         let mut stmt = conn.prepare(
-            "SELECT id,network,subnet,name,address,attachment FROM endpoints WHERE network=?1 ORDER BY name",
+            "SELECT id,network,subnet,name,address,attachment,mac,domain_uuid FROM endpoints WHERE network=?1 ORDER BY name",
         )?;
         let endpoints = stmt
             .query_map([network], map_endpoint)?
@@ -3064,24 +3178,66 @@ fn secure_database_file(_: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
-fn migrate_endpoint_attachment(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
-    let has_attachment: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('endpoints') WHERE name='attachment')",
+fn migrate_endpoints(conn: &mut Connection) -> Result<(), StoreError> {
+    // Rebuild the attachment CHECK without cascading deletion to existing agent assignments.
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let (exists, has_attachment, has_vm_metadata): (bool, bool, bool) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('endpoints')),
+                EXISTS(SELECT 1 FROM pragma_table_info('endpoints') WHERE name='attachment'),
+                EXISTS(SELECT 1 FROM pragma_table_info('endpoints') WHERE name='domain_uuid')",
         [],
-        |row| row.get(0),
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )?;
-    if !has_attachment {
-        tx.execute_batch(
-            "ALTER TABLE endpoints ADD COLUMN attachment TEXT NOT NULL DEFAULT 'namespace' CHECK(attachment IN ('namespace','docker'))",
-        )?;
+    if !has_vm_metadata {
+        tx.execute_batch("CREATE TABLE new_endpoints(
+            id TEXT PRIMARY KEY,
+            network TEXT NOT NULL REFERENCES networks(name) ON DELETE CASCADE,
+            subnet TEXT NOT NULL,
+            name TEXT NOT NULL,
+            address TEXT NOT NULL,
+            attachment TEXT NOT NULL DEFAULT 'namespace' CHECK(attachment IN ('namespace','docker','vm_tap')),
+            mac TEXT,
+            domain_uuid TEXT,
+            address_requested INTEGER NOT NULL DEFAULT 0 CHECK(address_requested IN (0,1)),
+            CHECK((attachment='vm_tap' AND mac IS NOT NULL AND domain_uuid IS NOT NULL)
+               OR (attachment!='vm_tap' AND mac IS NULL AND domain_uuid IS NULL AND address_requested=0)),
+            UNIQUE(network,name), UNIQUE(network,address), UNIQUE(network,mac), UNIQUE(domain_uuid,mac)
+        );")?;
+        if exists {
+            if has_attachment {
+                tx.execute_batch(
+                    "INSERT INTO new_endpoints(id,network,subnet,name,address,attachment)
+                    SELECT id,network,subnet,name,address,attachment FROM endpoints;",
+                )?;
+            } else {
+                tx.execute_batch(
+                    "INSERT INTO new_endpoints(id,network,subnet,name,address)
+                    SELECT id,network,subnet,name,address FROM endpoints;",
+                )?;
+            }
+            tx.execute_batch("DROP TABLE endpoints")?;
+        }
+        tx.execute_batch("ALTER TABLE new_endpoints RENAME TO endpoints")?;
+        if exists
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check WHERE \"table\"='endpoints' OR parent='endpoints')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Err(StoreError::Stored("invalid endpoint foreign key".into()));
+        }
     }
+    tx.commit()?;
     Ok(())
 }
 
-fn parse_endpoint_attachment(value: &str) -> Result<vnet_core::EndpointAttachment, StoreError> {
+fn parse_endpoint_attachment(value: &str) -> Result<EndpointAttachment, StoreError> {
     match value {
-        "namespace" => Ok(vnet_core::EndpointAttachment::Namespace),
-        "docker" => Ok(vnet_core::EndpointAttachment::Docker),
+        "namespace" => Ok(EndpointAttachment::Namespace),
+        "docker" => Ok(EndpointAttachment::Docker),
+        "vm_tap" => Ok(EndpointAttachment::VmTap),
         _ => Err(StoreError::Stored("invalid endpoint attachment".into())),
     }
 }
@@ -3094,15 +3250,18 @@ fn validate_docker_id(value: &str, label: &'static str) -> Result<(), StoreError
 }
 
 fn normalize_mac(value: &str) -> Result<String, StoreError> {
-    let bytes = value.split(':').collect::<Vec<_>>();
-    if bytes.len() != 6
-        || bytes
-            .iter()
-            .any(|part| part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        return Err(StoreError::InvalidDockerMac);
+    normalize_hex_groups(value, ':', &[2; 6]).ok_or(StoreError::InvalidDockerMac)
+}
+
+fn normalize_hex_groups(value: &str, separator: char, lengths: &[usize]) -> Option<String> {
+    let mut groups = value.split(separator);
+    for &length in lengths {
+        let group = groups.next()?;
+        if group.len() != length || !group.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return None;
+        }
     }
-    Ok(bytes.join(":").to_ascii_lowercase())
+    groups.next().is_none().then(|| value.to_ascii_lowercase())
 }
 
 fn configured_subnet(
@@ -3230,6 +3389,8 @@ fn map_endpoint(r: &rusqlite::Row<'_>) -> rusqlite::Result<Endpoint> {
             rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
         })?,
         attachment,
+        mac: r.get(6)?,
+        domain_uuid: r.get(7)?,
     })
 }
 
@@ -3339,9 +3500,7 @@ fn ipnet_overlaps(left: IpNet, right: IpNet) -> bool {
 mod tests {
     use super::*;
     use std::str::FromStr;
-    use vnet_core::{
-        EndpointAttachment, NetworkSpec, PolicyAction, PolicySpec, Protocol, SubnetSpec,
-    };
+    use vnet_core::{NetworkSpec, PolicyAction, PolicySpec, Protocol, SubnetSpec};
 
     fn run_endpoint(id: &str) -> Endpoint {
         Endpoint {
@@ -3351,11 +3510,13 @@ mod tests {
             name: "same-name".into(),
             address: "10.1.1.5".parse().unwrap(),
             attachment: EndpointAttachment::Namespace,
+            mac: None,
+            domain_uuid: None,
         }
     }
 
     #[test]
-    fn legacy_endpoint_rows_migrate_with_namespace_attachment() {
+    fn vm_endpoint_migration_defaults_legacy_rows_to_namespace() {
         let path = std::env::temp_dir().join(format!(
             "vnet-legacy-endpoint-attachment-{}.sqlite",
             std::process::id()
@@ -3385,11 +3546,300 @@ mod tests {
         assert_eq!(endpoint.id, "legacy-id");
         assert_eq!(endpoint.address, "10.100.1.5".parse::<IpAddr>().unwrap());
         assert_eq!(endpoint.attachment, EndpointAttachment::Namespace);
+        assert_eq!(endpoint.mac, None);
+        assert_eq!(endpoint.domain_uuid, None);
         assert_eq!(store.get_network("production").unwrap().0, 17);
         drop(store);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn vm_endpoint_migration_keeps_docker_rows_and_existing_assignments() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, config TEXT NOT NULL);
+             CREATE TABLE endpoints(id TEXT PRIMARY KEY, network TEXT NOT NULL REFERENCES networks(name) ON DELETE CASCADE, subnet TEXT NOT NULL, name TEXT NOT NULL, address TEXT NOT NULL, attachment TEXT NOT NULL DEFAULT 'namespace' CHECK(attachment IN ('namespace','docker')), UNIQUE(network,name), UNIQUE(network,address));
+             CREATE TABLE authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL, PRIMARY KEY(node,network));
+             CREATE TABLE agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);
+             INSERT INTO networks VALUES('production',2,'{}');
+             INSERT INTO endpoints VALUES('docker-id','production','frontend','worker','10.100.1.5','docker');
+             INSERT INTO authority_assignments VALUES('node','production',NULL,1);
+             INSERT INTO agent_endpoint_assignments VALUES('production','node','docker-id');",
+        )
+        .unwrap();
+        let store = Store::from_connection(conn).unwrap();
+        let endpoint = store.endpoints(Some("production")).unwrap().remove(0);
+        assert_eq!(endpoint.attachment, EndpointAttachment::Docker);
+        assert_eq!(endpoint.mac, None);
+        assert_eq!(endpoint.domain_uuid, None);
+        assert_eq!(
+            store.assigned_endpoints("node", "production").unwrap(),
+            [endpoint]
+        );
+    }
+
+    const VM_DOMAIN: &str = "efc93dd5-0abf-4d2a-b804-52759b238932";
+    const SECOND_VM_DOMAIN: &str = "16b2b048-ef25-4867-867e-2422c27b6ea6";
+    const VM_MAC: &str = "52:54:00:aa:bb:01";
+    const SECOND_VM_MAC: &str = "52:54:00:aa:bb:02";
+
+    #[test]
+    fn vm_endpoint_remote_assignment_preserves_existing_assignment() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let native = store
+            .create_endpoint("production", "frontend", "worker")
+            .unwrap();
+        let vm = store
+            .create_vm_endpoint("production", "frontend", "guest", VM_DOMAIN, VM_MAC, None)
+            .unwrap();
+        store
+            .set_agent_endpoints("node", "production", std::slice::from_ref(&native.id))
+            .unwrap();
+        let before = store
+            .authority_assignment("node", "production")
+            .unwrap()
+            .unwrap();
+
+        assert!(matches!(
+            store.set_agent_endpoints("node", "production", std::slice::from_ref(&vm.id)),
+            Err(StoreError::VmEndpointAssignmentUnsupported { endpoint }) if endpoint == vm.id
+        ));
+        assert_eq!(
+            store.assigned_endpoints("node", "production").unwrap(),
+            [native]
+        );
+        assert!(
+            store
+                .retired_agent_endpoints("node", "production")
+                .unwrap()
+                .is_empty()
+        );
+        let after = store
+            .authority_assignment("node", "production")
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.generation, before.generation);
+    }
+
+    #[test]
+    fn vm_endpoint_identity_survives_reopen_and_removal() {
+        let path =
+            std::env::temp_dir().join(format!("vnet-vm-endpoint-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = Store::open(&path).unwrap();
+        store.apply(&config()).unwrap();
+        let address = "10.100.1.40".parse().unwrap();
+        let endpoint = store
+            .create_vm_endpoint(
+                "production",
+                "frontend",
+                "guest",
+                VM_DOMAIN,
+                VM_MAC,
+                Some(address),
+            )
+            .unwrap();
+        assert_eq!(endpoint.attachment, EndpointAttachment::VmTap);
+        assert_eq!(endpoint.domain_uuid.as_deref(), Some(VM_DOMAIN));
+        assert_eq!(endpoint.mac.as_deref(), Some(VM_MAC));
+        assert_eq!(endpoint.address, address);
+        assert_eq!(
+            serde_json::to_value(&endpoint).unwrap()["attachment"],
+            "vm_tap"
+        );
+        let revision = store.get_network("production").unwrap().0;
+        drop(store);
+
+        let store = Store::open_existing(&path).unwrap();
+        assert_eq!(store.endpoints(None).unwrap(), [endpoint.clone()]);
+        assert_eq!(
+            store.endpoints(Some("production")).unwrap(),
+            [endpoint.clone()]
+        );
+        let Some(DesiredState::Present(desired)) = store.desired_state("production").unwrap()
+        else {
+            panic!("network should be present");
+        };
+        assert_eq!(desired.endpoints, [endpoint.clone()]);
+        assert_eq!(
+            store
+                .create_vm_endpoint(
+                    "production",
+                    "frontend",
+                    "guest",
+                    &VM_DOMAIN.to_ascii_uppercase(),
+                    &VM_MAC.to_ascii_uppercase(),
+                    Some(address)
+                )
+                .unwrap(),
+            endpoint,
+        );
+        for (domain, mac, address) in [
+            (SECOND_VM_DOMAIN, VM_MAC, Some(address)),
+            (VM_DOMAIN, SECOND_VM_MAC, Some(address)),
+            (VM_DOMAIN, VM_MAC, Some("10.100.1.41".parse().unwrap())),
+            (VM_DOMAIN, VM_MAC, None),
+        ] {
+            assert!(
+                store
+                    .create_vm_endpoint("production", "frontend", "guest", domain, mac, address)
+                    .is_err()
+            );
+        }
+        assert_eq!(store.get_network("production").unwrap().0, revision);
+        assert_eq!(
+            store.remove_endpoint("production", "guest").unwrap(),
+            endpoint
+        );
+        assert_eq!(
+            store
+                .request_endpoint_removal("production", "guest")
+                .unwrap(),
+            endpoint
+        );
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn vm_endpoint_ipv6_allocation_reserves_the_router_address() {
+        let store = Store::in_memory().unwrap();
+        let mut config = config();
+        config.network.cidr = "fd00:100::/32".parse().unwrap();
+        config.subnets.truncate(1);
+        config.subnets[0].cidr = "fd00:100:1::/64".parse().unwrap();
+        config.policies.clear();
+        store.apply(&config).unwrap();
+
+        for address in [
+            "fd00:100:1::",
+            "fd00:100:1::1",
+            "fd00:100:2::2",
+            "10.100.1.2",
+        ] {
+            assert!(
+                store
+                    .create_vm_endpoint(
+                        "production",
+                        "frontend",
+                        "guest",
+                        VM_DOMAIN,
+                        VM_MAC,
+                        Some(address.parse().unwrap())
+                    )
+                    .is_err()
+            );
+        }
+        let endpoint = store
+            .create_vm_endpoint("production", "frontend", "guest", VM_DOMAIN, VM_MAC, None)
+            .unwrap();
+        assert_eq!(endpoint.address, "fd00:100:1::2".parse::<IpAddr>().unwrap());
+    }
+
+    #[test]
+    fn vm_endpoint_mac_conflicts_leave_addresses_available() {
+        let store = Store::in_memory().unwrap();
+        let mut config = config();
+        config.subnets.push(SubnetSpec {
+            name: "backend".into(),
+            cidr: "10.100.2.0/24".parse().unwrap(),
+        });
+        store.apply(&config).unwrap();
+        config.network.name = "green".into();
+        store.apply(&config).unwrap();
+        let first = store
+            .create_vm_endpoint("production", "frontend", "first", VM_DOMAIN, VM_MAC, None)
+            .unwrap();
+        assert_eq!(first.address, "10.100.1.2".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            store
+                .create_vm_endpoint("production", "frontend", "first", VM_DOMAIN, VM_MAC, None)
+                .unwrap(),
+            first
+        );
+        assert!(
+            store
+                .create_vm_endpoint(
+                    "production",
+                    "frontend",
+                    "first",
+                    VM_DOMAIN,
+                    VM_MAC,
+                    Some(first.address)
+                )
+                .is_err()
+        );
+
+        let revision = store.get_network("production").unwrap().0;
+        assert!(matches!(
+            store.create_vm_endpoint("production", "backend", "first", VM_DOMAIN, VM_MAC, None),
+            Err(StoreError::EndpointExists(_))
+        ));
+        assert!(
+            store
+                .create_vm_endpoint(
+                    "production",
+                    "frontend",
+                    "second",
+                    SECOND_VM_DOMAIN,
+                    VM_MAC,
+                    None
+                )
+                .is_err()
+        );
+        assert_eq!(store.get_network("production").unwrap().0, revision);
+        let second = store
+            .create_vm_endpoint(
+                "production",
+                "frontend",
+                "second",
+                VM_DOMAIN,
+                SECOND_VM_MAC,
+                None,
+            )
+            .unwrap();
+        assert_eq!(second.address, "10.100.1.3".parse::<IpAddr>().unwrap());
+        let backend = store
+            .create_vm_endpoint(
+                "production",
+                "backend",
+                "third",
+                VM_DOMAIN,
+                "52:54:00:aa:bb:03",
+                None,
+            )
+            .unwrap();
+        assert_eq!(backend.address, "10.100.2.2".parse::<IpAddr>().unwrap());
+
+        let revision = store.get_network("green").unwrap().0;
+        let address = "10.100.1.34".parse().unwrap();
+        assert!(
+            store
+                .create_vm_endpoint(
+                    "green",
+                    "frontend",
+                    "guest",
+                    VM_DOMAIN,
+                    VM_MAC,
+                    Some(address)
+                )
+                .is_err()
+        );
+        assert_eq!(store.get_network("green").unwrap().0, revision);
+        let other_domain = store
+            .create_vm_endpoint(
+                "green",
+                "frontend",
+                "guest",
+                SECOND_VM_DOMAIN,
+                VM_MAC,
+                Some(address),
+            )
+            .unwrap();
+        assert_eq!(other_domain.address, address);
     }
 
     #[test]

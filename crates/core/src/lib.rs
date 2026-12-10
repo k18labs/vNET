@@ -624,6 +624,7 @@ pub enum EndpointAttachment {
     #[default]
     Namespace,
     Docker,
+    VmTap,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -635,6 +636,10 @@ pub struct Endpoint {
     pub address: IpAddr,
     #[serde(default)]
     pub attachment: EndpointAttachment,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_uuid: Option<String>,
 }
 
 #[cfg(test)]

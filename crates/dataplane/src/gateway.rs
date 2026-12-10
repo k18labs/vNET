@@ -775,6 +775,8 @@ mod tests {
             name: id.into(),
             address: IpAddr::from_str(address).unwrap(),
             attachment: vnet_core::EndpointAttachment::Namespace,
+            mac: None,
+            domain_uuid: None,
         };
         (
             config,
@@ -1491,6 +1493,8 @@ except TimeoutError:open(sys.argv[1],'w').write('blocked')
             name: "client".into(),
             address: "2001:db8:42:1::2".parse().unwrap(),
             attachment: vnet_core::EndpointAttachment::Namespace,
+            mac: None,
+            domain_uuid: None,
         };
         let config = NetworkConfig {
             network: vnet_core::NetworkSpec {

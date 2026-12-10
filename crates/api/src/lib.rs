@@ -1943,6 +1943,7 @@ impl axum::response::IntoResponse for ApiError {
             | StoreError::SubnetNotFound { .. } => StatusCode::NOT_FOUND,
             StoreError::EndpointExists(_)
             | StoreError::EndpointAssigned { .. }
+            | StoreError::VmEndpointAssignmentUnsupported { .. }
             | StoreError::EndpointDeletionPending(_)
             | StoreError::Exhausted(_)
             | StoreError::TransitSlotsExhausted(_)
@@ -2756,6 +2757,55 @@ mod tests {
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body = to_bytes(response.into_body(), 1024).await.unwrap();
         assert!(!body.is_empty());
+    }
+
+    #[tokio::test]
+    async fn remote_vm_endpoint_assignment_returns_conflict() {
+        let store = Store::in_memory().unwrap();
+        store
+            .apply(&serde_json::from_str(network_body()).unwrap())
+            .unwrap();
+        let vm = store
+            .create_vm_endpoint(
+                "production",
+                "frontend",
+                "guest",
+                "efc93dd5-0abf-4d2a-b804-52759b238932",
+                "52:54:00:aa:bb:01",
+                None,
+            )
+            .unwrap();
+        let identities = IdentityStore::in_memory().unwrap();
+        let enrollment = identities
+            .issue_enrollment(
+                "production",
+                "node-a",
+                &["10.200.0.0/24".parse().unwrap()],
+                300,
+            )
+            .unwrap();
+        identities
+            .enroll(
+                &enrollment.secret,
+                "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=",
+                100,
+            )
+            .unwrap();
+        let app = router_with_identity(store, identities, ApiToken::new(TOKEN).unwrap());
+
+        let response = app
+            .oneshot(
+                authorized(Request::put(
+                    "/v1/identity/networks/production/nodes/node-a/endpoints",
+                ))
+                .body(Body::from(
+                    serde_json::json!({ "endpointIds": [vm.id] }).to_string(),
+                ))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
     }
 
     #[tokio::test]
