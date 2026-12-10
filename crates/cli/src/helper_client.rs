@@ -297,8 +297,14 @@ mod linux {
         };
 
         let _stdin_flags = NonblockingFd::set(stdin_fd).map_err(map_transport_error)?;
-        let mut signals = Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH])
-            .map_err(map_transport_error)?;
+        let mut signals = if injected_signals.is_none() {
+            Some(
+                Signals::new([SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGWINCH])
+                    .map_err(map_transport_error)?,
+            )
+        } else {
+            None
+        };
         let mut outgoing: VecDeque<Vec<u8>> = VecDeque::new();
         let mut write_offset = 0usize;
         let mut incoming = Vec::with_capacity(MAX_WORKLOAD_CHUNK + 5);
@@ -342,7 +348,12 @@ mod linux {
             let pending = injected_signals
                 .as_ref()
                 .map(|receiver| receiver.try_iter().collect::<Vec<_>>())
-                .unwrap_or_else(|| signals.pending().collect());
+                .unwrap_or_else(|| {
+                    signals
+                        .as_mut()
+                        .map(|signals| signals.pending().collect())
+                        .unwrap_or_default()
+                });
             for signal in pending {
                 if let Some(signal) = signal_to_workload(signal) {
                     outgoing.push_back(encode_workload_frame(&WorkloadFrame::Signal(signal))?);
