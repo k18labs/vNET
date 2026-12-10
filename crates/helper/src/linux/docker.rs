@@ -202,11 +202,13 @@ async fn activate() -> Json<Value> {
 async fn program_external_connectivity(Json(request): Json<Value>) -> Json<Value> {
     if let Some(options) = request.get("Options").and_then(Value::as_object) {
         for (key, value) in options {
-            if !matches!(
+            let empty_port_list = matches!(
                 key.as_str(),
                 "com.docker.network.endpoint.exposedports" | "com.docker.network.portmap"
-            ) || !value.as_array().is_some_and(Vec::is_empty)
-            {
+            ) && value.as_array().is_some_and(Vec::is_empty);
+            let disabled_6to4_proxy = key == "com.docker.network.driver.private.no_proxy_6to4"
+                && value.as_bool() == Some(false);
+            if !empty_port_list && !disabled_6to4_proxy {
                 return docker_error("Docker external port publishing is not supported");
             }
         }
@@ -990,6 +992,7 @@ mod tests {
             &app,
             "/NetworkDriver.ProgramExternalConnectivity",
             json!({"NetworkID": "docker-network", "EndpointID": "docker-endpoint", "Options": {
+                "com.docker.network.driver.private.no_proxy_6to4": false,
                 "com.docker.network.endpoint.exposedports": [],
                 "com.docker.network.portmap": []
             }}),
