@@ -16,13 +16,14 @@ trap 'rm -rf "$stage"' EXIT
 
 cd "$root"
 cargo build --locked --release -p vnet-cli -p vnet-agent -p vnet-helper
+target_dir="${CARGO_TARGET_DIR:-target}"
 
 bundle="$stage/vnet-${version}-linux-x86_64"
 mkdir -p "$bundle/bin" "$bundle/docs"
-install -m 0755 target/release/vnet "$bundle/bin/vnet"
-install -m 0755 target/release/vnetd "$bundle/bin/vnetd"
-install -m 0755 target/release/vnet-agent "$bundle/bin/vnet-agent"
-install -m 0755 target/release/vnet-helper "$bundle/bin/vnet-helper"
+install -m 0755 "$target_dir/release/vnet" "$bundle/bin/vnet"
+install -m 0755 "$target_dir/release/vnetd" "$bundle/bin/vnetd"
+install -m 0755 "$target_dir/release/vnet-agent" "$bundle/bin/vnet-agent"
+install -m 0755 "$target_dir/release/vnet-helper" "$bundle/bin/vnet-helper"
 install -m 0644 LICENSE README.md DESIGN.md SECURITY.md "$bundle/"
 install -m 0644 docs/API.md docs/IMPLEMENTATION_STATUS.md "$bundle/docs/"
 
