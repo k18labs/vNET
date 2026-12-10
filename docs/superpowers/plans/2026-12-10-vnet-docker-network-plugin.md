@@ -79,19 +79,20 @@ git commit -m "Persist Docker endpoint attachment identity"
 
 **Interfaces:**
 - Add `DockerPool { pool_id, network, subnet, family }` and `DockerAddressLease { pool_id, network, subnet, address, endpoint_mac, endpoint_id }`.
-- Add `Store::request_docker_pool(network, subnet, family) -> Result<DockerPool, StoreError>`.
-- Add `Store::release_docker_pool(pool_id) -> Result<(), StoreError>`.
+- Add `Store::request_docker_pool(network, subnet, family) -> Result<DockerPool, StoreError>`; issue a fresh opaque pool token per call because Docker supplies no stable request ID.
+- Add `Store::release_docker_pool(pool_id) -> Result<(), StoreError>`; exact-token release is idempotent and refuses while leases remain.
 - Add `Store::request_docker_address(pool_id, requested, endpoint_mac) -> Result<DockerAddressLease, StoreError>`.
 - Add `Store::release_docker_address(pool_id, address) -> Result<(), StoreError>`.
 - Add `Store::create_docker_endpoint(docker_network_id, docker_endpoint_id, endpoint_mac, address) -> Result<Endpoint, StoreError>`; it resolves the persisted network/subnet mapping, verifies the pending lease, binds IDs, and inserts an `EndpointAttachment::Docker` endpoint in one immediate transaction.
 - Add `Store::docker_endpoint(docker_network_id, docker_endpoint_id) -> Result<Endpoint, StoreError>` and exact-incarnation begin/acknowledge removal methods.
 - Make native endpoint allocation consider every unbound Docker lease inside the same `BEGIN IMMEDIATE` transaction.
 
-- [ ] **Step 1: Write tests for pool reference and lease retry behavior**
-  - Repeated `request_docker_pool` returns a stable pool ID and increments durable references.
+- [ ] **Step 1: Write tests for pool tokens and lease retry behavior**
+  - Each `request_docker_pool` returns a unique persisted token; a lost response can leave an orphan token reported for explicit cleanup.
+  - Multiple tokens may refer to one subnet while sharing network-wide address uniqueness.
   - The same pool/MAC retry returns the same address.
   - A different MAC cannot take a pending address; explicit requested addresses outside the subnet or reserved router address are rejected.
-  - `release_docker_pool` refuses to discard live lease state and decrements references idempotently.
+  - Releasing an exact token twice is safe; releasing it with live lease state is refused.
 - [ ] **Step 2: Write cross-allocator and concurrency tests**
   - Hold an unbound Docker lease and verify native endpoint allocation skips it.
   - Race native allocation and Docker `RequestAddress` against one address space; assert unique addresses after both transactions complete.
@@ -212,15 +213,17 @@ git commit -m "Add root-only Docker plugin listener"
 - Test: helper Docker protocol tests.
 
 **Interfaces:**
-- Implement `/NetworkDriver.GetCapabilities`, `/NetworkDriver.GwAllocCheck`, `/NetworkDriver.CreateNetwork`, `/NetworkDriver.DeleteNetwork`, `/NetworkDriver.CreateEndpoint`, `/NetworkDriver.EndpointOperInfo`, `/NetworkDriver.DeleteEndpoint`, `/NetworkDriver.Join`, and `/NetworkDriver.Leave`.
-- `GetCapabilities` returns local scope and `GwAllocChecker=true`.
+- Implement `/NetworkDriver.GetCapabilities`, `/NetworkDriver.GwAllocCheck`, `/NetworkDriver.CreateNetwork`, `/NetworkDriver.DeleteNetwork`, `/NetworkDriver.CreateEndpoint`, `/NetworkDriver.EndpointOperInfo`, `/NetworkDriver.DeleteEndpoint`, `/NetworkDriver.Join`, `/NetworkDriver.Leave`, `/NetworkDriver.DiscoverNew`, `/NetworkDriver.DiscoverDelete`, `/NetworkDriver.ProgramExternalConnectivity`, and `/NetworkDriver.RevokeExternalConnectivity`.
+- `GetCapabilities` returns local scope, supported connectivity scope, and `GwAllocChecker=true`.
+- Discovery and external-connectivity lifecycle callbacks are explicit; published-port programming returns a typed unsupported-operation error.
 - `GwAllocCheck` returns `SkipIPv4` or `SkipIPv6` for exactly the one configured family.
 - `Join` returns `InterfaceName.SrcName`, `DstName="eth0"`, and the exact per-endpoint transit gateway.
 
 - [ ] **Step 1: Add one failing contract test per route**
   - Cover valid create/delete/join/leave lifecycle and idempotent retries.
   - Reject unknown network IDs, mismatched subnet/pool/family, unsupported global scope, and endpoint addresses that do not match the durable lease.
-  - Reject malformed IDs, unexpected gateway/auxiliary allocations, and arbitrary interface or route values.
+  - Reject malformed IDs, unexpected gateway/auxiliary allocations, omitted or mismatched endpoint MAC/address, and arbitrary interface or route values.
+  - Cover pool release before endpoint deletion, network deletion with live leases, and `ReleaseAddress`/`DeleteEndpoint` in either order.
 - [ ] **Step 2: Run protocol tests and confirm they fail**
 
 Run: `cargo test --locked -p vnet-helper docker_network_driver -- --nocapture`
@@ -228,9 +231,9 @@ Run: `cargo test --locked -p vnet-helper docker_network_driver -- --nocapture`
 Expected: route tests fail with 404 or missing handler results.
 
 - [ ] **Step 3: Implement driver calls through trusted helper state**
-  - Store Docker IDs and vNET mapping durably.
+  - Store Docker IDs and vNET mapping durably; bind a pending lease only when both MAC and requested address match.
   - Create the Docker endpoint row and reconcile its dataplane under the publication and per-network writer locks.
-  - Return only internally derived interface names, addresses, gateway, and supported routes.
+  - Return only internally derived interface names, addresses, gateway, and supported routes. Define retry behavior after Docker moves the peer; `Leave` never releases the endpoint or IP lease.
   - Cleanup only the matched endpoint incarnation; retain leases until dataplane removal succeeds.
 - [ ] **Step 4: Run protocol tests and existing helper suites**
 
@@ -258,10 +261,10 @@ git commit -m "Implement Docker network driver lifecycle"
 - `RequestAddress` returns an exact workload host prefix (`/32` or `/128`) while the pool remains the configured vNET subnet.
 
 - [ ] **Step 1: Write IPAM protocol and failure-order tests**
-  - Test repeated pool requests and release reference counts across restart.
+  - Test unique pool tokens, exact-token release, orphan-token visibility, and pool state across restart.
   - Test same-MAC address retry and different-MAC conflict.
   - Test explicit requested addresses, router reservations, auxiliary reservations, invalid family, and pool/subnet mismatch.
-  - Test `ReleaseAddress` before and after `DeleteEndpoint`, including cleanup failure and retry after helper restart.
+  - Test `ReleasePool` before endpoint deletion, `DeleteNetwork` with live leases, and `ReleaseAddress` before and after `DeleteEndpoint`, including cleanup failure and retry after helper restart.
 - [ ] **Step 2: Run tests and confirm they fail**
 
 Run: `cargo test --locked -p vnet-helper docker_ipam -- --nocapture`
@@ -298,7 +301,7 @@ git commit -m "Implement durable Docker IPAM protocol"
   - Snapshot host forwarding sysctls and normalized host nftables state before starting.
   - Create a vNET network/subnet with explicit allow and default-deny policies, then launch the helper's Docker plugin socket.
   - Create a Docker network using `--driver vnet --ipam-driver vnet`, both `vnet.network`/`vnet.subnet` option sets, and the configured subnet.
-  - Start two containers; verify `/32` IPv4 addresses, transit gateway reachability, DNS via explicit `--dns`, allowed HTTP success, and denied-port failure.
+  - Start two containers; verify `/32` IPv4 addresses, the installed default route, transit address and gateway reachability, DNS via explicit `--dns`, allowed HTTP success, and denied-port failure.
   - Restart the plugin and Docker with the network retained; verify the same IDs and leases remain.
   - Remove containers and the Docker network; verify exact endpoint/lease cleanup and unchanged host settings.
 - [ ] **Step 2: Run the harness and confirm it fails before completion**
