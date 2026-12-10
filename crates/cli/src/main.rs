@@ -2021,6 +2021,32 @@ mod tests {
             .set_authority_controller("restore-drill-controller")
             .unwrap();
         controller.apply(&config("backup-net")).unwrap();
+        let active_endpoint = controller
+            .create_endpoint("backup-net", "app", "active")
+            .unwrap();
+        let retired_endpoint = controller
+            .create_endpoint("backup-net", "app", "retiring")
+            .unwrap();
+        controller
+            .request_endpoint_removal("backup-net", "retiring")
+            .unwrap();
+        let audit_id = controller
+            .record_local_audit_start(&vnet_controller::LocalAuditEvent {
+                occurred_at: 1_900_000_000,
+                request_id: "backup-drill-request".into(),
+                actor_uid: 1000,
+                operation: vnet_controller::LocalAuditOperation::EndpointDelete,
+                target: "backup-net/retiring".into(),
+            })
+            .unwrap();
+        controller
+            .complete_local_audit_event(
+                audit_id,
+                1_900_000_001,
+                vnet_controller::LocalAuditOutcome::Accepted,
+                Some(2),
+            )
+            .unwrap();
         let identity = IdentityStore::open(&identity_path).unwrap();
         let token = identity
             .issue_enrollment(
@@ -2050,6 +2076,26 @@ mod tests {
         )
         .unwrap();
 
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&output).unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            for file in ["controller.sqlite", "identity.sqlite", "manifest.json"] {
+                assert_eq!(
+                    fs::metadata(output.join(file))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o777,
+                    0o600,
+                    "unexpected mode for {file}"
+                );
+            }
+        }
+
         let manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(output.join("manifest.json")).unwrap()).unwrap();
         assert_eq!(manifest["version"], 1);
@@ -2075,6 +2121,24 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|(name, _, _)| name == "backup-net")
+        );
+        let restored_state = restored_controller
+            .desired_states()
+            .unwrap()
+            .into_iter()
+            .find(|state| state.name() == "backup-net")
+            .unwrap();
+        let vnet_controller::DesiredState::Present(restored_state) = restored_state else {
+            panic!("expected restored network state")
+        };
+        assert_eq!(restored_state.endpoints, vec![active_endpoint]);
+        assert_eq!(restored_state.removed_endpoints, vec![retired_endpoint]);
+        let restored_audit = restored_controller.audit_events(None, 10).unwrap();
+        assert!(
+            restored_audit
+                .iter()
+                .any(|event| event.request_id == "backup-drill-request"
+                    && event.target == "backup-net/retiring")
         );
         let restored_identity = IdentityStore::open(output.join("identity.sqlite")).unwrap();
         assert!(
