@@ -3682,16 +3682,17 @@ mod tests {
         drop(store);
 
         let store = Store::open_existing(&path).unwrap();
-        assert_eq!(store.endpoints(None).unwrap(), [endpoint.clone()]);
+        let expected = std::slice::from_ref(&endpoint);
+        assert_eq!(store.endpoints(None).unwrap().as_slice(), expected);
         assert_eq!(
-            store.endpoints(Some("production")).unwrap(),
-            [endpoint.clone()]
+            store.endpoints(Some("production")).unwrap().as_slice(),
+            expected
         );
         let Some(DesiredState::Present(desired)) = store.desired_state("production").unwrap()
         else {
             panic!("network should be present");
         };
-        assert_eq!(desired.endpoints, [endpoint.clone()]);
+        assert_eq!(desired.endpoints.as_slice(), expected);
         assert_eq!(
             store
                 .create_vm_endpoint(
