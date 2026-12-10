@@ -80,6 +80,17 @@ pub enum StoreError {
 #[derive(Clone)]
 pub struct Store(Arc<Mutex<Connection>>);
 
+/// Exact workload and endpoint incarnations needed for helper restart recovery.
+/// The record survives endpoint deletion until the helper clears the invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunSession {
+    pub invocation_id: String,
+    pub endpoint_id: String,
+    pub child_pid: i64,
+    pub child_start_time: u64,
+    pub boot_id: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct PresentState {
     pub name: String,
@@ -239,6 +250,51 @@ impl Store {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
+    pub fn record_run_session(&self, session: &RunSession) -> Result<(), StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        guard.execute(
+            "INSERT INTO run_sessions (invocation_id, endpoint_id, child_pid, child_start_time, boot_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session.invocation_id,
+                session.endpoint_id,
+                session.child_pid,
+                // SQLite INTEGER is signed. Use eight bytes to preserve the full u64.
+                session.child_start_time.to_be_bytes(),
+                session.boot_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn active_run_sessions(&self) -> Result<Vec<RunSession>, StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT invocation_id, endpoint_id, child_pid, child_start_time, boot_id
+             FROM run_sessions ORDER BY invocation_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(RunSession {
+                invocation_id: row.get(0)?,
+                endpoint_id: row.get(1)?,
+                child_pid: row.get(2)?,
+                child_start_time: u64::from_be_bytes(row.get(3)?),
+                boot_id: row.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Clear an invocation after its exact-incarnation cleanup succeeds.
+    pub fn clear_run_session(&self, invocation_id: &str) -> Result<(), StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        guard.execute(
+            "DELETE FROM run_sessions WHERE invocation_id = ?1",
+            [invocation_id],
+        )?;
+        Ok(())
+    }
+
     fn from_connection(mut conn: Connection) -> Result<Self, StoreError> {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -254,7 +310,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS authority_snapshots(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, controller TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(node,network,revision));
             CREATE TABLE IF NOT EXISTS authority_grants(grant_id INTEGER PRIMARY KEY, challenge TEXT NOT NULL, node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, issued_at INTEGER NOT NULL, UNIQUE(node,network,challenge), FOREIGN KEY(node,network,revision) REFERENCES authority_snapshots(node,network,revision));
             CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);
-            CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL, completed_at INTEGER, request_id TEXT NOT NULL, actor_fingerprint TEXT NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, response_status INTEGER);")?;
+            CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL, completed_at INTEGER, request_id TEXT NOT NULL, actor_fingerprint TEXT NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, response_status INTEGER);
+            CREATE TABLE IF NOT EXISTS run_sessions(invocation_id TEXT NOT NULL PRIMARY KEY, endpoint_id TEXT NOT NULL, child_pid INTEGER NOT NULL, child_start_time BLOB NOT NULL CHECK(typeof(child_start_time)='blob' AND length(child_start_time)=8), boot_id TEXT NOT NULL);")?;
         let has_generation: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('authority_assignments') WHERE name='generation')",
             [],
@@ -2063,6 +2120,70 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use vnet_core::{NetworkSpec, SubnetSpec};
+
+    #[test]
+    fn run_sessions_survive_reopen_until_the_exact_invocation_is_cleared() {
+        let path =
+            std::env::temp_dir().join(format!("vnet-run-session-{}.sqlite", std::process::id()));
+        // A provisioned database predating run sessions must acquire the new table.
+        drop(Connection::open(&path).unwrap());
+        let store = Store::open_existing(&path).unwrap();
+        assert!(store.active_run_sessions().unwrap().is_empty());
+        let first = RunSession {
+            invocation_id: "first".into(),
+            endpoint_id: "endpoint-one".into(),
+            child_pid: 4312,
+            child_start_time: 58_700,
+            boot_id: "boot-one".into(),
+        };
+        let second = RunSession {
+            invocation_id: "second".into(),
+            endpoint_id: "endpoint-two".into(),
+            child_pid: 4312,
+            child_start_time: u64::MAX,
+            boot_id: "boot-two".into(),
+        };
+        store.record_run_session(&first).unwrap();
+        store.record_run_session(&second).unwrap();
+        drop(store);
+
+        let store = Store::open_existing(&path).unwrap();
+        assert_eq!(
+            store.active_run_sessions().unwrap(),
+            [first.clone(), second.clone()]
+        );
+        store.clear_run_session(&first.invocation_id).unwrap();
+        store.clear_run_session(&first.invocation_id).unwrap();
+        assert_eq!(
+            store.active_run_sessions().unwrap(),
+            std::slice::from_ref(&second)
+        );
+        store.clear_run_session(&second.invocation_id).unwrap();
+        drop(store);
+        let store = Store::open_existing(&path).unwrap();
+        assert!(store.active_run_sessions().unwrap().is_empty());
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn duplicate_run_invocation_preserves_the_original_session() {
+        let store = Store::in_memory().unwrap();
+        let original = RunSession {
+            invocation_id: "duplicate".into(),
+            endpoint_id: "original-endpoint".into(),
+            child_pid: 4312,
+            child_start_time: 58_700,
+            boot_id: "boot-one".into(),
+        };
+        let replacement = RunSession {
+            endpoint_id: "replacement-endpoint".into(),
+            ..original.clone()
+        };
+        store.record_run_session(&original).unwrap();
+        assert!(store.record_run_session(&replacement).is_err());
+        assert_eq!(store.active_run_sessions().unwrap(), [original]);
+    }
 
     #[test]
     fn existing_database_open_preserves_operator_permissions_and_rejects_missing_path() {

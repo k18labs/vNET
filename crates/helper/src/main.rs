@@ -1,5 +1,9 @@
 #[cfg(target_os = "linux")]
+mod peer;
+
+#[cfg(target_os = "linux")]
 mod linux {
+    use crate::peer::PeerIdentity;
     use clap::Parser;
     use ipnet::IpNet;
     use serde::Deserialize;
@@ -222,114 +226,6 @@ mod linux {
         Ok(listener)
     }
 
-    fn peer_credentials(stream: &UnixStream) -> io::Result<libc::ucred> {
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let result = unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        };
-        if result != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if len as usize != std::mem::size_of::<libc::ucred>() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid peer credentials",
-            ));
-        }
-        Ok(cred)
-    }
-
-    fn peer_pidfd(stream: &UnixStream) -> io::Result<std::os::fd::OwnedFd> {
-        let mut raw = -1;
-        let mut size = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-        if unsafe {
-            libc::getsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_PEERPIDFD,
-                (&mut raw as *mut libc::c_int).cast(),
-                &mut size,
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        if size as usize != std::mem::size_of::<libc::c_int>() || raw < 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid peer pidfd",
-            ));
-        }
-        // SAFETY: SO_PEERPIDFD returns a new, owned pidfd associated with this socket peer.
-        Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) })
-    }
-
-    use std::os::fd::FromRawFd;
-
-    fn require_live_peer(fd: &std::os::fd::OwnedFd) -> io::Result<()> {
-        let mut pollfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut pollfd, 1, 0) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if pollfd.revents != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "peer process has exited",
-            ));
-        }
-        Ok(())
-    }
-
-    fn require_host_netns(pid: libc::pid_t) -> io::Result<()> {
-        let peer = fs::metadata(format!("/proc/{pid}/ns/net"))?;
-        let host = fs::metadata("/proc/self/ns/net")?;
-        if peer.dev() != host.dev() || peer.ino() != host.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "peer is outside the host network namespace",
-            ));
-        }
-        Ok(())
-    }
-
-    fn allowed_uid(uid: u32, allowed: &[u32]) -> bool {
-        allowed.contains(&uid)
-    }
-
-    fn authenticate(
-        stream: &UnixStream,
-        allowed: &[u32],
-    ) -> io::Result<(libc::ucred, std::os::fd::OwnedFd)> {
-        let cred = peer_credentials(stream)?;
-        if !allowed_uid(cred.uid, allowed) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "peer UID is not allowed",
-            ));
-        }
-        if cred.pid <= 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "invalid peer PID",
-            ));
-        }
-        let pidfd = peer_pidfd(stream)?;
-        require_live_peer(&pidfd)?;
-        require_host_netns(cred.pid)?;
-        Ok((cred, pidfd))
-    }
-
     fn map_writer_error(error: vnet_dataplane::DataplaneError) -> ProtocolError {
         match error {
             vnet_dataplane::DataplaneError::RemoteOwned(_) => ProtocolError::RemoteOwned,
@@ -538,7 +434,7 @@ mod linux {
                     );
                 }
             };
-            let (cred, pidfd) = match authenticate(stream, allowed) {
+            let peer = match PeerIdentity::capture(stream, allowed) {
                 Ok(peer) => peer,
                 Err(_) => {
                     return send(
@@ -548,7 +444,7 @@ mod linux {
                 }
             };
             // Recheck the peer after the complete frame is read and before any mutation.
-            if require_live_peer(&pidfd).is_err() || require_host_netns(cred.pid).is_err() {
+            if peer.revalidate().is_err() {
                 return send(
                     stream,
                     response(String::new(), Err(ProtocolError::Unauthorized)),
@@ -914,105 +810,6 @@ mod linux {
                 peering_policies: vec![],
                 dns: None,
                 gateway: None,
-            }
-        }
-
-        #[test]
-        fn caller_uid_must_be_allowlisted() {
-            assert!(allowed_uid(1000, &[1000, 1001]));
-            assert!(!allowed_uid(1002, &[1000, 1001]));
-        }
-
-        #[test]
-        fn authenticates_an_allowed_unprivileged_local_peer() {
-            let (server, _client) = UnixStream::pair().unwrap();
-            // CI runs the helper test binary as an ordinary user on Linux.
-            let uid = unsafe { libc::geteuid() };
-            match authenticate(&server, &[uid]) {
-                Ok((credentials, pidfd)) => {
-                    assert_eq!(credentials.uid, uid);
-                    require_live_peer(&pidfd).unwrap();
-                }
-                Err(error)
-                    if matches!(
-                        error.raw_os_error(),
-                        Some(libc::EACCES) | Some(libc::ENOPROTOOPT)
-                    ) =>
-                {
-                    // Some kernels deny SO_PEERPIDFD to this unprivileged test process.
-                    eprintln!("skipping SO_PEERPIDFD authorization path: {error}");
-                }
-                Err(error) => panic!("peer authentication unexpectedly failed: {error}"),
-            }
-        }
-
-        #[test]
-        fn denies_a_uid_outside_the_allowlist() {
-            let (server, _client) = UnixStream::pair().unwrap();
-            let uid = unsafe { libc::geteuid() };
-            assert!(authenticate(&server, &[uid.wrapping_add(1)]).is_err());
-        }
-
-        #[test]
-        fn pidfd_reports_exited_process() {
-            let child = unsafe { libc::fork() };
-            assert!(child >= 0);
-            if child == 0 {
-                unsafe { libc::_exit(0) };
-            }
-            let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, child, 0) as i32 };
-            assert!(fd >= 0);
-            // SAFETY: successful pidfd_open returns a fresh owned descriptor.
-            let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-            let mut status = 0;
-            unsafe {
-                libc::waitpid(child, &mut status, 0);
-            }
-            assert!(require_live_peer(&fd).is_err());
-        }
-
-        #[test]
-        fn rejects_network_namespace_mismatch_when_unshare_is_available() {
-            let mut fds = [0; 2];
-            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
-            let child = unsafe { libc::fork() };
-            assert!(child >= 0);
-            if child == 0 {
-                unsafe {
-                    libc::close(fds[0]);
-                    let changed = libc::unshare(libc::CLONE_NEWNET) == 0;
-                    let marker = if changed { 1u8 } else { 0u8 };
-                    libc::write(fds[1], (&marker as *const u8).cast(), 1);
-                    if changed {
-                        loop {
-                            libc::pause();
-                        }
-                    }
-                    libc::_exit(0);
-                }
-            }
-            unsafe {
-                libc::close(fds[1]);
-            }
-            let mut marker = 0u8;
-            assert_eq!(
-                unsafe { libc::read(fds[0], (&mut marker as *mut u8).cast(), 1) },
-                1
-            );
-            unsafe {
-                libc::close(fds[0]);
-            }
-            let mismatched = marker == 1 && require_host_netns(child).is_err();
-            unsafe {
-                libc::kill(child, libc::SIGKILL);
-                libc::waitpid(child, std::ptr::null_mut(), 0);
-            }
-            if marker == 1 {
-                assert!(mismatched);
-            } else {
-                eprintln!(
-                    "skipping namespace mismatch assertion: unshare(CLONE_NEWNET) is unavailable"
-                );
             }
         }
 
