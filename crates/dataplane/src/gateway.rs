@@ -203,14 +203,20 @@ pub(super) fn append_nft(
         ));
         // Test both conntrack tuples on every forwarded packet. Updating the
         // target or its port must also withdraw previously translated flows.
+        // DNAT state binds replies to the published mapping, and the forward
+        // rule below enforces the translated target port. Match the reply
+        // address without `ct reply proto-src`, which nftables 1.0.6 rejects.
         let connection = format!(
-            "ct status dnat ct original {family} daddr {external} ct original protocol {transport} ct original proto-dst {port} ct reply {family} saddr {target} ct reply proto-src {target_port}"
+            "ct status dnat ct original {family} daddr {external} ct original protocol {transport} ct reply {family} saddr {target}"
         );
         script.push_str(&format!(
             "add rule inet vnet forward iifname {uplink} oifname {interface} ct direction original ct state {{ new, established }} {connection} {family} daddr {target} {transport} dport {target_port} accept comment \"{id}:forward\"\n"
         ));
         script.push_str(&format!(
-            "add rule inet vnet forward iifname {interface} oifname {uplink} ct direction reply ct state {{ established, related }} {connection} accept comment \"{id}:reply\"\n"
+            "add rule inet vnet forward iifname {interface} oifname {uplink} ct direction reply ct state established {connection} {transport} sport {target_port} accept comment \"{id}:reply\"\n"
+        ));
+        script.push_str(&format!(
+            "add rule inet vnet forward iifname {interface} oifname {uplink} ct direction reply ct state related {connection} accept comment \"{id}:related\"\n"
         ));
     }
     for rule in &plan.rules {
@@ -244,7 +250,10 @@ pub(super) fn append_nft(
             if let Some(protocol_ct) = protocol_ct {
                 established.push_str(&format!(" ct original protocol {protocol_ct}"));
             }
-            append_ports(&mut established, "ct original proto-dst", &rule.ports);
+            if let Some(protocol_match) = protocol_match {
+                established.push_str(&format!(" {protocol_match}"));
+            }
+            append_ports(&mut established, "dport", &rule.ports);
             script.push_str(&format!(
                 "add rule inet vnet forward {established} accept comment {}\n",
                 quote(&format!(
@@ -261,7 +270,12 @@ pub(super) fn append_nft(
                 if let Some(protocol_ct) = protocol_ct {
                     reply.push_str(&format!(" ct original protocol {protocol_ct}"));
                 }
-                append_ports(&mut reply, "ct original proto-dst", &rule.ports);
+                if state == "established" {
+                    if let Some(protocol_match) = protocol_match {
+                        reply.push_str(&format!(" {protocol_match}"));
+                    }
+                    append_ports(&mut reply, "sport", &rule.ports);
+                }
                 script.push_str(&format!(
                     "add rule inet vnet forward {reply} accept comment {}\n",
                     quote(&format!("gateway:{}:{}:{suffix}", rule.name, endpoint.id))
@@ -838,6 +852,8 @@ mod tests {
                     && l.contains(&format!("{family} daddr {target} {transport} dport 3000"))));
                 assert!(accepts.iter().any(|l| l.contains("ct direction reply")
                     && l.contains("iifname \"rif-client\" oifname \"uplink0\"")));
+                assert!(accepts.iter().any(|l| l.contains("ct direction reply")
+                    && l.contains(&format!("{transport} sport {}", translated.port()))));
                 for line in accepts {
                     assert!(line.contains("ct status dnat"), "{line}");
                     assert!(
@@ -848,13 +864,14 @@ mod tests {
                         line.contains(&format!("ct original protocol {transport}")),
                         "{line}"
                     );
-                    assert!(line.contains("ct original proto-dst 443"), "{line}");
+                    assert!(!line.contains("ct original proto-dst"), "{line}");
                     assert!(
                         line.contains(&format!("ct reply {family} saddr {target}")),
                         "{line}"
                     );
-                    assert!(line.contains("ct reply proto-src 3000"), "{line}");
+                    assert!(!line.contains("ct reply proto-src"), "{line}");
                 }
+                assert!(!script.contains("ct reply proto-src"));
                 assert!(!script.contains("masquerade"));
                 assert!(plan.endpoint_authorized_family(&endpoints[0], target.is_ipv4()));
                 assert!(!plan.endpoint_authorized_family(&endpoints[0], target.is_ipv6()));
@@ -1012,10 +1029,10 @@ mod tests {
             "iifname \"rif-client\" oifname \"uplink0\" ct state new ip saddr 10.42.1.2 ip daddr 203.0.113.0/24 tcp dport { 443 } accept"
         ));
         assert!(script.contains(
-            "ct state established ct direction reply iifname \"uplink0\" oifname \"rif-client\" ct original ip saddr 10.42.1.2 ct original ip daddr 203.0.113.0/24 ct original protocol tcp ct original proto-dst { 443 } accept"
+            "ct state established ct direction reply iifname \"uplink0\" oifname \"rif-client\" ct original ip saddr 10.42.1.2 ct original ip daddr 203.0.113.0/24 ct original protocol tcp tcp sport { 443 } accept"
         ));
         assert!(script.contains(
-            "ct state established ct direction original iifname \"rif-client\" oifname \"uplink0\" ct original ip saddr 10.42.1.2 ct original ip daddr 203.0.113.0/24 ct original protocol tcp ct original proto-dst { 443 } accept"
+            "ct state established ct direction original iifname \"rif-client\" oifname \"uplink0\" ct original ip saddr 10.42.1.2 ct original ip daddr 203.0.113.0/24 ct original protocol tcp tcp dport { 443 } accept"
         ));
         assert!(script.contains(
             "oifname \"uplink0\" ip saddr 10.42.1.2 ip daddr 203.0.113.0/24 tcp dport { 443 } masquerade"
@@ -1038,7 +1055,7 @@ mod tests {
             "iifname \"rif-client\" oifname \"uplink0\" ct state new ip6 saddr 2001:db8:42:1::2 ip6 daddr 2001:db8:ffff::/48 tcp dport { 443 } accept"
         ));
         assert!(script.contains(
-            "ct state established ct direction reply iifname \"uplink0\" oifname \"rif-client\" ct original ip6 saddr 2001:db8:42:1::2 ct original ip6 daddr 2001:db8:ffff::/48 ct original protocol tcp ct original proto-dst { 443 } accept"
+            "ct state established ct direction reply iifname \"uplink0\" oifname \"rif-client\" ct original ip6 saddr 2001:db8:42:1::2 ct original ip6 daddr 2001:db8:ffff::/48 ct original protocol tcp tcp sport { 443 } accept"
         ));
         assert!(script.contains(
             "ip6 saddr 2001:db8:42:1::2 ip6 daddr 2001:db8:ffff::/48 meta l4proto ipv6-icmp accept comment \"gateway:ping-v6:client\""

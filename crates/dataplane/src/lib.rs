@@ -1688,6 +1688,10 @@ mod linux {
                 nft_quote(&format!("policy:{}", policy.name))
             ));
             if matches!(action, PolicyAction::Allow) {
+                // Ports are enforced on new flows. Established and related
+                // conntrack entries retain that decision. Match ports on the
+                // current packet instead of `ct original proto-dst`, which is
+                // unsupported by nftables 1.0.6.
                 let mut established = format!(
                     "ct state established ct direction original ct original {fam} saddr {} ct original {fam} daddr {}",
                     source.cidr, destination.cidr
@@ -1695,17 +1699,10 @@ mod linux {
                 if let Some(proto_ct) = proto_ct {
                     established.push_str(&format!(" ct original protocol {proto_ct}"));
                 }
-                if !policy.ports.is_empty() {
-                    established.push_str(&format!(
-                        " ct original proto-dst {{ {} }}",
-                        policy
-                            .ports
-                            .iter()
-                            .map(u16::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                if let Some(proto_match) = proto_match {
+                    established.push_str(&format!(" {proto_match}"));
                 }
+                append_policy_ports(&mut established, "dport", &policy.ports);
                 rules.push(format!(
                     "add rule inet vnet forward {established} counter accept comment {}",
                     nft_quote(&format!("policy:{}:established", policy.name))
@@ -1717,17 +1714,10 @@ mod linux {
                 if let Some(proto_ct) = proto_ct {
                     response.push_str(&format!(" ct original protocol {proto_ct}"));
                 }
-                if !policy.ports.is_empty() {
-                    response.push_str(&format!(
-                        " ct original proto-dst {{ {} }}",
-                        policy
-                            .ports
-                            .iter()
-                            .map(u16::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                if let Some(proto_match) = proto_match {
+                    response.push_str(&format!(" {proto_match}"));
                 }
+                append_policy_ports(&mut response, "sport", &policy.ports);
                 rules.push(format!(
                     "add rule inet vnet forward {response} counter accept comment {}",
                     nft_quote(&format!("policy:{}:reply", policy.name))
@@ -1739,22 +1729,24 @@ mod linux {
                 if let Some(proto_ct) = proto_ct {
                     related.push_str(&format!(" ct original protocol {proto_ct}"));
                 }
-                if !policy.ports.is_empty() {
-                    related.push_str(&format!(
-                        " ct original proto-dst {{ {} }}",
-                        policy
-                            .ports
-                            .iter()
-                            .map(u16::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
-                }
                 rules.push(format!(
                     "add rule inet vnet forward {related} counter accept comment {}",
                     nft_quote(&format!("policy:{}:related", policy.name))
                 ));
             }
+        }
+    }
+
+    fn append_policy_ports(selector: &mut String, direction: &str, ports: &[u16]) {
+        if !ports.is_empty() {
+            selector.push_str(&format!(
+                " {direction} {{ {} }}",
+                ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
         }
     }
 
@@ -1886,6 +1878,8 @@ mod linux {
                     "add rule inet vnet forward ct state new {selector} counter accept comment {}",
                     nft_quote(&name)
                 ));
+                // As above, packet-level ports preserve policy without relying
+                // on nftables conntrack port selectors.
                 let mut established = format!(
                     "ct state established ct direction original ct original {family} saddr {} ct original {family} daddr {}",
                     source.cidr, destination.cidr
@@ -1893,17 +1887,10 @@ mod linux {
                 if let Some(proto) = protocol_ct {
                     established.push_str(&format!(" ct original protocol {proto}"));
                 }
-                if !policy.ports.is_empty() {
-                    established.push_str(&format!(
-                        " ct original proto-dst {{ {} }}",
-                        policy
-                            .ports
-                            .iter()
-                            .map(u16::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                if let Some(proto) = protocol_match {
+                    established.push_str(&format!(" {proto}"));
                 }
+                append_policy_ports(&mut established, "dport", &policy.ports);
                 rules.push(format!(
                     "add rule inet vnet forward {established} counter accept comment {}",
                     nft_quote(&format!("{name}:established"))
@@ -1915,17 +1902,10 @@ mod linux {
                 if let Some(proto) = protocol_ct {
                     response.push_str(&format!(" ct original protocol {proto}"));
                 }
-                if !policy.ports.is_empty() {
-                    response.push_str(&format!(
-                        " ct original proto-dst {{ {} }}",
-                        policy
-                            .ports
-                            .iter()
-                            .map(u16::to_string)
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ));
+                if let Some(proto) = protocol_match {
+                    response.push_str(&format!(" {proto}"));
                 }
+                append_policy_ports(&mut response, "sport", &policy.ports);
                 rules.push(format!(
                     "add rule inet vnet forward {response} counter accept comment {}",
                     nft_quote(&format!("{name}:reply"))
@@ -3084,6 +3064,12 @@ exec "$@""#,
             assert!(script.contains("counter accept comment \"policy:web:established\""));
             assert!(script.contains("counter accept comment \"policy:web:reply\""));
             assert!(script.contains("counter accept comment \"policy:web:related\""));
+            assert!(script.contains(
+                "ct state new ip saddr 10.211.1.0/24 ip daddr 10.211.1.0/24 tcp dport { 443 }"
+            ));
+            assert!(script.contains("ct state established ct direction original ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 ct original protocol tcp tcp dport { 443 }"));
+            assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 ct original protocol tcp tcp sport { 443 }"));
+            assert!(!script.contains("ct original proto-dst"));
             assert!(script.contains("counter drop comment \"policy:blocked\""));
         }
 
