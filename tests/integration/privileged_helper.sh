@@ -151,6 +151,8 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 chmod 755 "$tmp"
+install -o root -g root -m 755 "$cli_bin" "$tmp/vnet"
+cli_bin="$tmp/vnet"
 install -o root -g root -m 644 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$tmp/helper_workload.py"
 router_ns="$(router_namespace "$network")"
 remote_router="$(router_namespace "$remote_network")"
