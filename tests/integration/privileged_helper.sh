@@ -8,6 +8,12 @@ fi
 
 cli_bin="${1:-target/debug/vnet}"
 helper_bin="${2:-target/debug/vnet-helper}"
+if [[ "$cli_bin" != /* ]]; then
+  cli_bin="$PWD/$cli_bin"
+fi
+if [[ "$helper_bin" != /* ]]; then
+  helper_bin="$PWD/$helper_bin"
+fi
 for binary in "$cli_bin" "$helper_bin"; do
   [[ -x "$binary" ]] || { echo "binary is missing or not executable: $binary" >&2; exit 2; }
 done
