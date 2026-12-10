@@ -710,12 +710,22 @@ fn reconcile_local_with_helper(
     ) {
         Ok(_) => {}
         Err(error) if root_fallback_allowed(&error, effective_uid()) => {
-            reconcile_local_direct(
+            audit_local_action(
                 store,
-                publisher,
+                vnet_controller::LocalAuditOperation::NetworkReconcile,
                 network,
-                expected_revision,
-                &expected_status,
+                vnet_controller::LocalAuditOutcome::Applied,
+                vnet_controller::LocalAuditOutcome::Failed,
+                || {
+                    reconcile_local_direct(
+                        store,
+                        publisher,
+                        network,
+                        expected_revision,
+                        &expected_status,
+                    )
+                },
+                |_| Some(expected_revision),
             )?;
         }
         Err(error) => return Err(error.into()),
@@ -1093,6 +1103,82 @@ fn read_config(path: &PathBuf) -> Result<NetworkConfig> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     toml::from_str(&text).with_context(|| format!("parse {}", path.display()))
 }
+
+fn audit_local_mutation<T>(
+    store: &Store,
+    operation: vnet_controller::LocalAuditOperation,
+    target: &str,
+    action: impl FnOnce() -> Result<T>,
+    revision: impl FnOnce(&T) -> Option<i64>,
+) -> Result<T> {
+    audit_local_action(
+        store,
+        operation,
+        target,
+        vnet_controller::LocalAuditOutcome::Accepted,
+        vnet_controller::LocalAuditOutcome::Rejected,
+        action,
+        revision,
+    )
+}
+
+fn audit_local_action<T>(
+    store: &Store,
+    operation: vnet_controller::LocalAuditOperation,
+    target: &str,
+    success_outcome: vnet_controller::LocalAuditOutcome,
+    failure_outcome: vnet_controller::LocalAuditOutcome,
+    action: impl FnOnce() -> Result<T>,
+    revision: impl FnOnce(&T) -> Option<i64>,
+) -> Result<T> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let now = || -> Result<i64> {
+        Ok(i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .context("system clock is before the Unix epoch")?
+                .as_secs(),
+        )?)
+    };
+    let occurred_at = now()?;
+    let request_id = format!(
+        "cli-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_nanos()
+    );
+    let event = vnet_controller::LocalAuditEvent {
+        occurred_at,
+        request_id,
+        actor_uid: effective_uid(),
+        operation,
+        target: target.to_owned(),
+    };
+    let event_id = store.record_local_audit_start(&event)?;
+    let result = action();
+    let (outcome, applied_revision) = match &result {
+        Ok(value) => (success_outcome, revision(value)),
+        Err(_) => (failure_outcome, None),
+    };
+    let completion = store
+        .complete_local_audit_event(event_id, now()?, outcome, applied_revision)
+        .map_err(anyhow::Error::from);
+    match (result, completion) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => {
+            Err(error
+                .context("local mutation completed but its audit result could not be persisted"))
+        }
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(audit_error)) => Err(error.context(format!(
+            "the rejected mutation's audit result could not be persisted: {audit_error:#}"
+        ))),
+    }
+}
+
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let identity_db = identity_database(&cli);
@@ -1128,7 +1214,15 @@ fn main() -> Result<ExitCode> {
                 cli.publication_lock_gid,
             )?;
             let network = c.network.name.clone();
-            let result = publisher.mutate_network(&store, &network, || Ok(store.apply(&c)?))?;
+            let result = publisher.mutate_network(&store, &network, || {
+                audit_local_mutation(
+                    &store,
+                    vnet_controller::LocalAuditOperation::NetworkApply,
+                    &network,
+                    || Ok(store.apply(&c)?),
+                    |result| Some(result.revision),
+                )
+            })?;
             if publisher.identity.is_none() {
                 reconcile_local_with_helper(
                     &store,
@@ -1381,7 +1475,13 @@ fn main() -> Result<ExitCode> {
             )?;
             let remote_authority = publisher.identity.is_some();
             let removal = publisher.publish_after_network_mutation(&store, &name, || {
-                Ok(store.request_network_removal(&name)?)
+                audit_local_mutation(
+                    &store,
+                    vnet_controller::LocalAuditOperation::NetworkDelete,
+                    &name,
+                    || Ok(store.request_network_removal(&name)?),
+                    |removed| Some(removed.revision),
+                )
             })?;
             if remote_authority {
                 println!("published removal for network {name}");
@@ -1413,7 +1513,19 @@ fn main() -> Result<ExitCode> {
                         cli.publication_lock_gid,
                     )?;
                     let endpoint = publisher.mutate_network(&store, &network, || {
-                        Ok(store.create_endpoint(&network, &subnet, &name)?)
+                        audit_local_mutation(
+                            &store,
+                            vnet_controller::LocalAuditOperation::EndpointCreate,
+                            &format!("{network}/{name}"),
+                            || Ok(store.create_endpoint(&network, &subnet, &name)?),
+                            |endpoint| {
+                                store
+                                    .desired_state(&endpoint.network)
+                                    .ok()
+                                    .flatten()
+                                    .map(|state| state.revision())
+                            },
+                        )
                     })?;
                     if publisher.identity.is_none() {
                         let revision = present_network_revision(&store, &network)?;
@@ -1467,7 +1579,19 @@ fn main() -> Result<ExitCode> {
                         cli.publication_lock_gid,
                     )?;
                     publisher.publish_after_network_mutation(&store, &network, || {
-                        Ok(store.request_endpoint_removal(&network, &name)?)
+                        audit_local_mutation(
+                            &store,
+                            vnet_controller::LocalAuditOperation::EndpointDelete,
+                            &format!("{network}/{name}"),
+                            || Ok(store.request_endpoint_removal(&network, &name)?),
+                            |endpoint| {
+                                store
+                                    .desired_state(&endpoint.network)
+                                    .ok()
+                                    .flatten()
+                                    .map(|state| state.revision())
+                            },
+                        )
                     })?;
                     if publisher.identity.is_none() {
                         reconcile_local_with_helper(
@@ -1670,6 +1794,77 @@ mod tests {
     use ipnet::IpNet;
     use std::str::FromStr;
     use vnet_core::{GatewaySpec, NetworkSpec, PolicyAction, PolicySpec, SubnetSpec};
+
+    #[test]
+    fn local_mutation_rejections_are_recorded_with_the_os_actor() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-cli-local-audit-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let store = Store::open(&path).unwrap();
+        let result = audit_local_mutation(
+            &store,
+            vnet_controller::LocalAuditOperation::EndpointCreate,
+            "blue/web",
+            || anyhow::bail!("simulated allocation rejection"),
+            |_: &()| None,
+        );
+        assert!(result.is_err());
+        let events = store.audit_events(None, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].source, vnet_controller::AuditSource::Cli);
+        assert_eq!(events[0].actor_uid, Some(effective_uid()));
+        assert_eq!(
+            events[0].operation,
+            Some(vnet_controller::LocalAuditOperation::EndpointCreate)
+        );
+        assert_eq!(
+            events[0].outcome,
+            Some(vnet_controller::LocalAuditOutcome::Rejected)
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn accepted_local_mutations_record_the_committed_revision() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-cli-local-audit-accepted-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let store = Store::open(&path).unwrap();
+        let revision = audit_local_mutation(
+            &store,
+            vnet_controller::LocalAuditOperation::NetworkApply,
+            "blue",
+            || Ok(7_i64),
+            |revision| Some(*revision),
+        )
+        .unwrap();
+        assert_eq!(revision, 7);
+        let event = &store.audit_events(None, 10).unwrap()[0];
+        assert_eq!(
+            event.outcome,
+            Some(vnet_controller::LocalAuditOutcome::Accepted)
+        );
+        assert_eq!(event.revision, Some(7));
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
 
     #[test]
     fn local_doctor_allows_missing_optional_kernel_features() {

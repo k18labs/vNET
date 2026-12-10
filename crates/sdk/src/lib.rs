@@ -14,7 +14,43 @@ pub struct Revisioned<T> {
     pub revision: i64,
 }
 
-/// One persisted record of an authenticated management mutation.
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditSource {
+    #[default]
+    Http,
+    Cli,
+    Helper,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub enum LocalAuditOperation {
+    #[serde(rename = "network.apply")]
+    NetworkApply,
+    #[serde(rename = "network.delete")]
+    NetworkDelete,
+    #[serde(rename = "endpoint.create")]
+    EndpointCreate,
+    #[serde(rename = "endpoint.delete")]
+    EndpointDelete,
+    #[serde(rename = "endpoint.cleanup")]
+    EndpointCleanup,
+    #[serde(rename = "network.reconcile")]
+    NetworkReconcile,
+    #[serde(rename = "overlay.reconcile")]
+    OverlayReconcile,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalAuditOutcome {
+    Accepted,
+    Rejected,
+    Applied,
+    Failed,
+}
+
+/// One persisted HTTP or local administrator operation.
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditEvent {
@@ -22,10 +58,20 @@ pub struct AuditEvent {
     pub occurred_at: i64,
     pub completed_at: Option<i64>,
     pub request_id: String,
-    pub actor_fingerprint: String,
-    pub method: String,
+    pub actor_fingerprint: Option<String>,
+    pub method: Option<String>,
     pub target: String,
     pub response_status: Option<u16>,
+    #[serde(default)]
+    pub source: AuditSource,
+    #[serde(default)]
+    pub actor_uid: Option<u32>,
+    #[serde(default)]
+    pub operation: Option<LocalAuditOperation>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+    #[serde(default)]
+    pub outcome: Option<LocalAuditOutcome>,
 }
 
 /// A page of newest-first audit events and the cursor for the preceding page.

@@ -242,7 +242,53 @@ pub struct NodeAuthorityStatus {
     pub last_report: Option<(AgentStatusReport, i64)>,
 }
 
-/// A bounded, durable record of an authenticated management API mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AuditSource {
+    Http,
+    Cli,
+    Helper,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LocalAuditOperation {
+    #[serde(rename = "network.apply")]
+    NetworkApply,
+    #[serde(rename = "network.delete")]
+    NetworkDelete,
+    #[serde(rename = "endpoint.create")]
+    EndpointCreate,
+    #[serde(rename = "endpoint.delete")]
+    EndpointDelete,
+    #[serde(rename = "endpoint.cleanup")]
+    EndpointCleanup,
+    #[serde(rename = "network.reconcile")]
+    NetworkReconcile,
+    #[serde(rename = "overlay.reconcile")]
+    OverlayReconcile,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LocalAuditOutcome {
+    Accepted,
+    Rejected,
+    Applied,
+    Failed,
+}
+
+/// Bounded administrative metadata only; never include argv, environment, or secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalAuditEvent {
+    pub occurred_at: i64,
+    pub request_id: String,
+    pub actor_uid: u32,
+    pub operation: LocalAuditOperation,
+    /// A validated network name or network/endpoint pair.
+    pub target: String,
+}
+
+/// A bounded, durable record of an HTTP or local administrator operation.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditEvent {
@@ -250,13 +296,121 @@ pub struct AuditEvent {
     pub occurred_at: i64,
     pub completed_at: Option<i64>,
     pub request_id: String,
-    pub actor_fingerprint: String,
-    pub method: String,
+    pub actor_fingerprint: Option<String>,
+    pub method: Option<String>,
     pub target: String,
     pub response_status: Option<u16>,
+    pub source: AuditSource,
+    pub actor_uid: Option<u32>,
+    pub operation: Option<LocalAuditOperation>,
+    pub revision: Option<i64>,
+    pub outcome: Option<LocalAuditOutcome>,
 }
 
 const MAX_AUDIT_EVENTS: i64 = 10_000;
+
+const CREATE_AUDIT_EVENTS: &str = "CREATE TABLE audit_events(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at INTEGER NOT NULL,
+    completed_at INTEGER,
+    request_id TEXT NOT NULL,
+    actor_fingerprint TEXT,
+    method TEXT,
+    target TEXT NOT NULL,
+    response_status INTEGER,
+    source TEXT NOT NULL DEFAULT 'http' CHECK(source IN ('http','cli','helper')),
+    actor_uid INTEGER CHECK(actor_uid BETWEEN 0 AND 4294967295),
+    operation TEXT CHECK(operation IN ('network.apply','network.delete','endpoint.create','endpoint.delete','endpoint.cleanup','network.reconcile','overlay.reconcile')),
+    revision INTEGER CHECK(revision >= 0),
+    outcome TEXT CHECK(outcome IN ('accepted','rejected','applied','failed')),
+    CHECK((source='http' AND actor_fingerprint IS NOT NULL AND method IS NOT NULL
+        AND actor_uid IS NULL AND operation IS NULL AND revision IS NULL AND outcome IS NULL)
+        OR (source IN ('cli','helper') AND actor_uid IS NOT NULL AND operation IS NOT NULL
+        AND actor_fingerprint IS NULL AND method IS NULL AND response_status IS NULL
+        AND ((completed_at IS NULL AND outcome IS NULL AND revision IS NULL)
+            OR (completed_at IS NOT NULL AND outcome IS NOT NULL))))
+)";
+
+fn migrate_audit_events(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='audit_events')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        tx.execute_batch(CREATE_AUDIT_EVENTS)?;
+        return Ok(());
+    }
+    let migrated: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit_events') WHERE name='source')",
+        [],
+        |row| row.get(0),
+    )?;
+    if migrated {
+        return Ok(());
+    }
+    let sequence: Option<i64> = tx
+        .query_row(
+            "SELECT seq FROM sqlite_sequence WHERE name='audit_events'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    tx.execute_batch("ALTER TABLE audit_events RENAME TO previous_audit_events")?;
+    tx.execute_batch(CREATE_AUDIT_EVENTS)?;
+    tx.execute_batch("INSERT INTO audit_events(id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status)
+        SELECT id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status FROM previous_audit_events;
+        DROP TABLE previous_audit_events;")?;
+    // AUTOINCREMENT must also remember deleted IDs, not only the copied rows.
+    if let Some(sequence) = sequence
+        && tx.execute(
+            "UPDATE sqlite_sequence SET seq=MAX(seq,?1) WHERE name='audit_events'",
+            [sequence],
+        )? == 0
+    {
+        tx.execute(
+            "INSERT INTO sqlite_sequence(name,seq) VALUES('audit_events',?1)",
+            [sequence],
+        )?;
+    }
+    Ok(())
+}
+
+fn audit_enum_text(value: impl serde::Serialize) -> Result<String, StoreError> {
+    serde_json::to_value(value)
+        .map_err(|error| StoreError::Stored(error.to_string()))?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| StoreError::Stored("invalid audit enum".into()))
+}
+
+fn audit_enum_column<T: serde::de::DeserializeOwned>(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<T> {
+    let value: String = row.get(index)?;
+    serde_json::from_value(serde_json::Value::String(value)).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(
+            index,
+            rusqlite::types::Type::Text,
+            Box::new(error),
+        )
+    })
+}
+
+fn trim_audit_events(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let cutoff: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM audit_events ORDER BY id DESC LIMIT 1 OFFSET ?1",
+            [MAX_AUDIT_EVENTS - 1],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if let Some(cutoff) = cutoff {
+        tx.execute("DELETE FROM audit_events WHERE id<?1", [cutoff])?;
+    }
+    Ok(())
+}
 
 pub const MAX_AUTHORITY_LEASE_SECONDS: u32 = 24 * 60 * 60;
 pub const AUTHORITY_GRANTS_PER_ASSIGNMENT: i64 = 256;
@@ -406,8 +560,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0), PRIMARY KEY(node,network));
             CREATE TABLE IF NOT EXISTS authority_snapshots(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, controller TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(node,network,revision));
             CREATE TABLE IF NOT EXISTS authority_grants(grant_id INTEGER PRIMARY KEY, challenge TEXT NOT NULL, node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, issued_at INTEGER NOT NULL, UNIQUE(node,network,challenge), FOREIGN KEY(node,network,revision) REFERENCES authority_snapshots(node,network,revision));
-            CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);
-            CREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL, completed_at INTEGER, request_id TEXT NOT NULL, actor_fingerprint TEXT NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, response_status INTEGER);")?;
+            CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);")?;
+        migrate_audit_events(&tx)?;
         tx.execute_batch(CREATE_RUN_SESSIONS)?;
         migrate_endpoint_attachment(&tx)?;
         // Keep the Docker mapping after its endpoint moves to the tombstone
@@ -939,16 +1093,7 @@ impl Store {
             params![occurred_at, request_id, actor_fingerprint, method, target],
         )?;
         let id = tx.last_insert_rowid();
-        let cutoff: Option<i64> = tx
-            .query_row(
-                "SELECT id FROM audit_events ORDER BY id DESC LIMIT 1 OFFSET ?1",
-                [MAX_AUDIT_EVENTS - 1],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(cutoff) = cutoff {
-            tx.execute("DELETE FROM audit_events WHERE id<?1", [cutoff])?;
-        }
+        trim_audit_events(&tx)?;
         tx.commit()?;
         Ok(id)
     }
@@ -966,11 +1111,86 @@ impl Store {
         let guard = self.0.lock().expect("database mutex poisoned");
         let changed = guard.execute(
             "UPDATE audit_events SET completed_at=?2,response_status=?3
-             WHERE id=?1 AND completed_at IS NULL",
+             WHERE id=?1 AND source='http' AND completed_at IS NULL",
             params![id, completed_at, response_status],
         )?;
         if changed != 1 {
             return Err(StoreError::NotFound(format!("audit event {id}")));
+        }
+        Ok(())
+    }
+
+    /// Persist a CLI mutation attempt before desired state or the dataplane changes.
+    pub fn record_local_audit_start(&self, event: &LocalAuditEvent) -> Result<i64, StoreError> {
+        self.record_unix_audit_start(event, AuditSource::Cli)
+    }
+
+    /// The helper must obtain actor_uid from its authenticated Unix peer.
+    pub fn record_helper_audit_start(&self, event: &LocalAuditEvent) -> Result<i64, StoreError> {
+        self.record_unix_audit_start(event, AuditSource::Helper)
+    }
+
+    fn record_unix_audit_start(
+        &self,
+        event: &LocalAuditEvent,
+        source: AuditSource,
+    ) -> Result<i64, StoreError> {
+        if event.occurred_at <= 0
+            || event.request_id.is_empty()
+            || event.request_id.len() > 128
+            || !event.request_id.bytes().all(|byte| byte.is_ascii_graphic())
+            || event.target.is_empty()
+            || event.target.len() > 127
+        {
+            return Err(StoreError::Stored("invalid local audit event".into()));
+        }
+        let names = event.target.split('/').collect::<Vec<_>>();
+        if names.len() > 2
+            || names
+                .iter()
+                .any(|name| vnet_core::validate_name(name).is_err())
+        {
+            return Err(StoreError::Stored("invalid local audit target".into()));
+        }
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO audit_events(occurred_at,request_id,target,source,actor_uid,operation)
+            VALUES(?1,?2,?3,?4,?5,?6)",
+            params![
+                event.occurred_at,
+                event.request_id,
+                event.target,
+                audit_enum_text(source)?,
+                event.actor_uid,
+                audit_enum_text(event.operation)?
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        trim_audit_events(&tx)?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Complete a local attempt once; persistence and deployment use distinct outcomes.
+    pub fn complete_local_audit_event(
+        &self,
+        id: i64,
+        completed_at: i64,
+        outcome: LocalAuditOutcome,
+        revision: Option<i64>,
+    ) -> Result<(), StoreError> {
+        if id <= 0 || completed_at <= 0 || revision.is_some_and(|revision| revision < 0) {
+            return Err(StoreError::Stored("invalid local audit completion".into()));
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let changed = guard.execute("UPDATE audit_events SET completed_at=?2,outcome=?3,revision=?4
+            WHERE id=?1 AND source IN ('cli','helper') AND completed_at IS NULL AND occurred_at<=?2",
+            params![id,completed_at,audit_enum_text(outcome)?,revision])?;
+        if changed != 1 {
+            return Err(StoreError::NotFound(format!(
+                "incomplete local audit event {id}"
+            )));
         }
         Ok(())
     }
@@ -986,7 +1206,7 @@ impl Store {
         }
         let guard = self.0.lock().expect("database mutex poisoned");
         let mut stmt = guard.prepare(
-            "SELECT id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status
+            "SELECT id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status,source,actor_uid,operation,revision,outcome
              FROM audit_events WHERE (?1 IS NULL OR id<?1) ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![before_id, limit as i64], |row| {
@@ -999,6 +1219,19 @@ impl Store {
                 method: row.get(5)?,
                 target: row.get(6)?,
                 response_status: row.get(7)?,
+                source: audit_enum_column(row, 8)?,
+                actor_uid: row.get(9)?,
+                operation: if row.get::<_, Option<String>>(10)?.is_some() {
+                    Some(audit_enum_column(row, 10)?)
+                } else {
+                    None
+                },
+                revision: row.get(11)?,
+                outcome: if row.get::<_, Option<String>>(12)?.is_some() {
+                    Some(audit_enum_column(row, 12)?)
+                } else {
+                    None
+                },
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -3621,6 +3854,156 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn local_audit_events_record_unix_actor_operation_revision_and_outcome() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-local-audit-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let store = Store::open(&path).unwrap();
+        let event = LocalAuditEvent {
+            occurred_at: 200,
+            request_id: "local-request-1".into(),
+            actor_uid: 1001,
+            operation: LocalAuditOperation::NetworkApply,
+            target: "blue".into(),
+        };
+        let id = store.record_local_audit_start(&event).unwrap();
+        store
+            .complete_local_audit_event(id, 201, LocalAuditOutcome::Accepted, Some(7))
+            .unwrap();
+
+        let events = store.audit_events(None, 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, id);
+        assert_eq!(events[0].source, AuditSource::Cli);
+        assert_eq!(events[0].actor_uid, Some(1001));
+        assert_eq!(events[0].operation, Some(LocalAuditOperation::NetworkApply));
+        assert_eq!(events[0].revision, Some(7));
+        assert_eq!(events[0].outcome, Some(LocalAuditOutcome::Accepted));
+        assert_eq!(events[0].actor_fingerprint, None);
+        assert_eq!(events[0].method, None);
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn legacy_audit_migration_preserves_pending_rows_and_deleted_id_watermark() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL, completed_at INTEGER, request_id TEXT NOT NULL, actor_fingerprint TEXT NOT NULL, method TEXT NOT NULL, target TEXT NOT NULL, response_status INTEGER);
+            INSERT INTO audit_events VALUES(4,100,101,'complete','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','POST','/v1/networks',202);
+            INSERT INTO audit_events VALUES(10,102,NULL,'pending','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','DELETE','/v1/networks/blue',NULL);
+            INSERT INTO audit_events VALUES(41,103,NULL,'deleted','cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc','POST','/v1/networks',NULL);
+            DELETE FROM audit_events WHERE id=41;").unwrap();
+        let store = Store::from_connection(conn).unwrap();
+        let events = store.audit_events(None, 10).unwrap();
+        assert_eq!(
+            events.iter().map(|event| event.id).collect::<Vec<_>>(),
+            [10, 4]
+        );
+        assert_eq!(events[0].source, AuditSource::Http);
+        assert_eq!(events[0].completed_at, None);
+        assert_eq!(events[0].method.as_deref(), Some("DELETE"));
+        assert_eq!(events[1].response_status, Some(202));
+        assert_eq!(events[1].actor_uid, None);
+        assert_eq!(events[1].operation, None);
+        let id = store
+            .record_local_audit_start(&LocalAuditEvent {
+                occurred_at: 200,
+                request_id: "new-local".into(),
+                actor_uid: 0,
+                operation: LocalAuditOperation::EndpointDelete,
+                target: "blue/worker".into(),
+            })
+            .unwrap();
+        assert_eq!(id, 42);
+        store.complete_audit_event(10, 202, 204).unwrap();
+        let conn = Arc::try_unwrap(store.0).unwrap().into_inner().unwrap();
+        let reopened = Store::from_connection(conn).unwrap();
+        assert_eq!(reopened.audit_events(None, 10).unwrap()[0].id, 42);
+    }
+
+    #[test]
+    fn local_audit_validation_and_completion_preserve_event_kind_and_first_result() {
+        let store = Store::in_memory().unwrap();
+        let event = LocalAuditEvent {
+            occurred_at: 200,
+            request_id: "local-validation".into(),
+            actor_uid: u32::MAX,
+            operation: LocalAuditOperation::NetworkReconcile,
+            target: "blue".into(),
+        };
+        for target in ["", "blue\nsecret", "/etc/private-key", "Invalid_Name"] {
+            let invalid = LocalAuditEvent {
+                target: target.into(),
+                ..event.clone()
+            };
+            assert!(store.record_local_audit_start(&invalid).is_err());
+        }
+        for request_id in ["", "bad\nrequest"] {
+            let invalid = LocalAuditEvent {
+                request_id: request_id.into(),
+                ..event.clone()
+            };
+            assert!(store.record_local_audit_start(&invalid).is_err());
+        }
+        assert!(
+            store
+                .record_local_audit_start(&LocalAuditEvent {
+                    occurred_at: 0,
+                    ..event.clone()
+                })
+                .is_err()
+        );
+        let local = store.record_helper_audit_start(&event).unwrap();
+        let http = store
+            .record_audit_start(
+                200,
+                "http-validation",
+                &"a".repeat(64),
+                "POST",
+                "/v1/networks",
+            )
+            .unwrap();
+        assert!(store.complete_audit_event(local, 201, 200).is_err());
+        assert!(
+            store
+                .complete_local_audit_event(http, 201, LocalAuditOutcome::Applied, Some(1))
+                .is_err()
+        );
+        assert!(
+            store
+                .complete_local_audit_event(local, 199, LocalAuditOutcome::Applied, Some(1))
+                .is_err()
+        );
+        assert!(
+            store
+                .complete_local_audit_event(local, 201, LocalAuditOutcome::Applied, Some(-1))
+                .is_err()
+        );
+        store
+            .complete_local_audit_event(local, 201, LocalAuditOutcome::Applied, Some(1))
+            .unwrap();
+        assert!(
+            store
+                .complete_local_audit_event(local, 202, LocalAuditOutcome::Failed, None)
+                .is_err()
+        );
+        let events = store.audit_events(None, 10).unwrap();
+        assert_eq!(events[1].source, AuditSource::Helper);
+        assert_eq!(events[1].actor_uid, Some(u32::MAX));
+        assert_eq!(events[1].outcome, Some(LocalAuditOutcome::Applied));
+        assert_eq!(events[1].response_status, None);
+        assert_eq!(events[0].completed_at, None);
     }
 
     #[cfg(unix)]

@@ -2703,6 +2703,8 @@ mod tests {
         assert_eq!(event["target"], "/v1/networks");
         assert_eq!(event["responseStatus"], StatusCode::ACCEPTED.as_u16());
         assert_ne!(event["actorFingerprint"], TOKEN);
+        assert_eq!(event["source"], "http");
+        assert!(event["actorUid"].is_null());
         assert!(event["completedAt"].as_i64().is_some());
     }
 

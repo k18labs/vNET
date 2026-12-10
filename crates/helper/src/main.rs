@@ -26,10 +26,12 @@ mod linux {
             net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
-        time::{Duration, Instant},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use vnet_api::PublicationLock;
-    use vnet_controller::{DesiredState, RunSession, Store};
+    use vnet_controller::{
+        DesiredState, LocalAuditEvent, LocalAuditOperation, LocalAuditOutcome, RunSession, Store,
+    };
     use vnet_core::Endpoint;
     use vnet_dataplane::NetworkWriter;
     use vnet_helper_protocol::{
@@ -304,6 +306,82 @@ mod linux {
     }
 
     impl Service {
+        fn reconcile_audited(
+            &self,
+            actor_uid: u32,
+            request_id: &str,
+            network: &str,
+        ) -> Result<Receipt, ProtocolError> {
+            self.record_audited_reconcile(
+                actor_uid,
+                request_id,
+                network,
+                LocalAuditOperation::NetworkReconcile,
+                || self.reconcile(network),
+            )
+        }
+
+        fn overlay_reconcile_audited(
+            &self,
+            actor_uid: u32,
+            request_id: &str,
+            network: &str,
+        ) -> Result<Receipt, ProtocolError> {
+            self.record_audited_reconcile(
+                actor_uid,
+                request_id,
+                network,
+                LocalAuditOperation::OverlayReconcile,
+                || self.reconcile_overlay(network),
+            )
+        }
+
+        fn record_audited_reconcile(
+            &self,
+            actor_uid: u32,
+            request_id: &str,
+            network: &str,
+            operation: LocalAuditOperation,
+            action: impl FnOnce() -> Result<Receipt, ProtocolError>,
+        ) -> Result<Receipt, ProtocolError> {
+            let occurred_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| ProtocolError::Internal)?
+                .as_secs();
+            let event = LocalAuditEvent {
+                occurred_at: i64::try_from(occurred_at).map_err(|_| ProtocolError::Internal)?,
+                request_id: request_id.to_owned(),
+                actor_uid,
+                operation,
+                target: network.to_owned(),
+            };
+            let event_id = self
+                .store
+                .record_helper_audit_start(&event)
+                .map_err(|_| ProtocolError::Internal)?;
+            let result = action();
+            let completed_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+                .unwrap_or_default();
+            let (outcome, revision) = match &result {
+                Ok(receipt) => (LocalAuditOutcome::Applied, Some(receipt.revision)),
+                Err(_) => (LocalAuditOutcome::Failed, None),
+            };
+            if self
+                .store
+                .complete_local_audit_event(event_id, completed_at, outcome, revision)
+                .is_err()
+            {
+                eprintln!("vnet-helper could not complete reconciliation audit event {event_id}");
+                if result.is_ok() {
+                    return Err(ProtocolError::Internal);
+                }
+            }
+            result
+        }
+
         fn reconcile(&self, network: &str) -> Result<Receipt, ProtocolError> {
             #[cfg(test)]
             if self.skip_dataplane_reconcile {
@@ -715,6 +793,12 @@ mod linux {
                     );
                 }
             };
+            let actor_uid = peer
+                .as_ref()
+                .expect("peer authentication checked")
+                .credentials()
+                .0;
+            let request_id = request.request_id.clone();
             let result = if request.version != VERSION {
                 Err(ProtocolError::UnsupportedVersion)
             } else if !valid_request_id(&request.request_id) {
@@ -722,10 +806,10 @@ mod linux {
             } else {
                 match request.operation {
                     Operation::ReconcileNetwork { network } if valid_network(&network) => {
-                        self.reconcile(&network)
+                        self.reconcile_audited(actor_uid, &request_id, &network)
                     }
                     Operation::ReconcileOverlay { network } if valid_network(&network) => {
-                        self.reconcile_overlay(&network)
+                        self.overlay_reconcile_audited(actor_uid, &request_id, &network)
                     }
                     _ => Err(ProtocolError::InvalidRequest),
                 }
@@ -1036,6 +1120,49 @@ mod linux {
             assert!(valid_network("blue-net"));
             assert!(!valid_network("../etc"));
             assert!(!valid_network(""));
+        }
+
+        #[test]
+        fn helper_reconciliation_audit_uses_authenticated_uid_and_request_id() {
+            let store = Store::in_memory().unwrap();
+            store.apply(&network_config("blue")).unwrap();
+            let service = Service {
+                store: store.clone(),
+                publication: PublicationLock::default(),
+                identity_store: None,
+                overlays: Vec::new(),
+                workload_slots: Default::default(),
+                skip_dataplane_reconcile: true,
+            };
+            let result = service.reconcile_audited(1001, "request-helper-1", "blue");
+            assert_eq!(result.unwrap().revision, 1);
+            let events = store.audit_events(None, 10).unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].source, vnet_controller::AuditSource::Helper);
+            assert_eq!(events[0].actor_uid, Some(1001));
+            assert_eq!(events[0].request_id, "request-helper-1");
+            assert_eq!(
+                events[0].operation,
+                Some(vnet_controller::LocalAuditOperation::NetworkReconcile)
+            );
+            assert_eq!(
+                events[0].outcome,
+                Some(vnet_controller::LocalAuditOutcome::Applied)
+            );
+            assert_eq!(events[0].revision, Some(1));
+            assert!(
+                service
+                    .reconcile_audited(1001, "request-helper-2", "missing")
+                    .is_err()
+            );
+            let events = store.audit_events(None, 10).unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0].request_id, "request-helper-2");
+            assert_eq!(
+                events[0].outcome,
+                Some(vnet_controller::LocalAuditOutcome::Failed)
+            );
+            assert_eq!(events[0].revision, None);
         }
 
         #[test]

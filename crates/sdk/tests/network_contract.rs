@@ -67,9 +67,10 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
     assert_eq!(updated.revision, 3);
     let audit = client.audit_events(None, Some(1)).await.unwrap();
     assert_eq!(audit.items.len(), 1);
-    assert_eq!(audit.items[0].method, "POST");
+    assert_eq!(audit.items[0].method.as_deref(), Some("POST"));
     assert_eq!(audit.items[0].target, "/v1/networks");
-    assert_eq!(audit.items[0].actor_fingerprint.len(), 64);
+    assert_eq!(audit.items[0].actor_fingerprint.as_ref().unwrap().len(), 64);
+    assert_eq!(audit.items[0].source, vnet_sdk::AuditSource::Http);
     let cursor = audit
         .next_cursor
         .expect("an older mutation must have a cursor");
