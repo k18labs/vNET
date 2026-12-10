@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+vnet-dataplane = { path = "../dataplane" }
 base64 = "0.22"
 ipnet.workspace = true
 serde.workspace = true

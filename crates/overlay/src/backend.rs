@@ -146,11 +146,11 @@ impl LinuxBackend {
     }
     fn command_in(namespace: Option<&str>, program: &str) -> Command {
         if let Some(namespace) = namespace {
-            let mut command = Command::new("ip");
+            let mut command = vnet_dataplane::network_command("ip");
             command.args(["netns", "exec", namespace, program]);
             command
         } else {
-            Command::new(program)
+            vnet_dataplane::network_command(program)
         }
     }
     fn command(context: &OverlayContext, program: &str) -> Command {

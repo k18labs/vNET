@@ -19,18 +19,44 @@ mod trampoline;
 fn main() -> std::io::Result<()> {
     use std::{
         fs::{self, File},
-        os::unix::{fs::PermissionsExt, net::UnixListener},
+        os::unix::{
+            fs::{MetadataExt, PermissionsExt},
+            net::UnixListener,
+        },
         path::PathBuf,
         process::{Command, Stdio},
     };
     use vnet_helper_protocol::RunWorkload;
+    use vnet_overlay::{Backend, InterfaceName, LinuxBackend, NamespaceName, OverlayContext};
 
     if trampoline::internal_mode() {
         return trampoline::enter();
     }
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() != Some(std::ffi::OsStr::new("--privileged")) {
+    let mode = args.next();
+    vnet_dataplane::restrict_helper_utilities();
+    if mode.as_deref() == Some(std::ffi::OsStr::new("--create-test-netns")) {
+        let status = vnet_dataplane::network_command("/usr/sbin/ip")
+            .args(["netns", "add"])
+            .arg(args.next().unwrap())
+            .status()?;
+        assert!(status.success());
         return Ok(());
+    }
+    if mode.as_deref() != Some(std::ffi::OsStr::new("--privileged")) {
+        return Ok(());
+    }
+    let runtime = fs::metadata(std::env::var_os("RUNTIME_DIRECTORY").unwrap())?;
+    assert_eq!(
+        (runtime.uid(), runtime.gid(), runtime.mode() & 0o7777),
+        (0, unsafe { libc::getegid() }, 0o750)
+    );
+    // Both direct and ip-netns-exec overlay commands must reach the ip shim
+    // with precisely the original networking capabilities.
+    for ns in [None, Some(NamespaceName::new("capability-probe").unwrap())] {
+        let context = OverlayContext::new(InterfaceName::new("probe").unwrap(), ns, 254);
+        let mtu = LinuxBackend::new().underlay_mtu(&context, "192.0.2.1:80".parse().unwrap())?;
+        assert_eq!(mtu, Some(1400));
     }
     let directory = PathBuf::from(args.next().unwrap());
     let namespace = File::open(args.next().unwrap())?;

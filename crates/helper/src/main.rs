@@ -677,6 +677,7 @@ mod linux {
         if crate::trampoline::internal_mode() {
             return crate::trampoline::enter();
         }
+        vnet_dataplane::restrict_helper_utilities();
         // Keep SQLite WAL/SHM sidecars writable by the trusted operator group,
         // while preventing access by other local users. The DB parent is setgid.
         unsafe {

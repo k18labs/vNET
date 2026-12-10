@@ -10,6 +10,11 @@ use std::process::Command;
 use thiserror::Error;
 use vnet_core::{Endpoint, NetworkConfig};
 
+mod utility_command;
+pub use utility_command::network_command;
+#[cfg(target_os = "linux")]
+pub use utility_command::restrict_helper_utilities;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Diagnostic {
     pub component: &'static str,
@@ -698,7 +703,7 @@ mod linux {
     }
 
     pub(super) fn checked(program: &str, args: &[&str]) -> Result<Output, DataplaneError> {
-        let output = Command::new(program).args(args).output().map_err(|e| {
+        let output = network_command(program).args(args).output().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
                 DataplaneError::MissingCommand(program.into())
             } else {
@@ -734,7 +739,7 @@ mod linux {
         args: &[&str],
         input: impl FnOnce() -> Result<T, DataplaneError>,
     ) -> Result<Output, DataplaneError> {
-        let mut child = Command::new(program)
+        let mut child = network_command(program)
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -787,7 +792,7 @@ mod linux {
     }
 
     pub(super) fn ns_exists(name: &str) -> bool {
-        Command::new("ip")
+        network_command("ip")
             .args(["netns", "list"])
             .output()
             .ok()
@@ -800,10 +805,10 @@ mod linux {
 
     fn link_exists(namespace: Option<&str>, name: &str) -> bool {
         let output = match namespace {
-            Some(ns) => Command::new("ip")
+            Some(ns) => network_command("ip")
                 .args(["-n", ns, "link", "show", "dev", name])
                 .output(),
-            None => Command::new("ip")
+            None => network_command("ip")
                 .args(["link", "show", "dev", name])
                 .output(),
         };
@@ -1940,6 +1945,19 @@ exec "$@""#,
         use ipnet::IpNet;
         use std::{net::IpAddr, str::FromStr};
         use vnet_core::{NetworkSpec, PolicyAction, PolicySpec, Protocol, SubnetSpec};
+
+        #[test]
+        #[ignore = "requires the packaged helper capability profile and the test ip shim"]
+        fn helper_utility_capabilities() {
+            // The shell harness supplies a trusted ip shim which independently
+            // verifies all five capability sets inside each executed utility.
+            restrict_helper_utilities();
+            checked("ip", &["check"]).unwrap();
+            checked_stdin_with("ip", &["check-stdin"], || Ok("probe")).unwrap();
+            assert!(ns_exists("capability-probe"));
+            assert!(link_exists(None, "probe"));
+            assert!(link_exists(Some("capability-probe"), "probe"));
+        }
 
         fn fixture(network: String) -> (NetworkConfig, Endpoint) {
             let config = NetworkConfig {
