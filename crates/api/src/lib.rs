@@ -45,6 +45,7 @@ pub const MUTATION_LIMIT_PER_MINUTE: u32 = 120;
 pub const ENROLLMENT_LIMIT_PER_MINUTE: u32 = 10;
 const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(5 * 60);
 const IDEMPOTENCY_MAX_ENTRIES: usize = 1024;
+const RATE_LIMIT_MAX_BUCKETS: usize = 4096;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct IdempotencyKey {
@@ -114,8 +115,13 @@ struct RateLimiter(Arc<Mutex<RateLimitState>>);
 
 struct RateLimitState {
     config: RateLimitConfig,
-    mutations: Bucket,
-    enrollments: Bucket,
+    buckets: HashMap<RateLimitKey, Bucket>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct RateLimitKey {
+    principal: [u8; 32],
+    class: LimitClass,
 }
 
 struct Bucket {
@@ -123,36 +129,45 @@ struct Bucket {
     used: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum LimitClass {
     Mutation,
     Enrollment,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RateLimitError {
+    Limited(u64),
+    Capacity,
+}
+
 impl RateLimiter {
     fn new(config: RateLimitConfig) -> Self {
-        let now = Instant::now();
         Self(Arc::new(Mutex::new(RateLimitState {
             config,
-            mutations: Bucket {
-                started: now,
-                used: 0,
-            },
-            enrollments: Bucket {
-                started: now,
-                used: 0,
-            },
+            buckets: HashMap::new(),
         })))
     }
 
-    fn check(&self, class: LimitClass) -> Result<(), u64> {
+    fn check(&self, principal: [u8; 32], class: LimitClass) -> Result<(), RateLimitError> {
         let mut state = self.0.lock().expect("rate limiter mutex poisoned");
         let now = Instant::now();
         let config = state.config;
-        let (bucket, limit) = match class {
-            LimitClass::Mutation => (&mut state.mutations, config.mutation_limit),
-            LimitClass::Enrollment => (&mut state.enrollments, config.enrollment_limit),
+        state
+            .buckets
+            .retain(|_, bucket| now.saturating_duration_since(bucket.started) < config.window);
+        let key = RateLimitKey { principal, class };
+        if !state.buckets.contains_key(&key) && state.buckets.len() >= RATE_LIMIT_MAX_BUCKETS {
+            return Err(RateLimitError::Capacity);
+        }
+        let limit = match class {
+            LimitClass::Mutation => config.mutation_limit,
+            LimitClass::Enrollment => config.enrollment_limit,
         };
+        let bucket = state.buckets.entry(key).or_insert(Bucket {
+            started: now,
+            used: 0,
+        });
         let elapsed = now.saturating_duration_since(bucket.started);
         if elapsed >= config.window {
             bucket.started = now;
@@ -166,7 +181,7 @@ impl RateLimiter {
                 .as_secs()
                 .saturating_add(u64::from(remaining.subsec_nanos() != 0))
                 .max(1);
-            return Err(retry_after);
+            return Err(RateLimitError::Limited(retry_after));
         }
         bucket.used += 1;
         Ok(())
@@ -658,7 +673,8 @@ async fn authorize(
         return authentication_required();
     };
     if access.token.authorizes(supplied) {
-        return authorize_scoped_request(&access, request, next).await;
+        let principal = Sha256::digest(supplied).into();
+        return authorize_scoped_request(&access, request, next, principal).await;
     }
 
     let required = required_scope(request.method(), request.uri().path());
@@ -669,18 +685,19 @@ async fn authorize(
     else {
         return authentication_required();
     };
+    let principal = Sha256::digest(supplied).into();
     if required != AdminScope::NetworkWrite && credential.allows(required) {
-        return authorize_scoped_request(&access, request, next).await;
+        return authorize_scoped_request(&access, request, next, principal).await;
     }
 
     if required == AdminScope::NetworkWrite && credential.allows(AdminScope::NetworkWrite) {
-        return authorize_scoped_request(&access, request, next).await;
+        return authorize_scoped_request(&access, request, next, principal).await;
     }
 
     if required == AdminScope::NetworkWrite {
         match scoped_write_networks(request).await {
             Ok((request, networks)) if credential.allows_network_write(&networks) => {
-                return authorize_scoped_request(&access, request, next).await;
+                return authorize_scoped_request(&access, request, next, principal).await;
             }
             Ok(_) => return insufficient_scope(required),
             Err(response) => return response,
@@ -763,16 +780,15 @@ async fn authorize_scoped_request(
     access: &AccessState,
     request: Request<Body>,
     next: Next,
+    principal: [u8; 32],
 ) -> Response {
     if limit_class(request.method(), request.uri().path()).is_none() {
-        return authorize_scoped_request_inner(access, request, next).await;
+        return authorize_scoped_request_inner(access, request, next, principal).await;
     }
-    let supplied = request
-        .headers()
-        .get(header::AUTHORIZATION)
-        .map(HeaderValue::as_bytes)
-        .unwrap_or_default();
-    let actor_fingerprint = format!("{:x}", Sha256::digest(supplied));
+    let actor_fingerprint = principal
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
     let request_id = request
         .extensions()
         .get::<RequestId>()
@@ -794,7 +810,7 @@ async fn authorize_scoped_request(
                 .into_response();
         }
     };
-    let response = authorize_scoped_request_inner(access, request, next).await;
+    let response = authorize_scoped_request_inner(access, request, next, principal).await;
     if access
         .store
         .complete_audit_event(
@@ -813,6 +829,7 @@ async fn authorize_scoped_request_inner(
     access: &AccessState,
     request: Request<Body>,
     next: Next,
+    principal: [u8; 32],
 ) -> Response {
     if let Some(key) = request.headers().get("idempotency-key").cloned() {
         if limit_class(request.method(), request.uri().path()).is_none() {
@@ -822,19 +839,30 @@ async fn authorize_scoped_request_inner(
                 "Idempotency-Key is accepted only on authenticated mutations",
             );
         }
-        return run_idempotent(access, request, next, key).await;
+        return run_idempotent(access, request, next, key, principal).await;
     }
     if let Some(class) = limit_class(request.method(), request.uri().path())
-        && let Err(retry_after) = access.limiter.check(class)
+        && let Err(error) = access.limiter.check(principal, class)
     {
-        return (
+        return rate_limit_error_response(error);
+    }
+    next.run(request).await
+}
+
+fn rate_limit_error_response(error: RateLimitError) -> Response {
+    match error {
+        RateLimitError::Limited(retry_after) => (
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, retry_after.to_string())],
             Json(serde_json::json!({"error":{"code":"rate_limit_exceeded","message":"authenticated mutation rate limit exceeded"}})),
         )
-            .into_response();
+            .into_response(),
+        RateLimitError::Capacity => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error":{"code":"rate_limit_capacity_exceeded","message":"the active rate-limit bucket capacity is full"}})),
+        )
+            .into_response(),
     }
-    next.run(request).await
 }
 
 async fn run_idempotent(
@@ -842,6 +870,7 @@ async fn run_idempotent(
     request: Request<Body>,
     next: Next,
     supplied_key: HeaderValue,
+    principal: [u8; 32],
 ) -> Response {
     let Some(key) = std::str::from_utf8(supplied_key.as_bytes())
         .ok()
@@ -902,14 +931,9 @@ async fn run_idempotent(
     }
 
     if let Some(class) = limit_class(&parts.method, parts.uri.path())
-        && let Err(retry_after) = access.limiter.check(class)
+        && let Err(error) = access.limiter.check(principal, class)
     {
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, retry_after.to_string())],
-            Json(serde_json::json!({"error":{"code":"rate_limit_exceeded","message":"authenticated mutation rate limit exceeded"}})),
-        )
-            .into_response();
+        return rate_limit_error_response(error);
     }
 
     let response = next
@@ -3262,6 +3286,73 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn one_admin_credential_cannot_exhaust_another_credentials_mutation_quota() {
+        const SCOPED: &str = "network-token-0123456789abcdef012345";
+        let app = build_router(
+            Store::in_memory().unwrap(),
+            Some(IdentityStore::in_memory().unwrap()),
+            ApiToken::new(TOKEN).unwrap(),
+            RateLimitConfig::new(1, 1, std::time::Duration::from_secs(60)).unwrap(),
+            PublicationLock::default(),
+            vec![AdminCredential::new(SCOPED, [AdminScope::NetworkWrite]).unwrap()],
+        );
+        let first = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::ACCEPTED);
+
+        let exhausted = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .header(header::IF_MATCH, "1")
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(exhausted.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let other = app
+            .oneshot(
+                authorized_as(Request::post("/v1/networks"), SCOPED)
+                    .body(Body::from(
+                        r#"{"network":{"name":"staging","cidr":"10.101.0.0/16"},"subnets":[{"name":"app","cidr":"10.101.1.0/24"}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(other.status(), StatusCode::ACCEPTED);
+    }
+
+    #[test]
+    fn rate_limit_bucket_capacity_fails_closed_without_displacing_existing_principals() {
+        let limiter = RateLimiter::new(
+            RateLimitConfig::new(2, 2, std::time::Duration::from_secs(60)).unwrap(),
+        );
+        for index in 0..RATE_LIMIT_MAX_BUCKETS {
+            let mut principal = [0; 32];
+            principal[24..].copy_from_slice(&(index as u64).to_be_bytes());
+            limiter.check(principal, LimitClass::Mutation).unwrap();
+        }
+
+        let mut existing = [0; 32];
+        limiter.check(existing, LimitClass::Mutation).unwrap();
+        existing[0] = 1;
+        assert_eq!(
+            limiter.check(existing, LimitClass::Mutation),
+            Err(RateLimitError::Capacity)
+        );
     }
 
     #[tokio::test]
