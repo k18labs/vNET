@@ -1,5 +1,10 @@
 # Design implementation status
 
+## Release integrity
+
+- Version tags build the Linux `x86_64` release archive twice in isolated Cargo target directories on Ubuntu 24.04; CI requires byte-identical archives and includes a SHA-256 file.
+- GitHub artifact attestations provide build provenance for the archive. Releases remain manually published, and cross-platform reproducibility is not yet covered. See [release artifact instructions](../README.md#release-artifacts).
+
 This file tracks the implementation against [`DESIGN.md`](../DESIGN.md). A checked item means code and verification exist for the stated scope; it does not claim that later roadmap releases are complete.
 
 ## Current milestone

@@ -94,6 +94,10 @@ See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage 
 
 Linux systemd deployment templates and setup guidance are in [deploy](deploy/README.md). An experimental Debian `amd64` package can be built with [packaging/deb](packaging/deb/README.md); signed distribution repositories, broader architecture and distribution coverage, and production hardening remain future work.
 
+### Release artifacts
+
+Pushing a `vMAJOR.MINOR.PATCH` tag runs the pinned Ubuntu 24.04 release build. It builds the Linux `x86_64` archive twice in separate Cargo target directories, requires byte-for-byte identical archives, and publishes the archive and SHA-256 file as workflow artifacts. GitHub generates a build provenance attestation for the archive. Releases are not published automatically. Verify a downloaded artifact with `sha256sum -c vnet-VERSION-linux-x86_64.tar.gz.sha256` and `gh attestation verify vnet-VERSION-linux-x86_64.tar.gz -R k18labs/vNET`. Reproducibility is currently checked only for this Linux `x86_64` artifact on the pinned runner image.
+
 ## Security
 
 Read [SECURITY.md](SECURITY.md) before running the daemon. Encryption does not replace workload authorization. See [implementation status](docs/IMPLEMENTATION_STATUS.md) for limits and verification evidence.

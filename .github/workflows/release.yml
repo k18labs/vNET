@@ -1,0 +1,42 @@
+name: Release artifacts
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  reproducibility:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.93.0
+      - name: Build artifact twice in independent target directories
+        run: |
+          set -euo pipefail
+          export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/build-one" bash scripts/build_release_artifact.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/artifact-one"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/build-two" bash scripts/build_release_artifact.sh "$GITHUB_REF_NAME" "$RUNNER_TEMP/artifact-two"
+          cmp "$RUNNER_TEMP/artifact-one/vnet-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" "$RUNNER_TEMP/artifact-two/vnet-${GITHUB_REF_NAME}-linux-x86_64.tar.gz"
+          cmp "$RUNNER_TEMP/artifact-one/vnet-${GITHUB_REF_NAME}-linux-x86_64.tar.gz.sha256" "$RUNNER_TEMP/artifact-two/vnet-${GITHUB_REF_NAME}-linux-x86_64.tar.gz.sha256"
+          mkdir -p dist
+          cp "$RUNNER_TEMP/artifact-one/"* dist/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vnet-${{ github.ref_name }}-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 90
+      - name: Attest release artifact
+        uses: actions/attest@v4.2.2
+        with:
+          subject-path: dist/vnet-${{ github.ref_name }}-linux-x86_64.tar.gz
