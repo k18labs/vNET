@@ -35,6 +35,18 @@ pub trait Dataplane: Send + Sync {
     fn endpoints_ready(&self, _endpoints: &[Endpoint]) -> bool {
         true
     }
+    fn endpoint_addresses_ready(&self, _config: &NetworkConfig, _endpoints: &[Endpoint]) -> bool {
+        true
+    }
+    fn endpoint_routes_ready(&self, _config: &NetworkConfig, _endpoints: &[Endpoint]) -> bool {
+        true
+    }
+    /// Stable fingerprint of the firewall and forwarding state installed for
+    /// this revision. An inspection failure prevents the state being reported
+    /// as applied.
+    fn enforcement_fingerprint(&self, _config: &NetworkConfig) -> Result<String, String> {
+        Ok(String::new())
+    }
     fn reconcile(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), String>;
     fn reconcile_with_removals(
         &self,
@@ -99,6 +111,20 @@ impl Dataplane for vnet_dataplane::NetworkWriter<'_> {
     fn endpoints_ready(&self, endpoints: &[Endpoint]) -> bool {
         self.endpoints_ready(endpoints).unwrap_or(false)
     }
+    fn endpoint_addresses_ready(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> bool {
+        self.endpoint_addresses_ready(config, endpoints)
+            .unwrap_or(false)
+    }
+    fn endpoint_routes_ready(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> bool {
+        self.endpoint_routes_ready(endpoints).unwrap_or(false)
+            && self
+                .endpoint_network_routes_ready(config, endpoints)
+                .unwrap_or(false)
+    }
+    fn enforcement_fingerprint(&self, config: &NetworkConfig) -> Result<String, String> {
+        self.enforcement_fingerprint(config)
+            .map_err(|error| error.to_string())
+    }
     fn reconcile(&self, config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), String> {
         self.reconcile(config, endpoints).map_err(|e| e.to_string())
     }
@@ -134,6 +160,7 @@ pub struct Agent<D = SystemDataplane> {
     dataplane: D,
     interval: Duration,
     applied: Mutex<HashMap<String, i64>>,
+    enforcement_fingerprints: Mutex<HashMap<String, String>>,
 }
 
 impl<D> fmt::Debug for Agent<D> {
@@ -165,6 +192,7 @@ impl<D: Dataplane> Agent<D> {
             dataplane,
             interval,
             applied: Mutex::new(HashMap::new()),
+            enforcement_fingerprints: Mutex::new(HashMap::new()),
         })
     }
 
@@ -218,6 +246,14 @@ impl<D: Dataplane> Agent<D> {
                     && !writer.gateway_ready(&state.config, &state.endpoints))
             && !matches!(&desired, DesiredState::Present(state)
                 if !writer.endpoints_ready(&state.endpoints))
+            && !matches!(&desired, DesiredState::Present(state)
+                if !writer.endpoint_addresses_ready(&state.config, &state.endpoints))
+            && !matches!(&desired, DesiredState::Present(state)
+                if !writer.endpoint_routes_ready(&state.config, &state.endpoints))
+            && matches!(&desired, DesiredState::Present(state)
+                if self.enforcement_fingerprints.lock().expect("agent enforcement mutex poisoned").get(&network)
+                    .zip(writer.enforcement_fingerprint(&state.config).ok().as_ref())
+                    .is_some_and(|(previous, current)| previous == current))
         {
             return self.acknowledge(&desired);
         }
@@ -233,6 +269,41 @@ impl<D: Dataplane> Agent<D> {
 
         match result {
             Ok(()) => {
+                let fingerprint = if let DesiredState::Present(state) = &desired {
+                    match writer.enforcement_fingerprint(&state.config) {
+                        Ok(fingerprint) => Some(fingerprint),
+                        Err(error) => {
+                            self.applied
+                                .lock()
+                                .expect("agent revision mutex poisoned")
+                                .remove(&network);
+                            self.enforcement_fingerprints
+                                .lock()
+                                .expect("agent enforcement mutex poisoned")
+                                .remove(&network);
+                            return self.record_failure(
+                                &network,
+                                revision,
+                                previous.and_then(|status| status.applied_revision),
+                                &format!("reconciliation succeeded but enforcement inspection failed: {error}"),
+                            );
+                        }
+                    }
+                } else {
+                    None
+                };
+                if let Some(fingerprint) = fingerprint {
+                    let mut fingerprints = self
+                        .enforcement_fingerprints
+                        .lock()
+                        .expect("agent enforcement mutex poisoned");
+                    fingerprints.insert(network.clone(), fingerprint);
+                } else {
+                    self.enforcement_fingerprints
+                        .lock()
+                        .expect("agent enforcement mutex poisoned")
+                        .remove(&network);
+                }
                 let status = match desired {
                     DesiredState::Present(_) => "applied",
                     DesiredState::Removed(_) => "removed",
@@ -324,7 +395,10 @@ mod tests {
     struct FakeDataplane {
         results: Mutex<VecDeque<Result<(), String>>>,
         endpoint_health: Mutex<VecDeque<bool>>,
+        endpoint_address_health: Mutex<VecDeque<bool>>,
+        endpoint_route_health: Mutex<VecDeque<bool>>,
         dns_state_health: Mutex<VecDeque<bool>>,
+        enforcement_health: Mutex<VecDeque<Option<String>>>,
         calls: Mutex<Vec<String>>,
         seen_endpoints: Mutex<Vec<Vec<String>>>,
         before_lock: Option<std::sync::Arc<std::sync::Barrier>>,
@@ -368,6 +442,35 @@ mod tests {
 
         fn endpoints_ready(&self, _endpoints: &[Endpoint]) -> bool {
             self.endpoint_health
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(true)
+        }
+
+        fn enforcement_fingerprint(&self, _config: &NetworkConfig) -> Result<String, String> {
+            self.enforcement_health
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Some("healthy".into()))
+                .ok_or_else(|| "injected enforcement inspection failure".into())
+        }
+
+        fn endpoint_routes_ready(&self, _config: &NetworkConfig, _endpoints: &[Endpoint]) -> bool {
+            self.endpoint_route_health
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(true)
+        }
+
+        fn endpoint_addresses_ready(
+            &self,
+            _config: &NetworkConfig,
+            _endpoints: &[Endpoint],
+        ) -> bool {
+            self.endpoint_address_health
                 .lock()
                 .unwrap()
                 .pop_front()
@@ -688,6 +791,116 @@ mod tests {
             store,
             FakeDataplane {
                 endpoint_health: Mutex::new(VecDeque::from([true, false])),
+                ..FakeDataplane::default()
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(
+            *agent.dataplane().calls.lock().unwrap(),
+            ["reconcile:production", "reconcile:production"]
+        );
+    }
+
+    #[test]
+    fn same_revision_enforcement_drift_forces_reconciliation() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let agent = Agent::with_dataplane(
+            store,
+            FakeDataplane {
+                enforcement_health: Mutex::new(VecDeque::from([
+                    Some("healthy".into()),
+                    Some("tampered".into()),
+                    Some("healthy".into()),
+                    Some("healthy".into()),
+                ])),
+                ..FakeDataplane::default()
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(
+            *agent.dataplane().calls.lock().unwrap(),
+            ["reconcile:production", "reconcile:production"]
+        );
+    }
+
+    #[test]
+    fn enforcement_inspection_failure_does_not_report_revision_applied() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let agent = Agent::with_dataplane(
+            store.clone(),
+            FakeDataplane {
+                enforcement_health: Mutex::new(VecDeque::from([None])),
+                ..FakeDataplane::default()
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+
+        let status = store.reconciliation_status("production").unwrap().unwrap();
+        assert_eq!(status.status, "error");
+        assert_eq!(status.applied_revision, None);
+        assert!(
+            status
+                .error
+                .unwrap()
+                .contains("enforcement inspection failed")
+        );
+    }
+
+    #[test]
+    fn same_revision_endpoint_address_drift_forces_reconciliation() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .create_endpoint("production", "frontend", "web")
+            .unwrap();
+        let agent = Agent::with_dataplane(
+            store,
+            FakeDataplane {
+                endpoint_address_health: Mutex::new(VecDeque::from([false, true])),
+                ..FakeDataplane::default()
+            },
+            Duration::from_secs(1),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(
+            *agent.dataplane().calls.lock().unwrap(),
+            ["reconcile:production", "reconcile:production"]
+        );
+    }
+
+    #[test]
+    fn same_revision_endpoint_network_route_drift_forces_reconciliation() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .create_endpoint("production", "frontend", "web")
+            .unwrap();
+        let agent = Agent::with_dataplane(
+            store,
+            FakeDataplane {
+                endpoint_route_health: Mutex::new(VecDeque::from([false, true])),
                 ..FakeDataplane::default()
             },
             Duration::from_secs(1),

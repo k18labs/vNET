@@ -251,7 +251,26 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
-    /// Check that each endpoint host route still points to its managed veth.
+    pub fn endpoint_addresses_ready(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        for endpoint in endpoints {
+            self.check_scope(&endpoint.network)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::endpoint_addresses_ready(config, endpoints)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     pub fn endpoint_routes_ready(&self, endpoints: &[Endpoint]) -> Result<bool, DataplaneError> {
         self.check_scope(self.network)?;
         for endpoint in endpoints {
@@ -264,6 +283,41 @@ impl<'a> NetworkWriter<'a> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    pub fn endpoint_network_routes_ready(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        for endpoint in endpoints {
+            self.check_scope(&endpoint.network)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::endpoint_network_routes_ready(config, endpoints)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = endpoints;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    pub fn enforcement_fingerprint(
+        &self,
+        config: &NetworkConfig,
+    ) -> Result<String, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::enforcement_fingerprint(config)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
             Err(DataplaneError::Unsupported)
         }
     }
@@ -637,6 +691,41 @@ mod linux {
             ],
         )?;
         parse_policy_counters(&output.stdout)
+    }
+
+    pub(super) fn enforcement_fingerprint(
+        config: &NetworkConfig,
+    ) -> Result<String, DataplaneError> {
+        let router = router_namespace_name(&config.network.name);
+        let forwarding = checked(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                &router,
+                "sysctl",
+                "-n",
+                "net.ipv4.ip_forward",
+                "net.ipv6.conf.all.forwarding",
+            ],
+        )?;
+        let policy = checked(
+            "ip",
+            &[
+                "netns", "exec", &router, "nft", "-s", "list", "table", "inet", "vnet",
+            ],
+        )?;
+        let fingerprint = policy_fingerprint(&forwarding.stdout, &policy.stdout)
+            .ok_or_else(|| DataplaneError::Authority("router enforcement is incomplete".into()))?;
+        Ok(fingerprint)
+    }
+
+    fn policy_fingerprint(forwarding: &[u8], policy: &[u8]) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        if forwarding != b"1\n1\n" || policy.is_empty() {
+            return None;
+        }
+        Some(format!("{:x}", Sha256::digest(policy)))
     }
 
     fn parse_policy_counters(output: &[u8]) -> Result<Vec<PolicyCounter>, DataplaneError> {
@@ -1574,6 +1663,7 @@ mod linux {
         ifname: String,
         ifindex: Option<u32>,
         iflink: Option<u32>,
+        flags: Option<Vec<String>>,
     }
 
     fn namespace_links(namespace: &str) -> Result<Vec<LinkInfo>, DataplaneError> {
@@ -1605,7 +1695,16 @@ mod linux {
             .find(|link| link.ifname == router_interface);
         match (router, endpoint) {
             (Some(router), Some(endpoint)) => {
-                router.iflink == endpoint.ifindex && endpoint.iflink == router.ifindex
+                router.iflink == endpoint.ifindex
+                    && endpoint.iflink == router.ifindex
+                    && router
+                        .flags
+                        .as_ref()
+                        .is_some_and(|flags| flags.iter().any(|f| f == "UP"))
+                    && endpoint
+                        .flags
+                        .as_ref()
+                        .is_some_and(|flags| flags.iter().any(|f| f == "UP"))
             }
             _ => false,
         }
@@ -1637,6 +1736,63 @@ mod linux {
         Ok(true)
     }
 
+    pub(super) fn endpoint_addresses_ready(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        for endpoint in endpoints {
+            let namespace = endpoint_name(endpoint);
+            if !namespace_names()?.contains(&namespace) {
+                return Ok(false);
+            }
+            let output = checked(
+                "ip",
+                &["-j", "-n", &namespace, "addr", "show", "dev", "eth0"],
+            )?;
+            if !endpoint_addresses_match(endpoint, &output.stdout)? {
+                return Ok(false);
+            }
+        }
+        // Validate subnet references while here so malformed desired state fails
+        // closed instead of being mistaken for a healthy endpoint.
+        for endpoint in endpoints {
+            if endpoint.network != config.network.name
+                || !config
+                    .subnets
+                    .iter()
+                    .any(|subnet| subnet.name == endpoint.subnet)
+            {
+                return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
+            }
+        }
+        Ok(true)
+    }
+
+    fn endpoint_addresses_match(
+        endpoint: &Endpoint,
+        inventory: &[u8],
+    ) -> Result<bool, DataplaneError> {
+        let links: Vec<serde_json::Value> = serde_json::from_slice(inventory).map_err(|error| {
+            DataplaneError::InvalidEndpoint(format!("invalid address inventory: {error}"))
+        })?;
+        let Some(link) = links.iter().find(|link| link["ifname"] == "eth0") else {
+            return Ok(false);
+        };
+        let Some(addresses) = link["addr_info"].as_array() else {
+            return Ok(false);
+        };
+        let (_, endpoint_transit, transit_prefix) = transit_pair(endpoint)?;
+        let host_prefix = if endpoint.address.is_ipv4() { 32 } else { 128 };
+        let has_address = |address: std::net::IpAddr, prefix: u8| {
+            addresses.iter().any(|item| {
+                item["local"].as_str() == Some(&address.to_string())
+                    && item["prefixlen"].as_u64() == Some(u64::from(prefix))
+            })
+        };
+        Ok(has_address(endpoint.address, host_prefix)
+            && has_address(endpoint_transit, transit_prefix))
+    }
+
     pub(super) fn endpoint_routes_ready(
         network: &str,
         endpoints: &[Endpoint],
@@ -1657,6 +1813,56 @@ mod linux {
         let routes_v4 = routes("-4")?;
         let routes_v6 = routes("-6")?;
         endpoint_routes_match(endpoints, &routes_v4, &routes_v6)
+    }
+
+    pub(super) fn endpoint_network_routes_ready(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        for endpoint in endpoints {
+            if endpoint.network != config.network.name {
+                return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
+            }
+            let namespace = endpoint_name(endpoint);
+            let family = if endpoint.address.is_ipv4() {
+                "-4"
+            } else {
+                "-6"
+            };
+            let output = checked(
+                "ip",
+                &[
+                    "-j", "-n", &namespace, family, "route", "show", "table", "main",
+                ],
+            )?;
+            if !endpoint_network_route_matches(endpoint, config.network.cidr, &output.stdout)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn endpoint_network_route_matches(
+        endpoint: &Endpoint,
+        subnet: ipnet::IpNet,
+        inventory: &[u8],
+    ) -> Result<bool, DataplaneError> {
+        let routes: Vec<serde_json::Value> =
+            serde_json::from_slice(inventory).map_err(|error| {
+                DataplaneError::Authority(format!("invalid endpoint route inventory: {error}"))
+            })?;
+        let (router_transit, _, _) = transit_pair(endpoint)?;
+        let wanted_dst = subnet.to_string();
+        let matches = routes
+            .iter()
+            .filter(|route| {
+                route["dst"].as_str() == Some(wanted_dst.as_str())
+                    && route["dev"].as_str() == Some("eth0")
+                    && route["gateway"].as_str() == Some(&router_transit.to_string())
+                    && route["prefsrc"].as_str() == Some(&endpoint.address.to_string())
+            })
+            .count();
+        Ok(matches == 1)
     }
 
     fn endpoint_routes_match(
@@ -2016,20 +2222,70 @@ exec "$@""#,
             assert!(
                 !endpoint_routes_match(&[endpoint], wrong_route_type.as_bytes(), b"[]").unwrap()
             );
+
+            let (config, endpoint) = fixture("endpoint-route-health".into());
+            let network = config.network.cidr;
+            let (router_transit, _, _) = transit_pair(&endpoint).unwrap();
+            let expected = format!(
+                r#"[{{"dst":"{network}","dev":"eth0","gateway":"{router_transit}","prefsrc":"{}"}}]"#,
+                endpoint.address
+            );
+            assert!(
+                endpoint_network_route_matches(&endpoint, network, expected.as_bytes()).unwrap()
+            );
+            assert!(!endpoint_network_route_matches(&endpoint, network, b"[]").unwrap());
         }
 
         #[test]
         fn endpoint_health_requires_mutually_linked_veth_indexes() {
-            let router: Vec<LinkInfo> =
-                serde_json::from_str(r#"[{"ifname":"r123","ifindex":4,"iflink":5}]"#).unwrap();
-            let endpoint: Vec<LinkInfo> =
-                serde_json::from_str(r#"[{"ifname":"eth0","ifindex":5,"iflink":4}]"#).unwrap();
+            let router: Vec<LinkInfo> = serde_json::from_str(
+                r#"[{"ifname":"r123","ifindex":4,"iflink":5,"flags":["UP"]}]"#,
+            )
+            .unwrap();
+            let endpoint: Vec<LinkInfo> = serde_json::from_str(
+                r#"[{"ifname":"eth0","ifindex":5,"iflink":4,"flags":["UP"]}]"#,
+            )
+            .unwrap();
             assert!(paired_endpoint_links(&router, &endpoint, "r123"));
 
-            let unrelated: Vec<LinkInfo> =
-                serde_json::from_str(r#"[{"ifname":"eth0","ifindex":5,"iflink":8}]"#).unwrap();
+            let unrelated: Vec<LinkInfo> = serde_json::from_str(
+                r#"[{"ifname":"eth0","ifindex":5,"iflink":8,"flags":["UP"]}]"#,
+            )
+            .unwrap();
             assert!(!paired_endpoint_links(&router, &unrelated, "r123"));
             assert!(!paired_endpoint_links(&router, &endpoint, "r456"));
+
+            let down: Vec<LinkInfo> =
+                serde_json::from_str(r#"[{"ifname":"eth0","ifindex":5,"iflink":4,"flags":[]}]"#)
+                    .unwrap();
+            assert!(!paired_endpoint_links(&router, &down, "r123"));
+        }
+
+        #[test]
+        fn endpoint_address_health_requires_workload_and_transit_addresses() {
+            let (_, endpoint) = fixture("address-health".into());
+            let (_, transit, transit_prefix) = transit_pair(&endpoint).unwrap();
+            let prefix = if endpoint.address.is_ipv4() { 32 } else { 128 };
+            let expected = format!(
+                r#"[{{"ifname":"eth0","addr_info":[{{"local":"{}","prefixlen":{prefix}}},{{"local":"{}","prefixlen":{transit_prefix}}}]}}]"#,
+                endpoint.address, transit
+            );
+            assert!(endpoint_addresses_match(&endpoint, expected.as_bytes()).unwrap());
+            assert!(
+                !endpoint_addresses_match(&endpoint, br#"[{"ifname":"eth0","addr_info":[]}]"#)
+                    .unwrap()
+            );
+        }
+
+        #[test]
+        fn endpoint_policy_fingerprint_requires_enabled_forwarding_and_table() {
+            let first =
+                policy_fingerprint(b"1\n1\n", b"table inet vnet { rule accept }\n").unwrap();
+            let changed =
+                policy_fingerprint(b"1\n1\n", b"table inet vnet { rule drop }\n").unwrap();
+            assert_ne!(first, changed);
+            assert!(policy_fingerprint(b"1\n0\n", b"table inet vnet { rule accept }\n").is_none());
+            assert!(policy_fingerprint(b"1\n1\n", b"").is_none());
         }
 
         #[test]
