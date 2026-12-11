@@ -30,7 +30,7 @@ Run the existing Docker Engine remote network and IPAM plugin acceptance on ever
 - [x] Step 1: Confirmed the fixture uses Docker CLI, curl, Python 3, and existing local plugin sockets; Ubuntu 24.04 hosted runners provide rootful Docker Engine, started and checked by the job.
 - [x] Step 2: Added the dedicated `docker-plugin` job to `.github/workflows/ci.yml`.
 - [x] Step 3: Updated the implementation status to document the hosted acceptance job.
-- [ ] Step 4: Local YAML/shell syntax and whitespace checks passed. Hosted run is pending; update this step after the parent observes it.
+- [x] Step 4: Local YAML/shell syntax and whitespace checks passed. The `docker-plugin`, `libvirt-vm`, `linux-network`, `package-deb`, `rust`, CodeQL and code-scanning checks all passed on hosted run `48694545659` / `48694546571` at commit `e914474`.
 
 ## Constraints and known limits
 
