@@ -62,11 +62,11 @@
 - `iperf_result.py` consumes iperf3 JSON and emits validated throughput, retransmits, packets-per-second when supplied, and per-stream measurements.
 - `rtt_result.py` consumes `ping` timestamps and emits loss plus min/median/p95/max RTT; routing runs collect the same probe count on both paths.
 
-- [ ] **Step 1: Write failing parser tests** for TCP and UDP JSON, malformed output, missing intervals, unit conversion, and RTT loss/percentiles.
-- [ ] **Step 2: Run the parser tests** and confirm failures identify absent validation.
+- [x] **Step 1: Write failing parser tests** for TCP and UDP JSON, malformed output, missing intervals, unit conversion, and RTT loss/percentiles.
+- [x] **Step 2: Run the parser tests** and confirm failures identify absent validation. Initial tests failed because the parsers did not exist; reviewer-requested validation cases also failed before their implementations were added.
 - [x] **Step 3: Implement iperf and ping parsers** with validation for aggregate and per-stream throughput, retransmit/loss counts, CPU utilization, RTT percentiles, sub-millisecond upper bounds, and sample-count consistency. Packet-rate absence is represented by `packets_per_second_status`.
-- [ ] **Step 4: Implement routing harness and run focused parser tests** with fixed defaults (MTU 1500, warmup 5 seconds, throughput measurement 30 seconds, 100 RTT probes, one TCP flow); allow explicit overrides and record them. Run baseline then vNET on the same host/kernel and calculate throughput ratio.
-- [ ] **Step 5: Run shell syntax and parser tests**; run one short root Linux smoke scenario when the environment supports namespaces.
+- [x] **Step 4: Implement routing harness** with fixed defaults (MTU 1500, warmup 5 seconds, throughput measurement 30 seconds, 100 RTT probes, one UDP flow, 1,400-byte payload, 10 Gbit/s offered rate); record all parameters and compute throughput ratio. The TCP control policy is allowed separately from UDP benchmark traffic.
+- [x] **Step 5: Run shell syntax and parser tests**; run two short privileged Docker scenarios per IP family. Ubuntu 24.04 Docker on WSL2 kernel 6.18.58 passed both scripts and emitted valid JSON; smoke ratios were 0.565/0.576 for IPv4 and 0.655/0.803 for IPv6, diagnostic only. IPv6 baseline addresses use `nodad` to match vNET's test endpoint address setup. Checked normal cleanup and implemented scoped cleanup of namespace processes.
 - [ ] **Step 6: Commit routing benchmark.**
 
 ### Task 3: Measure encrypted overlay and gateway datapaths
