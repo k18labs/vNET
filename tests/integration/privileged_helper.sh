@@ -37,6 +37,8 @@ socket_dir_created=false
 helper_pid=""
 sentinel_pid=""
 recovery_ns=""
+race_pid=""
+race_release=""
 group_created=false
 operator_created=false
 denied_created=false
@@ -79,6 +81,12 @@ cleanup() {
   fi
   if [[ -n "$marker_path" ]]; then rm -f -- "$marker_path"; fi
   if [[ -n "$sentinel_pid" ]]; then kill "$sentinel_pid" 2>/dev/null || true; wait "$sentinel_pid" 2>/dev/null || true; fi
+  if [[ -n "$race_pid" ]]; then
+    [[ -z "$race_release" ]] || touch "$race_release" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$race_pid" 2>/dev/null || break; sleep 0.1; done
+    kill "$race_pid" 2>/dev/null || true
+    wait "$race_pid" 2>/dev/null || true
+  fi
   if [[ -n "$recovery_ns" ]] && netns_reference_exists "$recovery_ns"; then ip netns del "$recovery_ns" || true; fi
   if [[ -n "$helper_pid" ]]; then
     runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
@@ -336,6 +344,93 @@ python3 - "$db" <<'PY'
 import sqlite3, sys
 with sqlite3.connect(sys.argv[1]) as db:
     assert not db.execute("SELECT 1 FROM endpoints WHERE name='cli-run'").fetchone()
+    assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
+PY
+
+# A running workload may outlive deletion of its endpoint. Once that removal
+# is reconciled, a same-name endpoint can receive a new ID and namespace. The
+# old run's eventual cleanup must not tear down the replacement.
+phase="preserve a same-name endpoint replacement when an older run exits"
+race_name="cli-race"
+race_dir="$tmp/cli-race"
+race_pid_file="$race_dir/workload.pid"
+race_release="$race_dir/release"
+install -d -o "$operator_user" -g "$operator_gid" -m 700 "$race_dir"
+run_operator run --network "$network" --subnet workloads --name "$race_name" \
+  -- /bin/sh -c 'printf "%s\n" "$$" >"$1"; while [ ! -e "$2" ]; do sleep 0.05; done' \
+  sh "$race_pid_file" "$race_release" >"$tmp/cli-race.stdout" 2>"$tmp/cli-race.stderr" &
+race_pid=$!
+for _ in $(seq 1 150); do
+  [[ ! -s "$race_pid_file" ]] || break
+  if ! kill -0 "$race_pid" 2>/dev/null; then
+    cat "$tmp/cli-race.stderr" >&2
+    echo "vnet run exited before its workload reached the barrier" >&2
+    exit 1
+  fi
+  sleep 0.05
+done
+[[ -s "$race_pid_file" ]] || { echo "vnet run workload did not reach the barrier" >&2; exit 1; }
+race_old_id=""
+for _ in $(seq 1 100); do
+  if race_old_id="$(python3 - "$db" "$race_name" <<'PY'
+import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    rows = db.execute("SELECT endpoint FROM run_sessions").fetchall()
+endpoints = [json.loads(row[0]) for row in rows]
+matches = [endpoint for endpoint in endpoints if endpoint["name"] == sys.argv[2]]
+if len(matches) == 1:
+    print(matches[0]["id"])
+else:
+    raise SystemExit(1)
+PY
+)"; then
+    break
+  fi
+  sleep 0.05
+done
+[[ -n "$race_old_id" ]] || { echo "run endpoint intent was not persisted" >&2; exit 1; }
+run_operator endpoint delete "$network" "$race_name" >/dev/null
+python3 - "$db" "$race_old_id" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM endpoints WHERE id=?", (sys.argv[2],)).fetchone()
+    assert db.execute("SELECT 1 FROM run_sessions WHERE endpoint_id=?", (sys.argv[2],)).fetchone()
+PY
+run_operator endpoint create "$network" workloads "$race_name" >"$tmp/cli-race-replacement.json"
+race_new_id="$(python3 - "$tmp/cli-race-replacement.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    print(json.load(source)["id"])
+PY
+)"
+[[ "$race_new_id" != "$race_old_id" ]]
+race_namespace="$(run_operator endpoint namespace "$network" "$race_name")"
+netns_reference_exists "$race_namespace"
+race_address="$(python3 - "$tmp/cli-race-replacement.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    print(json.load(source)["address"])
+PY
+)"
+ip netns exec "$race_namespace" ip -o address show | grep -F -- "$race_address" >/dev/null
+touch "$race_release"
+wait "$race_pid"
+race_pid=""
+race_release=""
+python3 - "$db" "$race_name" "$race_new_id" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    row = db.execute("SELECT id FROM endpoints WHERE name=?", (sys.argv[2],)).fetchone()
+    assert row == (sys.argv[3],), row
+    assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
+PY
+netns_reference_exists "$race_namespace"
+ip netns exec "$race_namespace" ip -o address show | grep -F -- "$race_address" >/dev/null
+run_operator endpoint delete "$network" "$race_name" >/dev/null
+python3 - "$db" "$race_name" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM endpoints WHERE name=?", (sys.argv[2],)).fetchone()
     assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
 PY
 
