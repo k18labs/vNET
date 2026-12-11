@@ -47,7 +47,7 @@ impl Fixture {
         let payload = serde_json::json!({
             "schemaVersion":1,"state":"present",
             "networkConfig":{"network":{"name":"blue","cidr":"10.0.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"pods","cidr":"10.0.1.0/24"}],"policies":[],"dns":null,"gateway":null},
-            "endpoints":[],"localNode":{"identity":"a","tunnelPublicKey":key.as_str(),"endpoint":null,"allowedPrefixes":["10.0.1.0/24"]},
+            "endpoints":[],"policyEndpoints":[],"localNode":{"identity":"a","tunnelPublicKey":key.as_str(),"endpoint":null,"allowedPrefixes":["10.0.1.0/24"]},
             "peers":[{"identity":"b","tunnelPublicKey":PRIVATE_KEY,"endpoint":"192.0.2.2:51820","allowedPrefixes":["10.0.2.0/24"]}]
         });
         PullResponse {
@@ -81,6 +81,7 @@ struct Router {
     tunnel_health: Cell<Option<bool>>,
     dns_state: RefCell<VecDeque<bool>>,
     endpoint_routes: RefCell<VecDeque<bool>>,
+    policy_endpoint_ids: RefCell<Vec<String>>,
 }
 impl Router {
     fn step(&self, event: &'static str) -> Result<(), RemoteAgentError> {
@@ -143,6 +144,32 @@ fn same_revision_tunnel_loss_reports_degraded_and_recovers_without_reapply() {
     assert!(router.open.get());
 }
 
+#[test]
+fn policy_endpoint_inventory_reaches_router_without_local_assignment() {
+    let f = Fixture::new();
+    let router = Router::default();
+    let mut session = Session::default();
+    let mut response = f.response(8);
+    let endpoint_id = "0123456789abcdef0123456789abcdef";
+    response.payload["policyEndpoints"] = serde_json::json!([{
+        "id": endpoint_id,
+        "network": "blue",
+        "subnet": "pods",
+        "name": "remote-endpoint",
+        "address": "10.0.1.9"
+    }]);
+    response.digest = digest_payload(&response.payload).unwrap();
+
+    assert_eq!(
+        router.run(&f, &mut session, &response).unwrap(),
+        ReportStatus::Applied
+    );
+    assert_eq!(
+        router.policy_endpoint_ids.borrow().as_slice(),
+        [endpoint_id]
+    );
+}
+
 impl RouterWriter for Router {
     fn close(&self) -> Result<(), RemoteAgentError> {
         self.open.set(false);
@@ -170,9 +197,16 @@ impl RouterWriter for Router {
         &self,
         _: &NetworkConfig,
         _: &[Endpoint],
+        policy_endpoints: &[Endpoint],
         _: &[Endpoint],
         _: &[DirectPeer],
     ) -> Result<(), RemoteAgentError> {
+        self.policy_endpoint_ids.replace(
+            policy_endpoints
+                .iter()
+                .map(|endpoint| endpoint.id.clone())
+                .collect(),
+        );
         self.step("policy")
     }
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), RemoteAgentError> {

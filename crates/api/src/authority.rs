@@ -85,6 +85,7 @@ pub fn publish_network(
 
     let assignments = store.authority_assignments(Some(network))?;
     let active_peers = identity.authorized_peers(network)?;
+    let policy_endpoints = store.endpoints(Some(network))?;
     let current_config = store
         .networks()?
         .into_iter()
@@ -113,6 +114,7 @@ pub fn publish_network(
             Some((config, local_peer)) => present_payload(
                 config,
                 &endpoints,
+                &policy_endpoints,
                 &retire_on_node,
                 &local_peer,
                 &active_peers,
@@ -171,6 +173,7 @@ pub fn recover_all(store: &Store, identity: &IdentityStore) -> Result<(), Author
 fn present_payload(
     config: &NetworkConfig,
     endpoints: &[Endpoint],
+    policy_endpoints: &[Endpoint],
     removed_endpoints: &[Endpoint],
     local_peer: &AuthorizedPeer,
     all_peers: &[AuthorizedPeer],
@@ -179,6 +182,8 @@ fn present_payload(
     let network_config = serde_json::to_value(config)
         .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
     let endpoints = serde_json::to_value(endpoints)
+        .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
+    let policy_endpoints = serde_json::to_value(policy_endpoints)
         .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
     let removed_endpoints = serde_json::to_value(removed_endpoints)
         .map_err(|error| AuthorityError::Serialization(error.to_string()))?;
@@ -205,6 +210,7 @@ fn present_payload(
         "state": "present",
         "networkConfig": network_config,
         "endpoints": endpoints,
+        "policyEndpoints": policy_endpoints,
         "removedEndpoints": removed_endpoints,
         "localNode": local_node,
         "peers": peers,
@@ -359,17 +365,32 @@ mod tests {
     fn publishes_present_snapshots_for_all_active_members_with_local_scope() {
         let (store, identity) = stores();
         let endpoint = store.create_endpoint("blue", "workloads", "api").unwrap();
+        let endpoint_on_other_node = store
+            .create_endpoint("blue", "workloads", "database")
+            .unwrap();
         store
             .set_agent_endpoints("node-a", "blue", std::slice::from_ref(&endpoint.id))
             .unwrap();
-        let generations = BTreeMap::from([(
-            "node-a".to_owned(),
-            store
-                .authority_assignment("node-a", "blue")
-                .unwrap()
-                .unwrap()
-                .generation,
-        )]);
+        store
+            .set_agent_endpoints(
+                "node-b",
+                "blue",
+                std::slice::from_ref(&endpoint_on_other_node.id),
+            )
+            .unwrap();
+        let generations = ["node-a", "node-b"]
+            .into_iter()
+            .map(|node| {
+                (
+                    node.to_owned(),
+                    store
+                        .authority_assignment(node, "blue")
+                        .unwrap()
+                        .unwrap()
+                        .generation,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
 
         publish_network(&store, &identity, "blue", &generations).unwrap();
 
@@ -379,13 +400,22 @@ mod tests {
         assert_eq!(payload["state"], "present");
         assert_eq!(payload["localNode"]["identity"], "node-a");
         assert_eq!(payload["endpoints"][0]["id"], endpoint.id);
+        assert_eq!(payload["policyEndpoints"].as_array().unwrap().len(), 2);
+        assert!(
+            payload["policyEndpoints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|endpoint| endpoint["id"] == endpoint_on_other_node.id)
+        );
         assert_eq!(payload["peers"][0]["identity"], "node-b");
         assert!(payload["removedEndpoints"].as_array().unwrap().is_empty());
 
         let b = store.current_authority("node-b", "blue").unwrap().unwrap();
         let payload: serde_json::Value = serde_json::from_str(&b.payload).unwrap();
         assert_eq!(payload["localNode"]["identity"], "node-b");
-        assert_eq!(payload["endpoints"].as_array().unwrap().len(), 0);
+        assert_eq!(payload["endpoints"][0]["id"], endpoint_on_other_node.id);
+        assert_eq!(payload["policyEndpoints"].as_array().unwrap().len(), 2);
         assert_eq!(payload["peers"][0]["identity"], "node-a");
     }
 

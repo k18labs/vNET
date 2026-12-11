@@ -171,17 +171,34 @@ impl<'a> NetworkWriter<'a> {
         removed: &[Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<(), DataplaneError> {
+        self.reconcile_with_policy_endpoints(config, endpoints, endpoints, removed, peers)
+    }
+
+    /// Reconcile local workload links while evaluating policies against a
+    /// possibly broader inventory of endpoints in the same network.
+    pub fn reconcile_with_policy_endpoints(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
+        removed: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+    ) -> Result<(), DataplaneError> {
         self.check_scope(&config.network.name)?;
         for endpoint in removed {
             self.check_scope(&endpoint.network)?;
         }
+        for endpoint in policy_endpoints {
+            self.check_scope(&endpoint.network)?;
+        }
         #[cfg(target_os = "linux")]
         {
-            linux::reconcile_held(config, endpoints, removed, peers)
+            linux::reconcile_held(config, endpoints, policy_endpoints, removed, peers)
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = endpoints;
+            let _ = policy_endpoints;
             let _ = peers;
             Err(DataplaneError::Unsupported)
         }
@@ -376,7 +393,7 @@ impl<'a> NetworkWriter<'a> {
         }
         #[cfg(target_os = "linux")]
         {
-            linux::reconcile_held(config, endpoints, &[], &[])?;
+            linux::reconcile_held(config, endpoints, endpoints, &[], &[])?;
             let subnet = config
                 .subnets
                 .iter()
@@ -1778,9 +1795,10 @@ mod linux {
     fn append_policy_rules(
         rules: &mut Vec<String>,
         config: &NetworkConfig,
+        endpoints: &[Endpoint],
         action: &PolicyAction,
         state: &str,
-    ) {
+    ) -> Result<(), DataplaneError> {
         for policy in config
             .policies
             .iter()
@@ -1793,15 +1811,57 @@ mod linux {
             else {
                 continue;
             };
-            let source_v4 = matches!(source.cidr, ipnet::IpNet::V4(_));
-            let destination_v4 = matches!(destination.cidr, ipnet::IpNet::V4(_));
+
+            let resolve_endpoint = |endpoint_id: &Option<String>,
+                                    subnet: &vnet_core::SubnetSpec,
+                                    side: &str|
+             -> Result<Option<Option<IpAddr>>, DataplaneError> {
+                let Some(endpoint_id) = endpoint_id else {
+                    return Ok(Some(None));
+                };
+                let Some(endpoint) = endpoints
+                    .iter()
+                    .find(|endpoint| endpoint.id == *endpoint_id)
+                else {
+                    return Ok(None);
+                };
+                if endpoint.network != config.network.name || endpoint.subnet != subnet.name {
+                    return Err(DataplaneError::InvalidEndpoint(format!(
+                        "policy {} {side} endpoint {} does not belong to subnet {} in network {}",
+                        policy.name, endpoint_id, subnet.name, config.network.name
+                    )));
+                }
+                Ok(Some(Some(endpoint.address)))
+            };
+            let Some(source_endpoint) =
+                resolve_endpoint(&policy.source_endpoint_id, source, "source")?
+            else {
+                continue;
+            };
+            let Some(destination_endpoint) =
+                resolve_endpoint(&policy.destination_endpoint_id, destination, "destination")?
+            else {
+                continue;
+            };
+            let source_v4 = source_endpoint
+                .map(|address| address.is_ipv4())
+                .unwrap_or(matches!(source.cidr, ipnet::IpNet::V4(_)));
+            let destination_v4 = destination_endpoint
+                .map(|address| address.is_ipv4())
+                .unwrap_or(matches!(destination.cidr, ipnet::IpNet::V4(_)));
             if source_v4 != destination_v4 {
                 continue;
             }
             let fam = if source_v4 { "ip" } else { "ip6" };
+            let source_match = source_endpoint
+                .map(|address| address.to_string())
+                .unwrap_or_else(|| source.cidr.to_string());
+            let destination_match = destination_endpoint
+                .map(|address| address.to_string())
+                .unwrap_or_else(|| destination.cidr.to_string());
             let base = format!(
                 "{fam} saddr {} {fam} daddr {}",
-                source.cidr, destination.cidr
+                source_match, destination_match
             );
             let (proto_match, proto_ct) = match policy.protocol {
                 Protocol::Tcp => (Some("tcp"), Some("tcp")),
@@ -1844,7 +1904,7 @@ mod linux {
                 // unsupported by nftables 1.0.6.
                 let mut established = format!(
                     "ct state established ct direction original ct original {fam} saddr {} ct original {fam} daddr {}",
-                    source.cidr, destination.cidr
+                    source_match, destination_match
                 );
                 if let Some(proto_ct) = proto_ct {
                     established.push_str(&format!(" ct original protocol {proto_ct}"));
@@ -1859,7 +1919,7 @@ mod linux {
                 ));
                 let mut response = format!(
                     "ct state established ct direction reply ct original {fam} saddr {} ct original {fam} daddr {}",
-                    source.cidr, destination.cidr
+                    source_match, destination_match
                 );
                 if let Some(proto_ct) = proto_ct {
                     response.push_str(&format!(" ct original protocol {proto_ct}"));
@@ -1874,7 +1934,7 @@ mod linux {
                 ));
                 let mut related = format!(
                     "ct state related ct direction reply ct original {fam} saddr {} ct original {fam} daddr {}",
-                    source.cidr, destination.cidr
+                    source_match, destination_match
                 );
                 if let Some(proto_ct) = proto_ct {
                     related.push_str(&format!(" ct original protocol {proto_ct}"));
@@ -1885,6 +1945,7 @@ mod linux {
                 ));
             }
         }
+        Ok(())
     }
 
     fn append_policy_ports(selector: &mut String, direction: &str, ports: &[u16]) {
@@ -2070,11 +2131,18 @@ mod linux {
     fn firewall(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
         router: &str,
         gateway: Option<&gateway::GatewayPlan>,
         peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<(), DataplaneError> {
-        let script = firewall_script(config, endpoints, gateway, peers)?;
+        let script = firewall_script_with_policy_endpoints(
+            config,
+            endpoints,
+            policy_endpoints,
+            gateway,
+            peers,
+        )?;
         checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], &script)?;
         Ok(())
     }
@@ -2082,6 +2150,16 @@ mod linux {
     fn firewall_script(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
+        gateway: Option<&gateway::GatewayPlan>,
+        peers: &[vnet_core::PeeringNetworkSpec],
+    ) -> Result<String, DataplaneError> {
+        firewall_script_with_policy_endpoints(config, endpoints, endpoints, gateway, peers)
+    }
+
+    fn firewall_script_with_policy_endpoints(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
         gateway: Option<&gateway::GatewayPlan>,
         peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<String, DataplaneError> {
@@ -2130,7 +2208,7 @@ mod linux {
                 gateway::append_nft(&mut script, plan, endpoints, router_if);
             }
             let mut rules = Vec::new();
-            append_policy_rules(&mut rules, config, &action, state);
+            append_policy_rules(&mut rules, config, policy_endpoints, &action, state)?;
             append_peering_policy_rules(&mut rules, config, peers, &action);
             for rule in rules {
                 script.push_str(&rule);
@@ -2146,6 +2224,7 @@ mod linux {
         endpoints: &[Endpoint],
     ) -> Result<(), DataplaneError> {
         use std::collections::HashSet;
+        let mut ids = HashSet::new();
         let mut names = HashSet::new();
         let mut addresses = HashSet::new();
         let mut transit_addresses = HashSet::new();
@@ -2159,6 +2238,12 @@ mod linux {
                 return Err(DataplaneError::InvalidEndpoint(format!(
                     "missing ID for {}",
                     endpoint.name
+                )));
+            }
+            if !ids.insert(&endpoint.id) {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "duplicate endpoint ID {}",
+                    endpoint.id
                 )));
             }
             if !names.insert(&endpoint.name) {
@@ -2249,22 +2334,74 @@ mod linux {
             .transpose()
     }
 
+    fn validate_policy_endpoints(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<(), DataplaneError> {
+        use std::collections::HashSet;
+        let mut ids = HashSet::new();
+        let mut addresses = HashSet::new();
+        for endpoint in endpoints {
+            if endpoint.id.len() != 32
+                || !endpoint
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "invalid policy endpoint ID for {}",
+                    endpoint.name
+                )));
+            }
+            if endpoint.network != config.network.name {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "policy endpoint {} belongs to network {}, not {}",
+                    endpoint.name, endpoint.network, config.network.name
+                )));
+            }
+            if !ids.insert(&endpoint.id) || !addresses.insert(endpoint.address) {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "duplicate policy endpoint identity or address for {}",
+                    endpoint.name
+                )));
+            }
+            vnet_core::validate_name(&endpoint.name)
+                .map_err(|error| DataplaneError::InvalidEndpoint(error.to_string()))?;
+            let subnet = config
+                .subnets
+                .iter()
+                .find(|subnet| subnet.name == endpoint.subnet)
+                .ok_or_else(|| {
+                    DataplaneError::InvalidEndpoint(format!(
+                        "policy endpoint {} references unknown subnet {}",
+                        endpoint.name, endpoint.subnet
+                    ))
+                })?;
+            address_in_subnet(endpoint.address, subnet.cidr)
+                .map_err(|error| DataplaneError::InvalidEndpoint(error.to_string()))?;
+        }
+        Ok(())
+    }
+
     pub fn reconcile(config: &NetworkConfig, endpoints: &[Endpoint]) -> Result<(), DataplaneError> {
         let registry = prepare(config, endpoints)?;
         let _lock = network_writer_lock(&config.network.name)?;
         authority::ensure_local_allowed(&config.network.name)?;
-        reconcile_locked(config, endpoints, &[], &[], registry)
+        reconcile_locked(config, endpoints, endpoints, &[], &[], registry)
     }
 
     pub(super) fn reconcile_held(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
         removed: &[Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<(), DataplaneError> {
+        validate_policy_endpoints(config, policy_endpoints)?;
         reconcile_locked(
             config,
             endpoints,
+            policy_endpoints,
             removed,
             peers,
             prepare(config, endpoints)?,
@@ -2298,6 +2435,7 @@ mod linux {
     fn reconcile_locked(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
         removed: &[Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
         registry: Option<dns_owner::Replacement>,
@@ -2315,7 +2453,14 @@ mod linux {
         for removal in removals {
             removal.remove()?;
         }
-        firewall(config, endpoints, &router, gateway.as_ref(), peers)?;
+        firewall(
+            config,
+            endpoints,
+            policy_endpoints,
+            &router,
+            gateway.as_ref(),
+            peers,
+        )?;
         for endpoint in endpoints {
             match endpoint.attachment {
                 EndpointAttachment::Namespace => {
@@ -3513,6 +3658,146 @@ exec "$@""#,
             assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 ct original protocol tcp tcp sport { 443 }"));
             assert!(!script.contains("ct original proto-dst"));
             assert!(script.contains("counter drop comment \"policy:blocked\""));
+        }
+
+        #[test]
+        fn endpoint_policy_rules_match_current_selected_addresses() {
+            let (mut config, mut source) = fixture("endpoint-policy-test".into());
+            source.id = "0123456789abcdef0123456789abcdef".into();
+            let mut destination = source.clone();
+            destination.id = "fedcba9876543210fedcba9876543210".into();
+            destination.name = "database".into();
+            destination.address = "10.211.1.3".parse().unwrap();
+            config.policies = vec![PolicySpec {
+                name: "selected-endpoints".into(),
+                source: "workload".into(),
+                destination: "workload".into(),
+                source_endpoint_id: Some(source.id.clone()),
+                destination_endpoint_id: Some(destination.id.clone()),
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+                action: PolicyAction::Allow,
+            }];
+
+            let script =
+                firewall_script(&config, &[source.clone(), destination.clone()], None, &[])
+                    .unwrap();
+            assert!(script.contains("ip saddr 10.211.1.2 ip daddr 10.211.1.3 tcp dport { 443 }"));
+            assert!(
+                script.contains("ct original ip saddr 10.211.1.2 ct original ip daddr 10.211.1.3")
+            );
+
+            destination.address = "10.211.1.4".parse().unwrap();
+            let moved = firewall_script(&config, &[source, destination], None, &[]).unwrap();
+            assert!(moved.contains("ip saddr 10.211.1.2 ip daddr 10.211.1.4 tcp dport { 443 }"));
+            assert!(!moved.contains("ip saddr 10.211.1.2 ip daddr 10.211.1.3 tcp"));
+        }
+
+        #[test]
+        fn missing_selected_endpoint_emits_no_policy_permission() {
+            let (mut config, source) = fixture("endpoint-policy-missing".into());
+            config.policies = vec![PolicySpec {
+                name: "missing-endpoint".into(),
+                source: "workload".into(),
+                destination: "workload".into(),
+                source_endpoint_id: Some("0123456789abcdef0123456789abcdef".into()),
+                destination_endpoint_id: None,
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+                action: PolicyAction::Allow,
+            }];
+            let script = firewall_script(&config, &[source], None, &[]).unwrap();
+            assert!(!script.contains("policy:missing-endpoint"));
+        }
+
+        #[test]
+        fn remote_policy_inventory_matches_endpoints_not_assigned_to_local_node() {
+            let (mut config, mut source) = fixture("distributed-endpoint-policy".into());
+            source.id = "0123456789abcdef0123456789abcdef".into();
+            let mut remote_destination = source.clone();
+            remote_destination.id = "fedcba9876543210fedcba9876543210".into();
+            remote_destination.name = "remote-destination".into();
+            remote_destination.address = "10.211.1.3".parse().unwrap();
+            config.policies = vec![PolicySpec {
+                name: "remote-endpoint-flow".into(),
+                source: "workload".into(),
+                destination: "workload".into(),
+                source_endpoint_id: Some(source.id.clone()),
+                destination_endpoint_id: Some(remote_destination.id.clone()),
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+                action: PolicyAction::Allow,
+            }];
+
+            let script = firewall_script_with_policy_endpoints(
+                &config,
+                std::slice::from_ref(&source),
+                &[source.clone(), remote_destination],
+                None,
+                &[],
+            )
+            .unwrap();
+            assert!(script.contains("ip saddr 10.211.1.2 ip daddr 10.211.1.3 tcp dport { 443 }"));
+        }
+
+        #[test]
+        fn selected_endpoint_must_belong_to_its_configured_subnet() {
+            let (mut config, mut source) = fixture("endpoint-policy-mismatch".into());
+            config.subnets.push(SubnetSpec {
+                name: "other".into(),
+                cidr: "10.211.2.0/24".parse().unwrap(),
+            });
+            source.subnet = "other".into();
+            source.address = "10.211.2.2".parse().unwrap();
+            config.policies = vec![PolicySpec {
+                name: "wrong-subnet-endpoint".into(),
+                source: "workload".into(),
+                destination: "workload".into(),
+                source_endpoint_id: Some(source.id.clone()),
+                destination_endpoint_id: None,
+                protocol: Protocol::Any,
+                ports: vec![],
+                action: PolicyAction::Allow,
+            }];
+            assert!(firewall_script(&config, &[source], None, &[]).is_err());
+        }
+
+        #[test]
+        fn remote_policy_endpoint_inventory_rejects_invalid_identity_and_scope() {
+            let (config, mut valid) = fixture("policy-inventory-validation".into());
+            valid.id = "0123456789abcdef0123456789abcdef".into();
+            assert!(validate_policy_endpoints(&config, std::slice::from_ref(&valid)).is_ok());
+
+            for invalid in [
+                Endpoint {
+                    id: "not-an-endpoint-id".into(),
+                    ..valid.clone()
+                },
+                Endpoint {
+                    network: "other-network".into(),
+                    ..valid.clone()
+                },
+                Endpoint {
+                    subnet: "missing".into(),
+                    ..valid.clone()
+                },
+                Endpoint {
+                    address: "10.212.1.2".parse().unwrap(),
+                    ..valid.clone()
+                },
+            ] {
+                assert!(
+                    validate_policy_endpoints(&config, std::slice::from_ref(&invalid)).is_err(),
+                    "accepted invalid policy endpoint {invalid:?}"
+                );
+            }
+            let duplicate = Endpoint {
+                id: "fedcba9876543210fedcba9876543210".into(),
+                name: "second".into(),
+                address: valid.address,
+                ..valid.clone()
+            };
+            assert!(validate_policy_endpoints(&config, &[valid, duplicate]).is_err());
         }
 
         #[test]

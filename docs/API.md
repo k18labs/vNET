@@ -118,6 +118,24 @@ For scoped credentials, the API requires `read` for non-identity reads, either g
 
 Authenticated mutations use process-local fixed-window limits per bearer credential. Ordinary `POST`, `PUT`, `PATCH`, and `DELETE` requests are limited to 120 requests per 60 seconds for each credential. Enrollment-token issuance and consumption (`POST /v1/identity/enrollments` and `POST /v1/identity/enroll`) share a stricter bucket of 10 requests per 60 seconds for each credential and do not consume the ordinary bucket. The limiter stores only SHA-256 credential fingerprints and retains at most 4,096 active `(credential, request class)` buckets; expired buckets are removed as requests arrive. If all bucket slots are occupied by active windows, a new bucket is rejected with `503 rate_limit_capacity_exceeded` while existing credentials retain their quotas. Limits reset when `vnetd` restarts and are not coordinated across processes. `GET` and health requests are not limited. A quota-rejected request returns `429`, the stable error code `rate_limit_exceeded`, and a `Retry-After` header containing whole seconds.
 
+## Policy selectors
+
+Network `[[policies]]` entries keep their required `source` and `destination` subnet names. They can optionally narrow either side to a specific persistent endpoint ID with `source_endpoint_id` and `destination_endpoint_id`. Read IDs with `vnet endpoint list --network production` or `GET /v1/networks/production/endpoints`; use the exact `id` value, not the endpoint's display name or IP address. Remote-authority routers receive the network's active endpoint IDs and addresses for policy evaluation while still configuring links only for endpoints assigned to that node.
+
+```toml
+[[policies]]
+name = "web-to-database"
+source = "frontend"
+source_endpoint_id = "0123456789abcdef0123456789abcdef"
+destination = "backend"
+destination_endpoint_id = "fedcba9876543210fedcba9876543210"
+protocol = "tcp"
+ports = [5432]
+action = "allow"
+```
+
+The IDs narrow their corresponding subnet selectors independently. If a selected endpoint is removed, its rule matches no endpoint; recreating the same display name gets a new ID and does not inherit the old permission. Reapply the desired network document with the new ID to authorize the replacement. An ID that resolves to an endpoint outside its configured subnet causes reconciliation to fail closed. Cross-network `peering_policies` remain subnet-scoped.
+
 ## Routes
 
 | Method | Path | Result |

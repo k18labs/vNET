@@ -396,7 +396,12 @@ impl Transport for RemoteAgent {
             .send()
             .await?;
         if !response.status().is_success() {
-            return Err(RemoteAgentError::Rejected(response.status()));
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            let detail = body.chars().take(512).collect::<String>();
+            return Err(RemoteAgentError::Authority(format!(
+                "controller rejected pull with {status}: {detail}"
+            )));
         }
         let mut response = response;
         let mut bytes = Vec::new();
@@ -490,6 +495,8 @@ enum AuthorityPayload {
         #[serde(rename = "networkConfig")]
         network_config: Box<NetworkConfig>,
         endpoints: Vec<Endpoint>,
+        #[serde(default, rename = "policyEndpoints")]
+        policy_endpoints: Option<Box<[Endpoint]>>,
         #[serde(default, rename = "removedEndpoints")]
         removed_endpoints: Vec<Endpoint>,
         #[serde(rename = "localNode")]

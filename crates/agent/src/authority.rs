@@ -324,6 +324,7 @@ pub(super) trait RouterWriter {
         &self,
         config: &NetworkConfig,
         endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
         removed: &[Endpoint],
         direct_peers: &[super::DirectPeer],
     ) -> Result<(), Error>;
@@ -377,6 +378,7 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
         &self,
         config: &NetworkConfig,
         endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
         removed: &[Endpoint],
         direct_peers: &[super::DirectPeer],
     ) -> Result<(), Error> {
@@ -388,7 +390,13 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
                 policies: peer.policies.clone(),
             })
             .collect::<Vec<_>>();
-        Ok(self.reconcile_with_peering(config, endpoints, removed, &peers)?)
+        Ok(self.reconcile_with_policy_endpoints(
+            config,
+            endpoints,
+            policy_endpoints,
+            removed,
+            &peers,
+        )?)
     }
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), Error> {
         vnet_overlay::reconcile(&mut LinuxBackend::new(), desired)
@@ -565,12 +573,16 @@ pub(super) fn apply(
             schema_version: 1,
             network_config,
             endpoints,
+            policy_endpoints,
             removed_endpoints,
             local_node,
             peers,
             direct_peers,
         } if network_config.network.name == cfg.network
             && scoped_endpoints(cfg, &endpoints)
+            && policy_endpoints
+                .as_deref()
+                .is_none_or(|values| scoped_endpoints(cfg, values))
             && scoped_endpoints(cfg, &removed_endpoints) =>
         {
             if local_node.identity != cfg.node {
@@ -637,9 +649,13 @@ pub(super) fn apply(
             session.policy_fingerprint = None;
             accepted.persist(&cfg.accepted_state)?;
             session.accepted = Some(accepted);
+            let policy_endpoints = policy_endpoints
+                .map(|policy_endpoints| policy_endpoints.into_vec())
+                .unwrap_or_else(|| endpoints.clone());
             writer.policy(
                 &node_network_config,
                 &endpoints,
+                &policy_endpoints,
                 &removed_endpoints,
                 &direct_peers,
             )?;

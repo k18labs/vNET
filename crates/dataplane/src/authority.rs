@@ -339,6 +339,17 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
         removed: &[vnet_core::Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<(), DataplaneError> {
+        self.reconcile_with_policy_endpoints(config, endpoints, endpoints, removed, peers)
+    }
+
+    pub fn reconcile_with_policy_endpoints(
+        &self,
+        config: &vnet_core::NetworkConfig,
+        endpoints: &[vnet_core::Endpoint],
+        policy_endpoints: &[vnet_core::Endpoint],
+        removed: &[vnet_core::Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+    ) -> Result<(), DataplaneError> {
         self.inner.check_scope(&config.network.name)?;
         let router = super::linux::router_namespace_name(self.inner.network);
         if !namespace_present(&router)? {
@@ -359,8 +370,13 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             });
         }
-        self.inner
-            .reconcile_with_peering(config, endpoints, removed, peers)
+        self.inner.reconcile_with_policy_endpoints(
+            config,
+            endpoints,
+            policy_endpoints,
+            removed,
+            peers,
+        )
     }
 
     pub fn dns_ready(&self, config: &vnet_core::NetworkConfig) -> Result<bool, DataplaneError> {

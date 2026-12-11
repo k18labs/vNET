@@ -75,7 +75,7 @@ fn fixture(ipv6: bool) -> (NetworkConfig, Endpoint) {
         gateway: None,
     };
     let endpoint = Endpoint {
-        id: format!("vm-{}", name),
+        id: "00000000000000000000000000000001".into(),
         name: "guest1".into(),
         network: name.clone(),
         subnet: "guest".into(),
@@ -155,7 +155,7 @@ fn vm_tap_isolated_path_and_restart() {
     let busy = tap_queue(tap_name);
     assert!(writer.remove_endpoint(&endpoint).is_err());
     let other = Endpoint {
-        id: format!("{}-other", endpoint.id),
+        id: "00000000000000000000000000000002".into(),
         name: "guest2".into(),
         address: "10.211.1.3".parse().unwrap(),
         mac: Some("52:54:00:01:02:04".into()),

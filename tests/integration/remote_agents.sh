@@ -170,6 +170,7 @@ addr_a="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["addres
 addr_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/ep-b.json")"
 id_a="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/ep-a.json")"
 id_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/ep-b.json")"
+
 enroll() {
   local node="$1" pub="$2" prefix="$3"
   local issue token_value
@@ -188,6 +189,14 @@ for node in a b; do
   epvar="id_$node"; endpoint_id="${!epvar}"
   "${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$endpoint_id\"]}" "https://198.18.77.254:18787/v1/identity/networks/$net/nodes/node-$node/endpoints" >/dev/null
 done
+
+python3 - "$tmp/network.json" "$id_a" "$id_b" <<'PY'
+import json,sys
+p=sys.argv[1]; x=json.load(open(p)); x['policies'][0]['source_endpoint_id']=sys.argv[2]; x['policies'][0]['destination_endpoint_id']=sys.argv[3]; json.dump(x,open(p,'w'))
+PY
+"${admin[@]}" -fsS -D "$headers" -o /dev/null -H "If-Match: $rev" -H 'Content-Type: application/json' -d @"$tmp/network.json" "https://198.18.77.254:18787/v1/networks"
+rev="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | tail -1)"
+
 
 start_agent() {
   local node="$1" worker="$2" key="$3" tunnel="$4" port="$5" pidvar="$6"
@@ -278,9 +287,9 @@ echo "Remote agent repaired same-revision endpoint address drift"
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
 
 # Propagate a deny then restore the allowed policy and confirm traffic follows it.
-python3 - "$tmp/network.json" <<'PY'
+python3 - "$tmp/network.json" "$id_a" "$id_b" <<'PY'
 import json,sys
-p=sys.argv[1]; x=json.load(open(p)); x['policies']=[{'name':'deny-http','source':'workloads','destination':'workloads','protocol':'tcp','ports':[18080],'action':'deny'}]; json.dump(x,open(p,'w'))
+p=sys.argv[1]; x=json.load(open(p)); x['policies']=[{'name':'deny-http','source':'workloads','source_endpoint_id':sys.argv[2],'destination':'workloads','destination_endpoint_id':sys.argv[3],'protocol':'tcp','ports':[18080],'action':'deny'}]; json.dump(x,open(p,'w'))
 PY
 "${admin[@]}" -fsS -D "$headers" -o /dev/null -H "If-Match: $rev" -H 'Content-Type: application/json' -d @"$tmp/network.json" "https://198.18.77.254:18787/v1/networks"
 rev="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | tail -1)"
@@ -288,9 +297,9 @@ wait_applied a; wait_applied b
 for _ in $(seq 1 30); do if ! nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then break; fi; sleep .1; done
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then echo "propagated deny still allowed HTTP" >&2; exit 1; fi
 
-python3 - "$tmp/network.json" <<'PY'
+python3 - "$tmp/network.json" "$id_a" "$id_b" <<'PY'
 import json,sys
-p=sys.argv[1]; x=json.load(open(p)); x['policies']=[{'name':'allow-http','source':'workloads','destination':'workloads','protocol':'tcp','ports':[18080],'action':'allow'}]; json.dump(x,open(p,'w'))
+p=sys.argv[1]; x=json.load(open(p)); x['policies']=[{'name':'allow-http','source':'workloads','source_endpoint_id':sys.argv[2],'destination':'workloads','destination_endpoint_id':sys.argv[3],'protocol':'tcp','ports':[18080],'action':'allow'}]; json.dump(x,open(p,'w'))
 PY
 "${admin[@]}" -fsS -D "$headers" -o /dev/null -H "If-Match: $rev" -H 'Content-Type: application/json' -d @"$tmp/network.json" "https://198.18.77.254:18787/v1/networks"
 rev="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | tail -1)"
