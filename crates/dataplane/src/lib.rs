@@ -2257,6 +2257,7 @@ mod linux {
     struct LinkInfo {
         ifname: String,
         ifindex: Option<u32>,
+        #[serde(alias = "link_index")]
         iflink: Option<u32>,
         flags: Option<Vec<String>>,
     }
@@ -3048,6 +3049,12 @@ exec "$@""#,
             )
             .unwrap();
             assert!(paired_endpoint_links(&router, &endpoint, "r123"));
+
+            let endpoint_link_index: Vec<LinkInfo> = serde_json::from_str(
+                r#"[{"ifname":"eth0","ifindex":5,"link_index":4,"flags":["UP"]}]"#,
+            )
+            .unwrap();
+            assert!(paired_endpoint_links(&router, &endpoint_link_index, "r123"));
 
             let unrelated: Vec<LinkInfo> = serde_json::from_str(
                 r#"[{"ifname":"eth0","ifindex":5,"iflink":8,"flags":["UP"]}]"#,

@@ -349,14 +349,15 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
         self.inner.endpoint_routes_ready(endpoints)
     }
 
-    /// Verify endpoint assigned addresses and network routes before a
+    /// Verify endpoint links, assigned addresses, and network routes before a
     /// remote agent reuses a same-revision lease.
     pub fn endpoint_state_ready(
         &self,
         config: &vnet_core::NetworkConfig,
         endpoints: &[vnet_core::Endpoint],
     ) -> Result<bool, DataplaneError> {
-        Ok(self.inner.endpoint_addresses_ready(config, endpoints)?
+        Ok(self.inner.endpoints_ready(endpoints)?
+            && self.inner.endpoint_addresses_ready(config, endpoints)?
             && self.inner.endpoint_routes_ready(endpoints)?
             && self
                 .inner
@@ -896,6 +897,7 @@ mod tests {
         let writer = RemoteNetworkWriter::claim(&fixture.network, "controller", "node").unwrap();
         let endpoints = std::slice::from_ref(&endpoint);
         writer.reconcile(&config, endpoints).unwrap();
+        assert!(writer.inner.endpoints_ready(endpoints).unwrap());
         assert!(
             writer
                 .inner
@@ -906,6 +908,15 @@ mod tests {
         assert!(writer.endpoint_state_ready(&config, endpoints).unwrap());
 
         let namespace = super::super::endpoint_namespace(&endpoint);
+        super::super::linux::checked(
+            "ip",
+            &["-n", &namespace, "link", "set", "dev", "eth0", "down"],
+        )
+        .unwrap();
+        assert!(!writer.endpoint_state_ready(&config, endpoints).unwrap());
+        writer.reconcile(&config, endpoints).unwrap();
+        assert!(writer.endpoint_state_ready(&config, endpoints).unwrap());
+
         super::super::linux::checked("ip", &["-n", &namespace, "addr", "flush", "dev", "eth0"])
             .unwrap();
         assert!(
