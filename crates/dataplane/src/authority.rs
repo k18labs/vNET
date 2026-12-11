@@ -68,6 +68,40 @@ impl<'a> RemoteNetworkWriter<'a> {
         Self::open(network, controller, node, OpenMode::Poll)
     }
 
+    /// Lock an already claimed assignment for shutdown without creating a
+    /// router or ownership marker.
+    pub fn existing_for_close(
+        network: &'a str,
+        controller: &str,
+        node: &str,
+    ) -> Result<Option<Self>, DataplaneError> {
+        validate_identity(network, controller, node)?;
+        let lock = super::linux::network_writer_lock(network)?;
+        let Some(owner) = read_owner(network)? else {
+            let router = super::linux::router_namespace_name(network);
+            if !namespace_present(&router)? {
+                return Ok(None);
+            }
+            fail_closed(&router);
+            return Err(DataplaneError::Authority(
+                "remote router ownership marker is missing".into(),
+            ));
+        };
+        if owner.controller != controller || owner.node != node {
+            return Err(DataplaneError::Authority(
+                "remote router is owned by a different controller or node".into(),
+            ));
+        }
+        Ok(Some(Self {
+            inner: NetworkWriter {
+                network,
+                _lock: lock,
+            },
+            controller: owner.controller,
+            node: owner.node,
+        }))
+    }
+
     fn open(
         network: &'a str,
         controller: &str,
@@ -803,6 +837,87 @@ mod tests {
             let _ = fs::remove_file(namespace_path);
             let _ = fs::remove_file(marker_path(&self.network));
         }
+    }
+
+    #[test]
+    #[ignore = "requires root for the network writer lock"]
+    fn remote_close_without_claim_leaves_router_and_marker_absent() {
+        let fixture = TestRouter::new("vnet-close-unclaimed");
+        let writer =
+            RemoteNetworkWriter::existing_for_close(&fixture.network, "controller", "node")
+                .unwrap();
+        assert!(writer.is_none());
+        assert!(!namespace_present(&fixture.router).unwrap());
+        assert!(read_owner(&fixture.network).unwrap().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires root for the remote ownership marker"]
+    fn remote_close_withdrawn_claim_does_not_recreate_router() {
+        let fixture = TestRouter::new("vnet-close-withdrawn");
+        drop(RemoteNetworkWriter::for_poll(&fixture.network, "controller", "node").unwrap());
+        let writer =
+            RemoteNetworkWriter::existing_for_close(&fixture.network, "controller", "node")
+                .unwrap()
+                .unwrap();
+        writer.close().unwrap();
+        assert!(!writer.router_present().unwrap());
+        assert!(read_owner(&fixture.network).unwrap().is_some());
+    }
+
+    #[test]
+    #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
+    fn remote_close_owned_gate_flushes_both_families() {
+        let fixture = TestRouter::new("vnet-close-owned");
+        let writer = RemoteNetworkWriter::claim(&fixture.network, "controller", "node").unwrap();
+        writer.arm(Duration::from_secs(60)).unwrap();
+        let gate = writer.inspect().unwrap();
+        assert!(gate.open_ipv4 && gate.open_ipv6);
+        drop(writer);
+
+        let writer =
+            RemoteNetworkWriter::existing_for_close(&fixture.network, "controller", "node")
+                .unwrap()
+                .unwrap();
+        writer.close().unwrap();
+        let gate = writer.inspect().unwrap();
+        assert!(gate.installed && !gate.open_ipv4 && !gate.open_ipv6);
+    }
+
+    #[test]
+    #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
+    fn remote_close_rejects_foreign_owner_without_mutating_gate() {
+        let fixture = TestRouter::new("vnet-close-foreign");
+        let writer = RemoteNetworkWriter::claim(&fixture.network, "controller", "node").unwrap();
+        writer.arm(Duration::from_secs(60)).unwrap();
+        drop(writer);
+
+        for (controller, node) in [("other-controller", "node"), ("controller", "other-node")] {
+            assert!(matches!(
+                RemoteNetworkWriter::existing_for_close(&fixture.network, controller, node),
+                Err(DataplaneError::Authority(_))
+            ));
+            let gate = inspect_guard(&fixture.router).unwrap();
+            assert!(gate.open_ipv4 && gate.open_ipv6);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
+    fn remote_close_fences_orphan_router_without_claiming_it() {
+        let fixture = TestRouter::new("vnet-close-orphan");
+        let writer = RemoteNetworkWriter::claim(&fixture.network, "controller", "node").unwrap();
+        writer.arm(Duration::from_secs(60)).unwrap();
+        drop(writer);
+        fs::remove_file(marker_path(&fixture.network)).unwrap();
+
+        assert!(matches!(
+            RemoteNetworkWriter::existing_for_close(&fixture.network, "controller", "node"),
+            Err(DataplaneError::Authority(_))
+        ));
+        let gate = inspect_guard(&fixture.router).unwrap();
+        assert!(gate.installed && !gate.open_ipv4 && !gate.open_ipv6);
+        assert!(read_owner(&fixture.network).unwrap().is_none());
     }
 
     #[test]

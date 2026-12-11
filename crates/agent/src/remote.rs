@@ -234,7 +234,7 @@ impl RemoteAgent {
         loop {
             tokio::select! {
                 biased;
-                _ = &mut shutdown => return Ok(()),
+                _ = &mut shutdown => break,
                 result = self.poll_for(ProcessLifetime::Resident) => {
                     if let Err(error) = result {
                         eprintln!("vnet-agent remote poll failed: {error}");
@@ -243,10 +243,25 @@ impl RemoteAgent {
             }
             tokio::select! {
                 biased;
-                _ = &mut shutdown => return Ok(()),
+                _ = &mut shutdown => break,
                 _ = tokio::time::sleep(interval) => {}
             }
         }
+        self.close_gate_on_shutdown().await
+    }
+
+    async fn close_gate_on_shutdown(&self) -> Result<(), RemoteAgentError> {
+        // The select has dropped any cancelled poll. Take the agent state lock
+        // before the network lock, in the same order as poll_for.
+        let _state = self.state.lock().await;
+        if let Some(writer) = RemoteNetworkWriter::existing_for_close(
+            &self.config.network,
+            &self.config.controller_id,
+            &self.config.node,
+        )? {
+            writer.close()?;
+        }
+        Ok(())
     }
 
     fn writer(&self) -> Result<RemoteNetworkWriter<'_>, RemoteAgentError> {
@@ -588,6 +603,85 @@ fn validate_config_fields(config: &RemoteAgentConfig) -> Result<(), RemoteAgentE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
+    async fn remote_shutdown_before_poll_closes_gate() {
+        assert_remote_shutdown_closes_gate(true).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
+    async fn remote_shutdown_between_polls_closes_gate() {
+        assert_remote_shutdown_closes_gate(false).await;
+    }
+
+    async fn assert_remote_shutdown_closes_gate(stop_immediately: bool) {
+        use std::{cell::Cell, future::poll_fn, process::Command, task::Poll};
+        use vnet_dataplane::router_namespace_name;
+
+        struct Cleanup(String);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = Command::new("ip").args(["netns", "del", &self.0]).output();
+                let _ = fs::remove_file(format!("/var/lib/vnet/remote-routers/{}.json", self.0));
+            }
+        }
+
+        let agent = RemoteAgent {
+            config: RemoteAgentConfig {
+                // Reject the request locally so the loop reaches its interval
+                // sleep in the first poll of the future.
+                controller_url: "https://[".into(),
+                controller_id: "controller".into(),
+                node: "node".into(),
+                network: format!("vnet-remote-shutdown-{}", fresh_challenge()),
+                ca_certificate: PathBuf::new(),
+                client_certificate: PathBuf::new(),
+                client_private_key: PathBuf::new(),
+                wireguard_private_key: PathBuf::new(),
+                tunnel_addresses: vec![],
+                listen_port: 51820,
+                tunnel_mtu: 1420,
+                accepted_state: PathBuf::new(),
+                max_lease_seconds: 60,
+            },
+            client: Client::new(),
+            sequence: AtomicI64::new(0),
+            state: Default::default(),
+        };
+        let network = &agent.config.network;
+        let _cleanup = Cleanup(router_namespace_name(network));
+        let writer = RemoteNetworkWriter::claim(network, "controller", "node").unwrap();
+        writer.arm(Duration::from_secs(60)).unwrap();
+        let gate = writer.inspect().unwrap();
+        assert!(gate.open_ipv4 && gate.open_ipv6);
+        drop(writer);
+
+        let stop = Cell::new(stop_immediately);
+        let shutdown = poll_fn(|_| {
+            if stop.get() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        let run = agent.run_until(Duration::from_secs(60), shutdown);
+        tokio::pin!(run);
+        if !stop_immediately {
+            poll_fn(|cx| {
+                assert!(run.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            stop.set(true);
+        }
+        run.await.unwrap();
+
+        let writer = RemoteNetworkWriter::acquire(network, "controller", "node").unwrap();
+        let gate = writer.inspect().unwrap();
+        assert!(gate.installed && !gate.open_ipv4 && !gate.open_ipv6);
+    }
 
     #[test]
     fn rejects_symlink_even_when_its_private_key_target_is_restricted() {
