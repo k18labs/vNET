@@ -297,6 +297,31 @@ fn changed_authority_and_same_revision_healthy_renewal() {
 }
 
 #[test]
+fn accepted_watermark_is_durable_before_policy_staging() {
+    let f = Fixture::new();
+    let router = Router::default();
+    router.unhealthy.set(Some("policy"));
+    let mut session = Session::default();
+
+    assert!(router.run(&f, &mut session, &f.response(4)).is_err());
+    let durable: Value = serde_json::from_slice(&fs::read(&f.cfg.accepted_state).unwrap()).unwrap();
+    assert_eq!(durable["revision"], 4);
+    let events = router.events.take();
+    assert!(events.iter().position(|event| *event == "close").unwrap()
+        < events.iter().position(|event| *event == "policy").unwrap());
+
+    // A process restart that sees the durable watermark must reject an older
+    // controller response before touching policy or attempting to arm a gate.
+    let restarted = Router::default();
+    let error = restarted
+        .run(&f, &mut Session::default(), &f.response(3))
+        .unwrap_err();
+    assert!(matches!(error, RemoteAgentError::Conflict));
+    assert!(restarted.events.take().is_empty());
+    assert!(!restarted.open.get());
+}
+
+#[test]
 fn same_revision_endpoint_state_drift_closes_gate_before_reconcile() {
     let f = Fixture::new();
     let router = Router::default();
