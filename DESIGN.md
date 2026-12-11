@@ -366,7 +366,7 @@ vNET should remain independently deployable. Future integration with k18, relay 
 
 ## 18. Open architectural decisions
 
-Confirm license, branding and naming availability; minimum kernel version; supported distributions; IPv6 release scope; controller HA strategy; gateway TLS ownership; endpoint identity model; enrollment mechanism; policy lease duration; API authentication; DNS suffix; and performance test hardware. Decide whether TOML remains the only configuration format. Validate that overlapping network isolation works before promising it in a stable release.
+Confirm minimum kernel version and supported distributions from the tested compatibility matrix in [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md#linux-kernel-and-distribution-evidence); the current evidence is feature-scoped and does not establish a blanket minimum. Debian 12/Linux 6.1 and Ubuntu 24.04/Linux 6.8 pass independent-kernel QEMU peering tests for IPv4 and IPv6. Cross-process DNS ownership updates and the privileged local helper separately require runtime `SO_PEERPIDFD` support (upstream Linux 6.5 or compatible backport); behavior on a kernel lacking that option still needs a dedicated automated negative-capability test. Remaining decisions include IPv6 release scope, controller HA strategy, gateway TLS ownership, endpoint identity model, enrollment mechanism, policy lease duration, API authentication, DNS suffix and performance test hardware. Decide whether TOML remains the only configuration format. Validate overlapping network isolation before promising it in a stable release.
 
 ## 19. Project description
 
