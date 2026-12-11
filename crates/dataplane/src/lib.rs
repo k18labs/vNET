@@ -2631,10 +2631,8 @@ mod linux {
         } else {
             remove_resolver(endpoint)?;
             let ns = endpoint_name(endpoint);
-            if mounts.join(&ns).try_exists()? {
-                if !remove_unmounted_namespace_placeholder(&ns)? {
-                    checked("ip", &["netns", "del", &ns])?;
-                }
+            if mounts.join(&ns).try_exists()? && !remove_unmounted_namespace_placeholder(&ns)? {
+                checked("ip", &["netns", "del", &ns])?;
             }
         }
         let router = router_namespace_name(&endpoint.network);
