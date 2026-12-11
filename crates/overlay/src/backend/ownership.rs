@@ -28,13 +28,34 @@ pub(super) fn namespace_id(_: Option<&str>) -> io::Result<String> {
 
 pub(super) fn verify_root(context: &OverlayContext) -> io::Result<()> {
     if context.socket_namespace() == &SocketNamespace::Root
-        && fs::read_link("/proc/self/ns/net")? != fs::read_link("/proc/1/ns/net")?
+        && namespace_identity("/proc/thread-self/net/netlink")?
+            != namespace_identity("/proc/1/net/netlink")?
     {
         return Err(invalid(
             "run reconciliation from the host root network namespace",
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::InterfaceName;
+
+    #[test]
+    fn root_socket_scope_compares_netlink_proc_entries_without_ptrace() {
+        let context = OverlayContext::new(InterfaceName::new("wg-test").unwrap(), None, 254)
+            .with_socket_namespace(SocketNamespace::Root);
+        verify_root(&context).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn namespace_identity(path: &str) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path)?;
+    Ok((metadata.dev(), metadata.ino()))
 }
 
 // sysfs assigns an inode to the netdevice object. Interface names and ifindices
