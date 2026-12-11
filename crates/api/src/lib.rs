@@ -1554,15 +1554,18 @@ async fn set_identity_endpoint(
         .as_ref()
         .expect("identity routes require an identity store");
     validate_audit_identity(&identity)?;
-    let networks = match body.network.as_deref() {
-        Some(n) => vec![n.to_owned()],
-        None => identity_store.membership_networks(&identity)?,
+    let audit_network = match body.network.clone() {
+        Some(network) => Some(network),
+        None => {
+            let networks = identity_store.membership_networks(&identity)?;
+            (networks.len() == 1).then(|| networks[0].clone())
+        }
     };
     audit_identity(
         &s.store,
         event,
         IdentityAuditOperation::MembershipEndpointSet,
-        networks.first().map(String::as_str),
+        audit_network.as_deref(),
         Some(&identity),
     )?;
     mutate_identity_authority(
@@ -1593,15 +1596,18 @@ async fn rotate_identity_key(
         .as_ref()
         .expect("identity routes require an identity store");
     validate_audit_identity(&identity)?;
-    let networks = match body.network.as_deref() {
-        Some(n) => vec![n.to_owned()],
-        None => identity_store.membership_networks(&identity)?,
+    let audit_network = match body.network.clone() {
+        Some(network) => Some(network),
+        None => {
+            let networks = identity_store.membership_networks(&identity)?;
+            (networks.len() == 1).then(|| networks[0].clone())
+        }
     };
     audit_identity(
         &s.store,
         event,
         IdentityAuditOperation::MembershipKeyRotate,
-        networks.first().map(String::as_str),
+        audit_network.as_deref(),
         Some(&identity),
     )?;
     mutate_identity_authority(
@@ -3362,7 +3368,6 @@ mod tests {
             );
             assert_eq!(item["identity"], "node-a");
         }
-
         let green = app.clone().oneshot(
             authorized(Request::post("/v1/identity/enrollments"))
                 .body(Body::from(r#"{"network":"green","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#)).unwrap()
@@ -3382,6 +3387,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(green_enrollment.status(), StatusCode::CREATED);
+
+        let ambiguous_rotation = app
+            .clone()
+            .oneshot(
+                authorized(Request::put("/v1/identity/nodes/node-a/key"))
+                    .header(&X_REQUEST_ID, "audit-ambiguous-key-rotation")
+                    .body(Body::from(
+                        serde_json::json!({"expectedCurrentKey":KEY_B,"newKey":KEY_A}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ambiguous_rotation.status(), StatusCode::BAD_REQUEST);
+        let audit_response = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/audit?limit=100"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let audit: serde_json::Value = serde_json::from_slice(
+            &to_bytes(audit_response.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let ambiguous = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["requestId"] == "audit-ambiguous-key-rotation")
+            .unwrap();
+        assert_eq!(ambiguous["identityOperation"], "membership.key.rotate");
+        assert!(ambiguous["identityNetwork"].is_null());
 
         let peers = app
             .clone()
