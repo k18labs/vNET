@@ -28,6 +28,10 @@ cargo test --workspace
 
 Development requires Rust 1.89 or newer and a C toolchain (`build-essential` on Debian/Ubuntu); Debian package and release archive builds also need `cargo-about` 0.9.3 (`cargo install --locked --features cli cargo-about --version 0.9.3`) and Debian package builds need `dpkg-dev`. Linux runtime operations need `iproute2`, `nftables`, `wireguard-tools`, and `conntrack`. Network namespace and firewall operations require root or the relevant Linux capabilities. On Windows, use Docker or WSL to build and test the Linux dataplane; Windows cannot run it natively.
 
+## Performance benchmarks
+
+Run `sudo bash benchmarks/run_all.sh` on Linux after building `vnet` and `vnet-agent` and installing the benchmark tools. The suite collects separate JSON results for idle agent use, local routing, WireGuard, IPv4 NAT, filtering, and endpoint readiness. See the [benchmark guide](benchmarks/README.md) for prerequisites, scenario selection, and how to interpret results from WSL2 and Docker.
+
 ## Quick start (control-plane preview)
 
 ```sh

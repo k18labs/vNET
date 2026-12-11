@@ -321,7 +321,7 @@ Unit-test CIDR arithmetic, IPAM, policy precedence, configuration parsing and st
 | Native routing throughput | ≥ 95% of equivalent Linux baseline |
 | Local endpoint creation | ≤ 250 ms |
 
-These are proposed targets; native dedicated-host results are not yet available. Benchmark local routing, encrypted overlays, NAT and filtering separately. Record hardware, kernel, MTU, packet sizes, flow count, throughput, packet rate, latency percentiles and CPU usage. Measure endpoint creation from request acceptance to enforced readiness. Do not compare encrypted traffic to an unencrypted baseline without labeling the difference. See [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) for current virtualized smoke evidence and its limits.
+These targets remain unverified on dedicated native hosts. The [benchmark suite](benchmarks/README.md) measures local routing, encrypted overlays, NAT, and filtering separately. It records hardware, kernel, MTU, packet sizes, flow count, throughput, packet rate, latency percentiles, and CPU where applicable. Compare local routing to the equivalent same-host Linux baseline. Use the accepted-to-reconciled duration for the endpoint target and retain CLI end-to-end latency as a separate diagnostic. See [implementation status](docs/IMPLEMENTATION_STATUS.md) for measured virtualized results. Physical two-host overlay performance remains unmeasured.
 
 ## 15. Roadmap
 

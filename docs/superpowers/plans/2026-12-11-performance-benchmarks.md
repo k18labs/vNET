@@ -117,7 +117,9 @@
 
 **Files:**
 - Create: `benchmarks/run_all.sh`
+- Create: `benchmarks/run_all.py`
 - Create: `benchmarks/README.md`
+- Test: `benchmarks/test_run_all.py`
 - Modify: `README.md`
 - Modify: `docs/IMPLEMENTATION_STATUS.md`
 - Modify: `DESIGN.md`
@@ -126,8 +128,9 @@
 - `run_all.sh [scenario ...]` runs selected independent scripts, preserves per-scenario JSON on partial failures, and writes a combined manifest of result files.
 - Documentation lists install prerequisites, root requirements, reproducible commands, output schema, metrics, virtual-host caveats, and measured results or explicitly unmeasured targets.
 
-- [ ] **Step 1: Write runner tests** for selecting scenarios, preserving successful outputs after another scenario fails, and combined manifest references.
-- [ ] **Step 2: Run runner tests** and confirm failure on absent runner behavior.
-- [ ] **Step 3: Implement optional runner and document each target's coverage/limitations.**
-- [ ] **Step 4: Run `bash -n` for scripts, Python tests, formatting, and one full available Linux run; inspect all emitted JSON.**
-- [ ] **Step 5: Record actual evidence without promoting virtualized results as native performance, commit, push, and verify PR CI.**
+- [x] **Step 1: Write runner tests** for selecting scenarios, preserving successful outputs after another scenario fails, and combined manifest references.
+- [x] **Step 2: Run runner tests** and confirm failure on absent runner behavior.
+- [x] **Step 3: Implement the runner and document target coverage and limitations.**
+- [x] **Step 4: Run shell syntax, Python tests, formatting, and one full available Linux run.** A short privileged Ubuntu Docker run on WSL2 completed all six jobs and emitted nine validated result files plus the manifest.
+- [x] **Step 5: Record virtualized evidence and commit.**
+- [ ] **Step 6: Push after scoped review and verify PR CI.**
