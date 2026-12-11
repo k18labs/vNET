@@ -148,7 +148,7 @@ Run: `cargo test --locked -p vnet-helper-protocol && cargo test --locked -p vnet
 
 - [x] **Step 5: Commit helper lifecycle operations**
 
-Task 3 implementation commit `a8492d2`. The Linux workspace suite, privileged helper and direct-fallback regressions, formatting and Clippy 1.100 passed. Real libvirt/QEMU acceptance is scheduled for Task 5.
+Task 3 commits: `a8492d2`, `e49562e`. Independent review verified generic cleanup lifecycle guards and clean failure behavior before changes, then approved both output-bound and direct-run rollback fixes. The Linux workspace suite, privileged helper and direct-fallback regressions, formatting and Clippy 1.100 passed. Real libvirt/QEMU acceptance is scheduled for Task 5.
 
 ### Task 4: Add `vnet vm attach` and `vnet vm detach`
 
