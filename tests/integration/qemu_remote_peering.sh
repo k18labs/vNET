@@ -498,6 +498,13 @@ PY
 wait_ssh a "$ssh_port_a"
 wait_ssh b "$ssh_port_b"
 
+if [[ ${#guest_a_check_args[@]} -gt 0 ]]; then
+  scp_guest "$ssh_port_a" "$repo_root/tests/integration/privileged_helper.sh" /var/tmp/vnet-acceptance/privileged_helper.sh
+  scp_guest "$ssh_port_a" "$repo_root/tests/integration/helper_workload.py" /var/tmp/vnet-acceptance/helper_workload.py
+  ssh_guest "$ssh_port_a" chmod 0755 /var/tmp/vnet-acceptance/privileged_helper.sh
+  ssh_guest "$ssh_port_a" chmod 0644 /var/tmp/vnet-acceptance/helper_workload.py
+fi
+
 ssh_guest "$ssh_port_a" /usr/local/sbin/vnet-qemu-guest-check a "https://$host_ctrl_ip:$controller_port" "$guest_a_underlay" \
   "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" "${guest_a_check_args[@]}" \
   >"$tmp/guest-a.ssh.log" 2>&1

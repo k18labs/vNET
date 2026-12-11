@@ -200,6 +200,29 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a") as output:
               print(f"VNET_QEMU_DATAPLANE_TEST_BIN={binary}", file=output)
           PY
+      - name: Validate Linux 6.8 acceptance test filters
+        if: matrix.guest_distribution == 'ubuntu-24.04' && matrix.family == 4
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          binary = os.environ["VNET_QEMU_DATAPLANE_TEST_BIN"]
+          result = subprocess.run([binary, "--list"], check=True, capture_output=True, text=True)
+          available = {line.split(": test", 1)[0] for line in result.stdout.splitlines() if ": test" in line}
+          required = {
+              "linux::tests::dns_process::cross_process_dns_owner_lifecycle",
+              "linux::tests::ensure_namespace_recovers_an_interrupted_empty_placeholder",
+              "linux::tests::remove_endpoint_recovers_an_interrupted_empty_placeholder",
+              "linux::tests::linux_backend_recovers_veth_ends_moved_before_rename_after_restart",
+          }
+          missing = sorted(required - available)
+          if missing:
+              sys.exit(f"dataplane test binary is missing required kernel acceptance filters: {missing!r}")
+          print("validated Linux 6.8 acceptance filters:")
+          print("\n".join(sorted(required)))
+          PY
       - name: Install QEMU and Linux networking tools
         run: |
           sudo apt-get update

@@ -73,10 +73,16 @@ case "$expected_id:$expected_version" in
 esac
 printf 'KERNEL_CAPABILITY name=%s %s\n' "$name" "$peer_pidfd_line"
 if [[ ${7:-} == local-acceptance ]]; then
-  (
-    cd /var/tmp/vnet-acceptance
-    sha256sum privileged_helper.sh helper_workload.py vnet-dataplane-tests
-  )
+  acceptance_dir=/var/tmp/vnet-acceptance
+  [[ -d $acceptance_dir && ! -L $acceptance_dir && $(stat -c '%u:%g:%a' "$acceptance_dir") == 0:0:755 ]] || {
+    echo "local acceptance directory is not root-owned mode 0755" >&2
+    exit 1
+  }
+  [[ -x $acceptance_dir/privileged_helper.sh && -r $acceptance_dir/helper_workload.py && -x $acceptance_dir/vnet-dataplane-tests ]] || {
+    echo "local acceptance artifacts are missing or not executable" >&2
+    exit 1
+  }
+  sha256sum "$acceptance_dir/privileged_helper.sh" "$acceptance_dir/helper_workload.py" "$acceptance_dir/vnet-dataplane-tests"
 fi
 
 ip -o -4 addr show | grep -F '10.0.2.15/' >/dev/null || {
@@ -98,3 +104,19 @@ curl --noproxy '*' --config /etc/vnet/peer.curl -fsS --connect-timeout 2 --max-t
   "$controller_url/healthz" >/dev/null
 printf 'CONTROLLER_REACHABLE name=%s kernel=%s boot_id=%s over=ssh-management-nic\n' \
   "$name" "$kernel" "$boot_id"
+
+if [[ ${7:-} == local-acceptance ]]; then
+  echo "LOCAL_ACCEPTANCE_BEGIN helper kernel=$kernel"
+  bash /var/tmp/vnet-acceptance/privileged_helper.sh \
+    /usr/bin/vnet /usr/sbin/vnet-helper
+  echo "LOCAL_ACCEPTANCE_PASS helper"
+  for test_name in \
+    linux::tests::dns_process::cross_process_dns_owner_lifecycle \
+    linux::tests::ensure_namespace_recovers_an_interrupted_empty_placeholder \
+    linux::tests::remove_endpoint_recovers_an_interrupted_empty_placeholder \
+    linux::tests::linux_backend_recovers_veth_ends_moved_before_rename_after_restart; do
+    echo "LOCAL_ACCEPTANCE_BEGIN $test_name kernel=$kernel"
+    /var/tmp/vnet-acceptance/vnet-dataplane-tests --ignored --exact "$test_name" --nocapture
+    echo "LOCAL_ACCEPTANCE_PASS $test_name"
+  done
+fi
