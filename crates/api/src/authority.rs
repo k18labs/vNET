@@ -304,9 +304,10 @@ mod tests {
     use super::*;
     use ipnet::IpNet;
     use std::{
-        process::Command,
+        os::unix::process::ExitStatusExt,
+        process::{Command, Stdio},
         str::FromStr,
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
 
     const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
@@ -640,10 +641,11 @@ mod tests {
             let identity = IdentityStore::open(identity_path).unwrap();
             mark_network_dirty(&store, &identity, "blue").unwrap();
             identity.revoke("node-a").unwrap();
-
-            // Exit without dropping either SQLite connection to model a crash
-            // after the source mutation commits but before snapshot publication.
-            std::process::exit(86);
+            let marker = std::env::var_os("VNET_AUTHORITY_CRASH_READY").unwrap();
+            std::fs::write(marker, b"committed").unwrap();
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
         }
 
         let suffix = SystemTime::now()
@@ -675,7 +677,11 @@ mod tests {
         drop(identity);
         drop(store);
 
-        let crash = Command::new(std::env::current_exe().unwrap())
+        let marker_path = root.join(format!(
+            "vnet-authority-restart-ready-{}-{suffix}",
+            std::process::id()
+        ));
+        let mut crash = Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "authority::tests::revocation_recovers_after_both_persistent_stores_reopen",
@@ -683,9 +689,27 @@ mod tests {
             .env("VNET_AUTHORITY_CRASH_CHILD", "1")
             .env("VNET_AUTHORITY_CONTROLLER_DB", &controller_path)
             .env("VNET_AUTHORITY_IDENTITY_DB", &identity_path)
-            .status()
+            .env("VNET_AUTHORITY_CRASH_READY", &marker_path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
             .unwrap();
-        assert_eq!(crash.code(), Some(86));
+        let mut ready = false;
+        for _ in 0..500 {
+            if marker_path.exists() {
+                ready = true;
+                break;
+            }
+            if let Some(status) = crash.try_wait().unwrap() {
+                panic!("crash-window child exited before its mutation marker: {status}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ready, "crash-window child did not commit in time");
+        crash.kill().unwrap();
+        let killed = crash.wait().unwrap();
+        assert_eq!(killed.signal(), Some(libc::SIGKILL));
+        std::fs::remove_file(marker_path).unwrap();
 
         let store = Store::open(&controller_path).unwrap();
         let identity = IdentityStore::open(&identity_path).unwrap();
