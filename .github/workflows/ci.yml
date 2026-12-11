@@ -60,7 +60,7 @@ jobs:
               exit 1
             fi
             stderr_file="$(mktemp)"
-            if ! "$binary" --version 2>"$stderr_file"; then
+            if ! "$binary" --help > /dev/null 2>"$stderr_file"; then
               cat "$stderr_file" >&2
               rm -f "$stderr_file"
               exit 1
