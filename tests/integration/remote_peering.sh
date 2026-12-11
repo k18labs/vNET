@@ -268,7 +268,7 @@ def read_exact(conn, size):
             return None
         data.extend(chunk)
     return bytes(data)
-sock=socket.create_connection((host,port),timeout=3); sock.settimeout(.12)
+sock=socket.create_connection((host,port),timeout=3); sock.settimeout(1.0)
 deadline=time.monotonic()+duration; seq=0
 with open(log,"a",buffering=1) as out:
     while time.monotonic()<deadline:
@@ -278,8 +278,11 @@ with open(log,"a",buffering=1) as out:
             response=read_exact(sock,4)
             ok=int(response==payload)
         except (OSError,TimeoutError):
-            pass
+            out.write(f"{time.monotonic():.6f},{seq},0\n")
+            break
         out.write(f"{time.monotonic():.6f},{seq},{ok}\n")
+        if not ok:
+            break
         seq+=1; time.sleep(.025)
 sock.close()
 PY
