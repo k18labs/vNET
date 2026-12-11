@@ -90,43 +90,85 @@ pub(super) fn inspect_system_domain(
 
 const MAX_VIRSH_OUTPUT: usize = 1024 * 1024;
 
+fn read_command_output(
+    child: &mut std::process::Child,
+    deadline: std::time::Instant,
+) -> io::Result<[Vec<u8>; 2]> {
+    use std::{
+        fs::File,
+        io::Read,
+        os::fd::{AsRawFd, OwnedFd},
+        time::Instant,
+    };
+    let mut pipes = [
+        File::from(OwnedFd::from(child.stdout.take().expect("stdout piped"))),
+        File::from(OwnedFd::from(child.stderr.take().expect("stderr piped"))),
+    ];
+    let mut descriptors = pipes.each_ref().map(|pipe| libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let mut output = [Vec::new(), Vec::new()];
+    let mut remaining_bytes = MAX_VIRSH_OUTPUT;
+    let mut buffer = [0; 8192];
+    // Both pipes must drain while the child is writing. Mark each descriptor
+    // inactive at EOF so the other can still wake poll up independently.
+    while descriptors.iter().any(|poll| poll.fd >= 0) {
+        let remaining_time = deadline.saturating_duration_since(Instant::now());
+        if remaining_time.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        let millis = remaining_time
+            .as_millis()
+            .saturating_add(1)
+            .min(i32::MAX as u128) as i32;
+        // SAFETY: the array holds two writable pollfd entries for the duration of the call.
+        let ready = unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, millis) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        for (index, poll) in descriptors.iter_mut().enumerate() {
+            if poll.revents == 0 {
+                continue;
+            }
+            let count = pipes[index].read(&mut buffer)?;
+            if count == 0 {
+                poll.fd = -1;
+                continue;
+            }
+            remaining_bytes = remaining_bytes.checked_sub(count).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "virsh output too large")
+            })?;
+            output[index].extend_from_slice(&buffer[..count]);
+        }
+    }
+    Ok(output)
+}
+
 fn run_bounded(command: &mut Command, timeout: std::time::Duration) -> io::Result<Output> {
     use std::{
-        io::Read,
         process::Stdio,
         time::{Duration, Instant},
     };
     let deadline = Instant::now() + timeout;
-    // Diagnostics and stdin are unnecessary for this read-only machine interface.
     let mut child = command
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()?;
     let result = (|| {
-        let mut pipe = child.stdout.take().expect("stdout piped");
-        let mut stdout = Vec::new();
-        let mut buffer = [0; 8192];
-        loop {
-            crate::deadline::wait_fd(&pipe, libc::POLLIN, deadline)?;
-            let count = pipe.read(&mut buffer)?;
-            if count == 0 {
-                break;
-            }
-            if stdout.len() + count > MAX_VIRSH_OUTPUT {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "virsh output too large",
-                ));
-            }
-            stdout.extend_from_slice(&buffer[..count]);
-        }
+        let [stdout, stderr] = read_command_output(&mut child, deadline)?;
         loop {
             if let Some(status) = child.try_wait()? {
                 return Ok(Output {
                     status,
                     stdout,
-                    stderr: Vec::new(),
+                    stderr,
                 });
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -153,7 +195,9 @@ fn inspect_with(
     }
     let mut virsh = |args: &[&str]| {
         let output = run("/usr/bin/virsh", args).map_err(|_| InspectionFailed)?;
-        if !output.status.success() || output.stdout.len() > MAX_VIRSH_OUTPUT {
+        if !output.status.success()
+            || output.stdout.len().saturating_add(output.stderr.len()) > MAX_VIRSH_OUTPUT
+        {
             return Err(InspectionFailed);
         }
         String::from_utf8(output.stdout).map_err(|_| InspectionFailed)
@@ -452,6 +496,50 @@ mod tests {
             })
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn libvirt_diagnostics_share_the_output_limit_with_uuid_inventory() {
+        const OTHER: &str = "11110000-0000-0000-0000-000000000000\n";
+        for diagnostics in [MAX_VIRSH_OUTPUT + 1, MAX_VIRSH_OUTPUT - OTHER.len() + 1] {
+            let result = inspect_with(UUID, |_, _| {
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: OTHER.as_bytes().to_vec(),
+                    stderr: vec![b'x'; diagnostics],
+                })
+            });
+            assert!(
+                matches!(result, Err(VmAttachError::InspectionFailed)),
+                "{result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn command_reader_bounds_interleaved_stdout_and_stderr() {
+        use std::time::Duration;
+        const EMIT: &str = r#"
+import os, sys, time
+for _ in range(128):
+    os.write(1, b'a' * 4096)
+    os.write(2, b'b' * 4096)
+os.write(2, sys.argv[1].encode())
+if sys.argv[1]:
+    time.sleep(30)
+"#;
+        let run = |extra: &str| {
+            run_bounded(
+                Command::new("/usr/bin/python3").args(["-c", EMIT, extra]),
+                Duration::from_secs(5),
+            )
+        };
+        let exact = run("").unwrap();
+        for (bytes, expected) in [(exact.stdout, b'a'), (exact.stderr, b'b')] {
+            assert_eq!(bytes.len(), 512 * 1024);
+            assert!(bytes.iter().all(|&b| b == expected));
+        }
+        assert_eq!(run("x").unwrap_err().kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]

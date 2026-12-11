@@ -1131,16 +1131,24 @@ fn require_gateway_target_assignment(
     Ok(())
 }
 
-fn reconcile_held(
+fn direct_present_state(
     store: &Store,
     network: &str,
-    writer: &vnet_dataplane::NetworkWriter<'_>,
-) -> Result<()> {
+) -> Result<Box<vnet_controller::PresentState>> {
     let Some(vnet_controller::DesiredState::Present(desired)) = store.desired_state(network)?
     else {
         anyhow::bail!("network `{network}` is no longer present");
     };
     require_direct_endpoints(desired.endpoints.iter().chain(&desired.removed_endpoints))?;
+    Ok(desired)
+}
+
+fn reconcile_held(
+    store: &Store,
+    network: &str,
+    writer: &vnet_dataplane::NetworkWriter<'_>,
+) -> Result<()> {
+    let desired = direct_present_state(store, network)?;
     if let Err(error) = writer.reconcile_with_removals(
         &desired.config,
         &desired.endpoints,
@@ -1192,7 +1200,8 @@ fn create_endpoint_held(
     writer: &vnet_dataplane::NetworkWriter<'_>,
 ) -> Result<vnet_core::Endpoint> {
     let endpoint = publisher.mutate_network(store, network, || {
-        Ok(store.create_endpoint(network, subnet, name)?)
+        let desired = direct_present_state(store, network)?;
+        Ok(store.create_endpoint_if_revision(network, subnet, name, desired.revision)?)
     })?;
     if let Err(error) = reconcile_held(store, network, writer) {
         if let Err(rollback) = cleanup_incarnation(store, publisher, &endpoint, writer) {
@@ -2291,7 +2300,34 @@ mod tests {
             )
             .unwrap();
         let publisher = AuthorityPublisher::default();
+        let refused_run_preserves_state = || {
+            let present = || {
+                let Some(vnet_controller::DesiredState::Present(state)) =
+                    store.desired_state(&network).unwrap()
+                else {
+                    panic!("expected present network")
+                };
+                state
+            };
+            let before = present();
+            let refused = run_workload_direct(
+                &store,
+                &publisher,
+                &network,
+                "app",
+                "ephemeral",
+                &["/bin/true".into()],
+            )
+            .unwrap_err();
+            assert!(format!("{refused:#}").contains("helper"), "{refused}");
+            let after = present();
+            assert_eq!(after.revision, before.revision);
+            assert_eq!(after.endpoints, before.endpoints);
+            assert_eq!(after.removed_endpoints, before.removed_endpoints);
+        };
+        refused_run_preserves_state();
         store.request_endpoint_removal(&network, "guest").unwrap();
+        refused_run_preserves_state();
         let revision = store.desired_state(&network).unwrap().unwrap().revision();
         let refused = reconcile_local_direct(
             &store,
