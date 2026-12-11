@@ -8,6 +8,9 @@ use vnet_agent::Agent;
 use vnet_agent::{RemoteAgent, RemoteAgentConfig};
 use vnet_controller::Store;
 
+#[cfg(feature = "memguard")]
+mod memguard_runtime;
+
 #[derive(Parser)]
 #[command(
     name = "vnet-agent",
@@ -67,6 +70,8 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(feature = "memguard")]
+    memguard_runtime::initialize()?;
     let remote_values = [
         args.remote_controller_url.is_some(),
         args.remote_controller_id.is_some(),

@@ -13,6 +13,9 @@ use vnet_identity::IdentityStore;
 
 mod helper_client;
 
+#[cfg(feature = "memguard")]
+mod memguard_runtime;
+
 #[derive(Parser)]
 #[command(name = "vnet", version, about = "Manage self-hosted vNET networks")]
 struct Cli {
@@ -1488,6 +1491,8 @@ fn audit_local_action<T>(
 
 fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    #[cfg(feature = "memguard")]
+    memguard_runtime::initialize()?;
     let identity_db = identity_database(&cli);
     match cli.command {
         Command::Validate { file } => {

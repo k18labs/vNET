@@ -1001,6 +1001,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memguard"
+version = "0.1.0"
+source = "git+https://github.com/k18labs/memguard?rev=15421d6a9edd9cb52c60d948d467caabf0524c89#15421d6a9edd9cb52c60d948d467caabf0524c89"
+
+[[package]]
 name = "mime"
 version = "0.3.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2576,3 +2581,5 @@ name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+

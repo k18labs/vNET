@@ -6,11 +6,15 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+memguard = ["dep:memguard"]
+
 [[bin]]
 name = "vnet-agent"
 path = "src/main.rs"
 
 [dependencies]
+memguard = { git = "https://github.com/k18labs/memguard", rev = "15421d6a9edd9cb52c60d948d467caabf0524c89", package = "memguard", features = ["global-allocator"], optional = true }
 anyhow.workspace = true
 clap.workspace = true
 ipnet.workspace = true

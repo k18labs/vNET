@@ -105,3 +105,28 @@ Read [SECURITY.md](SECURITY.md) before running the daemon. Encryption does not r
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
+
+## Optional Memguard allocator
+
+The `memguard` feature on `vnet-cli` and `vnet-agent` opts those processes into
+Memguard's balanced global allocator. It is disabled by default. Build the
+Memguard native shared library first, as described in the [Memguard Rust
+binding guide](https://github.com/k18labs/memguard/tree/main/bindings/rust).
+Point Rust at the directory containing `libmemguard.so` and the runtime loader
+at the directory containing that shared object, then build the products with:
+
+```sh
+export RUSTFLAGS="-L native=/path/to/memguard/lib"
+export LD_LIBRARY_PATH="/path/to/memguard/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cargo build --release -p vnet-cli --features vnet-cli/memguard
+cargo build --release -p vnet-agent --features vnet-agent/memguard
+```
+
+This integration initializes Memguard at process startup and keeps it active
+until process exit. The `vnet`, `vnetd`, and `vnet-agent` binaries are covered.
+Measure the actual vNET workload before choosing this feature for deployment;
+the allocator can change throughput and memory use. This does not add network
+isolation or process sandboxing. The Memguard feature does not target macOS.
+
+See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage and current verification evidence.
+

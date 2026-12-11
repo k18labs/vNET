@@ -26,6 +26,9 @@ use std::{
 };
 use vnet_controller::Store;
 
+#[cfg(feature = "memguard")]
+mod memguard_runtime;
+
 // A maximum-length token plus a Windows CRLF line ending.
 const MAX_TOKEN_FILE_BYTES: u64 = 4098;
 #[cfg(unix)]
@@ -76,6 +79,9 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
+    #[cfg(feature = "memguard")]
+    memguard_runtime::initialize()?;
+
     let tls_paths = TlsPaths::from_options(
         args.listen,
         args.tls_cert.clone(),
