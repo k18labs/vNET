@@ -21,13 +21,23 @@ class StopRequest:
 
     def __init__(self):
         self.pending = None
-        for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        self.signals = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        self.publishing = False
+        for signum in self.signals:
             signal.signal(signum, self.receive)
 
     def receive(self, signum, _frame):
         if self.pending is None:
             self.pending = signum
+        if self.publishing:
+            # Keep additional signals from interrupting atomic-writer cleanup.
+            signal.pthread_sigmask(signal.SIG_BLOCK, self.signals)
+            self.check()
 
     def check(self):
         if self.pending is not None:
             raise SystemExit(128 + self.pending)
+
+    def begin_publication(self):
+        self.publishing = True
+        self.check()

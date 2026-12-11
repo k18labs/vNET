@@ -122,7 +122,7 @@ def main() -> None:
                 except subprocess.TimeoutExpired:
                     agent.kill()
                     agent.wait()
-    stop.check()
+    stop.begin_publication()
     scenario = {
         "name": "idle_agent",
         "agent_binary": str(args.agent),

@@ -1,4 +1,8 @@
-"""Measure local endpoint creation with fresh state for each sample."""
+"""Measure local endpoint creation with fresh state for each sample.
+
+A failed teardown retains the private recovery database. The dataplane's
+persistent /run/vnet-writers lock inode is retained even after clean teardown.
+"""
 
 from __future__ import annotations
 
@@ -6,6 +10,7 @@ import argparse
 import os
 import platform
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -55,8 +60,9 @@ def summarize_endpoint_samples(samples: list[dict]) -> dict:
 
 
 def measure(binary: Path, iterations: int, stop: StopRequest) -> list[dict]:
-    with tempfile.TemporaryDirectory(prefix="vnetbench-endpoint-") as directory:
-        workspace = Path(directory)
+    workspace = Path(tempfile.mkdtemp(prefix="vnetbench-endpoint-"))
+    cleanup_required = False
+    try:
         network = f"vnetbench-{secrets.token_hex(8)}"
         config = workspace / "network.toml"
         config.write_text(f'''\
@@ -78,18 +84,46 @@ cidr = "10.248.1.0/24"
         environment.pop(TIMING_FILE_ENV, None)
         environment.pop("VNET_PUBLICATION_LOCK_GID", None)
 
-        def run(*command, env=environment, check=True):
+        def run(*command, env=environment, stderr=None):
             return subprocess.run(
-                [*cli, *command], env=env, check=check, start_new_session=True,
-                stdout=subprocess.DEVNULL, timeout=120,
+                [*cli, *command], env=env, check=True, start_new_session=True,
+                stdout=subprocess.DEVNULL, stderr=stderr, timeout=120,
+                text=True, errors="replace",
             )
+
+        def remove_network(measurement_error):
+            deletion = ("network", "delete", network)
+            try:
+                result = run(*deletion, stderr=subprocess.PIPE)
+            except (OSError, subprocess.SubprocessError) as error:
+                stderr = getattr(error, "stderr", None)
+                if isinstance(stderr, bytes):
+                    stderr = stderr.decode(errors="replace")
+                evidence = [f"Network teardown failed: {error}"]
+                if measurement_error is not None:
+                    evidence.append(f"Measurement stopped with {measurement_error!r}")
+                if stderr:
+                    evidence.append(stderr.strip())
+                recovery = shlex.join(os.fspath(argument) for argument in [*cli, *deletion])
+                evidence.append(f"Retry: {recovery}")
+                diagnostic = workspace / "teardown.log"
+                try:
+                    diagnostic.write_text("\n".join(evidence) + "\n", encoding="utf-8")
+                except OSError as log_error:
+                    evidence.append(f"Could not write {diagnostic}: {log_error}")
+                raise ValueError(
+                    f"cleanup of benchmark network {network} failed. Retained recovery state in "
+                    f"{workspace}.\n" + "\n".join(evidence)
+                ) from error
+            if result.stderr:
+                print(result.stderr, file=sys.stderr, end="")
 
         samples = []
         for iteration in range(1, iterations + 1):
             stop.check()
             timing = workspace / f"create-{iteration}.ns"
             create_env = {**environment, TIMING_FILE_ENV: str(timing)}
-            completed_sample = False
+            cleanup_required = True
             try:
                 run("apply", config)
                 stop.check()
@@ -98,11 +132,14 @@ cidr = "10.248.1.0/24"
                 elapsed = time.perf_counter_ns() - started
                 stop.check()
                 samples.append(endpoint_sample(iteration, elapsed, read_accepted_ns(timing)))
-                completed_sample = True
             finally:
-                run("network", "delete", network, check=completed_sample)
+                remove_network(sys.exception())
+                cleanup_required = False
         stop.check()
         return samples
+    finally:
+        if not cleanup_required:
+            shutil.rmtree(workspace)
 
 
 def main() -> None:
@@ -120,7 +157,8 @@ def main() -> None:
         if not shutil.which(tool):
             parser.error(f"required tool not found: {tool}")
 
-    samples = measure(args.binary, args.iterations, StopRequest())
+    stop = StopRequest()
+    samples = measure(args.binary, args.iterations, stop)
     summary = summarize_endpoint_samples(samples)
     scenario = {
         "name": "local_endpoint_creation",
@@ -131,12 +169,12 @@ def main() -> None:
         "setup": "freshly_applied_empty_network_per_sample",
         "accepted_to_reconciled_boundary": "endpoint write start through exact revision reconciliation",
     }
+    stop.begin_publication()
     write_result(args.output, scenario, samples, summary)
     cli = summary["cli_end_to_end_ms"]
-    ordered_cli = sorted(sample["cli_end_to_end_ms"] for sample in samples)
     print(f"successful endpoint creations: {len(samples)}")
     print(f"min:    {cli['min']:.2f} ms")
-    print(f"median: {ordered_cli[(len(samples) - 1) // 2]:.2f} ms")
+    print(f"median: {cli['median']:.2f} ms")
     print(f"p95:    {cli['p95']:.2f} ms")
     print(f"max:    {cli['max']:.2f} ms")
 

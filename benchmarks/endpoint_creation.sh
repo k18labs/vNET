@@ -2,4 +2,4 @@
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PYTHONPATH="$repo_root" exec python3 -B -m benchmarks.endpoint_result "$@"
+PYTHONPATH="$repo_root" exec python3 -B -P -m benchmarks.endpoint_result "$@"
