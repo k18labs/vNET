@@ -3568,7 +3568,8 @@ exec "$@""#,
                 let root_before = forwarding(None);
                 ensure_namespace(&router).unwrap();
                 // Start with both protocols forwarding to cover a previously active router.
-                let setup_sysctl = if fault == "sysctl" || fault == "disable" {
+                let setup_sysctl = if fault == "sysctl" || fault == "disable" || fault == "rollback"
+                {
                     env::var("VNET_TEST_REAL_TOOL").unwrap()
                 } else {
                     "sysctl".into()
@@ -3590,7 +3591,7 @@ exec "$@""#,
                 let router_after = forwarding(Some(&router));
                 let root_after = forwarding(None);
                 let endpoint_exists = ns_exists(&endpoint_name(&endpoint));
-                let guard = if fault == "disable" {
+                let guard = if fault == "disable" || fault == "rollback" {
                     Command::new("ip")
                         .args([
                             "netns",
@@ -3609,7 +3610,7 @@ exec "$@""#,
                 } else {
                     Vec::new()
                 };
-                if fault == "disable" {
+                if fault == "disable" || fault == "rollback" {
                     // The injector affects only this child process. Restore its
                     // real sysctl so the same router can recover on retry.
                     let shim = env::split_paths(&env::var_os("PATH").unwrap())
@@ -3640,6 +3641,19 @@ exec "$@""#,
                         "partial disable must install a forwarding guard: {rules}"
                     );
                     assert!(!endpoint_exists);
+                } else if fault == "rollback" {
+                    assert_eq!(router_after, "1\n0\n", "activation must be partial");
+                    assert!(
+                        error.contains("enabling router forwarding failed")
+                            && error.contains("injected rollback"),
+                        "{error}"
+                    );
+                    let rules = String::from_utf8(guard).unwrap();
+                    assert!(
+                        rules.contains("hook forward priority filter; policy drop;")
+                            && !rules.contains(" accept"),
+                        "activation and rollback failures must leave quarantine installed: {rules}"
+                    );
                 } else {
                     assert_eq!(
                         router_after, "0\n0\n",
@@ -3695,13 +3709,32 @@ done
 exec "$VNET_TEST_REAL_TOOL" "$@"
 "#,
                 ),
+                (
+                    "rollback",
+                    r#"#!/bin/sh
+for arg do
+    if [ "$arg" = 'net.ipv6.conf.all.forwarding=1' ]; then
+        "$VNET_TEST_REAL_TOOL" -qw net.ipv4.ip_forward=1 || exit 2
+        touch "$VNET_TEST_ROLLBACK_READY"
+        echo injected activation >&2
+        exit 1
+    fi
+    if [ "$arg" = 'net.ipv6.conf.all.forwarding=0' ] && [ -e "$VNET_TEST_ROLLBACK_READY" ]; then
+        echo injected rollback >&2
+        exit 1
+    fi
+done
+exec "$VNET_TEST_REAL_TOOL" "$@"
+"#,
+                ),
             ] {
-                let tool = if program == "disable" {
+                let tool = if program == "disable" || program == "rollback" {
                     "sysctl"
                 } else {
                     program
                 };
                 let shim = dir.join(tool);
+                let rollback_ready = dir.join("rollback-ready");
                 fs::write(&shim, script).unwrap();
                 fs::set_permissions(&shim, fs::Permissions::from_mode(0o700)).unwrap();
                 let result = Command::new(env::current_exe().unwrap())
@@ -3712,10 +3745,12 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
                     ])
                     .env("PATH", &path)
                     .env("VNET_TEST_REAL_TOOL", command_path(tool).unwrap())
+                    .env("VNET_TEST_ROLLBACK_READY", &rollback_ready)
                     .env(CASE, program)
                     .status()
                     .unwrap();
                 fs::remove_file(shim).unwrap();
+                let _ = fs::remove_file(rollback_ready);
                 if !result.success() {
                     fs::remove_dir(&dir).unwrap();
                     panic!("{program} failure regression failed");
