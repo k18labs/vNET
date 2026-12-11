@@ -8,6 +8,7 @@ use std::{
 };
 use vnet_controller::Store;
 use vnet_core::{IngressRuleSpec, NetworkConfig, Protocol, validate_config};
+use vnet_helper_protocol::{VmAttach, VmDetach, VmEndpointReceipt};
 use vnet_identity::IdentityStore;
 
 mod helper_client;
@@ -92,6 +93,11 @@ enum Command {
     Endpoint {
         #[command(subcommand)]
         command: EndpointCommand,
+    },
+    /// Manage endpoints for local system-libvirt domains.
+    Vm {
+        #[command(subcommand)]
+        command: VmCommand,
     },
     /// Publish explicitly configured TCP or UDP ports through a network gateway.
     Expose {
@@ -692,6 +698,130 @@ enum EndpointCommand {
         name: String,
     },
 }
+
+#[derive(Subcommand)]
+enum VmCommand {
+    /// Prepare a vNET TAP and show the libvirt interface and guest network settings.
+    Attach {
+        #[arg(long, value_name = "UUID", value_parser = parse_vm_domain)]
+        domain: String,
+        #[arg(long, value_name = "NAME", value_parser = parse_vm_selector)]
+        network: String,
+        #[arg(long, value_name = "NAME", value_parser = parse_vm_selector)]
+        subnet: String,
+        #[arg(long, value_name = "NAME", value_parser = parse_vm_selector)]
+        name: String,
+        #[arg(long, value_name = "ADDRESS", value_parser = parse_vm_mac)]
+        mac: String,
+        /// Request a specific guest IP address.
+        #[arg(long, value_name = "IP")]
+        address: Option<IpAddr>,
+        #[arg(long, value_enum, default_value = "text")]
+        format: VmAttachFormat,
+    },
+    /// Remove a vNET endpoint after removing its interface from the inactive domain.
+    Detach {
+        #[arg(long, value_name = "UUID", value_parser = parse_vm_domain)]
+        domain: String,
+        #[arg(long, value_name = "NAME", value_parser = parse_vm_selector)]
+        network: String,
+        #[arg(long, value_name = "NAME", value_parser = parse_vm_selector)]
+        name: String,
+    },
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum VmAttachFormat {
+    Text,
+    Json,
+}
+
+fn parse_vm_domain(value: &str) -> Result<String, &'static str> {
+    vnet_helper_protocol::valid_domain_uuid(value)
+        .then(|| value.to_owned())
+        .ok_or("expected a domain UUID in 8-4-4-4-12 hexadecimal format")
+}
+
+fn parse_vm_mac(value: &str) -> Result<String, &'static str> {
+    vnet_helper_protocol::valid_mac(value)
+        .then(|| value.to_owned())
+        .ok_or("expected a MAC address with six colon-separated hexadecimal octets")
+}
+
+fn parse_vm_selector(value: &str) -> Result<String, vnet_core::ValidationError> {
+    vnet_core::validate_name(value)?;
+    Ok(value.to_owned())
+}
+
+fn escape_xml_attribute(value: &str) -> String {
+    let mut escaped = String::with_capacity(value.len());
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '\'' => escaped.push_str("&apos;"),
+            '"' => escaped.push_str("&quot;"),
+            '\t' => escaped.push_str("&#9;"),
+            '\n' => escaped.push_str("&#10;"),
+            '\r' => escaped.push_str("&#13;"),
+            other => escaped.push(other),
+        }
+    }
+    escaped
+}
+
+fn print_vm_attachment(
+    request: &VmAttach,
+    receipt: &VmEndpointReceipt,
+    format: VmAttachFormat,
+) -> Result<()> {
+    let xml = format!(
+        "<interface type='ethernet'>\n  <mac address='{}'/>\n  <target dev='{}' managed='no'/>\n</interface>",
+        escape_xml_attribute(&request.mac),
+        escape_xml_attribute(&receipt.tap_name),
+    );
+    match format {
+        VmAttachFormat::Text => {
+            println!(
+                "Attached VM endpoint {} to {}/{}",
+                request.endpoint, request.network, request.subnet
+            );
+            println!("Domain: {}", request.domain_uuid);
+            println!("MAC: {}", request.mac);
+            println!("TAP: {}", receipt.tap_name);
+            println!("\nGuest static network settings");
+            println!("Address: {}/{}", receipt.address, receipt.prefix_length);
+            println!("Gateway: {}", receipt.gateway);
+            if let Some(address) = receipt.dns_address {
+                println!("DNS address: {address}");
+            }
+            if let Some(domain) = &receipt.dns_domain {
+                println!("DNS domain: {domain}");
+            }
+            println!("\nLibvirt interface XML\n{xml}");
+        }
+        VmAttachFormat::Json => {
+            let output = serde_json::json!({
+                "domain_uuid": request.domain_uuid,
+                "network": request.network,
+                "subnet": request.subnet,
+                "endpoint": request.endpoint,
+                "mac": request.mac,
+                "tap_name": receipt.tap_name,
+                "address": receipt.address,
+                "prefix_length": receipt.prefix_length,
+                "gateway": receipt.gateway,
+                "dns_address": receipt.dns_address,
+                "dns_domain": receipt.dns_domain,
+                "libvirt_xml": xml,
+            });
+            println!("{}", serde_json::to_string_pretty(&output)?);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Subcommand)]
 enum ExposeCommand {
     Add {
@@ -1800,6 +1930,47 @@ fn main() -> Result<ExitCode> {
                     "{}",
                     serde_json::to_string_pretty(&store.endpoints(network.as_deref())?)?
                 ),
+            }
+        }
+        Command::Vm { command } => {
+            let client = helper_client::HelperClient::new(cli.helper_socket);
+            match command {
+                VmCommand::Attach {
+                    domain,
+                    network,
+                    subnet,
+                    name,
+                    mac,
+                    address,
+                    format,
+                } => {
+                    let request = VmAttach {
+                        domain_uuid: domain,
+                        network,
+                        subnet,
+                        endpoint: name,
+                        mac,
+                        requested_address: address,
+                    };
+                    let receipt = client
+                        .vm_attach(request.clone())
+                        .context("failed to attach VM endpoint")?;
+                    print_vm_attachment(&request, &receipt, format)?;
+                }
+                VmCommand::Detach {
+                    domain,
+                    network,
+                    name,
+                } => {
+                    client
+                        .vm_detach(VmDetach {
+                            domain_uuid: domain,
+                            network: network.clone(),
+                            endpoint: name.clone(),
+                        })
+                        .context("failed to detach VM endpoint")?;
+                    println!("Detached VM endpoint {name} from {network}");
+                }
             }
         }
         Command::Expose { command } => {

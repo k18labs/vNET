@@ -97,7 +97,6 @@ mod linux {
             )
         }
 
-        #[allow(dead_code)] // Used by the VM subcommand in the next change.
         pub fn vm_attach(
             &self,
             request: vnet_helper_protocol::VmAttach,
@@ -107,7 +106,6 @@ mod linux {
                 .ok_or(HelperClientError::UnexpectedReceipt)
         }
 
-        #[allow(dead_code)] // Used by the VM subcommand in the next change.
         pub fn vm_detach(
             &self,
             request: vnet_helper_protocol::VmDetach,
@@ -1248,7 +1246,6 @@ mod other {
     use super::*;
 
     impl HelperClient {
-        #[allow(dead_code)]
         pub fn vm_attach(
             &self,
             _request: vnet_helper_protocol::VmAttach,
@@ -1256,7 +1253,6 @@ mod other {
             Err(HelperClientError::Unavailable)
         }
 
-        #[allow(dead_code)]
         pub fn vm_detach(
             &self,
             _request: vnet_helper_protocol::VmDetach,
