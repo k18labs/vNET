@@ -164,6 +164,24 @@ fn vm_tap_isolated_path_and_restart() {
         writer.remove_endpoint(&endpoint).is_err(),
         "the guest still holds its original queue"
     );
+    assert!(
+        writer
+            .reconcile_with_removals(&config, std::slice::from_ref(&other), endpoints)
+            .is_err()
+    );
+    assert!(writer.endpoints_ready(&both).unwrap());
+    writer
+        .vm_tap_info(&config, &other)
+        .expect("busy detach disabled forwarding for the other VM");
+    assert!(
+        writer
+            .remove_network(&[other.clone(), endpoint.clone()])
+            .is_err()
+    );
+    assert!(writer.endpoints_ready(&both).unwrap());
+    writer
+        .vm_tap_info(&config, &other)
+        .expect("busy network removal disabled forwarding");
     writer
         .reconcile_with_removals(&config, endpoints, std::slice::from_ref(&other))
         .unwrap();

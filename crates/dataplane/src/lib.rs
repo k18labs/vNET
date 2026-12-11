@@ -2149,6 +2149,30 @@ mod linux {
         )
     }
 
+    enum EndpointRemoval<'a> {
+        Vm(vm_tap::Removal<'a>),
+        Other(&'a Endpoint),
+    }
+
+    impl<'a> EndpointRemoval<'a> {
+        fn prepare(endpoints: &'a [Endpoint]) -> Result<Vec<Self>, DataplaneError> {
+            endpoints
+                .iter()
+                .map(|ep| match ep.attachment {
+                    EndpointAttachment::VmTap => vm_tap::Removal::prepare(ep).map(Self::Vm),
+                    _ => Ok(Self::Other(ep)),
+                })
+                .collect()
+        }
+
+        fn remove(self) -> Result<(), DataplaneError> {
+            match self {
+                Self::Vm(removal) => removal.remove(),
+                Self::Other(ep) => remove_endpoint_locked(ep),
+            }
+        }
+    }
+
     fn reconcile_locked(
         config: &NetworkConfig,
         endpoints: &[Endpoint],
@@ -2156,6 +2180,7 @@ mod linux {
         peers: &[vnet_core::PeeringNetworkSpec],
         registry: Option<dns_owner::Replacement>,
     ) -> Result<(), DataplaneError> {
+        let removals = EndpointRemoval::prepare(removed)?;
         let router = router_namespace_name(&config.network.name);
         ensure_namespace(&router)?;
         disable_forwarding(&router)?;
@@ -2165,8 +2190,8 @@ mod linux {
         if let Some(gateway) = &gateway {
             gateway::attest(&router, &config.network.name, gateway)?;
         }
-        for endpoint in removed {
-            remove_endpoint_locked(endpoint)?;
+        for removal in removals {
+            removal.remove()?;
         }
         firewall(config, endpoints, &router, gateway.as_ref(), peers)?;
         for endpoint in endpoints {
@@ -2587,6 +2612,7 @@ mod linux {
         if let Some(foreign) = endpoints.iter().find(|e| e.network != network) {
             return Err(DataplaneError::InvalidEndpoint(foreign.name.clone()));
         }
+        let removals = EndpointRemoval::prepare(endpoints)?;
         let router = router_namespace_name(network);
         let router_exists = std::path::Path::new("/run/netns")
             .join(&router)
@@ -2595,8 +2621,8 @@ mod linux {
             disable_forwarding(&router)?;
         }
         dns_owner::stop(network)?;
-        for endpoint in endpoints {
-            remove_endpoint_locked(endpoint)?;
+        for removal in removals {
+            removal.remove()?;
         }
         if router_exists {
             checked("ip", &["netns", "del", &router])?;

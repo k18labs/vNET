@@ -165,9 +165,7 @@ fn port_vlan(port: &str) -> Result<bool, DataplaneError> {
     }
 }
 
-/// Create an exclusive, transient TAP. It disappears if setup fails before
-/// persistence is enabled, including a crash before the ownership alias is set.
-fn create_owned_tap(name: &str, owner: &str) -> Result<(), DataplaneError> {
+fn open_tap_queue(name: &str, extra_flags: i32) -> Result<fs::File, DataplaneError> {
     use std::os::unix::fs::OpenOptionsExt;
     let queue = fs::OpenOptions::new()
         .read(true)
@@ -182,13 +180,20 @@ fn create_owned_tap(name: &str, owner: &str) -> Result<(), DataplaneError> {
         *slot = byte as libc::c_char;
     }
     req.ifr_ifru.ifru_flags =
-        (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR | libc::IFF_TUN_EXCL) as _;
+        (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR | extra_flags) as _;
     if unsafe { libc::ioctl(queue.as_raw_fd(), libc::TUNSETIFF, &mut req) } < 0 {
         return Err(invalid(format!(
-            "create TAP {name}: {}",
+            "open TAP queue {name}: {}",
             io::Error::last_os_error()
         )));
     }
+    Ok(queue)
+}
+
+/// Create a transient TAP. It disappears if setup fails before persistence is
+/// enabled, including a crash before the ownership alias is set.
+fn create_owned_tap(name: &str, owner: &str) -> Result<(), DataplaneError> {
+    let queue = open_tap_queue(name, libc::IFF_TUN_EXCL)?;
     checked("ip", &["link", "set", name, "alias", owner])?;
     // SAFETY: TUNSETPERSIST takes an integer on an open tun/tap queue.
     if unsafe { libc::ioctl(queue.as_raw_fd(), libc::TUNSETPERSIST, 1) } < 0 {
@@ -388,30 +393,68 @@ pub(super) fn ensure_vm_tap_endpoint(
     Ok(())
 }
 
+/// Hold the sole queue from the preflight through deletion. A guest cannot
+/// claim the queue between the availability check and disabling forwarding.
+pub(super) struct Removal<'a> {
+    ep: &'a Endpoint,
+    queue: Option<(u64, fs::File)>,
+}
+
+impl<'a> Removal<'a> {
+    pub(super) fn prepare(ep: &'a Endpoint) -> Result<Self, DataplaneError> {
+        let path = Path::new(ep)?;
+        let links = path.inspect()?;
+        let queue = match links.tap {
+            Some(tap) => {
+                let index = tap["ifindex"]
+                    .as_u64()
+                    .ok_or_else(|| invalid("missing TAP index"))?;
+                Some((index, open_tap_queue(&path.tap, 0)?))
+            }
+            None => None,
+        };
+        Ok(Self { ep, queue })
+    }
+
+    pub(super) fn remove(self) -> Result<(), DataplaneError> {
+        let p = Path::new(self.ep)?;
+        let links = p.inspect()?;
+        match (links.tap, self.queue) {
+            (None, None) => (),
+            (Some(tap), Some((index, queue))) if tap["ifindex"] == index => {
+                // SAFETY: this descriptor holds the verified TAP's only queue.
+                if unsafe { libc::ioctl(queue.as_raw_fd(), libc::TUNSETPERSIST, 0) } < 0 {
+                    return Err(invalid(format!(
+                        "remove TAP {}: {}",
+                        p.tap,
+                        io::Error::last_os_error()
+                    )));
+                }
+                drop(queue);
+            }
+            _ => return Err(invalid(format!("TAP {} changed during removal", p.tap))),
+        }
+        if links.peer.is_some() {
+            checked("ip", &["link", "del", &p.host])?;
+        }
+        if links.bridge.is_some() {
+            checked("ip", &["link", "del", &p.bridge])?;
+        }
+        if namespace_names()?.contains(&p.router) {
+            let table = format!("vnet_{}", p.tap);
+            let script = format!("add table netdev {table}\ndelete table netdev {table}\n");
+            checked_stdin(
+                "ip",
+                &["netns", "exec", &p.router, "nft", "-f", "-"],
+                &script,
+            )?;
+        }
+        Ok(())
+    }
+}
+
 pub(super) fn remove_vm_tap_endpoint(ep: &Endpoint) -> Result<(), DataplaneError> {
-    let p = Path::new(ep)?;
-    let links = p.inspect()?;
-    if links.tap.is_some() {
-        // For a single-queue TAP TUNSETIFF refuses an attached queue. Remove
-        // persistence first, before touching either of the other owned links.
-        checked("ip", &["tuntap", "del", "dev", &p.tap, "mode", "tap"])?;
-    }
-    if links.peer.is_some() {
-        checked("ip", &["link", "del", &p.host])?;
-    }
-    if links.bridge.is_some() {
-        checked("ip", &["link", "del", &p.bridge])?;
-    }
-    if namespace_names()?.contains(&p.router) {
-        let table = format!("vnet_{}", p.tap);
-        let script = format!("add table netdev {table}\ndelete table netdev {table}\n");
-        checked_stdin(
-            "ip",
-            &["netns", "exec", &p.router, "nft", "-f", "-"],
-            &script,
-        )?;
-    }
-    Ok(())
+    Removal::prepare(ep)?.remove()
 }
 
 fn has_address(
