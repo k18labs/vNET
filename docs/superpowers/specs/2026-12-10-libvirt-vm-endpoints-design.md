@@ -42,7 +42,7 @@ The user selected the per-VM TAP endpoint approach. The repository currently imp
 - Attach only to an inactive domain and reject a MAC already used by another domain interface. On detach, require the domain inactive and no configured interface referencing the endpoint TAP/MAC. Operators must serialize vNET operations with external libvirt start/stop and device-edit operations.
 - TAP and bridge names are limited by Linux interface name length; derive short deterministic names from endpoint identity and verify collision handling.
 - A VM can forge MAC and IP traffic; enforce the persisted MAC/address and endpoint membership at the router-facing interface.
-- Reconciliation must fail closed when a TAP is busy, the guest is running during detach, a bridge contains unexpected ports, or any link has foreign ownership metadata.
+- A busy TAP blocks creation or removal when vNET cannot acquire its sole queue. Reconciliation may leave an existing guest queue open only after verifying the persistent single-queue TAP's ownership, type, bridge membership, and reciprocal router-veth topology; if any check fails, it must fail closed. A busy detach must be rejected before changing forwarding or stopping private DNS. Unexpected bridge ports or foreign link ownership always fail closed.
 - VM endpoints share the host kernel and are not a VM escape or filesystem isolation boundary.
 - The integration requires Linux root networking privileges for setup; libvirt/QEMU need only the permissions required to open the pre-created TAP.
 

@@ -21,6 +21,7 @@
 - Keep current namespace and Docker endpoint serialization and behavior backward-compatible.
 - Reject assignment of VM TAP endpoints to remote agents until they can enforce the same TAP ownership and readiness checks.
 - Reserve a VM MAC against both active Docker allocations and pending endpoint/network cleanup tombstones until exact cleanup acknowledgment.
+- Route VM endpoint cleanup through libvirt lifecycle checks: helper reconciliation guards pending removals, while the generic local agent and CLI direct-reconcile fallback reject VM snapshots instead of bypassing the helper.
 
 ## Review Focus
 
@@ -78,6 +79,7 @@ Run: `cargo test --locked -p vnet-controller && cargo test --locked -p vnet-core
 
 **Interfaces:**
 - Add `NetworkWriter::vm_tap_info(&self, config: &NetworkConfig, endpoint: &Endpoint) -> Result<VmTapInfo, DataplaneError>` to derive and verify attachment information while the caller holds the network writer lock.
+- Add `NetworkWriter::vm_tap_name(&self, endpoint: &Endpoint) -> Result<String, DataplaneError>` to derive the expected owned TAP name while holding the writer lock, even when the dataplane is not ready; lifecycle guards need this to inspect libvirt references before cleanup.
 - Internal setup signature: `ensure_vm_tap_endpoint(config: &NetworkConfig, endpoint: &Endpoint) -> Result<(), DataplaneError>`; cleanup signature: `remove_vm_tap_endpoint(endpoint: &Endpoint) -> Result<(), DataplaneError>`.
 - `VmTapInfo` contains `tap_name: String`, `address: IpAddr`, `prefix_length: u8`, `gateway: IpAddr`, `dns_address: Option<IpAddr>`, and `dns_domain: Option<String>`.
 - Use a TAP, a one-VM bridge, and a veth pair; the bridge may contain only the owned TAP and owned veth host peer. The router veth gets a unique transit address and the existing `/32` or `/128` guest route.
@@ -103,7 +105,7 @@ Expected: owned endpoint forwarding links are ready; foreign or mixed ownership 
 
 - [x] **Step 5: Commit the dataplane attachment**
 
-Task 2 commits: `60f0e77`, `0ab60b0`, `a705b3f`. Independent review found and verified fixes for routine reconciliation with a busy guest TAP and for busy detach preflight before network forwarding or DNS changes. Linux unit/privileged TAP acceptance, workspace tests, Clippy, and formatting passed.
+Task 2 commits: `60f0e77`, `0ab60b0`, `a705b3f`, `84b34fd`, `521e928`. Independent review verified fixes for routine reconciliation with a busy guest TAP, busy-detach preflight, CI Clippy compatibility, and deterministic TAP-name lookup for incomplete paths. Linux unit/privileged TAP acceptance, workspace tests, Clippy 1.100, and formatting passed.
 
 ### Task 3: Add helper operations and libvirt lifecycle guards
 
@@ -112,20 +114,24 @@ Task 2 commits: `60f0e77`, `0ab60b0`, `a705b3f`. Independent review found and ve
 - Modify: `crates/helper/src/main.rs`
 - Create: `crates/helper/src/linux/libvirt_vm.rs`
 - Modify: `crates/cli/src/helper_client.rs`
+- Modify: `crates/cli/src/main.rs`
+- Modify: `crates/agent/src/lib.rs`
 - Test: `crates/helper/src/linux/libvirt_vm.rs` unit tests and helper integration tests
 
 **Interfaces:**
 - Add bounded `VmAttach { network, subnet, endpoint, domain_uuid, mac, requested_address }` and `VmDetach { network, endpoint, domain_uuid }` helper operations. Detach checks the endpoint TAP/MAC pair and vNET VM operations are serialized; document that operators must not race them with external libvirt start/stop or interface-edit operations.
 - Add `HelperClient::vm_attach(request: VmAttach) -> Result<VmEndpointReceipt, HelperClientError>` and `HelperClient::vm_detach(request: VmDetach) -> Result<Receipt, HelperClientError>`.
-- Consume Task 1's `Store::create_vm_endpoint` and Task 2's `NetworkWriter::vm_tap_info` after applying desired state under the network writer and publication locks; copy its fields into `Receipt.vm_endpoint`.
+- Consume Task 1's `Store::create_vm_endpoint`, Task 2's `NetworkWriter::vm_tap_info`, and `NetworkWriter::vm_tap_name` after applying desired state under the network writer and publication locks; copy verified attachment fields into `Receipt.vm_endpoint` and use the derived name for libvirt lifecycle checks even if a path is partially missing.
 - Add `LibvirtDomainState { active: bool, interfaces: Vec<LibvirtInterface> }`, with `LibvirtInterface { tap_name: Option<String>, mac: Option<String> }`.
 - Add `inspect_system_domain(domain_uuid: &str) -> Result<LibvirtDomainState, VmAttachError>` using argument-vector calls to `/usr/bin/virsh -c qemu:///system`; never use a shell. Validate UUIDs as hexadecimal `8-4-4-4-12` syntax before invoking libvirt.
 - Extend `Receipt` with `#[serde(default, skip_serializing_if = "Option::is_none")] vm_endpoint: Option<VmEndpointReceipt>`. `VmEndpointReceipt` contains `tap_name`, `address`, `prefix_length`, `gateway`, optional `dns_address`, and optional `dns_domain`; non-VM receipts serialize as before.
 - Attach requires an existing inactive domain and rejects a MAC already assigned to one of its interfaces; it records the UUID with desired endpoint state. Detach requires the same UUID, an inactive domain, and no configured domain interface referencing the endpoint's TAP/MAC pair.
+- Preflight every VM endpoint in pending helper reconciliation tombstones and removed-network snapshots before dataplane cleanup; reject active domains or any interface reference and leave cleanup unacknowledged. A definitively absent domain may be cleaned; unknown virsh errors or malformed output fail closed.
+- The CLI's direct reconciliation fallback and the generic local `Agent` must reject VM endpoint snapshots before any dataplane call, since only the helper enforces the libvirt lifecycle. VM cleanup must not become a generic fallback when the helper is unavailable.
 
 - [ ] **Step 1: Write failing protocol validation and virsh output tests**
 
-Cover invalid UUID/MAC/network/name/address, bounded request frame, active/inactive/unknown domain states, matching/foreign TAP/MAC references, virsh unavailable/failure, and malformed output. Test multiple endpoints on one domain with distinct MACs. Use an injected command runner for deterministic tests.
+Cover invalid UUID/MAC/network/name/address, bounded request frame, active/inactive/unknown domain states, matching/foreign TAP/MAC references, virsh unavailable/failure, and malformed output. Test multiple endpoints on one domain with distinct MACs. Verify helper generic reconciliation refuses VM endpoint and network tombstone cleanup while a domain is active or its XML still references the TAP/MAC, and does not acknowledge cleanup. Verify CLI direct fallback rejects VM removals and local Agent makes no dataplane calls for VM snapshots. Use an injected command runner for deterministic tests.
 
 - [ ] **Step 2: Run focused protocol and helper tests to verify missing operations fail**
 
