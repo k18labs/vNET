@@ -688,7 +688,7 @@ def handle(conn):
         while True:
             payload=read_exact(conn,4)
             if payload is None: break
-            log.write(f'{time.monotonic():.6f},{int.from_bytes(payload,"big")}\n')
+            log.write(f'{time.clock_gettime(time.CLOCK_BOOTTIME):.6f},{int.from_bytes(payload,"big")}\n')
             conn.sendall(payload)
 while True:
     conn,_=server.accept()
@@ -697,26 +697,37 @@ PY
 cat >"$tmp/qemu_traffic_client.py" <<'PY'
 import socket,sys,time
 host,port,log_path,duration=sys.argv[1],int(sys.argv[2]),sys.argv[3],float(sys.argv[4])
-def read_exact(conn,size):
+def read_echo(conn):
     data=bytearray()
-    while len(data)<size:
-        part=conn.recv(size-len(data))
-        if not part: return None
-        data.extend(part)
+    try:
+        while len(data)<4:
+            part=conn.recv(4-len(data))
+            if not part: break
+            data.extend(part)
+    except OSError:
+        pass
     return bytes(data)
-sock=socket.create_connection((host,port),timeout=5); sock.settimeout(.15)
+sock=None
 deadline=time.monotonic()+duration; sequence=0
 with open(log_path,'a',buffering=1) as log:
     while time.monotonic()<deadline:
-        payload=sequence.to_bytes(4,'big'); success=0
+        payload=sequence.to_bytes(4,'big'); reply=b''
         try:
+            if sock is None:
+                sock=socket.create_connection((host,port),timeout=.25)
+                sock.settimeout(.15)
             sock.sendall(payload)
-            success=int(read_exact(sock,4)==payload)
-        except (OSError,TimeoutError):
+            reply=read_echo(sock)
+        except OSError:
             pass
-        log.write(f'{time.monotonic():.6f},{sequence},{success}\n')
+        if reply!=payload and sock is not None:
+            sock.close()
+            sock=None
+        # Even a partial or late reply proves workload traffic got through.
+        log.write(f'{time.clock_gettime(time.CLOCK_BOOTTIME):.6f},{sequence},{int(bool(reply))}\n')
         sequence+=1; time.sleep(.025)
-sock.close()
+if sock is not None:
+    sock.close()
 PY
 scp_guest "$ssh_port_b" "$tmp/qemu_echo_server.py" /root/vnet-qemu-echo-server.py
 scp_guest "$ssh_port_a" "$tmp/qemu_traffic_client.py" /root/vnet-qemu-traffic-client.py
@@ -753,15 +764,31 @@ wait_for_traffic_successes() {
   ssh_guest "$ssh_port_a" "tail -n 40 '/var/log/vnet-qemu-$label.stdout'; tail -n 40 '/var/log/vnet-qemu-$label.csv'" >&2 || true
   return 1
 }
-guest_monotonic() {
-  ssh_guest "$1" "python3 -c 'import time; print(f\"{time.monotonic():.6f}\")'"
+boottime_command="python3 -c 'import time; print(f\"{time.clock_gettime(time.CLOCK_BOOTTIME):.6f}\")'"
+guest_boottime() {
+  ssh_guest "$1" "$boottime_command"
 }
 assert_no_traffic_after() {
-  local label="$1" cutoff_client="$2" cutoff_server="$3"
-  local client_code='import csv,os,sys; p=sys.argv[1]; cutoff=float(sys.argv[2])+0.5; rows=csv.reader(open(p)) if os.path.exists(p) else []; bad=[r for r in rows if len(r)==3 and r[2]=="1" and float(r[0])>cutoff]; print(f"post-cut successful client echoes after 500ms settling window: {len(bad)}"); sys.exit(bool(bad))'
-  local server_code='import csv,os,sys; p=sys.argv[1]; cutoff=float(sys.argv[2])+0.5; rows=csv.reader(open(p)) if os.path.exists(p) else []; bad=[r for r in rows if len(r)==2 and float(r[0])>cutoff]; print(f"post-cut server receives after 500ms settling window: {len(bad)}"); sys.exit(bool(bad))'
-  ssh_guest "$ssh_port_a" "python3 -c $(printf '%q' "$client_code") $(printf '%q' "/var/log/vnet-qemu-$label.csv") $(printf '%q' "$cutoff_client")"
-  ssh_guest "$ssh_port_b" "python3 -c $(printf '%q' "$server_code") $(printf '%q' /var/log/vnet-qemu-echo.csv) $(printf '%q' "$cutoff_server")"
+  local label="$1" cutoff_client="$2" cutoff_server="$3" settling_seconds="${4:-0.5}"
+  local client_log="$tmp/guest-a.$label.csv" server_log="$tmp/guest-b.$label.csv"
+  ssh_guest "$ssh_port_a" cat "/var/log/vnet-qemu-$label.csv" >"$client_log"
+  ssh_guest "$ssh_port_b" cat /var/log/vnet-qemu-echo.csv >"$server_log"
+  python3 - "$client_log" "$server_log" "$cutoff_client" "$cutoff_server" "$settling_seconds" <<'PY'
+import csv
+import sys
+
+client_file, server_file, client_cut, server_cut, settling = sys.argv[1:]
+client_cutoff = float(client_cut) + float(settling)
+server_cutoff = float(server_cut) + float(settling)
+with open(client_file) as client_log, open(server_file) as server_log:
+    echoes = sum(len(row) == 3 and row[2] == "1" and float(row[0]) > client_cutoff
+                 for row in csv.reader(client_log))
+    received = sum(len(row) == 2 and float(row[0]) > server_cutoff
+                   for row in csv.reader(server_log))
+print(f"post-cut successful client echoes after {settling}s settling window: {echoes}")
+print(f"post-cut server receives after {settling}s settling window: {received}")
+sys.exit(bool(echoes or received))
+PY
 }
 conntrack_rows() {
   local port="$1" router="$2"
@@ -793,7 +820,7 @@ for family in ipv4 ipv6; do
   }
 done
 
-ssh_guest "$ssh_port_a" nft -f - <<EOF
+controller_cut_a=$(ssh_guest "$ssh_port_a" "nft -f - && $boottime_command" <<EOF
 table inet qemu_controller_cut {
   chain output {
     type filter hook output priority filter; policy accept;
@@ -801,6 +828,7 @@ table inet qemu_controller_cut {
   }
 }
 EOF
+)
 assert_peer_a_controller_unreachable() {
   local status=0
   ssh_guest "$ssh_port_a" "$controller_health" >/dev/null 2>&1 || status=$?
@@ -819,12 +847,18 @@ suspend_time() {
 before_invocation=$(agent_invocation)
 before_suspend_time=$(suspend_time)
 [[ -n $before_invocation ]]
-ssh_guest "$ssh_port_a" 'rtcwake -m no -s 5 && systemctl suspend'
+# BOOTTIME advances during deep sleep on A and continues normally on B.
+# Leave room for the SSH call and sleep preparation. Verify the measured
+# deep sleep outlasts that allowance so observation begins before wake.
+suspend_settling_seconds=6
+suspend_cut_b=$(guest_boottime "$ssh_port_b")
+suspend_cut_a=$(ssh_guest "$ssh_port_a" "rtcwake -m no -s 15 >&2 && $boottime_command && systemctl suspend")
 wake_complete=false
 for _ in $(seq 1 30); do
   if after_invocation=$(agent_invocation 2>/dev/null) && [[ -n $after_invocation && $after_invocation != "$before_invocation" ]] &&
     after_suspend_time=$(suspend_time 2>/dev/null) &&
-    python3 -c 'import sys; sys.exit(float(sys.argv[2])-float(sys.argv[1]) < 1)' "$before_suspend_time" "$after_suspend_time" &&
+    python3 -c 'import sys; before,after,settling=map(float,sys.argv[1:]); sys.exit(after-before <= settling)' \
+      "$before_suspend_time" "$after_suspend_time" "$suspend_settling_seconds" &&
     ssh_guest "$ssh_port_a" 'systemctl is-active --quiet vnet-agent.service &&
       test "$(systemctl show --property=ActiveState --value vnet-suspend-guard.service)" = inactive &&
       test ! -e /run/vnet/suspend-agent-active && test ! -e /run/vnet/suspend-agent-block-start'; then
@@ -840,8 +874,7 @@ $wake_complete || {
   echo "peer A did not complete deep suspend and restart the agent through the sleep guard" >&2; exit 1
 }
 [[ $(ssh_guest "$ssh_port_a" cat /proc/sys/kernel/random/boot_id) == "$boot_a" ]]
-suspend_cut_a=$(guest_monotonic "$ssh_port_a")
-suspend_cut_b=$(guest_monotonic "$ssh_port_b")
+resume_probe_start=$(guest_boottime "$ssh_port_a")
 assert_peer_a_controller_unreachable
 
 lease_map=$(ssh_guest "$ssh_port_a" "ip netns exec '$router_ns_a' nft list map inet vnet_lease active_family")
@@ -853,9 +886,31 @@ ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_b
 [[ $status == 7 || $status == 28 ]] || {
   echo "IPv$workload_family workload probe returned $status while peer A lacked a fresh grant" >&2; exit 1
 }
-ssh_guest "$ssh_port_a" 'kill -0 "$(cat /run/vnet-qemu-suspend.pid)"'
-assert_no_traffic_after suspend "$suspend_cut_a" "$suspend_cut_b"
+ssh_guest "$ssh_port_a" python3 - "$controller_cut_a" "$suspend_cut_a" "$resume_probe_start" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+controller_cut, before_suspend, after_resume = map(float, sys.argv[1:])
+log_path = Path("/var/log/vnet-qemu-suspend.csv")
+try:
+    pid = int(Path("/run/vnet-qemu-suspend.pid").read_text())
+    proc = Path("/proc") / str(pid)
+    state = (proc / "stat").read_text().rsplit(")", 1)[1].split()[0]
+    args = (proc / "cmdline").read_bytes().split(b"\0")
+    if state in {"X", "Z"} or args[1:3] != [b"-u", b"/root/vnet-qemu-traffic-client.py"] or bytes(log_path) not in args:
+        sys.exit("recorded suspend PID is not a live echo client")
+    with log_path.open() as log:
+        attempts = [(float(row[0]), row[2]) for row in csv.reader(log) if len(row) == 3]
+except (OSError, ValueError, IndexError) as error:
+    sys.exit(f"cannot verify the live suspend echo client: {error}")
+if not any(controller_cut < timestamp < before_suspend and success == "1" for timestamp, success in attempts):
+    sys.exit("suspend echo client logged no successful attempt with the controller cut before sleep")
+if not any(timestamp > after_resume and success == "0" for timestamp, success in attempts):
+    sys.exit("suspend echo client logged no failed attempt during the wake probes")
+PY
 stop_traffic_client suspend
+assert_no_traffic_after suspend "$suspend_cut_a" "$suspend_cut_b" "$suspend_settling_seconds"
 
 outage_grant_expiry=$(peer_status peer-a "$net_a" |
   python3 -c 'import json,sys; print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')
@@ -876,8 +931,8 @@ for _ in $(seq 1 40); do
   sleep .05
 done
 [[ $relay_state == T* ]] || { echo "UDP relay did not enter stopped state" >&2; exit 1; }
-loss_cut_a=$(guest_monotonic "$ssh_port_a")
-loss_cut_b=$(guest_monotonic "$ssh_port_b")
+loss_cut_a=$(guest_boottime "$ssh_port_a")
+loss_cut_b=$(guest_boottime "$ssh_port_b")
 ssh_guest "$ssh_port_a" true
 ssh_guest "$ssh_port_b" true
 peer_status peer-a "$net_a" >/dev/null
@@ -922,8 +977,8 @@ done
 admin_curl -fsS -X DELETE "https://$host_ctrl_ip:$controller_port/v1/networks/$net_a/peers/$net_b" >/dev/null
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
-revoke_cut_a=$(guest_monotonic "$ssh_port_a")
-revoke_cut_b=$(guest_monotonic "$ssh_port_b")
+revoke_cut_a=$(guest_boottime "$ssh_port_a")
+revoke_cut_b=$(guest_boottime "$ssh_port_b")
 sleep 1
 assert_no_traffic_after revoke "$revoke_cut_a" "$revoke_cut_b"
 for route in "$(guest_route_table "$ssh_port_a" "$epns_a")" "$(guest_route_table "$ssh_port_b" "$epns_b")"; do
