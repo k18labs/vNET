@@ -262,6 +262,20 @@ fn install_ethernet_guard(path: &Path, ep: &Endpoint) -> Result<(), DataplaneErr
     Ok(())
 }
 
+fn ingress_device_header(listing: &[u8], table: &str, device: &str) -> bool {
+    let Ok(text) = std::str::from_utf8(listing) else {
+        return false;
+    };
+    let mut lines = text.lines().map(str::trim);
+    lines.next() == Some(format!("table netdev {table} {{").as_str())
+        && lines.next() == Some("chain ingress {")
+        && lines.next()
+            == Some(
+                format!("type filter hook ingress device \"{device}\" priority 0; policy drop;")
+                    .as_str(),
+            )
+}
+
 fn ethernet_guard_ready(path: &Path, ep: &Endpoint) -> Result<bool, DataplaneError> {
     let bytes = checked(
         "ip",
@@ -294,7 +308,33 @@ fn ethernet_guard_ready(path: &Path, ep: &Endpoint) -> Result<bool, DataplaneErr
                 .as_object()
                 .expect("chain is an object")
                 .iter()
-                .all(|(key, v)| chain.get(key) == Some(v));
+                .all(|(key, v)| key == "dev" || chain.get(key) == Some(v));
+            if selected {
+                selected = if let Some(device) = chain.get("dev") {
+                    device == &expected["dev"]
+                } else {
+                    // nft 1.0.9 omits the bound device from its JSON output.
+                    // Its numeric text listing still reports the kernel binding.
+                    let table = format!("vnet_{}", path.tap);
+                    let listing = checked(
+                        "ip",
+                        &[
+                            "netns",
+                            "exec",
+                            &path.router,
+                            "nft",
+                            "-n",
+                            "-s",
+                            "list",
+                            "chain",
+                            "netdev",
+                            &table,
+                            "ingress",
+                        ],
+                    )?;
+                    ingress_device_header(&listing.stdout, &table, &path.rif)
+                };
+            }
         }
         if let Some(rule) = entry.get("rule")
             && rule["family"] == "netdev"
@@ -717,6 +757,16 @@ mod tests {
         let next = Path::new(&ep).unwrap();
         assert_ne!(path.owner, next.owner);
         assert_ne!(path.tap, next.tap);
+    }
+
+    #[test]
+    fn legacy_nft_listing_requires_exact_ingress_device_in_chain_header() {
+        let listing = b"table netdev vnet_test {\n\tchain ingress {\n\t\ttype filter hook ingress device \"r123\" priority 0; policy drop;\n\t}\n}\n";
+        assert!(ingress_device_header(listing, "vnet_test", "r123"));
+        assert!(!ingress_device_header(listing, "vnet_test", "r12"));
+        assert!(!ingress_device_header(listing, "another", "r123"));
+        let misplaced = b"table netdev vnet_test {\n chain ingress {\n type filter hook ingress device \"foreign\" priority 0; policy drop;\n type filter hook ingress device \"r123\" priority 0; policy drop;\n";
+        assert!(!ingress_device_header(misplaced, "vnet_test", "r123"));
     }
 
     #[test]

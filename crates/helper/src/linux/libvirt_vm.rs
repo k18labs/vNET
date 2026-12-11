@@ -374,9 +374,13 @@ impl Service {
                 })?;
             let mut receipt =
                 self.reconcile_locked_with_domains(&request.network, writer, &inspect)?;
-            let info = writer
-                .vm_tap_info(&present.config, &ep)
-                .map_err(map_writer_error)?;
+            let info = writer.vm_tap_info(&present.config, &ep).map_err(|error| {
+                eprintln!(
+                    "vnet-helper: could not verify VM endpoint `{}/{}`: {error}",
+                    ep.network, ep.name
+                );
+                map_writer_error(error)
+            })?;
             receipt.vm_endpoint = Some(VmEndpointReceipt {
                 tap_name: info.tap_name,
                 address: info.address,
