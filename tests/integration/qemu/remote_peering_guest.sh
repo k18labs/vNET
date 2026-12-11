@@ -40,6 +40,16 @@ done
 doctor=$(vnet doctor)
 peer_pidfd_line=$(printf '%s\n' "$doctor" | grep 'SO_PEERPIDFD' || true)
 case "$expected_id:$expected_version" in
+  ubuntu:22.04)
+    printf '%s\n' "$peer_pidfd_line" | grep -Fq '[missing] SO_PEERPIDFD:' || {
+      echo "Ubuntu 22.04 guest kernel unexpectedly reports SO_PEERPIDFD available: $peer_pidfd_line" >&2
+      exit 1
+    }
+    printf '%s\n' "$peer_pidfd_line" | grep -Fq 'local privileged helper and cross-process DNS require SO_PEERPIDFD' || {
+      echo "vnet doctor did not explain unsupported Linux 5.15 helper/DNS paths: $peer_pidfd_line" >&2
+      exit 1
+    }
+    ;;
   debian:12)
     printf '%s\n' "$peer_pidfd_line" | grep -Fq '[missing] SO_PEERPIDFD:' || {
       echo "Debian 12 guest kernel unexpectedly reports SO_PEERPIDFD available: $peer_pidfd_line" >&2
