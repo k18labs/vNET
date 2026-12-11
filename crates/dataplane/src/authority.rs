@@ -82,7 +82,11 @@ impl<'a> RemoteNetworkWriter<'a> {
             if !namespace_present(&router)? {
                 return Ok(None);
             }
-            fail_closed(&router);
+            // A local router can have the same name. Only the lease table
+            // identifies an orphaned remote router without an owner marker.
+            if lease_guard_present(&router)? {
+                fail_closed(&router);
+            }
             return Err(DataplaneError::Authority(
                 "remote router ownership marker is missing".into(),
             ));
@@ -425,31 +429,10 @@ pub(crate) fn ensure_local_allowed(network: &str) -> Result<(), DataplaneError> 
                 // marker was removed or lost, local reconcile still cannot
                 // silently reopen a remotely managed router.
                 let router = super::linux::router_namespace_name(network);
-                if !super::linux::ns_exists(&router) {
-                    return Ok(());
+                if super::linux::ns_exists(&router) && lease_guard_present(&router)? {
+                    return Err(DataplaneError::RemoteOwned(network.into()));
                 }
-                match super::linux::checked(
-                    "ip",
-                    &[
-                        "netns",
-                        "exec",
-                        &router,
-                        "nft",
-                        "list",
-                        "table",
-                        "inet",
-                        "vnet_lease",
-                    ],
-                ) {
-                    Ok(_) => Err(DataplaneError::RemoteOwned(network.into())),
-                    Err(DataplaneError::Command { stderr, .. })
-                        if stderr.contains("No such file or directory")
-                            || stderr.contains("does not exist") =>
-                    {
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
+                Ok(())
             }
             Err(error) => Err(error),
         }
@@ -458,6 +441,32 @@ pub(crate) fn ensure_local_allowed(network: &str) -> Result<(), DataplaneError> 
     {
         let _ = network;
         Err(DataplaneError::Unsupported)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn lease_guard_present(router: &str) -> Result<bool, DataplaneError> {
+    match super::linux::checked(
+        "ip",
+        &[
+            "netns",
+            "exec",
+            router,
+            "nft",
+            "list",
+            "table",
+            "inet",
+            "vnet_lease",
+        ],
+    ) {
+        Ok(_) => Ok(true),
+        Err(DataplaneError::Command { stderr, .. })
+            if stderr.contains("No such file or directory")
+                || stderr.contains("does not exist") =>
+        {
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -900,6 +909,52 @@ mod tests {
             let gate = inspect_guard(&fixture.router).unwrap();
             assert!(gate.open_ipv4 && gate.open_ipv6);
         }
+    }
+
+    #[test]
+    #[ignore = "requires root, iproute2, and nftables"]
+    fn remote_close_preserves_local_router_forwarding() {
+        use super::super::linux::{checked, ensure_namespace};
+
+        let fixture = TestRouter::new("vnet-close-local");
+        let router = &fixture.router;
+        ensure_namespace(router).unwrap();
+        checked(
+            "ip",
+            &[
+                "netns",
+                "exec",
+                router,
+                "sysctl",
+                "-qw",
+                "net.ipv4.ip_forward=1",
+                "net.ipv6.conf.all.forwarding=1",
+            ],
+        )
+        .unwrap();
+        let forwarding = || {
+            checked(
+                "ip",
+                &[
+                    "netns",
+                    "exec",
+                    router,
+                    "sysctl",
+                    "-n",
+                    "net.ipv4.ip_forward",
+                    "net.ipv6.conf.all.forwarding",
+                ],
+            )
+            .unwrap()
+            .stdout
+        };
+        assert_eq!(forwarding(), b"1\n1\n");
+
+        let result =
+            RemoteNetworkWriter::existing_for_close(&fixture.network, "controller", "node");
+        assert_eq!(forwarding(), b"1\n1\n");
+        assert!(matches!(result, Err(DataplaneError::Authority(_))));
+        assert!(read_owner(&fixture.network).unwrap().is_none());
     }
 
     #[test]
