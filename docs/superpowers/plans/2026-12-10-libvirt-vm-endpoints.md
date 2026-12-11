@@ -124,28 +124,31 @@ Task 2 commits: `60f0e77`, `0ab60b0`, `a705b3f`, `84b34fd`, `521e928`. Independe
 - Consume Task 1's `Store::create_vm_endpoint`, Task 2's `NetworkWriter::vm_tap_info`, and `NetworkWriter::vm_tap_name` after applying desired state under the network writer and publication locks; copy verified attachment fields into `Receipt.vm_endpoint` and use the derived name for libvirt lifecycle checks even if a path is partially missing.
 - Add `LibvirtDomainState { active: bool, interfaces: Vec<LibvirtInterface> }`, with `LibvirtInterface { tap_name: Option<String>, mac: Option<String> }`.
 - Add `inspect_system_domain(domain_uuid: &str) -> Result<LibvirtDomainState, VmAttachError>` using argument-vector calls to `/usr/bin/virsh -c qemu:///system`; never use a shell. Validate UUIDs as hexadecimal `8-4-4-4-12` syntax before invoking libvirt.
+- Bound combined virsh stdout/stderr to 1 MiB while collecting output; reject oversized results before XML parsing.
 - Extend `Receipt` with `#[serde(default, skip_serializing_if = "Option::is_none")] vm_endpoint: Option<VmEndpointReceipt>`. `VmEndpointReceipt` contains `tap_name`, `address`, `prefix_length`, `gateway`, optional `dns_address`, and optional `dns_domain`; non-VM receipts serialize as before.
 - Attach requires an existing inactive domain and rejects a MAC already assigned to one of its interfaces; it records the UUID with desired endpoint state. Detach requires the same UUID, an inactive domain, and no configured domain interface referencing the endpoint's TAP/MAC pair.
 - Preflight every VM endpoint in pending helper reconciliation tombstones and removed-network snapshots before dataplane cleanup; reject active domains or any interface reference and leave cleanup unacknowledged. A definitively absent domain may be cleaned; unknown virsh errors or malformed output fail closed.
 - The CLI's direct reconciliation fallback and the generic local `Agent` must reject VM endpoint snapshots before any dataplane call, since only the helper enforces the libvirt lifecycle. VM cleanup must not become a generic fallback when the helper is unavailable.
 
-- [ ] **Step 1: Write failing protocol validation and virsh output tests**
+- [x] **Step 1: Write failing protocol validation and virsh output tests**
 
-Cover invalid UUID/MAC/network/name/address, bounded request frame, active/inactive/unknown domain states, matching/foreign TAP/MAC references, virsh unavailable/failure, and malformed output. Test multiple endpoints on one domain with distinct MACs. Verify helper generic reconciliation refuses VM endpoint and network tombstone cleanup while a domain is active or its XML still references the TAP/MAC, and does not acknowledge cleanup. Verify CLI direct fallback rejects VM removals and local Agent makes no dataplane calls for VM snapshots. Use an injected command runner for deterministic tests.
+Cover invalid UUID/MAC/network/name/address, bounded request frame, active/inactive/unknown domain states, matching/foreign TAP/MAC references, virsh unavailable/failure, malformed and oversized output. Test multiple endpoints on one domain with distinct MACs. Verify helper generic reconciliation refuses VM endpoint and network tombstone cleanup while a domain is active or its XML still references the TAP/MAC, and does not acknowledge cleanup. Verify CLI direct fallback rejects VM removals and local Agent makes no dataplane calls for VM snapshots. Use an injected command runner for deterministic tests.
 
-- [ ] **Step 2: Run focused protocol and helper tests to verify missing operations fail**
+- [x] **Step 2: Run focused protocol and helper tests to verify missing operations fail**
 
 Run: `cargo test --locked -p vnet-helper-protocol && cargo test --locked -p vnet-helper libvirt_vm -- --nocapture`
 
-- [ ] **Step 3: Implement helper authorization, system-libvirt inspection, and attach/detach lifecycle**
+- [x] **Step 3: Implement helper authorization, system-libvirt inspection, and attach/detach lifecycle**
 
 Restrict the operations to the configured allowlisted local UID in the host network namespace. Reconcile only local networks; reject remote-owned state. Make attach idempotent for the same domain/name/MAC and reject identity changes until detach.
 
-- [ ] **Step 4: Run focused helper and protocol tests**
+- [x] **Step 4: Run focused helper and protocol tests**
 
 Run: `cargo test --locked -p vnet-helper-protocol && cargo test --locked -p vnet-helper`
 
-- [ ] **Step 5: Commit helper lifecycle operations**
+- [x] **Step 5: Commit helper lifecycle operations**
+
+Task 3 implementation commit `a8492d2`. The Linux workspace suite, privileged helper and direct-fallback regressions, formatting and Clippy 1.100 passed. Real libvirt/QEMU acceptance is scheduled for Task 5.
 
 ### Task 4: Add `vnet vm attach` and `vnet vm detach`
 
