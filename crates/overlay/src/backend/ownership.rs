@@ -99,6 +99,25 @@ fn check_directory() -> io::Result<()> {
     }
     Ok(())
 }
+fn create_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match fs::create_dir(path) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            result => result,
+        }
+    }
+}
 pub(super) fn read(context: &OverlayContext) -> io::Result<Option<Value>> {
     let read_file = || {
         check_directory()?;
@@ -136,7 +155,7 @@ pub(super) fn new_record(context: &OverlayContext) -> io::Result<Value> {
     }))
 }
 pub(super) fn write(context: &OverlayContext, record: &Value) -> io::Result<()> {
-    fs::create_dir_all(DIRECTORY)?;
+    create_directory(Path::new(DIRECTORY))?;
     check_directory()?;
     let path = path(context);
     let nonce = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
@@ -255,4 +274,26 @@ pub(super) fn verify(context: &OverlayContext) -> io::Result<VerifiedReceipt> {
         }
     }
     Ok(VerifiedReceipt { record, pending })
+}
+
+#[cfg(all(test, unix))]
+mod owner_directory_tests {
+    use super::*;
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    #[test]
+    fn created_ownership_directory_is_private_even_with_group_umask() {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "vnet-overlay-owners-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        create_directory(&path).unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o700);
+        fs::remove_dir(path).unwrap();
+    }
 }
