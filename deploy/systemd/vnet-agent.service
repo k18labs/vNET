@@ -7,6 +7,7 @@ ConditionPathExists=!/run/vnet/suspend-agent-block-start
 
 [Service]
 Type=simple
+KillMode=mixed
 User=root
 Group=vnet-operators
 UMask=0007

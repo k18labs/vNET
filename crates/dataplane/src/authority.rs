@@ -531,14 +531,20 @@ fn lease_guard_present(router: &str) -> Result<bool, DataplaneError> {
         ],
     ) {
         Ok(_) => Ok(true),
-        Err(DataplaneError::Command { stderr, .. })
-            if stderr.contains("No such file or directory")
-                || stderr.contains("does not exist") =>
-        {
-            Ok(false)
-        }
+        Err(error) if nft_table_missing(&error) => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn nft_table_missing(error: &DataplaneError) -> bool {
+    matches!(
+        error,
+        DataplaneError::Command {
+            code: Some(1),
+            stderr,
+            ..
+        } if stderr.contains("No such file or directory") || stderr.contains("does not exist")
+    )
 }
 
 fn namespace_present(router: &str) -> Result<bool, DataplaneError> {
@@ -743,7 +749,7 @@ fn protected_owner_directory(
 
 #[cfg(target_os = "linux")]
 fn ensure_guard_exists(router: &str) -> Result<(), DataplaneError> {
-    if super::linux::checked(
+    match super::linux::checked(
         "ip",
         &[
             "netns",
@@ -755,11 +761,17 @@ fn ensure_guard_exists(router: &str) -> Result<(), DataplaneError> {
             "inet",
             "vnet_lease",
         ],
-    )
-    .is_err()
-    {
-        let script = "add table inet vnet_lease\nadd map inet vnet_lease active_family { type nf_proto : verdict; flags timeout; }\nadd chain inet vnet_lease forward_guard { type filter hook forward priority -310; policy drop; }\nadd rule inet vnet_lease forward_guard meta nfproto vmap @active_family\n";
-        super::linux::checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], script)?;
+    ) {
+        Ok(_) => {}
+        Err(error) if nft_table_missing(&error) => {
+            let script = "add table inet vnet_lease\nadd map inet vnet_lease active_family { type nf_proto : verdict; flags timeout; }\nadd chain inet vnet_lease forward_guard { type filter hook forward priority -310; policy drop; }\nadd rule inet vnet_lease forward_guard meta nfproto vmap @active_family\n";
+            super::linux::checked_stdin(
+                "ip",
+                &["netns", "exec", router, "nft", "-f", "-"],
+                script,
+            )?;
+        }
+        Err(error) => return Err(error),
     }
     let output = super::linux::checked(
         "ip",
@@ -954,6 +966,31 @@ fn fail_closed(router: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_confirmed_missing_nft_table_is_installable() {
+        let missing = DataplaneError::Command {
+            program: "ip".into(),
+            arguments: "netns exec router nft list table inet vnet_lease".into(),
+            code: Some(1),
+            stderr: "Error: No such file or directory".into(),
+        };
+        let interrupted = DataplaneError::Command {
+            program: "ip".into(),
+            arguments: "netns exec router nft list table inet vnet_lease".into(),
+            code: None,
+            stderr: "terminated by signal".into(),
+        };
+        let permission_denied = DataplaneError::Command {
+            program: "ip".into(),
+            arguments: "netns exec router nft list table inet vnet_lease".into(),
+            code: Some(1),
+            stderr: "Operation not permitted".into(),
+        };
+        assert!(nft_table_missing(&missing));
+        assert!(!nft_table_missing(&interrupted));
+        assert!(!nft_table_missing(&permission_denied));
+    }
 
     struct TestRouter {
         network: String,
