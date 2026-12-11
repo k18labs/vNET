@@ -83,25 +83,27 @@ Run: `cargo test --locked -p vnet-controller && cargo test --locked -p vnet-core
 - Use a TAP, a one-VM bridge, and a veth pair; the bridge may contain only the owned TAP and owned veth host peer. The router veth gets a unique transit address and the existing `/32` or `/128` guest route.
 - Add an ingress anti-spoof rule for the VM router interface that allows only the persisted Ethernet source MAC, endpoint IPv4/IPv6 address, and documented link-local/ND exceptions.
 
-- [ ] **Step 1: Write failing tests for names, ownership, isolated bridge membership, and spoof filters**
+- [x] **Step 1: Write failing tests for names, ownership, isolated bridge membership, and spoof filters**
 
 Cover deterministic short interface names; foreign TAP and bridge rejection; exact bridge-port membership; allowed MAC/IP; denied forged MAC, IPv4, and IPv6; and restart repair of an owned partial path.
 
-- [ ] **Step 2: Run focused tests and confirm the VM TAP path is unsupported**
+- [x] **Step 2: Run focused tests and confirm the VM TAP path is unsupported**
 
 Run: `cargo test --locked -p vnet-dataplane vm_tap -- --nocapture`
 
-- [ ] **Step 3: Implement ownership-checked TAP, bridge, and veth setup/cleanup**
+- [x] **Step 3: Implement ownership-checked TAP, bridge, and veth setup/cleanup**
 
 Place VM link operations in `vm_tap.rs`. Route router-side traffic through existing firewall policy; update `lib.rs` endpoint dispatch, readiness, DNS/gateway route selection, endpoint cleanup, and crash recovery for `VmTap`.
 
-- [ ] **Step 4: Run focused dataplane tests and the privileged VM link acceptance**
+- [x] **Step 4: Run focused dataplane tests and the privileged VM link acceptance**
 
 Run: `cargo test --locked -p vnet-dataplane vm_tap -- --nocapture && sudo cargo test --locked -p vnet-dataplane --test vm_tap -- --test-threads=1`
 
 Expected: owned endpoint forwarding links are ready; foreign or mixed ownership is rejected; spoofed MAC/IP traffic is denied; teardown removes only owned links.
 
-- [ ] **Step 5: Commit the dataplane attachment**
+- [x] **Step 5: Commit the dataplane attachment**
+
+Task 2 commits: `60f0e77`, `0ab60b0`, `a705b3f`. Independent review found and verified fixes for routine reconciliation with a busy guest TAP and for busy detach preflight before network forwarding or DNS changes. Linux unit/privileged TAP acceptance, workspace tests, Clippy, and formatting passed.
 
 ### Task 3: Add helper operations and libvirt lifecycle guards
 
