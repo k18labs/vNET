@@ -211,6 +211,7 @@ fn attach_defaults_to_text_with_guest_settings() {
     ] {
         assert!(output.contains(line), "{output}");
     }
+    assert!(!output.contains(DOMAIN), "{output}");
 }
 
 #[test]

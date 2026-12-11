@@ -787,7 +787,6 @@ fn print_vm_attachment(
                 "Attached VM endpoint {} to {}/{}",
                 request.endpoint, request.network, request.subnet
             );
-            println!("Domain: {}", request.domain_uuid);
             println!("MAC: {}", request.mac);
             println!("TAP: {}", receipt.tap_name);
             println!("\nGuest static network settings");
