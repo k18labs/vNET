@@ -209,8 +209,8 @@ Required tools: `libvirt-daemon-system`, `libvirt-clients`, `qemu-system-x86`, `
 
 Run: `cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace`
 
-- [ ] **Step 5: Commit and push, then verify all PR checks**
+- [x] **Step 5: Commit and push, then verify all PR checks**
 
 Run: `gh pr checks 1`
 
-Local verification passed for separate IPv4 and IPv6 guests on QEMU TCG and KVM, the locked Rust workspace, Clippy, formatting, and all 17 existing Linux network CI exercises. The new hosted job awaits the coordinating agent's push and PR checks.
+Local verification passed for separate IPv4 and IPv6 guests on QEMU TCG and KVM, the locked Rust workspace, Clippy, formatting, and all 17 existing Linux network CI exercises. Hosted CI on `6003493` passed `libvirt-vm`, `linux-network`, `package-deb`, `rust`, CodeQL analysis, and the code-scanning check.
