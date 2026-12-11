@@ -83,6 +83,16 @@ pub struct DockerJoinInfo {
     pub gateway: std::net::IpAddr,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VmTapInfo {
+    pub tap_name: String,
+    pub address: std::net::IpAddr,
+    pub prefix_length: u8,
+    pub gateway: std::net::IpAddr,
+    pub dns_address: Option<std::net::IpAddr>,
+    pub dns_domain: Option<String>,
+}
+
 #[cfg(target_os = "linux")]
 mod authority;
 #[cfg(target_os = "linux")]
@@ -294,6 +304,23 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    pub fn vm_tap_info(
+        &self,
+        config: &NetworkConfig,
+        endpoint: &Endpoint,
+    ) -> Result<VmTapInfo, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        self.check_scope(&endpoint.network)?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::vm_tap::info(config, endpoint)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     /// Return the internally derived interface and gateway for a Docker endpoint.
     pub fn docker_join_info(&self, endpoint: &Endpoint) -> Result<DockerJoinInfo, DataplaneError> {
         self.check_scope(&endpoint.network)?;
@@ -418,6 +445,7 @@ mod linux {
     mod dns_control;
     mod dns_owner;
     mod gateway;
+    pub(super) mod vm_tap;
     use super::*;
     use ipnet::IpNet;
     use std::{
@@ -669,7 +697,7 @@ mod linux {
         let wanted = config.dns.as_ref().is_some_and(|dns| dns.enabled)
             && endpoints
                 .iter()
-                .any(|endpoint| endpoint.attachment == EndpointAttachment::Docker);
+                .any(|endpoint| !namespace_endpoint(endpoint));
         let address = docker_dns_address(config);
         let cidr = format!("{}/{}", address, if address.is_ipv4() { 32 } else { 128 });
         if wanted {
@@ -688,7 +716,7 @@ mod linux {
         let wanted = config.dns.as_ref().is_some_and(|dns| dns.enabled)
             && endpoints
                 .iter()
-                .any(|endpoint| endpoint.attachment == EndpointAttachment::Docker);
+                .any(|endpoint| !namespace_endpoint(endpoint));
         Ok(docker_dns_address_present(config, router)? == wanted)
     }
 
@@ -1137,7 +1165,7 @@ mod linux {
     ) -> Result<(), DataplaneError> {
         let subnets: HashSet<_> = endpoints
             .iter()
-            .filter(|endpoint| endpoint.attachment == EndpointAttachment::Docker)
+            .filter(|endpoint| !namespace_endpoint(endpoint))
             .map(|endpoint| endpoint.subnet.as_str())
             .collect();
         for name in subnets {
@@ -1960,7 +1988,9 @@ mod linux {
         }
         for endpoint in endpoints {
             let rif = nft_quote(&router_if(endpoint));
-            if endpoint.address.is_ipv4() {
+            if endpoint.attachment == EndpointAttachment::VmTap {
+                vm_tap::append_ingress(&mut script, endpoint)?;
+            } else if endpoint.address.is_ipv4() {
                 let (_, transit, _) = transit_pair(endpoint)?;
                 script.push_str(&format!("add rule inet vnet ingress iifname {rif} ip saddr != {} ip saddr != {transit} drop comment \"vnet anti-spoof\"\n", endpoint.address));
             } else {
@@ -2000,6 +2030,9 @@ mod linux {
         for endpoint in endpoints {
             vnet_core::validate_name(&endpoint.name)
                 .map_err(|error| DataplaneError::InvalidEndpoint(error.to_string()))?;
+            if endpoint.attachment == EndpointAttachment::VmTap {
+                vm_tap::identity(endpoint)?;
+            }
             if endpoint.id.is_empty() {
                 return Err(DataplaneError::InvalidEndpoint(format!(
                     "missing ID for {}",
@@ -2155,9 +2188,8 @@ mod linux {
                     ensure_docker_link(endpoint, dns_source)?
                 }
                 EndpointAttachment::VmTap => {
-                    return Err(DataplaneError::InvalidEndpoint(
-                        "VM TAP reconciliation is not supported yet".into(),
-                    ));
+                    vm_tap::ensure_vm_tap_endpoint(config, endpoint)?;
+                    vm_tap::reconcile_neighbors(config, endpoint, endpoints)?;
                 }
             }
         }
@@ -2249,6 +2281,12 @@ mod linux {
             if endpoint.network != network {
                 return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
             }
+            if endpoint.attachment == EndpointAttachment::VmTap {
+                if !vm_tap::ready(endpoint)? {
+                    return Ok(false);
+                }
+                continue;
+            }
             if endpoint.attachment == EndpointAttachment::Docker {
                 if !docker_router_ready(endpoint)? {
                     return Ok(false);
@@ -2272,6 +2310,12 @@ mod linux {
         endpoints: &[Endpoint],
     ) -> Result<bool, DataplaneError> {
         for endpoint in endpoints {
+            if endpoint.attachment == EndpointAttachment::VmTap {
+                if !vm_tap::ready(endpoint)? {
+                    return Ok(false);
+                }
+                continue;
+            }
             if endpoint.attachment == EndpointAttachment::Docker {
                 if !docker_router_ready(endpoint)? {
                     return Ok(false);
@@ -2370,6 +2414,12 @@ mod linux {
         for endpoint in endpoints {
             if endpoint.network != config.network.name {
                 return Err(DataplaneError::InvalidEndpoint(endpoint.name.clone()));
+            }
+            if endpoint.attachment == EndpointAttachment::VmTap {
+                if !vm_tap::network_ready(config, endpoint, endpoints)? {
+                    return Ok(false);
+                }
+                continue;
             }
             if endpoint.attachment == EndpointAttachment::Docker {
                 continue;
@@ -2484,9 +2534,7 @@ mod linux {
 
     pub(super) fn remove_endpoint_locked(endpoint: &Endpoint) -> Result<(), DataplaneError> {
         if endpoint.attachment == EndpointAttachment::VmTap {
-            return Err(DataplaneError::InvalidEndpoint(
-                "VM TAP removal is not supported yet".into(),
-            ));
+            return vm_tap::remove_vm_tap_endpoint(endpoint);
         }
         let mounts = std::path::Path::new("/run/netns");
         if endpoint.attachment == EndpointAttachment::Docker {
@@ -2736,7 +2784,7 @@ exec "$@""#,
             assert!(link_exists(Some("capability-probe"), "probe"));
         }
 
-        fn fixture(network: String) -> (NetworkConfig, Endpoint) {
+        pub(super) fn fixture(network: String) -> (NetworkConfig, Endpoint) {
             let config = NetworkConfig {
                 network: NetworkSpec {
                     name: network.clone(),
