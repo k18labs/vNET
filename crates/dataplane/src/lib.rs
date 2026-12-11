@@ -1449,6 +1449,53 @@ mod linux {
             })
     }
 
+    fn namespace_placeholder_is_unmounted_file(
+        path: &std::path::Path,
+        owner_uid: u32,
+        mountinfo: &str,
+    ) -> Result<bool, DataplaneError> {
+        use std::os::unix::fs::MetadataExt;
+
+        let metadata = match fs::symlink_metadata(path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.file_type().is_file() || metadata.uid() != owner_uid || metadata.len() != 0 {
+            return Ok(false);
+        }
+        // mountinfo encodes whitespace, backslashes, and control bytes as octal
+        // escapes, so compare against the encoded mountpoint field.
+        let path = path
+            .to_string_lossy()
+            .replace('\\', "\\134")
+            .replace(' ', "\\040")
+            .replace('\t', "\\011")
+            .replace('\n', "\\012");
+        Ok(!mountinfo
+            .lines()
+            .any(|line| line.split_whitespace().nth(4) == Some(path.as_str())))
+    }
+
+    pub(super) fn remove_unmounted_namespace_placeholder(
+        name: &str,
+    ) -> Result<bool, DataplaneError> {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
+        {
+            return Ok(false);
+        }
+        let path = std::path::Path::new("/run/netns").join(name);
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        if !namespace_placeholder_is_unmounted_file(&path, 0, &mountinfo)? {
+            return Ok(false);
+        }
+        fs::remove_file(path)?;
+        Ok(true)
+    }
+
     fn link_exists(namespace: Option<&str>, name: &str) -> bool {
         let output = match namespace {
             Some(ns) => network_command("ip")
@@ -1478,7 +1525,8 @@ mod linux {
     }
 
     pub(super) fn ensure_namespace(name: &str) -> Result<(), DataplaneError> {
-        if !ns_exists(name) {
+        let removed_placeholder = remove_unmounted_namespace_placeholder(name)?;
+        if removed_placeholder || !ns_exists(name) {
             checked("ip", &["netns", "add", name])?;
         }
         checked("ip", &["-n", name, "link", "set", "lo", "up"])?;
@@ -2584,7 +2632,9 @@ mod linux {
             remove_resolver(endpoint)?;
             let ns = endpoint_name(endpoint);
             if mounts.join(&ns).try_exists()? {
-                checked("ip", &["netns", "del", &ns])?;
+                if !remove_unmounted_namespace_placeholder(&ns)? {
+                    checked("ip", &["netns", "del", &ns])?;
+                }
             }
         }
         let router = router_namespace_name(&endpoint.network);
@@ -2630,9 +2680,11 @@ mod linux {
         }
         let removals = EndpointRemoval::prepare(endpoints)?;
         let router = router_namespace_name(network);
-        let router_exists = std::path::Path::new("/run/netns")
-            .join(&router)
-            .try_exists()?;
+        let router_path = std::path::Path::new("/run/netns").join(&router);
+        let mut router_exists = router_path.try_exists()?;
+        if router_exists && remove_unmounted_namespace_placeholder(&router)? {
+            router_exists = false;
+        }
         if router_exists {
             disable_forwarding(&router)?;
         }
@@ -2812,6 +2864,89 @@ exec "$@""#,
             DnsSpec, EndpointAttachment, NetworkSpec, PolicyAction, PolicySpec, Protocol,
             SubnetSpec,
         };
+
+        #[test]
+        fn namespace_placeholder_cleanup_only_accepts_empty_unmounted_regular_files() {
+            use std::{
+                os::unix::fs::{MetadataExt, symlink},
+                sync::atomic::{AtomicU64, Ordering},
+            };
+
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let root = std::env::temp_dir().join(format!(
+                "vnet-netns-placeholder-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&root).unwrap();
+            let empty = root.join("empty");
+            fs::File::create(&empty).unwrap();
+            let owner = fs::metadata(&empty).unwrap().uid();
+            assert!(namespace_placeholder_is_unmounted_file(&empty, owner, "").unwrap());
+            assert!(
+                !namespace_placeholder_is_unmounted_file(
+                    &empty,
+                    owner,
+                    &format!("1 0 0:1 / {} rw - tmpfs tmpfs rw", empty.display())
+                )
+                .unwrap()
+            );
+            fs::write(&empty, b"not empty").unwrap();
+            assert!(!namespace_placeholder_is_unmounted_file(&empty, owner, "").unwrap());
+
+            let target = root.join("target");
+            fs::File::create(&target).unwrap();
+            let link = root.join("link");
+            symlink(&target, &link).unwrap();
+            assert!(!namespace_placeholder_is_unmounted_file(&link, owner, "").unwrap());
+            fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        #[ignore = "requires root and iproute2"]
+        fn ensure_namespace_recovers_an_interrupted_empty_placeholder() {
+            let name = format!("vnet-e-placeholder-{}", std::process::id());
+            fs::create_dir_all("/run/netns").unwrap();
+            let path = std::path::Path::new("/run/netns").join(&name);
+            let _ = checked("ip", &["netns", "del", &name]);
+            let _ = fs::remove_file(&path);
+            fs::File::create(&path).unwrap();
+
+            ensure_namespace(&name).unwrap();
+            assert!(ns_exists(&name));
+            checked("ip", &["netns", "del", &name]).unwrap();
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn remove_network_recovers_an_interrupted_router_placeholder() {
+            let network = format!("placeholder-recovery-{}", std::process::id());
+            let router = router_namespace_name(&network);
+            fs::create_dir_all("/run/netns").unwrap();
+            let path = std::path::Path::new("/run/netns").join(&router);
+            let _ = checked("ip", &["netns", "del", &router]);
+            let _ = fs::remove_file(&path);
+            fs::File::create(&path).unwrap();
+
+            remove_network(&network, &[]).unwrap();
+            assert!(!path.exists());
+        }
+
+        #[test]
+        #[ignore = "requires root and iproute2"]
+        fn remove_endpoint_recovers_an_interrupted_empty_placeholder() {
+            let network = format!("endpoint-placeholder-{}", std::process::id());
+            let (_, endpoint) = fixture(network);
+            let name = endpoint_name(&endpoint);
+            fs::create_dir_all("/run/netns").unwrap();
+            let path = std::path::Path::new("/run/netns").join(&name);
+            let _ = checked("ip", &["netns", "del", &name]);
+            let _ = fs::remove_file(&path);
+            fs::File::create(&path).unwrap();
+
+            remove_endpoint(&endpoint).unwrap();
+            assert!(!path.exists());
+        }
 
         #[test]
         #[ignore = "requires the packaged helper capability profile and the test ip shim"]

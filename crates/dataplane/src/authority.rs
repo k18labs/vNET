@@ -439,6 +439,9 @@ pub fn verify_system_sleep_fenced() -> Result<(), DataplaneError> {
             let router = name.to_str().ok_or_else(|| {
                 DataplaneError::Authority("cannot read vNET router namespace name".into())
             })?;
+            if super::linux::remove_unmounted_namespace_placeholder(router)? {
+                continue;
+            }
             verify_router_fenced(router)?;
         }
     }
@@ -500,6 +503,7 @@ pub(crate) fn ensure_local_allowed(network: &str) -> Result<(), DataplaneError> 
                 // marker was removed or lost, local reconcile still cannot
                 // silently reopen a remotely managed router.
                 let router = super::linux::router_namespace_name(network);
+                super::linux::remove_unmounted_namespace_placeholder(&router)?;
                 if super::linux::ns_exists(&router) && lease_guard_present(&router)? {
                     return Err(DataplaneError::RemoteOwned(network.into()));
                 }
