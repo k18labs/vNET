@@ -37,6 +37,28 @@ for command_name in ip nft wg conntrack curl sshd; do
   }
 done
 
+doctor=$(vnet doctor)
+peer_pidfd_line=$(printf '%s\n' "$doctor" | grep 'SO_PEERPIDFD' || true)
+case "$expected_id:$expected_version" in
+  debian:12)
+    printf '%s\n' "$peer_pidfd_line" | grep -Fq '[missing] SO_PEERPIDFD:' || {
+      echo "Debian 12 guest kernel unexpectedly reports SO_PEERPIDFD available: $peer_pidfd_line" >&2
+      exit 1
+    }
+    printf '%s\n' "$peer_pidfd_line" | grep -Fq 'local privileged helper and cross-process DNS require SO_PEERPIDFD' || {
+      echo "vnet doctor did not explain unsupported Linux 6.1 helper/DNS paths: $peer_pidfd_line" >&2
+      exit 1
+    }
+    ;;
+  ubuntu:24.04)
+    printf '%s\n' "$peer_pidfd_line" | grep -Fq '[ok] SO_PEERPIDFD:' || {
+      echo "Ubuntu 24.04 guest kernel lacks SO_PEERPIDFD: $peer_pidfd_line" >&2
+      exit 1
+    }
+    ;;
+esac
+printf 'KERNEL_CAPABILITY name=%s %s\n' "$name" "$peer_pidfd_line"
+
 ip -o -4 addr show | grep -F '10.0.2.15/' >/dev/null || {
   echo "no guest interface has the QEMU user-net management address" >&2
   exit 1
