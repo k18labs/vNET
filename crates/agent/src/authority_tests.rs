@@ -307,8 +307,10 @@ fn accepted_watermark_is_durable_before_policy_staging() {
     let durable: Value = serde_json::from_slice(&fs::read(&f.cfg.accepted_state).unwrap()).unwrap();
     assert_eq!(durable["revision"], 4);
     let events = router.events.take();
-    assert!(events.iter().position(|event| *event == "close").unwrap()
-        < events.iter().position(|event| *event == "policy").unwrap());
+    assert!(
+        events.iter().position(|event| *event == "close").unwrap()
+            < events.iter().position(|event| *event == "policy").unwrap()
+    );
 
     // A process restart that sees the durable watermark must reject an older
     // controller response before touching policy or attempting to arm a gate.
