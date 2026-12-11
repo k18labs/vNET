@@ -195,20 +195,22 @@ Task 4 commit: `841599f`. Seven CLI integration tests cover typed helper message
 - Document system libvirt only, domain UUID binding, TAP XML, static guest settings, helper permissions, and attach-before-start/detach-after-stop order.
 - Add a privileged CI acceptance covering a libvirt domain and QEMU guest with allowed/denied traffic, DNS, active-detach rejection, restart recovery, and cleanup.
 
-- [ ] **Step 1: Write the integration harness and verify the missing behavior is exposed**
+- [x] **Step 1: Write the integration harness and verify the missing behavior is exposed**
 
 Use a disposable system libvirt domain and a minimal guest image available in CI; ensure cleanup removes only the test domain and vNET-owned resources.
 
-- [ ] **Step 2: Install required CI packages and run the harness locally in WSL or Docker**
+- [x] **Step 2: Install required CI packages and run the harness locally in WSL or Docker**
 
 Required tools: `libvirt-daemon-system`, `libvirt-clients`, `qemu-system-x86`, `iproute2`, `nftables`, and `conntrack`. Verify QEMU/KVM availability; if WSL lacks `/dev/kvm`, run QEMU TCG for the acceptance fixture.
 
-- [ ] **Step 3: Add the acceptance to privileged Linux CI and document verified platform limits**
+- [x] **Step 3: Add the acceptance to privileged Linux CI and document verified platform limits**
 
-- [ ] **Step 4: Run formatting, Clippy, focused tests, and the full Linux integration suite**
+- [x] **Step 4: Run formatting, Clippy, focused tests, and the full Linux integration suite**
 
 Run: `cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace`
 
 - [ ] **Step 5: Commit and push, then verify all PR checks**
 
 Run: `gh pr checks 1`
+
+Local verification passed for separate IPv4 and IPv6 guests on QEMU TCG and KVM, the locked Rust workspace, Clippy, formatting, and all 17 existing Linux network CI exercises. The new hosted job awaits the coordinating agent's push and PR checks.
