@@ -304,6 +304,7 @@ mod tests {
     use super::*;
     use ipnet::IpNet;
     use std::{
+        process::Command,
         str::FromStr,
         time::{SystemTime, UNIX_EPOCH},
     };
@@ -632,6 +633,19 @@ mod tests {
 
     #[test]
     fn revocation_recovers_after_both_persistent_stores_reopen() {
+        if std::env::var_os("VNET_AUTHORITY_CRASH_CHILD").is_some() {
+            let controller_path = std::env::var_os("VNET_AUTHORITY_CONTROLLER_DB").unwrap();
+            let identity_path = std::env::var_os("VNET_AUTHORITY_IDENTITY_DB").unwrap();
+            let store = Store::open(controller_path).unwrap();
+            let identity = IdentityStore::open(identity_path).unwrap();
+            mark_network_dirty(&store, &identity, "blue").unwrap();
+            identity.revoke("node-a").unwrap();
+
+            // Exit without dropping either SQLite connection to model a crash
+            // after the source mutation commits but before snapshot publication.
+            std::process::exit(86);
+        }
+
         let suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -658,12 +672,20 @@ mod tests {
             .unwrap();
         recover_all(&store, &identity).unwrap();
 
-        // Simulate a process crash after the source database commits but before
-        // the new authority snapshots are published.
-        mark_network_dirty(&store, &identity, "blue").unwrap();
-        identity.revoke("node-a").unwrap();
         drop(identity);
         drop(store);
+
+        let crash = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "authority::tests::revocation_recovers_after_both_persistent_stores_reopen",
+            ])
+            .env("VNET_AUTHORITY_CRASH_CHILD", "1")
+            .env("VNET_AUTHORITY_CONTROLLER_DB", &controller_path)
+            .env("VNET_AUTHORITY_IDENTITY_DB", &identity_path)
+            .status()
+            .unwrap();
+        assert_eq!(crash.code(), Some(86));
 
         let store = Store::open(&controller_path).unwrap();
         let identity = IdentityStore::open(&identity_path).unwrap();
