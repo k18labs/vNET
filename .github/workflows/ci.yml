@@ -45,6 +45,8 @@ jobs:
       - name: Audit dependencies
         run: cargo audit --deny warnings
       - run: cargo fmt --all -- --check
+      - name: Check QEMU guest distribution mapping
+        run: bash tests/integration/qemu/test_guest_distribution.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
   linux-network:
@@ -108,7 +110,7 @@ jobs:
       - name: Exercise workload incarnation and DNS owner recovery
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test workload_lifecycle -- --ignored --test-threads=1
   linux-network-qemu:
-    name: Linux QEMU peering and suspend (IPv${{ matrix.family }})
+    name: Linux QEMU ${{ matrix.guest_distribution }} peering and suspend (IPv${{ matrix.family }})
     runs-on: ubuntu-24.04
     needs: package-deb
     timeout-minutes: 25
@@ -116,6 +118,7 @@ jobs:
       fail-fast: false
       matrix:
         family: [4, 6]
+        guest_distribution: [ubuntu-24.04, debian-12]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -134,8 +137,8 @@ jobs:
           qemu-system-x86_64 --version
           nft --version
           wg --version
-      - name: Exercise peering and systemd suspend across two Ubuntu guests
-        run: sudo env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" bash tests/integration/qemu_remote_peering.sh
+      - name: Exercise peering and systemd suspend across two guest kernels
+        run: sudo env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" VNET_QEMU_GUEST_DISTRIBUTION="${{ matrix.guest_distribution }}" bash tests/integration/qemu_remote_peering.sh
   docker-plugin:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

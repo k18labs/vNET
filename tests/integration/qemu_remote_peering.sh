@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Two independent Ubuntu kernels with SSH control and an isolated UDP relay.
+# Two independent Linux guests with SSH control and an isolated UDP relay.
 # The relay carries only virtual host-relayed WireGuard UDP; this is not a
 # physical multi-host underlay test.
 set -euo pipefail
@@ -15,7 +15,10 @@ done
 
 repo_root=$(cd -- "$(dirname -- "$0")/../.." && pwd)
 guest_check="$repo_root/tests/integration/qemu/remote_peering_guest.sh"
-mirror=${VNET_UBUNTU_MIRROR:-http://archive.ubuntu.com/ubuntu}
+source "$repo_root/tests/integration/qemu/guest_distribution.sh"
+guest_distribution=${VNET_QEMU_GUEST_DISTRIBUTION:-ubuntu-24.04}
+vnet_qemu_guest_config "$guest_distribution"
+mirror=${VNET_QEMU_MIRROR:-${VNET_UBUNTU_MIRROR:-$VNET_QEMU_DEFAULT_MIRROR}}
 target_dir=${VNET_TARGET_DIR:-target}
 [[ $target_dir == /* ]] || target_dir="$repo_root/$target_dir"
 version=$(awk -F '"' '/^version = / { print $2; exit }' "$repo_root/Cargo.toml")
@@ -36,6 +39,7 @@ case "$workload_family" in
   *) echo "VNET_QEMU_WORKLOAD_FAMILY must be 4 or 6" >&2; exit 2 ;;
 esac
 echo "QEMU_WORKLOAD_FAMILY: IPv$workload_family"
+echo "QEMU_GUEST_DISTRIBUTION: $guest_distribution ($VNET_QEMU_GUEST_SUITE)"
 echo "QEMU_VERSION: $(qemu-system-x86_64 --version | sed -n '1p')"
 source_revision=${VNET_SOURCE_REVISION:-}
 source_dirty=${VNET_SOURCE_DIRTY:-}
@@ -235,28 +239,42 @@ for _ in $(seq 1 50); do
 done
 grep -Fq 'udp relay ready' "$tmp/relay.log"
 
-# Build one Noble template, then clone it for separate guest identities/disks.
-template=${VNET_UBUNTU_ROOTFS_CACHE:-"$tmp/noble-template"}
-if [[ -z ${VNET_UBUNTU_ROOTFS_CACHE:-} ]]; then
+# Build one guest template, then clone it for separate guest identities/disks.
+rootfs_cache=${VNET_QEMU_GUEST_ROOTFS_CACHE:-}
+if [[ -n ${VNET_UBUNTU_ROOTFS_CACHE:-} ]]; then
+  [[ $guest_distribution == ubuntu-24.04 && -z $rootfs_cache ]] || {
+    echo "VNET_UBUNTU_ROOTFS_CACHE is only supported for the default Ubuntu guest; use VNET_QEMU_GUEST_ROOTFS_CACHE" >&2
+    exit 2
+  }
+  rootfs_cache=$VNET_UBUNTU_ROOTFS_CACHE
+fi
+template=${rootfs_cache:-"$tmp/$VNET_QEMU_GUEST_SUITE-template"}
+if [[ -z $rootfs_cache ]]; then
   mkdir -p "$template"
   debootstrap --arch=amd64 --variant=minbase \
     --include=systemd-sysv,dbus,initramfs-tools,openssh-server,iproute2,nftables,wireguard-tools,conntrack,curl,ca-certificates,python3,procps \
-    noble "$template" "$mirror" >"$tmp/provision.log" 2>&1 || {
+    "$VNET_QEMU_GUEST_SUITE" "$template" "$mirror" >"$tmp/provision.log" 2>&1 || {
       tail -n 100 "$tmp/provision.log" >&2
       exit 1
     }
   chroot "$template" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get update >>"$tmp/provision.log" 2>&1
-  chroot "$template" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends linux-image-virtual >>"$tmp/provision.log" 2>&1
+  chroot "$template" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$VNET_QEMU_KERNEL_PACKAGE" >>"$tmp/provision.log" 2>&1
   chroot "$template" apt-get clean >>"$tmp/provision.log" 2>&1
 else
   [[ -f "$template/etc/os-release" && -d "$template/boot" ]] || {
-    echo "VNET_UBUNTU_ROOTFS_CACHE must point to an installed Ubuntu guest rootfs" >&2
+    echo "VNET_QEMU_GUEST_ROOTFS_CACHE must point to an installed $guest_distribution rootfs" >&2
     exit 2
   }
-  echo "Using cached Ubuntu guest rootfs at $template" >"$tmp/provision.log"
+  echo "Using cached $guest_distribution guest rootfs at $template" >"$tmp/provision.log"
 fi
-kernel=$(find "$template/boot" -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' | sort -V | tail -n 1)
-[[ -n $kernel ]] || { echo "Ubuntu guest kernel was not installed" >&2; exit 1; }
+template_id=$(sed -n 's/^ID=//p' "$template/etc/os-release" | tr -d '"' | tail -n 1)
+template_version=$(sed -n 's/^VERSION_ID=//p' "$template/etc/os-release" | tr -d '"' | tail -n 1)
+[[ $template_id == "$VNET_QEMU_EXPECTED_ID" && $template_version == "$VNET_QEMU_EXPECTED_VERSION_ID" ]] || {
+  echo "guest rootfs is $template_id $template_version, expected $VNET_QEMU_EXPECTED_ID $VNET_QEMU_EXPECTED_VERSION_ID" >&2
+  exit 2
+}
+kernel=$(find "$template/boot" -maxdepth 1 -name "$VNET_QEMU_KERNEL_PATTERN" -printf '%f\n' | sort -V | tail -n 1)
+[[ -n $kernel ]] || { echo "$guest_distribution guest kernel was not installed" >&2; exit 1; }
 guest_release=${kernel#vmlinuz-}
 guest_kernel="$template/boot/$kernel"
 guest_initrd="$template/boot/initrd.img-$guest_release"
@@ -464,8 +482,10 @@ wait_ssh a "$ssh_port_a"
 wait_ssh b "$ssh_port_b"
 
 ssh_guest "$ssh_port_a" /usr/local/sbin/vnet-qemu-guest-check a "https://$host_ctrl_ip:$controller_port" "$guest_a_underlay" \
+  "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" \
   >"$tmp/guest-a.ssh.log" 2>&1
 ssh_guest "$ssh_port_b" /usr/local/sbin/vnet-qemu-guest-check b "https://$host_ctrl_ip:$controller_port" "$guest_b_underlay" \
+  "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" \
   >"$tmp/guest-b.ssh.log" 2>&1
 cat "$tmp/guest-a.ssh.log" "$tmp/guest-b.ssh.log"
 
@@ -1010,4 +1030,4 @@ if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$htt
 fi
 stop_traffic_client revoke
 
-echo "Ubuntu 24.04 guest IPv$workload_family peering passed: bilateral policy, active TCP conntrack withdrawal after both revoke acknowledgments, UDP relay loss with independent management, systemd suspend fencing, and encrypted recovery. Underlay remains virtual host-relayed UDP. Boot IDs $boot_a / $boot_b."
+echo "$guest_distribution guest IPv$workload_family peering passed: bilateral policy, active TCP conntrack withdrawal after both revoke acknowledgments, UDP relay loss with independent management, systemd suspend fencing, and encrypted recovery. Underlay remains virtual host-relayed UDP. Boot IDs $boot_a / $boot_b."

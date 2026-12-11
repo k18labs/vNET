@@ -6,7 +6,8 @@ set -euo pipefail
 if [[ ${1:-} == endpoint-ns ]]; then
   expected_address=${2:?endpoint address required}
   while read -r namespace _; do
-    if ip -n "$namespace" -o addr show dev eth0 2>/dev/null | grep -Fq " $expected_address/"; then
+    if ip -j -n "$namespace" addr show dev eth0 2>/dev/null \
+      | python3 -c 'import json,sys; expected=sys.argv[1]; data=json.load(sys.stdin); sys.exit(0 if any(info.get("local")==expected for link in data for info in link.get("addr_info",[])) else 1)' "$expected_address"; then
       printf '%s\n' "$namespace"
       exit 0
     fi
@@ -18,11 +19,14 @@ fi
 name=${1:?guest name required}
 controller_url=${2:?controller URL required}
 underlay_ip=${3:?underlay address required}
+expected_id=${4:?expected distro ID required}
+expected_version=${5:?expected distro version required}
+kernel_package=${6:?guest kernel package name required}
 [[ $name == a || $name == b ]]
 
 . /etc/os-release
-[[ ${ID:-} == ubuntu && ${VERSION_ID:-} == 24.04 ]] || {
-  echo "guest is not Ubuntu 24.04: ${ID:-unknown} ${VERSION_ID:-unknown}" >&2
+[[ ${ID:-} == "$expected_id" && ${VERSION_ID:-} == "$expected_version" ]] || {
+  echo "guest is ${ID:-unknown} ${VERSION_ID:-unknown}, expected $expected_id $expected_version" >&2
   exit 1
 }
 
@@ -44,7 +48,7 @@ ip -o -4 addr show | grep -F "$underlay_ip/30" >/dev/null || {
 
 kernel=$(uname -r)
 boot_id=$(cat /proc/sys/kernel/random/boot_id)
-packages=$(dpkg-query -W -f='${Package}=${Version} ' linux-image-virtual iproute2 nftables wireguard-tools conntrack curl openssh-server 2>/dev/null || true)
+packages=$(dpkg-query -W -f='${Package}=${Version} ' "$kernel_package" iproute2 nftables wireguard-tools conntrack curl openssh-server 2>/dev/null || true)
 printf 'GUEST_READY name=%s os=%s kernel=%s boot_id=%s packages=%s\n' \
   "$name" "$VERSION_ID" "$kernel" "$boot_id" "$packages"
 
