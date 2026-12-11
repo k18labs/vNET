@@ -15,6 +15,19 @@ owners=/var/lib/vnet-agent/remote-routers
 restart_intent=/var/lib/vnet-agent/restart-after-owner-migration
 writer_locks=/run/vnet-writers
 
+check_agent_policy() {
+    policy_helper=${DPKG_ROOT:-}/usr/sbin/policy-rc.d
+    if [ -x "$policy_helper" ]; then
+        policy_result=0
+        "$policy_helper" vnet-agent.service "$1" || policy_result=$?
+        case "$policy_result" in
+            0|104) ;;
+            101) echo "policy-rc.d denied $1 for vnet-agent.service" >&2; return 1 ;;
+            *) echo "policy-rc.d returned $policy_result for vnet-agent.service $1" >&2; return 1 ;;
+        esac
+    fi
+}
+
 check_owner_record() {
     if [ -L "$1" ] || [ ! -f "$1" ] || [ "$(stat -c %u:%a "$1")" != 0:600 ]; then
         echo "cannot migrate untrusted remote router ownership record $1" >&2
@@ -99,16 +112,17 @@ if [ "$legacy_parent_trusted" = yes ] && [ -d /run/systemd/system ] && command -
     # before inspecting ownership records, even if the old directory is empty.
     state="$(systemctl show --property=ActiveState --value vnet-agent.service)"
     case "$state" in
-        active|activating|reloading)
-            if [ ! -f "$restart_intent" ]; then
-                install -o root -g root -m 0600 /dev/null "$restart_intent"
-            fi
-            sync -f "$restart_intent"
-            ;;
-    esac
-    case "$state" in
         inactive|failed) ;;
         *)
+            check_agent_policy stop
+            case "$state" in
+                active|activating|reloading)
+                    if [ ! -f "$restart_intent" ]; then
+                        install -o root -g root -m 0600 /dev/null "$restart_intent"
+                    fi
+                    sync -f "$restart_intent"
+                    ;;
+            esac
             systemctl stop vnet-agent.service
             state="$(systemctl show --property=ActiveState --value vnet-agent.service)"
             case "$state" in
@@ -221,6 +235,7 @@ if [ -f "$restart_intent" ] && [ -d /run/systemd/system ]; then
     if ! systemctl is-active --quiet vnet-agent.service; then
         # Reproduce the original running state even if the unit was started
         # manually and is disabled for future boots.
+        check_agent_policy start
         if ! systemctl start vnet-agent.service || ! systemctl is-active --quiet vnet-agent.service; then
             echo "cannot restore vnet-agent.service after remote router ownership migration" >&2
             exit 1

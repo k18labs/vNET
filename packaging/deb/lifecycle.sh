@@ -77,6 +77,23 @@ STUB
     agent_link=/etc/systemd/system/multi-user.target.wants/vnet-agent.service
     test -L "$agent_link"
     rm "$agent_link"
+    if [ -e /usr/sbin/policy-rc.d ]; then
+        mv /usr/sbin/policy-rc.d /usr/sbin/policy-rc.d.original
+    fi
+    cat >/usr/sbin/policy-rc.d <<"STUB"
+#!/bin/sh
+if [ "$*" = "vnet-agent.service stop" ]; then
+    printf "%s\n" "$*" >>/tmp/vnet-stop-policy.log
+    if [ -e /tmp/vnet-policy-denies-stop ]; then exit 101; fi
+fi
+if [ "$*" = "vnet-agent.service start" ]; then
+    printf "%s\n" "$*" >>/tmp/vnet-start-policy.log
+    if [ -e /tmp/vnet-policy-denies-start ]; then exit 101; fi
+    if [ -e /tmp/vnet-policy-explicitly-allows-start ]; then exit 104; fi
+fi
+exit 0
+STUB
+    chmod 0755 /usr/sbin/policy-rc.d
     mkdir -p /run/systemd/system
     cat >/usr/bin/systemctl <<"STUB"
 #!/bin/sh
@@ -97,6 +114,7 @@ case "$*" in
         printf "inactive\n" >"$state"
         ;;
     "start vnet-agent.service")
+        printf "start\n" >>/tmp/vnet-migration-start-attempts
         test ! -e /tmp/vnet-migration-start-fails
         if [ ! -e /tmp/vnet-migration-start-skipped ]; then printf "active\n" >"$state"; fi
         ;;
@@ -106,6 +124,18 @@ esac
 STUB
     chmod 0755 /usr/bin/systemctl
     printf "active\n" >/tmp/vnet-migrating-agent-state
+    restart_pending=/var/lib/vnet-agent/restart-after-owner-migration
+    touch /tmp/vnet-policy-denies-stop
+    if dpkg --install --force-confold /tmp/vnet-upgrade.deb; then
+        echo "package upgrade stopped the agent despite a policy denial" >&2
+        exit 1
+    fi
+    grep -Fxq "vnet-agent.service stop" /tmp/vnet-stop-policy.log
+    test "$(cat /tmp/vnet-migrating-agent-state)" = active
+    test ! -e "$legacy/$owner_marker"
+    test ! -e "$owners/$owner_marker"
+    test ! -e "$restart_pending"
+    rm /tmp/vnet-policy-denies-stop
 
     mv /usr/bin/find /usr/bin/find.real
     cat >/usr/bin/find <<"STUB"
@@ -117,7 +147,7 @@ exec /usr/bin/find.real "$@"
 STUB
     chmod 0755 /usr/bin/find
     touch /tmp/vnet-fail-legacy-scan
-    if dpkg --install --force-confold /tmp/vnet-upgrade.deb; then
+    if dpkg --configure vnet; then
         echo "package upgrade ignored a failed legacy ownership scan" >&2
         exit 1
     fi
@@ -169,7 +199,6 @@ STUB
     test "$(cat "$owners/$owner_marker")" = "$owner"
     test "$(cat "$owners/$canonical_marker")" = "$canonical_owner"
     test "$(cat /tmp/vnet-migrating-agent-state)" = inactive
-    restart_pending=/var/lib/vnet-agent/restart-after-owner-migration
     test "$(stat -c %a:%U:%G "$restart_pending")" = "600:root:root"
 
     # A conflicting record must leave both ownership identities intact.
@@ -186,6 +215,19 @@ STUB
     rmdir "$legacy"
 
     rm /tmp/vnet-migration-start-fails
+    touch /tmp/vnet-policy-denies-start
+    start_attempts="$(wc -l </tmp/vnet-migration-start-attempts)"
+    rm -f /tmp/vnet-start-policy.log
+    if dpkg --configure vnet; then
+        echo "package configure started the agent despite a policy denial" >&2
+        exit 1
+    fi
+    grep -Fxq "vnet-agent.service start" /tmp/vnet-start-policy.log
+    test "$(wc -l </tmp/vnet-migration-start-attempts)" = "$start_attempts"
+    test "$(cat /tmp/vnet-migrating-agent-state)" = inactive
+    test -f "$restart_pending"
+    rm /tmp/vnet-policy-denies-start
+
     touch /tmp/vnet-migration-start-skipped
     if dpkg --configure vnet; then
         echo "package configure succeeded after a skipped agent start" >&2
@@ -193,10 +235,15 @@ STUB
     fi
     test -f "$restart_pending"
     rm /tmp/vnet-migration-start-skipped
+    touch /tmp/vnet-policy-explicitly-allows-start
     dpkg --configure vnet
     test "$(cat /tmp/vnet-migrating-agent-state)" = active
     test ! -e "$restart_pending"
     test ! -L "$agent_link"
+    rm /usr/sbin/policy-rc.d
+    if [ -e /usr/sbin/policy-rc.d.original ]; then
+        mv /usr/sbin/policy-rc.d.original /usr/sbin/policy-rc.d
+    fi
     rm /usr/bin/systemctl
     rmdir /run/systemd/system
 
