@@ -87,7 +87,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$tmp"/{host-a,host-b,run-a,run-b,netns-a,netns-b,vnet-a,vnet-b,dns-a,dns-b,etc-a,etc-b,routers-a,routers-b}
+mkdir -p "$tmp"/{host-a,host-b,run-a,run-b,netns-a,netns-b,vnet-a,vnet-b,dns-a,dns-b,etc-a,etc-b,routers-a,routers-b,legacy-vnet-a,legacy-vnet-b}
 ip link add "$bridge" type bridge
 ip addr add 198.18.77.254/24 dev "$bridge"
 ip addr add 198.18.77.1/32 dev "$bridge"
@@ -112,7 +112,7 @@ start_worker() {
   local ns="$1" name="$2" pidfile="$3" runtime="$4"
   ip netns exec "$ns" unshare --mount --propagation private bash -c '
     set -eu; mount --make-rprivate /
-    for spec in "/run/netns:$1/netns" "/run/vnet-writers:$1/vnet" "/run/vnet-overlay-owners:$1/vnet" "/run/vnet-dns-control:$1/dns" "/etc/netns:$1/etc" "/var/lib/vnet-agent:$1/routers"; do
+    for spec in "/run/netns:$1/netns" "/run/vnet-writers:$1/vnet" "/run/vnet-overlay-owners:$1/vnet" "/run/vnet-dns-control:$1/dns" "/etc/netns:$1/etc" "/var/lib/vnet-agent:$1/routers" "/var/lib/vnet:$1/legacy-vnet"; do
       dest=${spec%%:*}; src=${spec#*:}; mkdir -p "$dest" "$src"; mount --bind "$src" "$dest"
     done
     echo $$ >"$2"; exec sleep infinity
@@ -319,20 +319,41 @@ done
 wait_applied a
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null || { echo "cross-host traffic did not recover after WireGuard tunnel restoration" >&2; exit 1; }
 
-# Keep both agents running while the controller is unavailable. Existing
-# grants are bounded by the kernel timer, so the local gates must close without
-# a controller response and recover after the same controller state returns.
+# Keep agent A running and crash agent B while the controller is unavailable.
+# Existing grants are bounded by kernel timers; neither process recovery nor a
+# persisted accepted snapshot may keep or reopen a gate without fresh authority.
 expiry_a="$(status_json a | python3 -c 'import json,sys;print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')"
 expiry_b="$(status_json b | python3 -c 'import json,sys;print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')"
 outage_deadline=$(( (expiry_a > expiry_b ? expiry_a : expiry_b) + 2 ))
 kill "$daemon_pid"; wait "$daemon_pid" 2>/dev/null || true; daemon_pid=""
+# Crash agent B while it has a persisted, unexpired grant. Its on-disk
+# authority watermark must survive SIGKILL, but cannot renew the kernel gate.
+[[ -s "$tmp/b.accepted" ]] || { echo "agent B did not persist its accepted authority" >&2; exit 1; }
+accepted_identity="$(python3 - "$tmp/b.accepted" <<'PY'
+import json,sys
+state=json.load(open(sys.argv[1]))
+assert state["controller"] == "emulated"
+assert state["node"] == "node-b"
+assert state["network"]
+assert state["revision"] > 0
+print(state["controller"], state["node"], state["network"], state["revision"])
+PY
+)"
+crashed_agent_b="$agent_b"
+kill -KILL "$crashed_agent_b" 2>/dev/null || true
+wait "$crashed_agent_b" 2>/dev/null || true
+if kill -0 "$crashed_agent_b" 2>/dev/null; then
+  echo "SIGKILLed agent B is still running" >&2
+  exit 1
+fi
+agent_b=""
 for _ in $(seq 1 80); do
   now="$(date +%s)"
   (( now >= outage_deadline )) && break
   sleep .25
 done
 (( "$(date +%s)" >= outage_deadline )) || { echo "controller outage lease deadline was not reached" >&2; exit 1; }
-kill -0 "$agent_a" 2>/dev/null && kill -0 "$agent_b" 2>/dev/null || { echo "agents exited during controller outage" >&2; exit 1; }
+kill -0 "$agent_a" 2>/dev/null || { echo "agent A exited during controller outage" >&2; exit 1; }
 for node in a b; do
   workervar="worker_$node"; worker="${!workervar}"
   router="$(nsrun "$worker" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
@@ -344,6 +365,25 @@ for node in a b; do
 done
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then
   echo "cross-host traffic passed after controller lease expiry" >&2; exit 1
+fi
+# Restart from the same accepted-state file while the controller is still
+# offline. A prior persisted snapshot cannot reopen either kernel family.
+start_agent b "$worker_b" "$tmp/b.wg.key" 172.31.0.2 51821 agent_b
+sleep 2
+kill -0 "$agent_b" 2>/dev/null || { echo "restarted agent B exited during controller outage" >&2; exit 1; }
+restarted_identity="$(python3 - "$tmp/b.accepted" <<'PY'
+import json,sys
+state=json.load(open(sys.argv[1]))
+print(state["controller"], state["node"], state["network"], state["revision"])
+PY
+)"
+[[ "$restarted_identity" == "$accepted_identity" ]] || { echo "offline restart changed the accepted authority watermark" >&2; exit 1; }
+lease_map="$(nsrun "$worker_b" ip netns exec "$router_b" nft list map inet vnet_lease active_family 2>/dev/null || true)"
+if grep -Eq 'ipv[46][[:space:]]+:[[:space:]]+accept' <<<"$lease_map"; then
+  echo "restarted agent reopened its gate without fresh controller authority" >&2; exit 1
+fi
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then
+  echo "traffic passed after agent restart without controller authority" >&2; exit 1
 fi
 start_daemon
 wait_applied a; wait_applied b
@@ -381,4 +421,4 @@ done
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then echo "revoked agent remained able to pass traffic" >&2; exit 1; fi
 
 kill "$http_pid" 2>/dev/null || true
-echo "remote agent emulation passed (initial apply, cross-host HTTP, policy propagation, tunnel loss and recovery, controller outage and lease expiry, controller recovery, agent expiry/recovery, credential revocation)"
+echo "remote agent emulation passed (initial apply, cross-host HTTP, policy propagation, tunnel loss and recovery, controller outage, SIGKILL/restart from accepted state without stale gate reopen, fresh-authority recovery, agent expiry/recovery, credential revocation)"
