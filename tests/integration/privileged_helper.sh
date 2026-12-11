@@ -356,9 +356,12 @@ race_dir="$tmp/cli-race"
 race_pid_file="$race_dir/workload.pid"
 race_release="$race_dir/release"
 install -d -o "$operator_user" -g "$operator_gid" -m 700 "$race_dir"
-run_operator run --network "$network" --subnet workloads --name "$race_name" \
-  -- /bin/sh -c 'printf "%s\n" "$$" >"$1"; while [ ! -e "$2" ]; do sleep 0.05; done' \
-  sh "$race_pid_file" "$race_release" >"$tmp/cli-race.stdout" 2>"$tmp/cli-race.stderr" &
+(
+  cd "$race_dir"
+  run_operator run --network "$network" --subnet workloads --name "$race_name" \
+    -- /bin/sh -c 'printf "%s\n" "$$" >"$1"; while [ ! -e "$2" ]; do sleep 0.05; done' \
+    sh "$race_pid_file" "$race_release" >"$tmp/cli-race.stdout" 2>"$tmp/cli-race.stderr"
+) &
 race_pid=$!
 for _ in $(seq 1 150); do
   [[ ! -s "$race_pid_file" ]] || break
