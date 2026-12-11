@@ -711,6 +711,7 @@ sock=None
 deadline=time.monotonic()+duration; sequence=0
 with open(log_path,'a',buffering=1) as log:
     while time.monotonic()<deadline:
+        started=time.clock_gettime(time.CLOCK_BOOTTIME)
         payload=sequence.to_bytes(4,'big'); reply=b''
         try:
             if sock is None:
@@ -724,7 +725,8 @@ with open(log_path,'a',buffering=1) as log:
             sock.close()
             sock=None
         # Even a partial or late reply proves workload traffic got through.
-        log.write(f'{time.clock_gettime(time.CLOCK_BOOTTIME):.6f},{sequence},{int(bool(reply))}\n')
+        ended=time.clock_gettime(time.CLOCK_BOOTTIME)
+        log.write(f'{started:.6f},{ended:.6f},{sequence},{int(bool(reply))}\n')
         sequence+=1; time.sleep(.025)
 if sock is not None:
     sock.close()
@@ -750,7 +752,7 @@ stop_traffic_client() {
 }
 traffic_success_count() {
   local label="$1"
-  local code='import csv,os,sys; p=sys.argv[1]; rows=csv.reader(open(p)) if os.path.exists(p) else []; print(sum(1 for r in rows if len(r)==3 and r[2]=="1"))'
+  local code='import csv,os,sys; p=sys.argv[1]; rows=csv.reader(open(p)) if os.path.exists(p) else []; print(sum(1 for r in rows if len(r)==4 and r[3]=="1"))'
   ssh_guest "$ssh_port_a" "python3 -c $(printf '%q' "$code") $(printf '%q' "/var/log/vnet-qemu-$label.csv")"
 }
 wait_for_traffic_successes() {
@@ -781,7 +783,7 @@ client_file, server_file, client_cut, server_cut, settling = sys.argv[1:]
 client_cutoff = float(client_cut) + float(settling)
 server_cutoff = float(server_cut) + float(settling)
 with open(client_file) as client_log, open(server_file) as server_log:
-    echoes = sum(len(row) == 3 and row[2] == "1" and float(row[0]) > client_cutoff
+    echoes = sum(len(row) == 4 and row[3] == "1" and float(row[1]) > client_cutoff
                  for row in csv.reader(client_log))
     received = sum(len(row) == 2 and float(row[0]) > server_cutoff
                    for row in csv.reader(server_log))
@@ -890,24 +892,35 @@ ssh_guest "$ssh_port_a" python3 - "$controller_cut_a" "$suspend_cut_a" "$resume_
 import csv
 from pathlib import Path
 import sys
+import time
 
 controller_cut, before_suspend, after_resume = map(float, sys.argv[1:])
 log_path = Path("/var/log/vnet-qemu-suspend.csv")
+
+def read_attempts():
+    with log_path.open() as log:
+        return [(float(row[0]), float(row[1]), row[3]) for row in csv.reader(log) if len(row) == 4]
+
 try:
+    attempts = read_attempts()
+    if not any(controller_cut < started <= ended < before_suspend and success == "1"
+               for started, ended, success in attempts):
+        sys.exit("suspend echo client logged no wholly post-cut successful attempt before sleep")
+    deadline = time.monotonic() + 3
+    while not any(started > after_resume and success == "0" for started, _, success in attempts):
+        if time.monotonic() >= deadline:
+            sys.exit("suspend echo client did not start a failed attempt during the wake probes")
+        time.sleep(0.1)
+        attempts = read_attempts()
+
     pid = int(Path("/run/vnet-qemu-suspend.pid").read_text())
     proc = Path("/proc") / str(pid)
     state = (proc / "stat").read_text().rsplit(")", 1)[1].split()[0]
     args = (proc / "cmdline").read_bytes().split(b"\0")
     if state in {"X", "Z"} or args[1:3] != [b"-u", b"/root/vnet-qemu-traffic-client.py"] or bytes(log_path) not in args:
         sys.exit("recorded suspend PID is not a live echo client")
-    with log_path.open() as log:
-        attempts = [(float(row[0]), row[2]) for row in csv.reader(log) if len(row) == 3]
 except (OSError, ValueError, IndexError) as error:
     sys.exit(f"cannot verify the live suspend echo client: {error}")
-if not any(controller_cut < timestamp < before_suspend and success == "1" for timestamp, success in attempts):
-    sys.exit("suspend echo client logged no successful attempt with the controller cut before sleep")
-if not any(timestamp > after_resume and success == "0" for timestamp, success in attempts):
-    sys.exit("suspend echo client logged no failed attempt during the wake probes")
 PY
 stop_traffic_client suspend
 assert_no_traffic_after suspend "$suspend_cut_a" "$suspend_cut_b" "$suspend_settling_seconds"
