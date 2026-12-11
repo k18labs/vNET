@@ -8,7 +8,9 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -121,7 +123,27 @@ def write_result(
     }
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    destination.write_text(
-        json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    content = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    temporary_path = destination.with_name(f".{destination.name}.{secrets.token_hex(8)}.tmp")
+    temporary = None
+    previous_mask = None
+    try:
+        # Defer asynchronous cancellation until the temporary file can be cleaned up.
+        if hasattr(signal, "pthread_sigmask"):
+            previous_mask = signal.pthread_sigmask(
+                signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP},
+            )
+        try:
+            temporary = temporary_path.open("x", encoding="utf-8")
+        finally:
+            if previous_mask is not None:
+                signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
+        with temporary:
+            temporary.write(content)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        os.replace(temporary_path, destination)
+    finally:
+        if temporary is not None:
+            temporary.close()
+            temporary_path.unlink(missing_ok=True)

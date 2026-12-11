@@ -42,6 +42,7 @@ run_gateway() {
   local gateway_mode="$1" family="$2" scenario=gateway_default_deny_filtering
   local source destination denied lan_gateway uplink_gateway prefix family_flag layer echo_request
   local -a addr_options=()
+  local -a probe_options=()
   if [[ "$family" == ipv4 ]]; then
     source=10.248.1.2; lan_gateway=10.248.1.1
     destination=198.18.0.2; denied=198.18.0.3; uplink_gateway=198.18.0.1
@@ -61,12 +62,15 @@ run_gateway() {
   # Apply only in the gateway namespace. No interface or firewall changes are needed on the host.
   cat >"$rules" <<EOF
 table inet vnet_benchmark {
+  counter dropped_echo {}
+
   chain forward {
     type filter hook forward priority filter; policy drop;
     iifname "uplink0" oifname "lan0" $layer saddr $destination $layer daddr $source ct state established accept
     iifname "lan0" oifname "uplink0" $layer saddr $source $layer daddr $destination udp dport 5201 accept
     iifname "lan0" oifname "uplink0" $layer saddr $source $layer daddr $destination tcp dport 5201 accept
     iifname "lan0" oifname "uplink0" $layer saddr $source $layer daddr $destination $echo_request accept
+    iifname "lan0" oifname "uplink0" $layer saddr $source $echo_request counter name dropped_echo drop
   }
 }
 EOF
@@ -103,13 +107,19 @@ EOF
     else
       [[ "$?" == 1 ]] || bench_fail "could not verify the default-deny gateway path"
     fi
+    # A missing reply alone cannot show whether the request was forwarded.
+    local dropped_echo
+    dropped_echo="$(ip netns exec "$router" nft -j list counter inet vnet_benchmark dropped_echo |
+      python3 -c 'import json, sys; print(next(obj["counter"]["packets"] for obj in json.load(sys.stdin)["nftables"] if "counter" in obj))')"
+    [[ "$dropped_echo" == 1 ]] || bench_fail "the gateway did not count a dropped unauthorized request"
+    probe_options=(--denied-echo "$denied")
   fi
 
   # The NAT server has no route back to the private source, so this also checks masquerading.
   ip netns exec "$client" ping "$family_flag" -n -I "$source" -c 1 -W 3 "$destination" >/dev/null ||
     bench_fail "authorized $family traffic failed across the $gateway_mode path"
   bench_measure "$scenario" "$family" "$out_dir/gateway-$gateway_mode-$family.json" \
-    "$client" "$server" "$source" "$destination" --rules "$rules"
+    "$client" "$server" "$source" "$destination" --rules "$rules" "${probe_options[@]}"
   bench_cleanup 0
 }
 

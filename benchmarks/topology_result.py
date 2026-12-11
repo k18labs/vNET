@@ -6,6 +6,7 @@ import argparse
 import json
 import math
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -46,6 +47,7 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument("iterations", type=decimal)
     parser.add_argument("--measure", nargs=5, metavar=("OUTPUT", "CLIENT", "SERVER", "SOURCE", "DESTINATION"))
     parser.add_argument("--rules", type=Path, help="file containing the applied nftables ruleset")
+    parser.add_argument("--denied-echo", help="destination of the verified denied echo request")
     options = parser.parse_args()
 
     if options.family not in SCENARIOS[options.scenario]:
@@ -66,6 +68,8 @@ def parse_options() -> argparse.Namespace:
     is_gateway = options.scenario.startswith("gateway_")
     if options.measure and is_gateway != (options.rules is not None):
         parser.error("only gateway measurements require the applied nftables rules")
+    if options.measure and (options.scenario == "gateway_default_deny_filtering") != bool(options.denied_echo):
+        parser.error("only filtering measurements require a verified denied echo destination")
     return options
 
 
@@ -129,14 +133,13 @@ def measure(options: argparse.Namespace) -> None:
         timeout=ping_deadline + 2, allowed_codes=(0, 1),
     )
     rtt = parse_ping(ping, expected_probes=options.probes)
-    packet_rates = [
-        sample["packets_per_second"] for sample in samples if sample["packets_per_second"] is not None
-    ]
     summary = {
         "throughput_mbps": summarize([sample["throughput_mbps"] for sample in samples]),
-        "packets_per_second": summarize(packet_rates) if packet_rates else None,
         "rtt": rtt,
     }
+    for field in ("packets_per_second", "offered_packets_per_second"):
+        rates = [sample[field] for sample in samples if sample[field] is not None]
+        summary[field] = summarize(rates) if rates else None
     scenario = {
         "name": options.scenario,
         "dataplane": "isolated_linux_kernel",
@@ -177,6 +180,11 @@ def measure(options: argparse.Namespace) -> None:
             "persistent_keepalive_seconds": 0,
             "wg_version": _tool_version("wg"),
         }
+    if options.denied_echo:
+        scenario["denied_echo_probe"] = {
+            "destination": options.denied_echo,
+            "dropped_requests": 1,
+        }
     write_result(output, scenario, samples, summary)
     # Leave raw observations in the JSON document.
     print(json.dumps({
@@ -187,10 +195,18 @@ def measure(options: argparse.Namespace) -> None:
     }))
 
 
+def interrupt(signum: int, _frame) -> None:
+    # A process-group signal can be followed by the shell's SIGTERM during teardown.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP})
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
     settings = parse_options()
     if settings.measure:
         os.environ["LC_ALL"] = "C"
+        for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(sig, interrupt)
         try:
             measure(settings)
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:

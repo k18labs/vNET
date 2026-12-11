@@ -22,9 +22,31 @@ class IperfParserTests(unittest.TestCase):
             "end": {"sum": {"bits_per_second": 8_000_000, "seconds": 2,
                               "packets": 100, "lost_packets": 3, "jitter_ms": 0.7}},
         }))
-        self.assertEqual(result["packets_per_second"], 50)
+        self.assertEqual(result["packets_per_second"], 48.5)
+        self.assertEqual(result.get("offered_packets_per_second"), 50)
         self.assertEqual(result["lost_packets"], 3)
         self.assertAlmostEqual(result["loss_percent"], 3)
+
+    def test_uses_iperf_sender_packet_count_for_offered_rate_when_present(self):
+        result = parse_iperf3(json.dumps({
+            "start": {"test_start": {"protocol": "UDP", "num_streams": 1}},
+            "end": {
+                "sum_sent": {"seconds": 2, "packets": 200},
+                "sum_received": {"seconds": 3, "bits_per_second": 100,
+                                 "packets": 180, "lost_packets": 30},
+            },
+        }))
+        self.assertEqual(result["packets_per_second"], 50)
+        self.assertEqual(result.get("offered_packets_per_second"), 100)
+
+    def test_marks_delivered_rate_unavailable_when_loss_count_is_missing(self):
+        result = parse_iperf3(json.dumps({
+            "start": {"test_start": {"protocol": "UDP", "num_streams": 1}},
+            "end": {"sum": {"bits_per_second": 8_000_000, "seconds": 2, "packets": 100}},
+        }))
+        self.assertIsNone(result["packets_per_second"])
+        self.assertEqual(result["packets_per_second_status"], "unavailable_from_iperf3_summary")
+        self.assertEqual(result.get("offered_packets_per_second"), 50)
 
     def test_rejects_missing_result(self):
         with self.assertRaises(ValueError):

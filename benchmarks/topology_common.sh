@@ -65,6 +65,13 @@ bench_resource_ready() {
   fi
 }
 
+# The parent defers the signal while this command runs. The creator must survive
+# the same process-group signal long enough to return its creation status.
+bench_create() (
+  trap '' INT TERM HUP
+  exec "$@"
+)
+
 bench_scope() {
   owned_namespaces=()
   measure_pid=""
@@ -75,17 +82,25 @@ bench_scope() {
   trap 'bench_signal 130' INT
   trap 'bench_signal 143' TERM
   trap 'bench_signal 129' HUP
-  tmp="$(mktemp -d "${TMPDIR:-/tmp}/vnetbench.XXXXXXXXXX")"
-  tag="vnb-${tmp##*.}"
+  local suffix="$BASHPID-$RANDOM-$RANDOM"
+  local candidate="${TMPDIR:-/tmp}/vnetbench.$suffix"
+  tag="vnb-$suffix"
+  if bench_create mkdir -m 700 -- "$candidate"; then
+    tmp="$candidate"
+  else
+    bench_resource_ready
+    bench_fail "cannot create the benchmark temporary directory"
+  fi
   bench_resource_ready
 }
 
 bench_namespace() {
   local ns="$1"
   creating_resource=1
-  if ip netns add "$ns"; then
+  if bench_create ip netns add "$ns"; then
     owned_namespaces+=("$ns")
   else
+    bench_resource_ready
     bench_fail "cannot create network namespace $ns (requires namespace mounts and network administration privileges)"
   fi
   bench_resource_ready

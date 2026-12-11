@@ -1,8 +1,11 @@
 import json
 import math
+import os
+import stat
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from benchmarks.common import host_metadata, summarize, write_result
 
@@ -41,6 +44,17 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(payload["samples"][0]["mbps"], 10)
         self.assertEqual(payload["summary"]["count"], 1)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_new_result_uses_the_original_output_mode_under_umask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            previous_mask = os.umask(0o027)
+            try:
+                write_result(path, {"name": "routing"}, [], {})
+            finally:
+                os.umask(previous_mask)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
+
     def test_rejects_non_json_metrics_without_changing_existing_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "result.json"
@@ -48,6 +62,26 @@ class ResultTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_result(path, {"name": "routing"}, [], {"bad": math.inf})
             self.assertEqual(path.read_text(encoding="utf-8"), "previous result")
+
+    def test_preserves_previous_result_and_cleans_staging_file_on_interruption(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            previous = '{"schema_version": 1, "scenario": "previous"}'
+            path.write_text(previous, encoding="utf-8")
+            with patch("os.fsync", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                write_result(path, {"name": "replacement"}, [], {})
+            self.assertEqual(path.read_text(encoding="utf-8"), previous)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_preserves_previous_result_and_cleans_staging_file_on_replace_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            previous = '{"schema_version": 1, "scenario": "previous"}'
+            path.write_text(previous, encoding="utf-8")
+            with patch("os.replace", side_effect=OSError("replace failed")), self.assertRaises(OSError):
+                write_result(path, {"name": "replacement"}, [], {})
+            self.assertEqual(path.read_text(encoding="utf-8"), previous)
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
 
 if __name__ == "__main__":
