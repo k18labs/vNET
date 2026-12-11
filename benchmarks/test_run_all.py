@@ -3,6 +3,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -34,32 +35,36 @@ class BenchmarkRunnerTests(unittest.TestCase):
                 'fi'
             ),
             "routing.sh": (
-                'result "$2/routing-ipv4.json" native_routing_comparison\n'
+                'result "$2/routing-ipv4.json" native_routing_comparison ipv4\n'
                 'if [[ "${FAIL_ROUTING:-0}" == 1 ]]; then exit 42; fi\n'
-                'result "$2/routing-ipv6.json" native_routing_comparison'
+                'result "$2/routing-ipv6.json" native_routing_comparison ipv6'
             ),
             "overlay.sh": (
-                'result "$1/overlay-ipv4.json" wireguard_overlay\n'
+                'result "$1/overlay-ipv4.json" wireguard_overlay ipv4\n'
                 'if [[ "${CORRUPT_OVERLAY:-0}" == 1 ]]; then\n'
                 '  printf broken > "$1/overlay-ipv6.json"\n'
                 'else\n'
-                '  result "$1/overlay-ipv6.json" wireguard_overlay\n'
+                '  result "$1/overlay-ipv6.json" wireguard_overlay "${OVERLAY_V6_FAMILY-ipv6}"\n'
                 'fi'
             ),
             "gateway.sh": (
                 'if [[ "$1" == nat ]]; then\n'
-                '  result "$2/gateway-nat-ipv4.json" gateway_ipv4_nat\n'
+                '  result "$2/gateway-nat-ipv4.json" gateway_ipv4_nat "${NAT_FAMILY-ipv4}"\n'
                 'else\n'
-                '  result "$2/gateway-filtering-ipv4.json" gateway_default_deny_filtering\n'
-                '  result "$2/gateway-filtering-ipv6.json" gateway_default_deny_filtering\n'
+                '  result "$2/gateway-filtering-ipv4.json" gateway_default_deny_filtering ipv4\n'
+                '  result "$2/gateway-filtering-ipv6.json" gateway_default_deny_filtering ipv6\n'
                 'fi'
             ),
-            "endpoint_creation.sh": 'result "$3" local_endpoint_creation',
+            "endpoint_creation.sh": 'result "$3" local_endpoint_creation "${ENDPOINT_FAMILY-ipv4}"',
         }.items():
             (scripts / name).write_text(
                 "set -eu\n"
-                'result() { printf \'{"schema_version":1,"host":{},"scenario":{"name":"%s"},'
-                '"samples":[],"summary":{}}\\n\' "$2" >"$1"; }\n' + body + "\n",
+                'result() {\n'
+                '  local family=""\n'
+                '  if [[ -n "${3:-}" ]]; then printf -v family \',"family":"%s"\' "$3"; fi\n'
+                '  printf \'{"schema_version":1,"host":{},"scenario":{"name":"%s"%s},'
+                '"samples":[],"summary":{}}\\n\' "$2" "$family" >"$1"\n'
+                '}\n' + body + "\n",
                 encoding="utf-8",
             )
 
@@ -122,6 +127,111 @@ class BenchmarkRunnerTests(unittest.TestCase):
         self.assertIn("overlay-ipv6.json:", overlay["errors"][0])
         self.assertTrue((directory / "overlay-ipv6.json").exists())
         self.assertEqual(idle["status"], "passed")
+
+    def test_address_family_must_match_the_expected_file(self):
+        result = self.run_suite("overlay", "gateway-nat", "endpoint-creation", "idle-agent",
+                                OVERLAY_V6_FAMILY="ipv4", NAT_FAMILY="", ENDPOINT_FAMILY="ipv6")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        _, manifest = self.manifest()
+        overlay, nat, endpoint, idle = manifest["samples"]
+        self.assertEqual(overlay["results"], ["overlay-ipv4.json"])
+        self.assertIn("expected family ipv6, got ipv4", overlay["errors"][0])
+        self.assertEqual(nat["results"], [])
+        self.assertIn("expected family ipv4, got none", nat["errors"][0])
+        self.assertEqual(endpoint["results"], [])
+        self.assertIn("expected family ipv4, got ipv6", endpoint["errors"][0])
+        self.assertEqual(idle["status"], "passed")
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux process groups")
+    def test_interrupt_stops_real_routing_shell_during_ipv4(self):
+        scripts = self.runner.parent
+        for script in ("routing.sh", "topology_common.sh"):
+            shutil.copyfile(SOURCE / script, scripts / script)
+        fixture_tools = self.workspace / "tools"
+        fixture_tools.mkdir()
+        lifecycle = self.workspace / "lifecycle.log"
+        marker = self.workspace / "routing-ready"
+        python = """\
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
+output, family = sys.argv[1:3]
+Path(output).write_text(json.dumps({
+    "schema_version": 1, "host": {}, "samples": [], "summary": {},
+    "scenario": {"name": "native_routing_comparison", "family": family},
+}))
+with subprocess.Popen(["sleep", "3"]) as worker:
+    def interrupted(signum, _frame):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        sys.exit(128 + signum)
+    signal.signal(signal.SIGTERM, interrupted)
+    try:
+        if family == "ipv4":
+            Path(os.environ["PAUSE_MARKER"]).touch()
+        worker.wait()
+    finally:
+        code = worker.wait(timeout=4)
+        Path(os.environ["LIFECYCLE"]).open("a").write(f"measurement child reaped: {code}\\n")
+"""
+        for name, script in {
+            "id": "printf '0\\n'\n",
+            "ip": "exit 0\n",
+            "iperf3": "exit 0\n",
+            "ping": "exit 0\n",
+            "vnet": (
+                'case "$3 $4" in\n'
+                '  "apply "*) printf \'apply %s\\n\' "$4" >>"$LIFECYCLE"; '
+                'if grep -q fd42 "$4"; then echo IPv6-started >>"$LIFECYCLE"; fi ;;\n'
+                '  "endpoint list") printf \'[{"name":"client","address":"10.248.1.2"},'
+                '{"name":"server","address":"10.248.2.2"}]\\n\' ;;\n'
+                '  "endpoint namespace") printf "fixture-%s\\n" "$6" ;;\n'
+                '  "network delete") echo cleaned >>"$LIFECYCLE" ;;\n'
+                'esac\n'
+            ),
+            "python3": (
+                'if [[ "$1" == - && "${2:-}" == */routing-*.json ]]; then\n'
+                f'  exec "{sys.executable}" -c \'{python}\' "${{@:2}}"\n'
+                'fi\n'
+                f'exec "{sys.executable}" "$@"\n'
+            ),
+        }.items():
+            path = fixture_tools / name
+            path.write_text("#!/usr/bin/env bash\nset -eu\n" + script, encoding="utf-8")
+            path.chmod(0o700)
+
+        environment = {
+            **os.environ, "PATH": f"{fixture_tools}:{os.environ['PATH']}",
+            "LIFECYCLE": str(lifecycle), "PAUSE_MARKER": str(marker),
+        }
+        with subprocess.Popen(
+            ["bash", self.runner, "--output-dir", self.output, "--vnet-binary", fixture_tools / "vnet",
+             "routing", "idle-agent"],
+            cwd=self.workspace, env=environment, start_new_session=True,
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        ) as process:
+            start = time.monotonic()
+            while not marker.exists() and process.poll() is None and time.monotonic() - start < 5:
+                time.sleep(0.025)
+            self.assertTrue(marker.exists(), process.communicate(timeout=8) if process.poll() is not None else "")
+            process.terminate()
+            stdout, stderr = process.communicate(timeout=12)
+            self.assertEqual(process.returncode, 128 + signal.SIGTERM, stdout + stderr)
+
+        directory, manifest = self.manifest()
+        routing, = manifest["samples"]
+        self.assertEqual(routing["status"], "interrupted")
+        self.assertEqual(routing["results"], ["routing-ipv4.json"])
+        self.assertEqual(manifest["summary"]["not_run"], 1)
+        self.assertFalse((directory / "routing-ipv6.json").exists())
+        state = lifecycle.read_text()
+        self.assertIn("cleaned", state)
+        self.assertIn(f"measurement child reaped: {-signal.SIGTERM}", state,
+                      (directory / "routing.log").read_text())
+        self.assertNotIn("IPv6-started", state)
 
     def test_sigterm_stops_selection_and_keeps_published_results_in_manifest(self):
         marker = self.workspace / "child-ready"

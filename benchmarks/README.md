@@ -22,6 +22,8 @@ sudo bash benchmarks/run_all.sh --output-dir target/benchmarks routing overlay g
 
 Each invocation creates a new `run-*` directory under the requested output directory, which defaults to `target/benchmarks`. With no scenario names, the runner selects all six jobs. The choices are `idle-agent`, `routing`, `overlay`, `gateway-nat`, `gateway-filtering`, and `endpoint-creation`. The `gateway` shorthand selects both gateway jobs. Use `--family ipv4` or `--family ipv6` for a single address family in dual-stack scenarios. NAT and endpoint creation use IPv4. `--vnet-binary` and `--agent-binary` let you choose build artifacts.
 
+For root runs, use an output directory and ancestor directories controlled by trusted accounts. Another account with write access to the output directory can rename a private run directory inside it.
+
 For a short smoke with all scenarios and both address families:
 
 ```sh
@@ -30,7 +32,7 @@ sudo env VNET_BENCH_WARMUP_SECONDS=1 VNET_BENCH_RTT_PROBES=5 VNET_BENCH_ITERATIO
   --endpoint-iterations 3
 ```
 
-The runner logs each scenario's output and continues after an ordinary failure. It writes the run manifest and exits with status 1 if any scenario failed or did not produce a valid expected result. Results already emitted by a failed scenario stay in the run directory and are referenced in the manifest when they pass the schema checks.
+The runner logs each scenario's output and continues after an ordinary failure. It writes the run manifest and exits with status 1 if any scenario failed or did not produce a valid expected result. Results already emitted by a failed scenario stay in the run directory. The manifest links files whose schema, scenario name, and address family match the job's expected output.
 
 On interruption, the runner asks the active script to stop and leaves the remaining scenarios unattempted. It writes the partial manifest when the script returns.
 

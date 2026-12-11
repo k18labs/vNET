@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
+source benchmarks/topology_common.sh
 bin="${1:-$repo_root/target/release/vnet}"
 out_dir="${2:-$repo_root/target/benchmarks}"
 family="${3:-ipv4}"
@@ -51,33 +52,54 @@ for tool in ip iperf3 ping python3; do
 done
 
 mkdir -p "$out_dir"
-suffix="$$"
-tmp=""
-db=""
-network=""
-native_client=""
-native_server=""
-client_ns=""
-server_ns=""
-
-cleanup() {
-  if [[ -n "$tmp" ]]; then
-    for ns in "$client_ns" "$server_ns" "$native_client" "$native_server"; do
-      if [[ -n "$ns" ]] && ip netns list | awk '{print $1}' | grep -Fxq "$ns"; then
-        ip netns pids "$ns" | xargs -r kill 2>/dev/null || true
-      fi
-    done
-    ip netns del "$native_client" 2>/dev/null || true
-    ip netns del "$native_server" 2>/dev/null || true
-    "$bin" --db "$db" network delete "$network" >/dev/null 2>&1 || true
-    rm -rf -- "$tmp"
+route_cleanup() {
+  local status="$1" ns pid cleanup_status=0
+  creating_resource=1
+  trap - EXIT
+  if [[ -n "$measure_pid" ]]; then
+    kill "$measure_pid" 2>/dev/null || true
+    wait "$measure_pid" 2>/dev/null || true
+    measure_pid=""
   fi
+  for ns in "$client_ns" "$server_ns"; do
+    if [[ -n "$ns" ]]; then
+      for pid in $(ip netns pids "$ns"); do
+        kill -KILL "$pid" 2>/dev/null || true
+      done
+    fi
+  done
+  if (( vnet_dirty )) && ! bench_create "$bin" --db "$db" network delete "$network" >/dev/null; then
+    printf 'could not remove benchmark network %s, retained its database at %s\n' "$network" "$db" >&2
+    tmp=""
+    (( status != 0 )) || status=1
+  fi
+  # Cleanup commands are shielded in the subshell. The runner still receives
+  # a cancellation and exits before entering another address family.
+  while :; do
+    cleanup_status=0
+    (bench_cleanup 0) || cleanup_status=$?
+    case "$cleanup_status" in
+      129|130|143) ;; # The signal arrived before the subshell installed its shield.
+      *) break ;;
+    esac
+  done
+  (( status != 0 )) || status="$cleanup_status"
+  bench_resource_ready
+  trap - INT TERM HUP
+  return "$status"
 }
-trap cleanup EXIT INT TERM
+
+route_mutation() {
+  local status=0
+  creating_resource=1
+  bench_create "$@" || status=$?
+  bench_resource_ready
+  return "$status"
+}
 
 run_family() {
   local fam="$1" suffix_family src_sub dst_sub src_addr dst_addr native_src native_dst
-  local policy_icmp output config endpoint_list
+  local policy_icmp output config endpoint_list status=0
   case "$fam" in
     ipv4)
       suffix_family=4; src_sub=bench-client; dst_sub=bench-server
@@ -91,13 +113,15 @@ run_family() {
       ;;
   esac
 
-  tmp="$(mktemp -d)"
+  bench_scope
   db="$tmp/vnet.db"
-  network="vnetbench${suffix}${suffix_family}"
-  native_client="vbnc${suffix}"
-  native_server="vbns${suffix}"
+  network="vnetbench-${tag}-${suffix_family}"
+  native_client="$tag-client"
+  native_server="$tag-server"
   client_ns=""
   server_ns=""
+  vnet_dirty=0
+  trap 'route_cleanup "$?" || exit "$?"' EXIT
   config="$tmp/network.toml"
   output="$out_dir/routing-${fam}.json"
 
@@ -160,9 +184,10 @@ protocol = "$policy_icmp"
 action = "allow"
 EOF
 
-  "$bin" --db "$db" apply "$config" >/dev/null
-  "$bin" --db "$db" endpoint create "$network" "$src_sub" client >/dev/null
-  "$bin" --db "$db" endpoint create "$network" "$dst_sub" server >/dev/null
+  vnet_dirty=1
+  route_mutation "$bin" --db "$db" apply "$config" >/dev/null
+  route_mutation "$bin" --db "$db" endpoint create "$network" "$src_sub" client >/dev/null
+  route_mutation "$bin" --db "$db" endpoint create "$network" "$dst_sub" server >/dev/null
   endpoint_list="$("$bin" --db "$db" endpoint list --network "$network")"
   client_ns="$("$bin" --db "$db" endpoint namespace "$network" client)"
   server_ns="$("$bin" --db "$db" endpoint namespace "$network" server)"
@@ -171,31 +196,36 @@ EOF
   ip -n "$server_ns" link set dev eth0 mtu "$mtu"
 
   # Equivalent plain Linux path: a single veth pair between two namespaces.
-  ip netns add "$native_client"
-  ip netns add "$native_server"
-  ip link add "vbc${suffix_family}${suffix}" type veth peer name "vbs${suffix_family}${suffix}"
-  ip link set "vbc${suffix_family}${suffix}" netns "$native_client"
-  ip link set "vbs${suffix_family}${suffix}" netns "$native_server"
-  ip -n "$native_client" link set lo up
-  ip -n "$native_server" link set lo up
-  ip -n "$native_client" link set "vbc${suffix_family}${suffix}" mtu "$mtu" up
-  ip -n "$native_server" link set "vbs${suffix_family}${suffix}" mtu "$mtu" up
+  bench_namespace "$native_client"
+  bench_namespace "$native_server"
+  bench_veth "$native_client" eth0 "$native_server" eth0 "$mtu"
   if [[ "$fam" == ipv4 ]]; then
-    ip -n "$native_client" addr add "$native_src/30" dev "vbc${suffix_family}${suffix}"
-    ip -n "$native_server" addr add "$native_dst/30" dev "vbs${suffix_family}${suffix}"
+    ip -n "$native_client" addr add "$native_src/30" dev eth0
+    ip -n "$native_server" addr add "$native_dst/30" dev eth0
   else
-    ip -n "$native_client" -6 addr add "$native_src/64" dev "vbc${suffix_family}${suffix}" nodad
-    ip -n "$native_server" -6 addr add "$native_dst/64" dev "vbs${suffix_family}${suffix}" nodad
+    ip -n "$native_client" -6 addr add "$native_src/64" dev eth0 nodad
+    ip -n "$native_server" -6 addr add "$native_dst/64" dev eth0 nodad
   fi
 
-  python3 - "$output" "$fam" "$network" "$client_ns" "$server_ns" "$native_client" "$native_server" "$src_addr" "$dst_addr" "$native_src" "$native_dst" "$duration" "$flows" "$warmup" "$probes" "$iterations" "$mtu" "$packet_bytes" "$udp_rate" <<'PY'
+  creating_resource=1
+  python3 - "$output" "$fam" "$network" "$client_ns" "$server_ns" "$native_client" "$native_server" "$src_addr" "$dst_addr" "$native_src" "$native_dst" "$duration" "$flows" "$warmup" "$probes" "$iterations" "$mtu" "$packet_bytes" "$udp_rate" <<'PY' &
 import json
+import signal
 import subprocess
 import sys
 import time
 from benchmarks.common import summarize, write_result
 from benchmarks.iperf_result import parse_iperf3
 from benchmarks.rtt_result import parse_ping
+
+CANCEL_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+def interrupt(signum, _frame):
+    signal.pthread_sigmask(signal.SIG_BLOCK, CANCEL_SIGNALS)
+    raise SystemExit(128 + signum)
+
+for signum in CANCEL_SIGNALS:
+    signal.signal(signum, interrupt)
 
 (output, family, network, vnet_client, vnet_server, native_client, native_server,
  vnet_source, vnet_destination, native_source, native_destination, duration,
@@ -214,16 +244,19 @@ for datapath, client, server, destination in paths:
     run(client, ["ping", f"-{4 if family == 'ipv4' else 6}", "-c", "1", "-W", "2", destination])
     for iteration in range(iterations):
         for interval, measured in ((warmup, False), (duration, True)):
-            server_proc = subprocess.Popen(["ip", "netns", "exec", server, "iperf3", "-s", "-1"],
-                                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            time.sleep(0.15)
-            command = ["ip", "netns", "exec", client, "iperf3", "-c", destination,
-                       "-u", "-b", udp_rate, "-l", str(packet_bytes), "-t", str(interval),
-                       "-P", str(flows)]
-            if measured:
-                command.append("-J")
-            completed = subprocess.run(command, check=True, capture_output=True, text=True)
-            server_proc.wait(timeout=10)
+            with subprocess.Popen(["ip", "netns", "exec", server, "iperf3", "-s", "-1"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server_proc:
+                try:
+                    time.sleep(0.15)
+                    command = ["ip", "netns", "exec", client, "iperf3", "-c", destination,
+                               "-u", "-b", udp_rate, "-l", str(packet_bytes), "-t", str(interval),
+                               "-P", str(flows)]
+                    if measured:
+                        command.append("-J")
+                    completed = subprocess.run(command, check=True, capture_output=True, text=True)
+                    server_proc.wait(timeout=10)
+                finally:
+                    server_proc.kill()
             if measured:
                 metrics = parse_iperf3(completed.stdout)
                 samples.append({"datapath": datapath, "iteration": iteration + 1, **metrics})
@@ -266,9 +299,11 @@ scenario = {
 write_result(output, scenario, samples, summary)
 print(json.dumps({"output": output, "summary": summary}, indent=2))
 PY
-
-  cleanup
-  tmp=""; db=""; network=""; native_client=""; native_server=""; client_ns=""; server_ns=""
+  measure_pid=$!
+  bench_resource_ready
+  wait "$measure_pid" || status=$?
+  measure_pid=""
+  route_cleanup "$status"
 }
 
 case "$family" in

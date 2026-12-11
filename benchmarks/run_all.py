@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import signal
 import subprocess
 import sys
@@ -25,7 +26,7 @@ class Invocation:
     script: str
     arguments: tuple[str | Path, ...]
     result_name: str
-    files: tuple[str, ...]
+    files: tuple[tuple[str, str | None], ...]
 
 
 def bounded_integer(minimum: int, maximum: int):
@@ -70,15 +71,15 @@ def invocations(options: argparse.Namespace, directory: Path) -> dict[str, Invoc
     families = ("ipv4", "ipv6") if options.family == "both" else (options.family,)
     traffic = (str(options.traffic_seconds), str(options.flows))
 
-    def filenames(prefix: str) -> tuple[str, ...]:
-        return tuple(f"{prefix}-{family}.json" for family in families)
+    def filenames(prefix: str) -> tuple[tuple[str, str], ...]:
+        return tuple((f"{prefix}-{family}.json", family) for family in families)
 
     return {
         "idle-agent": Invocation(
             "idle_agent.sh",
             (options.agent_binary.resolve(), str(options.idle_warmup), str(options.idle_seconds),
              directory / "idle-agent.json"),
-            "idle_agent", ("idle-agent.json",),
+            "idle_agent", (("idle-agent.json", None),),
         ),
         "routing": Invocation(
             "routing.sh", (options.vnet_binary.resolve(), directory, options.family, *traffic),
@@ -90,7 +91,7 @@ def invocations(options: argparse.Namespace, directory: Path) -> dict[str, Invoc
         ),
         "gateway-nat": Invocation(
             "gateway.sh", ("nat", directory, "ipv4", *traffic),
-            "gateway_ipv4_nat", ("gateway-nat-ipv4.json",),
+            "gateway_ipv4_nat", (("gateway-nat-ipv4.json", "ipv4"),),
         ),
         "gateway-filtering": Invocation(
             "gateway.sh", ("filtering", directory, options.family, *traffic),
@@ -100,7 +101,7 @@ def invocations(options: argparse.Namespace, directory: Path) -> dict[str, Invoc
             "endpoint_creation.sh",
             (options.vnet_binary.resolve(), str(options.endpoint_iterations),
              directory / "endpoint-creation.json"),
-            "local_endpoint_creation", ("endpoint-creation.json",),
+            "local_endpoint_creation", (("endpoint-creation.json", "ipv4"),),
         ),
     }
 
@@ -109,7 +110,7 @@ def reject_nonfinite(value: str):
     raise ValueError(f"non-finite value {value}")
 
 
-def validate_result(path: Path, scenario: str) -> None:
+def validate_result(path: Path, scenario: str, expected_family: str | None) -> None:
     result = json.loads(path.read_text(encoding="utf-8"), parse_constant=reject_nonfinite)
     if (
         not isinstance(result, dict)
@@ -121,6 +122,11 @@ def validate_result(path: Path, scenario: str) -> None:
         or not isinstance(result.get("summary"), dict)
     ):
         raise ValueError(f"expected a schema-version-1 result for {scenario}")
+    found_family = result["scenario"].get("family")
+    if found_family != expected_family:
+        expected = expected_family if expected_family is not None else "none"
+        found = found_family if found_family is not None else "none"
+        raise ValueError(f"expected family {expected}, got {found}")
 
 
 def run_scenario(name: str, invocation: Invocation, directory: Path, stop: StopRequest) -> dict:
@@ -140,15 +146,18 @@ def run_scenario(name: str, invocation: Invocation, directory: Path, stop: StopR
                         break
                     except subprocess.TimeoutExpired:
                         if stop.pending is not None and not relayed:
-                            child.send_signal(signal.SIGTERM)
+                            try:
+                                os.killpg(child.pid, signal.SIGTERM)
+                            except ProcessLookupError:
+                                pass
                             relayed = True
         except OSError as error:
             entry["errors"].append(str(error))
             print(error, file=transcript)
 
-    for filename in invocation.files:
+    for filename, family in invocation.files:
         try:
-            validate_result(directory / filename, invocation.result_name)
+            validate_result(directory / filename, invocation.result_name, family)
         except (OSError, ValueError) as error:
             entry["errors"].append(f"{filename}: {error}")
         else:
