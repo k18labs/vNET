@@ -26,7 +26,7 @@ cargo build --workspace --release
 cargo test --workspace
 ```
 
-Development requires Rust 1.89 or newer. Linux also needs `iproute2`, `nftables`, `wireguard-tools`, and `conntrack`. Network namespace and firewall operations require root or the relevant Linux capabilities. Windows can compile the control-plane workspace but cannot run the Linux dataplane.
+Development requires Rust 1.89 or newer and a C toolchain (`build-essential` on Debian/Ubuntu); Debian package builds also need `dpkg-dev`. Linux runtime operations need `iproute2`, `nftables`, `wireguard-tools`, and `conntrack`. Network namespace and firewall operations require root or the relevant Linux capabilities. On Windows, use Docker or WSL to build and test the Linux dataplane; Windows cannot run it natively.
 
 ## Quick start (control-plane preview)
 
@@ -92,7 +92,7 @@ For locally managed routers, rerun reconciliation on each participating host aft
 
 See [implementation status](docs/IMPLEMENTATION_STATUS.md) for roadmap coverage and current verification evidence.
 
-Linux systemd deployment templates and setup guidance are in [deploy](deploy/README.md). An experimental Debian `amd64` package can be built with [packaging/deb](packaging/deb/README.md); signed distribution repositories, broader architecture and distribution coverage, and production hardening remain future work.
+Linux systemd deployment templates and setup guidance are in [deploy](deploy/README.md). An experimental Debian package can be built locally for `amd64` and `arm64` with [packaging/deb](packaging/deb/README.md); CI currently emits an `amd64` package only. Signed distribution repositories, broader distribution coverage, and production hardening remain future work.
 
 ### Release artifacts
 
