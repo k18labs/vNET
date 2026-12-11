@@ -293,7 +293,10 @@ mod owner_directory_tests {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         create_directory(&path).unwrap();
-        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o700);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
         fs::remove_dir(path).unwrap();
     }
 }
