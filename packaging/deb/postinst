@@ -12,7 +12,7 @@ operator_uid="$(id -u vnet-operator)"
 operator_gid="$(getent group vnet-operators | cut -d: -f3)"
 legacy_owners=/var/lib/vnet/remote-routers
 owners=/var/lib/vnet-agent/remote-routers
-restart_migrated_agent=no
+restart_intent=/var/lib/vnet-agent/restart-after-owner-migration
 for path in /var/lib/vnet /etc/vnet /var/lib/vnet-agent "$legacy_owners"; do
     if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
         echo "refusing unsafe vNET directory path: $path" >&2
@@ -24,38 +24,91 @@ if [ -L "$owners" ] || { [ -e "$owners" ] && [ ! -d "$owners" ]; }; then
     echo "refusing unsafe vNET directory path: $owners" >&2
     exit 1
 fi
-if [ -d "$legacy_owners" ] && [ -n "$(find "$legacy_owners" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
-    # An earlier manual install may have claimed networks here. Migrate them
-    # before allowing the local database's operator group to write its parent.
+if [ -L "$restart_intent" ] || { [ -e "$restart_intent" ] &&
+    { [ ! -f "$restart_intent" ] || [ "$(stat -c %u:%g:%a "$restart_intent")" != 0:0:600 ]; }; }; then
+    echo "refusing unsafe vNET restart intent: $restart_intent" >&2
+    exit 1
+fi
+install -d -o root -g root -m 0700 "$owners"
+chmod 00700 "$owners"
+
+legacy_parent_trusted=yes
+if [ -d /var/lib/vnet ]; then
     legacy_parent_mode="$(stat -c %a /var/lib/vnet)"
+    if [ "$(stat -c %u /var/lib/vnet)" != 0 ] || [ "$((0$legacy_parent_mode & 022))" -ne 0 ]; then
+        legacy_parent_trusted=no
+    fi
+fi
+if [ "$legacy_parent_trusted" = yes ] && [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+    # The old agent can create the first legacy record as it stops. Quiesce it
+    # before inspecting ownership records, even if the old directory is empty.
+    state="$(systemctl show --property=ActiveState --value vnet-agent.service)"
+    case "$state" in
+        active|activating|reloading)
+            if [ ! -f "$restart_intent" ]; then
+                install -o root -g root -m 0600 /dev/null "$restart_intent"
+            fi
+            sync -f "$restart_intent"
+            ;;
+    esac
+    case "$state" in
+        inactive|failed) ;;
+        *)
+            systemctl stop vnet-agent.service
+            state="$(systemctl show --property=ActiveState --value vnet-agent.service)"
+            case "$state" in
+                inactive|failed) ;;
+                *) echo "cannot stop vnet-agent.service for remote router ownership migration" >&2; exit 1 ;;
+            esac
+            ;;
+    esac
+fi
+
+if [ -d "$legacy_owners" ] && [ -n "$(find "$legacy_owners" -mindepth 1 -maxdepth 1 -name '*.json' -print -quit)" ]; then
     legacy_owner_mode="$(stat -c %a "$legacy_owners")"
-    if [ "$(stat -c %u /var/lib/vnet)" != 0 ] || [ "$((0$legacy_parent_mode & 022))" -ne 0 ] ||
+    if [ "$legacy_parent_trusted" != yes ] || [ -L "$legacy_owners" ] ||
         [ "$(stat -c %u "$legacy_owners")" != 0 ] || [ "$((0$legacy_owner_mode & 0777))" -ne $((0700)) ]; then
         echo "cannot migrate untrusted remote router ownership directory $legacy_owners" >&2
         exit 1
     fi
-    if [ "$(stat -c %d "$legacy_owners")" != "$(stat -c %d /var/lib/vnet-agent)" ]; then
+    if [ "$(stat -c %d "$legacy_owners")" != "$(stat -c %d "$owners")" ]; then
         echo "move $legacy_owners to $owners before migrating across filesystems" >&2
         exit 1
     fi
-    if [ -d "$owners" ] && ! rmdir "$owners"; then
-        echo "cannot merge remote router ownership directories $legacy_owners and $owners" >&2
-        exit 1
-    fi
-    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-        state="$(systemctl show --property=ActiveState --value vnet-agent.service)"
-        case "$state" in
-            active|activating|reloading) restart_migrated_agent=yes ;;
+    # Preflight the whole merge before moving any records. Distinct records
+    # move individually so a retry after interruption can continue the merge.
+    for source in "$legacy_owners"/*.json; do
+        name=${source##*/}
+        case "$name" in
+            vnet-r-????????????????.json) hash=${name#vnet-r-}; hash=${hash%.json} ;;
+            *) echo "invalid remote router ownership filename: $source" >&2; exit 1 ;;
         esac
-        case "$state" in
-            inactive|failed) ;;
-            *) systemctl stop vnet-agent.service ;;
+        case "$hash" in
+            *[!0123456789abcdef]*) echo "invalid remote router ownership filename: $source" >&2; exit 1 ;;
         esac
-    fi
-    mv -T "$legacy_owners" "$owners"
+        if [ -L "$source" ] || [ ! -f "$source" ] || [ "$(stat -c %u:%a "$source")" != 0:600 ]; then
+            echo "cannot migrate untrusted remote router ownership record $source" >&2
+            exit 1
+        fi
+        destination=$owners/$name
+        if [ -e "$destination" ] || [ -L "$destination" ]; then
+            if [ -L "$destination" ] || [ ! -f "$destination" ] ||
+                [ "$(stat -c %u:%a "$destination")" != 0:600 ] || ! cmp -s "$source" "$destination"; then
+                echo "conflicting or untrusted remote router ownership record $destination" >&2
+                exit 1
+            fi
+        fi
+    done
+    for source in "$legacy_owners"/*.json; do
+        destination=$owners/${source##*/}
+        if [ -f "$destination" ]; then
+            rm -f "$source"
+        else
+            mv -T "$source" "$destination"
+        fi
+    done
+    rmdir "$legacy_owners" 2>/dev/null || true
 fi
-install -d -o root -g root -m 0700 "$owners"
-chmod 00700 "$owners"
 install -d -o root -g "$operator_gid" -m 2770 /var/lib/vnet
 install -d -o vnet-operator -g vnet-operators -m 0700 /etc/vnet
 
@@ -103,10 +156,19 @@ if command -v deb-systemd-invoke >/dev/null 2>&1; then
         deb-systemd-invoke start vnetd.service vnet-agent.service || true
     else
         deb-systemd-invoke try-restart vnetd.service vnet-agent.service || true
-        if [ "$restart_migrated_agent" = yes ]; then
-            deb-systemd-invoke start vnet-agent.service || true
+    fi
+fi
+
+# A later invocation of postinst may see only the migrated ownership directory.
+# Retain the intent until systemd confirms the agent is running again.
+if [ -f "$restart_intent" ] && [ -d /run/systemd/system ]; then
+    if ! systemctl is-active --quiet vnet-agent.service; then
+        if ! deb-systemd-invoke start vnet-agent.service || ! systemctl is-active --quiet vnet-agent.service; then
+            echo "cannot restore vnet-agent.service after remote router ownership migration" >&2
+            exit 1
         fi
     fi
+    rm -f "$restart_intent"
 fi
 
 exit 0

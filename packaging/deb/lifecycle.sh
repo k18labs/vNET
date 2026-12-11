@@ -23,6 +23,9 @@ STUB
     cat >/usr/bin/deb-systemd-invoke <<"STUB"
 #!/bin/sh
 printf "invoke %s\\n" "$*" >>/tmp/vnet-service.log
+if [ "$*" = "start vnet-agent.service" ] && [ -d /run/systemd/system ]; then
+    exec systemctl "$@"
+fi
 STUB
     chmod 0755 /usr/bin/deb-systemd-helper /usr/bin/deb-systemd-invoke
     dpkg --install /tmp/vnet.deb
@@ -56,13 +59,83 @@ STUB
     legacy=/var/lib/vnet/remote-routers
     install -d -o root -g root -m 0700 "$legacy"
     owner_marker=vnet-r-0123456789abcdef.json
+    canonical_marker=vnet-r-fedcba9876543210.json
     owner="{\"network\":\"test-network\",\"controller\":\"test-controller\",\"node\":\"test-node\"}"
-    (umask 077; printf "%s\n" "$owner" >"$legacy/$owner_marker")
+    canonical_owner="{\"network\":\"another-network\",\"controller\":\"test-controller\",\"node\":\"test-node\"}"
+    (umask 077; printf "%s\n" "$canonical_owner" >"$owners/$canonical_marker")
+    printf "%s\n" "$owner" >/tmp/vnet-last-legacy-owner
     dpkg-deb --raw-extract /tmp/vnet.deb /tmp/vnet-upgrade
     old_version="$(dpkg-deb --field /tmp/vnet.deb Version)"
     sed -i "s/^Version: .*/Version: ${old_version}+1/" /tmp/vnet-upgrade/DEBIAN/control
     dpkg-deb --build --root-owner-group /tmp/vnet-upgrade /tmp/vnet-upgrade.deb >/dev/null
-    dpkg --install --force-confold /tmp/vnet-upgrade.deb
+
+    # Drop the first start after migration. A later configure invocation
+    # must remember the formerly active agent even after the legacy path moved.
+    test ! -e /usr/bin/systemctl
+    mkdir -p /run/systemd/system
+    cat >/usr/bin/systemctl <<"STUB"
+#!/bin/sh
+set -eu
+state=/tmp/vnet-migrating-agent-state
+case "$*" in
+    "show --property=ActiveState --value vnet-agent.service") cat "$state" ;;
+    "is-active --quiet vnet-agent.service") test "$(cat "$state")" = active ;;
+    "stop vnet-agent.service")
+        # Simulate a last claim made before the old process finishes stopping.
+        test -f /var/lib/vnet-agent/restart-after-owner-migration
+        install -o root -g root -m 0600 /tmp/vnet-last-legacy-owner \
+            /var/lib/vnet/remote-routers/vnet-r-0123456789abcdef.json
+        printf "inactive\n" >"$state"
+        ;;
+    "start vnet-agent.service")
+        test ! -e /tmp/vnet-migration-start-fails
+        if [ ! -e /tmp/vnet-migration-start-skipped ]; then printf "active\n" >"$state"; fi
+        ;;
+    daemon-reload) ;;
+    *) exit 2 ;;
+esac
+STUB
+    chmod 0755 /usr/bin/systemctl
+    printf "active\n" >/tmp/vnet-migrating-agent-state
+    touch /tmp/vnet-migration-start-fails
+    if dpkg --install --force-confold /tmp/vnet-upgrade.deb; then
+        echo "package upgrade succeeded before the migrated agent restarted" >&2
+        exit 1
+    fi
+    test ! -e "$legacy"
+    test "$(cat "$owners/$owner_marker")" = "$owner"
+    test "$(cat "$owners/$canonical_marker")" = "$canonical_owner"
+    test "$(cat /tmp/vnet-migrating-agent-state)" = inactive
+    restart_pending=/var/lib/vnet-agent/restart-after-owner-migration
+    test "$(stat -c %a:%U:%G "$restart_pending")" = "600:root:root"
+
+    # A conflicting record must leave both ownership identities intact.
+    chmod 0755 /var/lib/vnet
+    install -d -o root -g root -m 0700 "$legacy"
+    (umask 077; printf "%s\n" "$owner" >"$legacy/$canonical_marker")
+    if dpkg --configure vnet; then
+        echo "package configure replaced a conflicting owner" >&2
+        exit 1
+    fi
+    test "$(cat "$legacy/$canonical_marker")" = "$owner"
+    test "$(cat "$owners/$canonical_marker")" = "$canonical_owner"
+    rm "$legacy/$canonical_marker"
+    rmdir "$legacy"
+
+    rm /tmp/vnet-migration-start-fails
+    touch /tmp/vnet-migration-start-skipped
+    if dpkg --configure vnet; then
+        echo "package configure succeeded after a skipped agent start" >&2
+        exit 1
+    fi
+    test -f "$restart_pending"
+    rm /tmp/vnet-migration-start-skipped
+    dpkg --configure vnet
+    test "$(cat /tmp/vnet-migrating-agent-state)" = active
+    test ! -e "$restart_pending"
+    rm /usr/bin/systemctl
+    rmdir /run/systemd/system
+
     test "$(cat /etc/vnet/api.token)" = "local token"
     grep -q "^# site managed$" /etc/default/vnetd
     test "$(stat -c %a:%U:%G /etc/vnet/api.token)" = "600:vnet-operator:vnet-operators"
@@ -193,5 +266,6 @@ STUB
     test -f /etc/vnet/api.token
     test -d /var/lib/vnet
     test "$(cat "$owners/$owner_marker")" = "$owner"
+    test "$(cat "$owners/$canonical_marker")" = "$canonical_owner"
     echo "Debian package install, upgrade, remove, and purge lifecycle passed"
   '
