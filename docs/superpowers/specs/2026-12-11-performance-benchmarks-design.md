@@ -1,6 +1,6 @@
 # vNET Performance Benchmarks Design
 
-**Status:** Draft for review  
+**Status:** Approved for planning
 **Date:** 2026-12-11
 
 ## Intent
@@ -26,12 +26,12 @@ The design sets measurable targets for idle agent resource use, native routing, 
 
 1. **One combined benchmark command.** Simple invocation and common setup, but a failure in one privileged scenario can prevent unrelated measurements and the orchestration becomes difficult to debug.
 2. **Focused scripts with a shared result schema (recommended).** Separate idle-resource, routing, encrypted-overlay, gateway/filtering and endpoint-creation scenarios. Each script records common host metadata and can run independently; the tradeoff is several commands and some shared helper code.
-3. **External load-generation framework.** Tools such as `iperf3` or `netperf` can provide mature traffic generation, but relying on a framework for all setup and reporting would make vNET-specific topology and policy conditions harder to reproduce. The scripts may use standard installed tools as traffic generators.
+3. **Built-in traffic generator.** Avoids an external tool, but adds custom packet-generation and measurement code that could skew results and increase maintenance.
 
 ## Proposed design
 
 - Retain `benchmarks/endpoint_creation.sh` and make its output compatible with a shared JSON result format.
-- Add an orchestrator that selects scenarios and writes one result document containing metadata, scenario configuration, raw samples and summary statistics.
+- Add an optional orchestrator that selects scenarios and writes one result document containing metadata, scenario configuration, raw samples and summary statistics.
 - Add independently runnable privileged Linux scenarios for:
   - idle `vnet-agent` RSS and CPU over a fixed observation window;
   - native Linux routing baseline versus vNET local routing;
@@ -52,6 +52,7 @@ For routing comparisons, run the native Linux baseline and vNET scenarios on the
 - WSL and Docker are available for development and repeatability checks; their measurements must be labeled as virtualized.
 - The design owner asked for the design's performance targets to be pursued. Focused scripts are the proposed default because they isolate setup failures and support scenario-specific iteration.
 - Traffic-generation tools should be selected from packages readily available on Ubuntu 24.04; the implementation should avoid introducing a Rust runtime dependency.
+- Use focused Bash scripts with `iperf3` as the traffic generator; do not implement a custom generator. Keep each scenario independently runnable, with shared metadata and JSON helpers.
 
 ## Acceptance
 
