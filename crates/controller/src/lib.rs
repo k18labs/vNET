@@ -330,6 +330,57 @@ pub struct AuditEvent {
     pub operation: Option<LocalAuditOperation>,
     pub revision: Option<i64>,
     pub outcome: Option<LocalAuditOutcome>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_operation: Option<IdentityAuditOperation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_network: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityAuditOperation {
+    EnrollmentIssue,
+    EnrollmentConsume,
+    MembershipEndpointSet,
+    MembershipKeyRotate,
+    MembershipRevoke,
+    AgentCredentialProvision,
+    AgentCredentialReplace,
+    AgentCredentialRevoke,
+    AgentEndpointAssignmentsSet,
+}
+
+impl serde::Serialize for IdentityAuditOperation {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str((*self).as_str())
+    }
+}
+
+impl IdentityAuditOperation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::EnrollmentIssue => "enrollment.issue",
+            Self::EnrollmentConsume => "enrollment.consume",
+            Self::MembershipEndpointSet => "membership.endpoint.set",
+            Self::MembershipKeyRotate => "membership.key.rotate",
+            Self::MembershipRevoke => "membership.revoke",
+            Self::AgentCredentialProvision => "agent_credential.provision",
+            Self::AgentCredentialReplace => "agent_credential.replace",
+            Self::AgentCredentialRevoke => "agent_credential.revoke",
+            Self::AgentEndpointAssignmentsSet => "agent_endpoint.assignments.set",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdentityAuditContext {
+    pub operation: IdentityAuditOperation,
+    pub network: Option<String>,
+    pub identity: Option<String>,
 }
 
 const MAX_AUDIT_EVENTS: i64 = 10_000;
@@ -348,6 +399,9 @@ const CREATE_AUDIT_EVENTS: &str = "CREATE TABLE audit_events(
     operation TEXT CHECK(operation IN ('network.apply','network.delete','endpoint.create','endpoint.delete','endpoint.cleanup','network.reconcile','overlay.reconcile')),
     revision INTEGER CHECK(revision >= 0),
     outcome TEXT CHECK(outcome IN ('accepted','rejected','applied','failed')),
+    identity_operation TEXT CHECK(identity_operation IN ('enrollment.issue','enrollment.consume','membership.endpoint.set','membership.key.rotate','membership.revoke','agent_credential.provision','agent_credential.replace','agent_credential.revoke','agent_endpoint.assignments.set')),
+    identity_network TEXT,
+    identity TEXT,
     CHECK((source='http' AND actor_fingerprint IS NOT NULL AND method IS NOT NULL
         AND actor_uid IS NULL AND operation IS NULL AND revision IS NULL AND outcome IS NULL)
         OR (source IN ('cli','helper') AND actor_uid IS NOT NULL AND operation IS NOT NULL
@@ -372,6 +426,22 @@ fn migrate_audit_events(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError
         |row| row.get(0),
     )?;
     if migrated {
+        for (column, declaration) in [
+            ("identity_operation", "TEXT"),
+            ("identity_network", "TEXT"),
+            ("identity", "TEXT"),
+        ] {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('audit_events') WHERE name=?1)",
+                [column],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                tx.execute_batch(&format!(
+                    "ALTER TABLE audit_events ADD COLUMN {column} {declaration}"
+                ))?;
+            }
+        }
         return Ok(());
     }
     let sequence: Option<i64> = tx
@@ -1146,6 +1216,40 @@ impl Store {
         Ok(())
     }
 
+    /// Attach bounded, non-secret identity semantics to a pending HTTP audit row.
+    pub fn record_identity_audit_context(
+        &self,
+        id: i64,
+        context: &IdentityAuditContext,
+    ) -> Result<(), StoreError> {
+        if id <= 0
+            || context
+                .network
+                .as_deref()
+                .is_some_and(|network| vnet_core::validate_name(network).is_err())
+            || context.identity.as_deref().is_some_and(|identity| {
+                identity.is_empty()
+                    || identity.len() > 512
+                    || !identity.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+        {
+            return Err(StoreError::Stored("invalid identity audit context".into()));
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let changed = guard.execute(
+            "UPDATE audit_events SET identity_operation=?2,identity_network=?3,identity=?4
+             WHERE id=?1 AND source='http' AND completed_at IS NULL
+               AND (identity_operation IS NULL OR (identity_operation=?2 AND identity_network IS ?3 AND identity IS NULL AND ?4 IS NOT NULL))",
+            params![id, context.operation.as_str(), context.network, context.identity],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::NotFound(format!(
+                "pending HTTP audit event {id}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Persist a CLI mutation attempt before desired state or the dataplane changes.
     pub fn record_local_audit_start(&self, event: &LocalAuditEvent) -> Result<i64, StoreError> {
         self.record_unix_audit_start(event, AuditSource::Cli)
@@ -1232,7 +1336,7 @@ impl Store {
         }
         let guard = self.0.lock().expect("database mutex poisoned");
         let mut stmt = guard.prepare(
-            "SELECT id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status,source,actor_uid,operation,revision,outcome
+            "SELECT id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status,source,actor_uid,operation,revision,outcome,identity_operation,identity_network,identity
              FROM audit_events WHERE (?1 IS NULL OR id<?1) ORDER BY id DESC LIMIT ?2",
         )?;
         let rows = stmt.query_map(params![before_id, limit as i64], |row| {
@@ -1258,6 +1362,28 @@ impl Store {
                 } else {
                     None
                 },
+                identity_operation: row.get::<_, Option<String>>(13)?.map(|value| {
+                    match value.as_str() {
+                        "enrollment.issue" => IdentityAuditOperation::EnrollmentIssue,
+                        "enrollment.consume" => IdentityAuditOperation::EnrollmentConsume,
+                        "membership.endpoint.set" => IdentityAuditOperation::MembershipEndpointSet,
+                        "membership.key.rotate" => IdentityAuditOperation::MembershipKeyRotate,
+                        "membership.revoke" => IdentityAuditOperation::MembershipRevoke,
+                        "agent_credential.provision" => {
+                            IdentityAuditOperation::AgentCredentialProvision
+                        }
+                        "agent_credential.replace" => {
+                            IdentityAuditOperation::AgentCredentialReplace
+                        }
+                        "agent_credential.revoke" => IdentityAuditOperation::AgentCredentialRevoke,
+                        "agent_endpoint.assignments.set" => {
+                            IdentityAuditOperation::AgentEndpointAssignmentsSet
+                        }
+                        _ => unreachable!("identity operation constrained by schema"),
+                    }
+                }),
+                identity_network: row.get(14)?,
+                identity: row.get(15)?,
             })
         })?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -4489,6 +4615,49 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn identity_audit_context_is_bounded_and_migrated_additively() {
+        let store = Store::in_memory().unwrap();
+        let id = store
+            .record_audit_start(
+                100,
+                "identity-event",
+                &"a".repeat(64),
+                "POST",
+                "/v1/identity/enrollments",
+            )
+            .unwrap();
+        store
+            .record_identity_audit_context(
+                id,
+                &IdentityAuditContext {
+                    operation: IdentityAuditOperation::EnrollmentIssue,
+                    network: Some("blue".into()),
+                    identity: Some("node-a".into()),
+                },
+            )
+            .unwrap();
+        let event = store.audit_events(None, 10).unwrap().remove(0);
+        assert_eq!(
+            event.identity_operation,
+            Some(IdentityAuditOperation::EnrollmentIssue)
+        );
+        assert_eq!(event.identity_network.as_deref(), Some("blue"));
+        assert_eq!(event.identity.as_deref(), Some("node-a"));
+        assert!(
+            store
+                .record_identity_audit_context(
+                    id,
+                    &IdentityAuditContext {
+                        operation: IdentityAuditOperation::EnrollmentIssue,
+                        network: Some("blue".into()),
+                        identity: Some("bad\nidentity".into()),
+                    }
+                )
+                .is_err()
+        );
     }
 
     #[test]

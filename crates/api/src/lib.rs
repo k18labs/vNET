@@ -8,7 +8,7 @@ pub use publication_lock::{PublicationGuard, PublicationLock};
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
-    extract::{DefaultBodyLimit, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Extension, Path, Query, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
-use vnet_controller::{Store, StoreError};
+use vnet_controller::{IdentityAuditContext, IdentityAuditOperation, Store, StoreError};
 use vnet_identity::{IdentityError, IdentityStore};
 
 /// Maximum accepted request body for management API routes.
@@ -46,6 +46,37 @@ pub const ENROLLMENT_LIMIT_PER_MINUTE: u32 = 10;
 const IDEMPOTENCY_RETENTION: Duration = Duration::from_secs(5 * 60);
 const IDEMPOTENCY_MAX_ENTRIES: usize = 1024;
 const RATE_LIMIT_MAX_BUCKETS: usize = 4096;
+
+#[derive(Clone, Copy)]
+struct AuditEventId(i64);
+
+fn audit_identity(
+    store: &Store,
+    event: AuditEventId,
+    operation: IdentityAuditOperation,
+    network: Option<&str>,
+    identity: Option<&str>,
+) -> Result<(), ApiError> {
+    store.record_identity_audit_context(
+        event.0,
+        &IdentityAuditContext {
+            operation,
+            network: network.map(str::to_owned),
+            identity: identity.map(str::to_owned),
+        },
+    )?;
+    Ok(())
+}
+
+fn validate_audit_identity(identity: &str) -> Result<(), ApiError> {
+    if identity.is_empty()
+        || identity.len() > 512
+        || !identity.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(IdentityError::InvalidValue.into());
+    }
+    Ok(())
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct IdempotencyKey {
@@ -810,6 +841,8 @@ async fn authorize_scoped_request(
                 .into_response();
         }
     };
+    let mut request = request;
+    request.extensions_mut().insert(AuditEventId(event_id));
     let response = authorize_scoped_request_inner(access, request, next, principal).await;
     if access
         .store
@@ -1404,6 +1437,7 @@ struct IssueEnrollment {
 
 async fn issue_enrollment(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Json(body): Json<IssueEnrollment>,
 ) -> Result<Response, ApiError> {
     if !(1..=MAX_ENROLLMENT_LIFETIME_SECONDS).contains(&body.expires_in_seconds) {
@@ -1414,6 +1448,11 @@ async fn issue_enrollment(
         }
         .into());
     }
+    vnet_core::validate_name(&body.network).map_err(|_| IdentityError::InvalidValue)?;
+    validate_audit_identity(&body.identity)?;
+    if body.prefixes.is_empty() {
+        return Err(IdentityError::EmptyPrefixes.into());
+    }
     let expires_at = unix_time_seconds()?
         .checked_add(body.expires_in_seconds as i64)
         .ok_or(ProtocolError {
@@ -1421,6 +1460,13 @@ async fn issue_enrollment(
             code: "invalid_enrollment_lifetime",
             message: "enrollment expiry is out of range",
         })?;
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::EnrollmentIssue,
+        Some(&body.network),
+        Some(&body.identity),
+    )?;
     let token = s
         .identity
         .as_ref()
@@ -1443,6 +1489,7 @@ struct EnrollNode {
 
 async fn enroll_node(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Json(body): Json<EnrollNode>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let identity_store = s
@@ -1450,9 +1497,25 @@ async fn enroll_node(
         .as_ref()
         .expect("identity routes require an identity store");
     let _authority_guard = s.lock_publication()?;
+    validate_audit_identity(&body.token)?;
+    validate_audit_identity(&body.tunnel_public_key)?;
     let network = identity_store.enrollment_network(&body.token)?;
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::EnrollmentConsume,
+        Some(&network),
+        None,
+    )?;
     let generations = authority::mark_network_dirty(&s.store, identity_store, &network)?;
     let node = identity_store.enroll(&body.token, &body.tunnel_public_key, unix_time_seconds()?)?;
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::EnrollmentConsume,
+        Some(&network),
+        Some(&node.identity),
+    )?;
     authority::publish_network(&s.store, identity_store, &network, &generations)?;
     Ok((
         StatusCode::CREATED,
@@ -1482,6 +1545,7 @@ struct SetIdentityEndpoint {
 
 async fn set_identity_endpoint(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Path(identity): Path<String>,
     Json(body): Json<SetIdentityEndpoint>,
 ) -> Result<StatusCode, ApiError> {
@@ -1489,6 +1553,18 @@ async fn set_identity_endpoint(
         .identity
         .as_ref()
         .expect("identity routes require an identity store");
+    validate_audit_identity(&identity)?;
+    let networks = match body.network.as_deref() {
+        Some(n) => vec![n.to_owned()],
+        None => identity_store.membership_networks(&identity)?,
+    };
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::MembershipEndpointSet,
+        networks.first().map(String::as_str),
+        Some(&identity),
+    )?;
     mutate_identity_authority(
         &s,
         || match body.network.clone() {
@@ -1508,6 +1584,7 @@ async fn set_identity_endpoint(
 
 async fn rotate_identity_key(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Path(identity): Path<String>,
     Json(body): Json<RotateIdentityKey>,
 ) -> Result<StatusCode, ApiError> {
@@ -1515,6 +1592,18 @@ async fn rotate_identity_key(
         .identity
         .as_ref()
         .expect("identity routes require an identity store");
+    validate_audit_identity(&identity)?;
+    let networks = match body.network.as_deref() {
+        Some(n) => vec![n.to_owned()],
+        None => identity_store.membership_networks(&identity)?,
+    };
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::MembershipKeyRotate,
+        networks.first().map(String::as_str),
+        Some(&identity),
+    )?;
     mutate_identity_authority(
         &s,
         || match body.network.clone() {
@@ -1535,12 +1624,22 @@ async fn rotate_identity_key(
 
 async fn revoke_identity(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Path(identity): Path<String>,
 ) -> Result<StatusCode, ApiError> {
     let identity_store = s
         .identity
         .as_ref()
         .expect("identity routes require an identity store");
+    validate_audit_identity(&identity)?;
+    let _networks = identity_store.membership_networks(&identity)?;
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::MembershipRevoke,
+        None,
+        Some(&identity),
+    )?;
     mutate_identity_authority(
         &s,
         || identity_store.membership_networks(&identity),
@@ -1568,8 +1667,16 @@ struct ReplaceAgentCredential {
 
 async fn provision_agent_credential(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Json(body): Json<ProvisionAgentCredential>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::AgentCredentialProvision,
+        Some(&body.network),
+        Some(&body.identity),
+    )?;
     let credential = s
         .identity
         .as_ref()
@@ -1587,8 +1694,16 @@ async fn provision_agent_credential(
 
 async fn replace_agent_credential(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Json(body): Json<ReplaceAgentCredential>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::AgentCredentialReplace,
+        Some(&body.network),
+        Some(&body.identity),
+    )?;
     let credential = s
         .identity
         .as_ref()
@@ -1608,8 +1723,16 @@ async fn replace_agent_credential(
 
 async fn revoke_agent_credential(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Path((network, identity)): Path<(String, String)>,
 ) -> Result<StatusCode, ApiError> {
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::AgentCredentialRevoke,
+        Some(&network),
+        Some(&identity),
+    )?;
     s.identity
         .as_ref()
         .expect("identity routes require an identity store")
@@ -1683,6 +1806,7 @@ async fn get_agent_endpoints(
 
 async fn set_agent_endpoints(
     State(s): State<ApiState>,
+    Extension(event): Extension<AuditEventId>,
     Path((network, identity)): Path<(String, String)>,
     Json(body): Json<SetAgentEndpoints>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1695,6 +1819,13 @@ async fn set_agent_endpoints(
     if !peers.iter().any(|peer| peer.identity == identity) {
         return Err(IdentityError::NodeNotFound(identity).into());
     }
+    audit_identity(
+        &s.store,
+        event,
+        IdentityAuditOperation::AgentEndpointAssignmentsSet,
+        Some(&network),
+        Some(&identity),
+    )?;
     s.store
         .set_agent_endpoints(&identity, &network, &body.endpoint_ids)?;
     let generations = current_authority_generations(&s.store, &network)?;
@@ -2742,6 +2873,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enrollment_issue_audit_records_validated_subject_without_token() {
+        let app = identity_router();
+        let issued = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/identity/enrollments"))
+                    .header(&X_REQUEST_ID, "audit-enrollment-issue")
+                    .body(Body::from(
+                        r#"{"network":"blue","identity":"node-a","prefixes":["10.20.0.0/24"],"expiresInSeconds":300}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issued.status(), StatusCode::CREATED);
+        let issued: serde_json::Value =
+            serde_json::from_slice(&to_bytes(issued.into_body(), 4096).await.unwrap()).unwrap();
+        let token = issued["token"].as_str().unwrap().to_owned();
+
+        let response = app
+            .oneshot(
+                authorized(Request::get("/v1/audit?limit=10"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let audit: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        let event = audit["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["requestId"] == "audit-enrollment-issue")
+            .unwrap();
+        assert_eq!(event["identityOperation"], "enrollment.issue");
+        assert_eq!(event["identityNetwork"], "blue");
+        assert_eq!(event["identity"], "node-a");
+        assert!(!serde_json::to_string(event).unwrap().contains(&token));
+    }
+
+    #[tokio::test]
     async fn authenticated_requests_larger_than_the_limit_are_rejected() {
         let response = test_router()
             .oneshot(
@@ -3150,6 +3324,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(endpoint.status(), StatusCode::NO_CONTENT);
+
+        let audit_response = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/audit?limit=100"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let audit: serde_json::Value = serde_json::from_slice(
+            &to_bytes(audit_response.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let serialized = audit.to_string();
+        for forbidden in [secret, KEY_A, KEY_B, "192.0.2.10:51820"] {
+            assert!(!serialized.contains(forbidden));
+        }
+        for target in [
+            "/v1/identity/enrollments",
+            "/v1/identity/enroll",
+            "/v1/identity/nodes/node-a/key",
+            "/v1/identity/nodes/node-a/endpoint",
+        ] {
+            let item = audit["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["target"] == target && item["responseStatus"] != 412)
+                .unwrap();
+            assert!(
+                item["identityOperation"].is_string(),
+                "missing operation for {target}"
+            );
+            assert_eq!(item["identity"], "node-a");
+        }
 
         let green = app.clone().oneshot(
             authorized(Request::post("/v1/identity/enrollments"))
