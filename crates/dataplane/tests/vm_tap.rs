@@ -243,8 +243,10 @@ fn datagram(source: IpAddr, target: IpAddr) -> Vec<u8> {
             header.extend(s.octets());
             header.extend(d.octets());
             let sum: u32 = header
-                .chunks_exact(2)
-                .map(|x| u32::from(u16::from_be_bytes([x[0], x[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&word| u32::from(u16::from_be_bytes(word)))
                 .sum();
             let sum = (sum & 0xffff) + (sum >> 16);
             header[10..12].copy_from_slice(&(!((sum + (sum >> 16)) as u16)).to_be_bytes());
