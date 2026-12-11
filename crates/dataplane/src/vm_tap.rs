@@ -3,9 +3,8 @@
 //! to the host IP stack. All routed traffic enters the network's router veth.
 //! Hosts using bridge netfilter must permit traffic between the TAP and its
 //! veth port in their host firewall. vNET leaves that policy under host control.
-//! A busy TAP fails reconciliation with network forwarding disabled. Stop the
-//! guest to release its queue, then run `vnet apply <network.toml>` with the
-//! desired configuration to restore network forwarding.
+//! Reconciliation leaves a verified existing TAP queue with its guest. Removal
+//! requires an unoccupied queue before any owned links can be deleted.
 use super::*;
 use serde_json::{Value, json};
 
@@ -166,9 +165,9 @@ fn port_vlan(port: &str) -> Result<bool, DataplaneError> {
     }
 }
 
-/// Claim the sole TAP queue during setup. A newly created TAP stays transient
-/// until it has an ownership alias, and an attached QEMU queue yields EBUSY.
-fn claim_tap(name: &str, create: bool) -> Result<fs::File, DataplaneError> {
+/// Create an exclusive, transient TAP. It disappears if setup fails before
+/// persistence is enabled, including a crash before the ownership alias is set.
+fn create_owned_tap(name: &str, owner: &str) -> Result<(), DataplaneError> {
     use std::os::unix::fs::OpenOptionsExt;
     let queue = fs::OpenOptions::new()
         .read(true)
@@ -182,19 +181,23 @@ fn claim_tap(name: &str, create: bool) -> Result<fs::File, DataplaneError> {
     for (slot, byte) in req.ifr_name.iter_mut().zip(name.bytes()) {
         *slot = byte as libc::c_char;
     }
-    let exclusive = if create { libc::IFF_TUN_EXCL } else { 0 };
     req.ifr_ifru.ifru_flags =
-        (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR | exclusive) as _;
+        (libc::IFF_TAP | libc::IFF_NO_PI | libc::IFF_VNET_HDR | libc::IFF_TUN_EXCL) as _;
     if unsafe { libc::ioctl(queue.as_raw_fd(), libc::TUNSETIFF, &mut req) } < 0 {
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() == Some(libc::EBUSY) {
-            return Err(invalid(format!(
-                "TAP {name} is busy; stop the attached guest and retry reconciliation"
-            )));
-        }
-        return Err(invalid(format!("claim TAP {name}: {error}")));
+        return Err(invalid(format!(
+            "create TAP {name}: {}",
+            io::Error::last_os_error()
+        )));
     }
-    Ok(queue)
+    checked("ip", &["link", "set", name, "alias", owner])?;
+    // SAFETY: TUNSETPERSIST takes an integer on an open tun/tap queue.
+    if unsafe { libc::ioctl(queue.as_raw_fd(), libc::TUNSETPERSIST, 1) } < 0 {
+        return Err(invalid(format!(
+            "persist TAP {name}: {}",
+            io::Error::last_os_error()
+        )));
+    }
+    Ok(())
 }
 
 // The inet prerouting hook checks routed IPv4/IPv6. ARP and other
@@ -322,17 +325,8 @@ pub(super) fn ensure_vm_tap_endpoint(
         )?;
         checked("ip", &["link", "set", &p.bridge, "alias", &p.owner])?;
     }
-    let queue = claim_tap(&p.tap, links.tap.is_none())?;
     if links.tap.is_none() {
-        checked("ip", &["link", "set", &p.tap, "alias", &p.owner])?;
-        // SAFETY: TUNSETPERSIST takes an integer on an open tun/tap queue.
-        if unsafe { libc::ioctl(queue.as_raw_fd(), libc::TUNSETPERSIST, 1) } < 0 {
-            return Err(invalid(format!(
-                "persist TAP {}: {}",
-                p.tap,
-                io::Error::last_os_error()
-            )));
-        }
+        create_owned_tap(&p.tap, &p.owner)?;
     }
     if links.peer.is_none() {
         checked(

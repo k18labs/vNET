@@ -146,14 +146,28 @@ fn vm_tap_isolated_path_and_restart() {
     );
     let busy = tap_queue(tap_name);
     assert!(writer.remove_endpoint(&endpoint).is_err());
-    assert!(
-        writer.reconcile(&config, endpoints).is_err(),
-        "reconcile must refuse an attached TAP queue"
+    let other = Endpoint {
+        id: format!("{}-other", endpoint.id),
+        name: "guest2".into(),
+        address: "10.211.1.3".parse().unwrap(),
+        mac: Some("52:54:00:01:02:04".into()),
+        ..endpoint.clone()
+    };
+    let both = [endpoint.clone(), other.clone()];
+    writer.reconcile(&config, &both).unwrap();
+    assert!(writer.endpoints_ready(&both).unwrap());
+    assert_eq!(
+        writer.vm_tap_info(&config, &endpoint).unwrap().tap_name,
+        tap_name
     );
     assert!(
-        writer.vm_tap_info(&config, &endpoint).is_err(),
-        "forwarding must be enabled before reporting a ready TAP"
+        writer.remove_endpoint(&endpoint).is_err(),
+        "the guest still holds its original queue"
     );
+    writer
+        .reconcile_with_removals(&config, endpoints, std::slice::from_ref(&other))
+        .unwrap();
+    writer.vm_tap_info(&config, &endpoint).unwrap();
     drop(busy);
     writer.reconcile(&config, endpoints).unwrap();
     let info = writer.vm_tap_info(&config, &endpoint).unwrap();
