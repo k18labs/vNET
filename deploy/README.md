@@ -105,10 +105,13 @@ endpoint and that the node can reach the controller's mTLS API.
 
 Install and enable `vnet-suspend-guard.service` on remote agent hosts. The
 Debian package enables it during installation. Before systemd sleep, the guard
-stops an active `vnet-agent.service` and requires a clean exit after lease gate
-closure. If preparation fails, systemd rejects the sleep request. After wake,
-the guard starts the agent only if it was active before sleep, and forwarding
-stays closed until the agent applies a fresh authenticated controller grant.
+blocks starts of `vnet-agent.service`, stops it if active, and checks the kernel
+lease gates in all live vNET router namespaces. If an agent stop or gate check
+fails, systemd rejects sleep. Recover by starting the agent and retrying sleep
+so the guard can verify a clean stop. After wake, the guard starts the agent
+only if it was active before sleep, and forwarding stays closed until the agent
+applies a fresh authenticated controller grant. Run the remote agent through
+the supplied systemd unit so the guard can inhibit starts during sleep.
 Direct writes to `/sys/power/state`, `rtcwake -m mem`, and other sleep paths that bypass systemd's `sleep.target` are unsupported.
 
 ```sh

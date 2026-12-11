@@ -96,6 +96,8 @@ pub struct VmTapInfo {
 #[cfg(target_os = "linux")]
 mod authority;
 #[cfg(target_os = "linux")]
+pub use authority::verify_system_sleep_fenced;
+#[cfg(target_os = "linux")]
 pub use authority::{LeaseGateState, RemoteNetworkWriter};
 
 /// Serializes one network's desired-state snapshot, dataplane mutation and acknowledgment.

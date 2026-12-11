@@ -26,6 +26,9 @@ struct Args {
     /// Reconcile all current state once and exit.
     #[arg(long)]
     once: bool,
+    /// Verify that no vNET remote lease gate is open before system sleep.
+    #[arg(long, hide = true)]
+    verify_suspend_fence: bool,
     /// HTTPS base URL of the controller's mTLS agent API.
     #[arg(long, env = "VNET_REMOTE_CONTROLLER_URL")]
     remote_controller_url: Option<String>,
@@ -72,6 +75,13 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     #[cfg(feature = "memguard")]
     memguard_runtime::initialize()?;
+    if args.verify_suspend_fence {
+        #[cfg(target_os = "linux")]
+        return vnet_dataplane::verify_system_sleep_fenced()
+            .context("cannot verify system sleep fence");
+        #[cfg(not(target_os = "linux"))]
+        bail!("system sleep fence inspection requires Linux networking support");
+    }
     let remote_values = [
         args.remote_controller_url.is_some(),
         args.remote_controller_id.is_some(),

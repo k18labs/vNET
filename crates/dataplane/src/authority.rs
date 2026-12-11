@@ -419,6 +419,93 @@ pub struct LeaseGateState {
     pub open_ipv6: bool,
 }
 
+/// Confirm that every live vNET remote router has an intact, empty lease gate.
+/// The caller must keep the managed agent stopped until system sleep ends.
+#[cfg(target_os = "linux")]
+pub fn verify_system_sleep_fenced() -> Result<(), DataplaneError> {
+    let namespaces = match fs::read_dir("/run/netns") {
+        Ok(namespaces) => namespaces,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    for namespace in namespaces {
+        let name = namespace?.file_name();
+        if name.as_encoded_bytes().starts_with(b"vnet-r-") {
+            let router = name.to_str().ok_or_else(|| {
+                DataplaneError::Authority("cannot read vNET router namespace name".into())
+            })?;
+            verify_router_fenced(router)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn verify_router_fenced(router: &str) -> Result<(), DataplaneError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let owner_directory = Path::new(OWNER_DIRECTORY);
+    let owner = match fs::symlink_metadata(owner_directory) {
+        Ok(metadata) if metadata.mode() & 0o7777 == 0o700 => {
+            if !secure_owner_directory(false)? {
+                return Err(DataplaneError::Authority(
+                    "cannot verify remote router ownership directory".into(),
+                ));
+            }
+            read_owner_marker(&owner_directory.join(format!("{router}.json")))?
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+        Ok(_) => {
+            return Err(DataplaneError::Authority(
+                "untrusted remote router ownership directory".into(),
+            ));
+        }
+    };
+
+    let Some(owner) = owner else {
+        let tables =
+            super::linux::checked("ip", &["netns", "exec", router, "nft", "list", "tables"])?;
+        if String::from_utf8_lossy(&tables.stdout)
+            .lines()
+            .any(|table| table.trim() == "table inet vnet_lease")
+        {
+            return Err(DataplaneError::Authority(format!(
+                "remote router {router} has a lease gate but no owner"
+            )));
+        }
+        return Ok(());
+    };
+
+    if super::linux::router_namespace_name(&owner.network) != router {
+        return Err(DataplaneError::Authority(format!(
+            "remote router {router} has an invalid owner"
+        )));
+    }
+    let _lock = super::linux::network_writer_lock(&owner.network)?;
+    if read_owner(&owner.network)?.as_ref() != Some(&owner) {
+        return Err(DataplaneError::Authority(format!(
+            "remote router {router} changed ownership during sleep preparation"
+        )));
+    }
+    let rules = lease_guard_rules(router)?;
+    let empty_map = rules
+        .split_once("map active_family {")
+        .and_then(|(_, tail)| tail.split_once('}'))
+        .is_some_and(|(map, _)| {
+            map.lines()
+                .map(|line| line.trim().trim_end_matches(';'))
+                .filter(|line| !line.is_empty())
+                .eq(["type nf_proto : verdict", "flags timeout"])
+        });
+    if !guard_structure_valid(&rules) || !empty_map {
+        return Err(DataplaneError::Authority(format!(
+            "remote router {router} does not have a verified closed lease gate"
+        )));
+    }
+    Ok(())
+}
+
 pub(crate) fn ensure_local_allowed(network: &str) -> Result<(), DataplaneError> {
     #[cfg(target_os = "linux")]
     {
@@ -498,13 +585,23 @@ fn marker_path(network: &str) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn read_owner(network: &str) -> Result<Option<Owner>, DataplaneError> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
     if !secure_owner_directory(false)? {
         return Ok(None);
     }
-    let path = marker_path(network);
-    match fs::symlink_metadata(&path) {
+    let owner = read_owner_marker(&marker_path(network))?;
+    if owner.as_ref().is_some_and(|owner| owner.network != network) {
+        return Err(DataplaneError::Authority(
+            "remote router ownership marker has the wrong network".into(),
+        ));
+    }
+    Ok(owner)
+}
+
+#[cfg(target_os = "linux")]
+fn read_owner_marker(path: &Path) -> Result<Option<Owner>, DataplaneError> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
         Ok(metadata)
@@ -519,7 +616,7 @@ fn read_owner(network: &str) -> Result<Option<Owner>, DataplaneError> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)?;
+        .open(path)?;
     if file.metadata()?.len() > 4096 {
         return Err(DataplaneError::Authority(
             "remote router ownership marker is oversized".into(),
@@ -529,11 +626,6 @@ fn read_owner(network: &str) -> Result<Option<Owner>, DataplaneError> {
     file.take(4097).read_to_end(&mut bytes)?;
     let owner: Owner = serde_json::from_slice(&bytes)
         .map_err(|error| DataplaneError::Authority(error.to_string()))?;
-    if owner.network != network {
-        return Err(DataplaneError::Authority(
-            "remote router ownership marker has the wrong network".into(),
-        ));
-    }
     validate_identity(&owner.network, &owner.controller, &owner.node)?;
     Ok(Some(owner))
 }
@@ -663,20 +755,7 @@ fn inspect_guard(router: &str) -> Result<LeaseGateState, DataplaneError> {
 fn inspect_guard_expiry(
     router: &str,
 ) -> Result<(LeaseGateState, (Duration, Duration)), DataplaneError> {
-    let output = super::linux::checked(
-        "ip",
-        &[
-            "netns",
-            "exec",
-            router,
-            "nft",
-            "list",
-            "table",
-            "inet",
-            "vnet_lease",
-        ],
-    )?;
-    let rules = String::from_utf8_lossy(&output.stdout);
+    let rules = lease_guard_rules(router)?;
     let installed = guard_structure_valid(&rules);
     if !installed {
         return Ok((
@@ -712,6 +791,23 @@ fn inspect_guard_expiry(
             (None, None) => (Duration::ZERO, Duration::ZERO),
         },
     ))
+}
+
+fn lease_guard_rules(router: &str) -> Result<String, DataplaneError> {
+    let output = super::linux::checked(
+        "ip",
+        &[
+            "netns",
+            "exec",
+            router,
+            "nft",
+            "list",
+            "table",
+            "inet",
+            "vnet_lease",
+        ],
+    )?;
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn timed_accept(entries: &str, family: &str) -> Option<(Duration, Duration)> {
@@ -891,6 +987,29 @@ mod tests {
         writer.close().unwrap();
         let gate = writer.inspect().unwrap();
         assert!(gate.installed && !gate.open_ipv4 && !gate.open_ipv6);
+    }
+
+    #[test]
+    #[ignore = "requires root, a network namespace, and nftables"]
+    fn suspend_fence_readback_requires_an_owned_closed_gate() {
+        let fixture = TestRouter::new("vnet-sleep-verify");
+        let writer = RemoteNetworkWriter::claim(&fixture.network, "controller", "node").unwrap();
+        drop(writer);
+        verify_router_fenced(&fixture.router).unwrap();
+
+        let writer = RemoteNetworkWriter::acquire(&fixture.network, "controller", "node").unwrap();
+        writer.arm(Duration::from_secs(30)).unwrap();
+        drop(writer);
+        assert!(verify_router_fenced(&fixture.router).is_err());
+        let writer = RemoteNetworkWriter::acquire(&fixture.network, "controller", "node").unwrap();
+        assert!(writer.inspect().unwrap().open_ipv4);
+        assert!(writer.inspect().unwrap().open_ipv6);
+        writer.close().unwrap();
+        drop(writer);
+        verify_router_fenced(&fixture.router).unwrap();
+
+        fs::remove_file(marker_path(&fixture.network)).unwrap();
+        assert!(verify_router_fenced(&fixture.router).is_err());
     }
 
     #[test]

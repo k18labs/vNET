@@ -3,6 +3,7 @@ Description=vNET local dataplane reconciliation agent
 After=network-online.target vnetd.service
 Wants=network-online.target
 RequiresMountsFor=/var/lib/vnet
+ConditionPathExists=!/run/vnet/suspend-agent-block-start
 
 [Service]
 Type=simple

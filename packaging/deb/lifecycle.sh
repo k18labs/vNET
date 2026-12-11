@@ -62,6 +62,15 @@ STUB
 
     # Substitute the systemd bus at its CLI boundary in this systemd-free container.
     test ! -e /usr/bin/systemctl
+    mv /usr/sbin/vnet-agent /usr/sbin/vnet-agent.real
+    cat >/usr/sbin/vnet-agent <<"STUB"
+#!/bin/sh
+set -eu
+test "$*" = --verify-suspend-fence
+test -f /run/vnet/suspend-agent-block-start
+test ! -e /tmp/vnet-gate-open
+STUB
+    chmod 0755 /usr/sbin/vnet-agent
     cat >/usr/bin/systemctl <<"STUB"
 #!/bin/sh
 set -eu
@@ -76,6 +85,7 @@ case "$*" in
         cp /tmp/vnet-agent-stopped "$state"
         ;;
     "start vnet-agent.service")
+        if [ -e /run/vnet/suspend-agent-block-start ]; then exit 0; fi
         test ! -e /tmp/vnet-start-fails
         if [ -e /tmp/vnet-start-skipped ]; then exit 0; fi
         printf "ActiveState=active\nResult=success\nExecMainCode=0\nExecMainStatus=0\n" >"$state"
@@ -105,6 +115,8 @@ STUB
     "$guard" prepare
     cmp "$agent_state" "$stopped"
     test "$(stat -c %a:%U:%G "$marker")" = "600:root:root"
+    systemctl start vnet-agent.service
+    cmp "$agent_state" "$stopped"
     touch /tmp/vnet-start-fails
     if "$guard" resume; then exit 1; fi
     test -f "$marker"
@@ -126,6 +138,8 @@ STUB
     if "$guard" prepare; then exit 1; fi
     test ! -e "$marker"
     if "$guard" prepare; then exit 1; fi
+    printf "ActiveState=inactive\nResult=success\nExecMainCode=0\nExecMainStatus=0\n" >"$agent_state"
+    if "$guard" prepare; then exit 1; fi
 
     cp /tmp/vnet-agent-active "$agent_state"
     printf "ActiveState=inactive\nResult=success\nExecMainCode=2\nExecMainStatus=15\n" >"$stopped"
@@ -136,6 +150,11 @@ STUB
     # after a later suspend attempt.
     printf "ActiveState=inactive\nResult=success\nExecMainCode=1\nExecMainStatus=0\n" >"$stopped"
     cp /tmp/vnet-agent-active "$agent_state"
+    touch /tmp/vnet-gate-open
+    if "$guard" prepare; then exit 1; fi
+    cmp "$agent_state" "$stopped"
+    rm /tmp/vnet-gate-open
+    cp /tmp/vnet-agent-active "$agent_state"
     "$guard" prepare
     "$guard" prepare
     "$guard" resume
@@ -143,6 +162,7 @@ STUB
     test ! -e "$marker"
 
     rm /usr/bin/systemctl
+    mv /usr/sbin/vnet-agent.real /usr/sbin/vnet-agent
     dpkg --remove vnet
     grep -q "^invoke stop vnet-suspend-guard.service$" /tmp/vnet-service.log
     grep -q "^invoke stop vnet-agent.service vnetd.service$" /tmp/vnet-service.log
