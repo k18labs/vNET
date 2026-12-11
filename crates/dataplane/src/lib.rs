@@ -1590,13 +1590,59 @@ mod linux {
         let peer = peer_if(endpoint);
         let rif = router_if(endpoint);
         let ens = endpoint_name(endpoint);
+        let alias = native_link_alias(endpoint);
+        // Recover veth pairs left under their staging names by an older
+        // reconcile that stopped after moving one or both ends. Match both
+        // kernel indexes and the veth kind before deleting anything.
+        if veth_pair_exists(Some(router), &host, Some(&ens), &peer)?
+            || veth_pair_exists(Some(router), &host, None, &peer)?
+        {
+            remove_link(Some(router), &host)?;
+        }
         let router_link = link_exists(Some(router), &rif);
         let endpoint_link = link_exists(Some(&ens), "eth0");
         let host_link = link_exists(None, &host);
+        if router_link
+            && endpoint_link
+            && !veth_pair_exists(Some(router), &rif, Some(&ens), "eth0")?
+        {
+            return Err(DataplaneError::InvalidEndpoint(format!(
+                "router and endpoint interfaces for {} are not a veth pair",
+                endpoint.name
+            )));
+        }
         if router_link != endpoint_link || host_link {
             // A process may stop between veth creation and moving both ends to
-            // their namespaces. Discard the partial pair so a later revision
-            // can recreate it from the persisted desired state.
+            // their namespaces. Only remove links in the managed namespaces
+            // when they are veth devices; a deterministic-name collision must
+            // leave the unrelated device untouched.
+            let router_owned = link_is_veth(Some(router), &rif)?
+                && (link_alias_matches(Some(router), &rif, &alias)?
+                    || veth_pair_exists(Some(router), &rif, Some(&ens), "eth0")?
+                    || veth_pair_exists(Some(router), &rif, Some(&ens), &peer)?
+                    || veth_pair_exists(Some(router), &rif, None, &peer)?);
+            if router_link && !router_owned {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "router interface {rif} is not owned by endpoint {}",
+                    endpoint.name
+                )));
+            }
+            let endpoint_owned = link_is_veth(Some(&ens), "eth0")?
+                && (link_alias_matches(Some(&ens), "eth0", &alias)?
+                    || veth_pair_exists(Some(&ens), "eth0", Some(router), &rif)?
+                    || veth_pair_exists(Some(&ens), "eth0", Some(router), &host)?
+                    || veth_pair_exists(Some(&ens), "eth0", None, &host)?);
+            if endpoint_link && !endpoint_owned {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "endpoint interface eth0 for {} is not owned by vNET",
+                    endpoint.name
+                )));
+            }
+            if host_link && !veth_pair_exists(None, &host, None, &peer)? {
+                return Err(DataplaneError::InvalidEndpoint(format!(
+                    "host interface {host} is not an owned veth pair"
+                )));
+            }
             remove_link(Some(&ens), "eth0")?;
             remove_link(Some(router), &rif)?;
             remove_link(None, &host)?;
@@ -1606,6 +1652,8 @@ mod linux {
                 "ip",
                 &["link", "add", &host, "type", "veth", "peer", "name", &peer],
             )?;
+            checked("ip", &["link", "set", "dev", &host, "alias", &alias])?;
+            checked("ip", &["link", "set", "dev", &peer, "alias", &alias])?;
             checked("ip", &["link", "set", &host, "netns", router])?;
             checked("ip", &["link", "set", &peer, "netns", &ens])?;
             checked("ip", &["-n", router, "link", "set", &host, "name", &rif])?;
@@ -2310,6 +2358,107 @@ mod linux {
         #[serde(alias = "link_index")]
         iflink: Option<u32>,
         flags: Option<Vec<String>>,
+        linkinfo: Option<LinkKind>,
+        ifalias: Option<String>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct LinkKind {
+        info_kind: Option<String>,
+    }
+
+    fn inspect_link(
+        namespace: Option<&str>,
+        name: &str,
+    ) -> Result<Option<LinkInfo>, DataplaneError> {
+        let mut command = network_command("ip");
+        command.args(["-d", "-j"]);
+        if let Some(namespace) = namespace {
+            command.args(["-n", namespace]);
+        }
+        let output = command.args(["link", "show", "dev", name]).output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("does not exist") || stderr.contains("Cannot find device") {
+                return Ok(None);
+            }
+            return Err(DataplaneError::Command {
+                program: "ip".into(),
+                arguments: format!("-d -j link show dev {name}"),
+                code: output.status.code(),
+                stderr: stderr.trim().into(),
+            });
+        }
+        let mut links: Vec<LinkInfo> = serde_json::from_slice(&output.stdout).map_err(|e| {
+            DataplaneError::InvalidEndpoint(format!("cannot inspect interface {name}: {e}"))
+        })?;
+        if links.len() != 1 || links[0].ifname != name {
+            return Err(DataplaneError::InvalidEndpoint(format!(
+                "unexpected interface inventory for {name}"
+            )));
+        }
+        Ok(links.pop())
+    }
+
+    fn link_is_veth(namespace: Option<&str>, name: &str) -> Result<bool, DataplaneError> {
+        Ok(inspect_link(namespace, name)?
+            .and_then(|link| link.linkinfo)
+            .and_then(|kind| kind.info_kind)
+            .as_deref()
+            == Some("veth"))
+    }
+
+    fn link_alias_matches(
+        namespace: Option<&str>,
+        name: &str,
+        expected_alias: &str,
+    ) -> Result<bool, DataplaneError> {
+        Ok(inspect_link(namespace, name)?
+            .is_some_and(|link| link.ifalias.as_deref() == Some(expected_alias)))
+    }
+
+    fn native_link_alias(endpoint: &Endpoint) -> String {
+        format!(
+            "vnet:endpoint:{:016x}",
+            hash(&[&endpoint.network, &endpoint.name])
+        )
+    }
+
+    fn link_infos_are_veth_peers(first: &LinkInfo, second: &LinkInfo) -> bool {
+        if first
+            .linkinfo
+            .as_ref()
+            .and_then(|kind| kind.info_kind.as_deref())
+            != Some("veth")
+            || second
+                .linkinfo
+                .as_ref()
+                .and_then(|kind| kind.info_kind.as_deref())
+                != Some("veth")
+        {
+            return false;
+        }
+        match (first.ifindex, first.iflink, second.ifindex, second.iflink) {
+            (Some(first_index), Some(first_link), Some(second_index), Some(second_link)) => {
+                first_link == second_index && second_link == first_index
+            }
+            _ => false,
+        }
+    }
+
+    fn veth_pair_exists(
+        first_namespace: Option<&str>,
+        first_name: &str,
+        second_namespace: Option<&str>,
+        second_name: &str,
+    ) -> Result<bool, DataplaneError> {
+        let Some(first) = inspect_link(first_namespace, first_name)? else {
+            return Ok(false);
+        };
+        let Some(second) = inspect_link(second_namespace, second_name)? else {
+            return Ok(false);
+        };
+        Ok(link_infos_are_veth_peers(&first, &second))
     }
 
     fn namespace_links(namespace: &str) -> Result<Vec<LinkInfo>, DataplaneError> {
@@ -3205,6 +3354,33 @@ exec "$@""#,
         }
 
         #[test]
+        fn veth_ownership_requires_kind_and_all_mutual_kernel_indexes() {
+            let first: LinkInfo = serde_json::from_str(
+                r#"{"ifname":"h123","ifindex":4,"iflink":5,"linkinfo":{"info_kind":"veth"}}"#,
+            )
+            .unwrap();
+            let second: LinkInfo = serde_json::from_str(
+                r#"{"ifname":"p123","ifindex":5,"iflink":4,"linkinfo":{"info_kind":"veth"}}"#,
+            )
+            .unwrap();
+            assert!(link_infos_are_veth_peers(&first, &second));
+
+            let missing_indexes: LinkInfo =
+                serde_json::from_str(r#"{"ifname":"p123","linkinfo":{"info_kind":"veth"}}"#)
+                    .unwrap();
+            assert!(!link_infos_are_veth_peers(
+                &missing_indexes,
+                &missing_indexes
+            ));
+
+            let not_a_veth: LinkInfo = serde_json::from_str(
+                r#"{"ifname":"p123","ifindex":5,"iflink":4,"linkinfo":{"info_kind":"dummy"}}"#,
+            )
+            .unwrap();
+            assert!(!link_infos_are_veth_peers(&first, &not_a_veth));
+        }
+
+        #[test]
         fn endpoint_address_health_requires_workload_and_transit_addresses() {
             let (_, endpoint) = fixture("address-health".into());
             let (_, transit, transit_prefix) = transit_pair(&endpoint).unwrap();
@@ -3705,6 +3881,133 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
                 repaired,
                 "partial veth state was not repaired: {recovery:?}"
             );
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn linux_backend_recovers_veth_ends_moved_before_rename_after_restart() {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            for (case, move_peer_to_endpoint) in [false, true].into_iter().enumerate() {
+                let network = format!("staged-link-recovery-{nonce:x}-{case}");
+                let (config, endpoint) = fixture(network.clone());
+                let router = router_namespace_name(&network);
+                let rif = router_if(&endpoint);
+                let host = host_if(&endpoint);
+                let peer = peer_if(&endpoint);
+                let ens = endpoint_name(&endpoint);
+
+                reconcile(&config, std::slice::from_ref(&endpoint)).unwrap();
+                checked("ip", &["-n", &router, "link", "del", "dev", &rif]).unwrap();
+                checked(
+                    "ip",
+                    &["link", "add", &host, "type", "veth", "peer", "name", &peer],
+                )
+                .unwrap();
+                checked("ip", &["link", "set", &host, "netns", &router]).unwrap();
+                if move_peer_to_endpoint {
+                    checked("ip", &["link", "set", &peer, "netns", &ens]).unwrap();
+                }
+
+                let recovery = reconcile(&config, std::slice::from_ref(&endpoint));
+                let staged_router = link_exists(Some(&router), &host);
+                let staged_endpoint = link_exists(Some(&ens), &peer);
+                let writer = NetworkWriter::acquire(&network).unwrap();
+                let ready = writer
+                    .endpoints_ready(std::slice::from_ref(&endpoint))
+                    .unwrap();
+                drop(writer);
+
+                // Keep this ignored integration test safe to rerun after a failure.
+                let _ = remove_link(Some(&router), &host);
+                let _ = remove_link(Some(&ens), &peer);
+                let _ = remove_link(None, &host);
+                let _ = remove_link(None, &peer);
+                remove_network(&network, std::slice::from_ref(&endpoint)).unwrap();
+
+                assert!(
+                    recovery.is_ok(),
+                    "staged veth recovery failed: {recovery:?}"
+                );
+                assert!(!staged_router, "staged router veth end was left behind");
+                assert!(!staged_endpoint, "staged endpoint veth end was left behind");
+                assert!(ready, "recovered final veth pair was not ready");
+            }
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn linux_backend_preserves_an_unowned_staging_interface_name() {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let network = format!("staged-link-collision-{nonce:x}");
+            let (config, endpoint) = fixture(network.clone());
+            let router = router_namespace_name(&network);
+            let rif = router_if(&endpoint);
+            let host = host_if(&endpoint);
+
+            reconcile(&config, std::slice::from_ref(&endpoint)).unwrap();
+            checked("ip", &["-n", &router, "link", "del", "dev", &rif]).unwrap();
+            checked("ip", &["link", "add", &host, "type", "dummy"]).unwrap();
+
+            let recovery = reconcile(&config, std::slice::from_ref(&endpoint));
+            let collision_survived = link_exists(None, &host);
+            let _ = remove_link(None, &host);
+            remove_network(&network, std::slice::from_ref(&endpoint)).unwrap();
+
+            assert!(collision_survived, "recovery deleted an unowned interface");
+            assert!(recovery.is_err(), "recovery accepted an unowned interface");
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, and nftables"]
+        fn linux_backend_preserves_an_unowned_veth_at_the_router_interface_name() {
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let network = format!("router-link-collision-{nonce:x}");
+            let (config, endpoint) = fixture(network.clone());
+            let router = router_namespace_name(&network);
+            let rif = router_if(&endpoint);
+            let foreign_host = format!("f{:012x}", nonce & 0x0000_ffff_ffff_ffff);
+            let foreign_peer = format!("g{:012x}", nonce & 0x0000_ffff_ffff_ffff);
+
+            reconcile(&config, std::slice::from_ref(&endpoint)).unwrap();
+            checked("ip", &["-n", &router, "link", "del", "dev", &rif]).unwrap();
+            checked(
+                "ip",
+                &[
+                    "link",
+                    "add",
+                    &foreign_host,
+                    "type",
+                    "veth",
+                    "peer",
+                    "name",
+                    &foreign_peer,
+                ],
+            )
+            .unwrap();
+            checked("ip", &["link", "set", &foreign_host, "netns", &router]).unwrap();
+            checked(
+                "ip",
+                &["-n", &router, "link", "set", &foreign_host, "name", &rif],
+            )
+            .unwrap();
+
+            let recovery = reconcile(&config, std::slice::from_ref(&endpoint));
+            let collision_survived = link_exists(None, &foreign_peer);
+            let _ = remove_link(Some(&router), &rif);
+            let _ = remove_link(None, &foreign_peer);
+            remove_network(&network, std::slice::from_ref(&endpoint)).unwrap();
+
+            assert!(collision_survived, "recovery deleted an unowned veth pair");
+            assert!(recovery.is_err(), "recovery accepted an unowned veth pair");
         }
 
         #[test]
