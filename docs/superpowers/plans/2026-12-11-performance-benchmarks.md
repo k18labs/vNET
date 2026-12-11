@@ -19,6 +19,7 @@
 - Do not add CI performance thresholds or production behavior changes.
 - Keep IPv4 and IPv6 results distinct where the scenario supports both.
 - Report traffic throughput, packet rate when available, RTT latency percentiles, CPU, and declared test conditions; do not compare encrypted traffic to an unencrypted baseline without labeling it.
+- Traffic output records iperf3 host/remote CPU utilization when available and explicitly marks unavailable packet-rate metrics.
 - Endpoint creation target measures request acceptance through enforced readiness; CLI startup latency is a separate metric.
 
 ## Review Focus
@@ -42,11 +43,11 @@
 - `summarize(samples: list[float]) -> dict` returns count, min, median, p95, max, and arithmetic mean.
 - `write_result(path: str, scenario: dict, samples: list[dict], summary: dict) -> None` writes deterministic versioned JSON with host and scenario metadata.
 
-- [ ] **Step 1: Write failing tests** for percentile boundary behavior, empty/non-finite samples, required schema fields, and valid JSON serialization.
-- [ ] **Step 2: Run the focused tests** and confirm missing shared helpers fail.
-- [ ] **Step 3: Implement shared helpers** using only the Python standard library; use nearest-rank p95 consistently with the endpoint benchmark.
-- [ ] **Step 4: Run focused tests** and confirm the helpers produce schema version 1.
-- [ ] **Step 5: Commit shared result support.**
+- [x] **Step 1: Write failing tests** for percentile boundary behavior, empty/non-finite samples, required schema fields, and valid JSON serialization.
+- [x] **Step 2: Run the focused tests** and confirm missing shared helpers fail.
+- [x] **Step 3: Implement shared helpers** using only the Python standard library; use nearest-rank p95 consistently with the endpoint benchmark.
+- [x] **Step 4: Run focused tests** and confirm the helpers produce schema version 1. `python -m unittest discover -s benchmarks -p 'test_*.py' -v` — 5 passed.
+- [x] **Step 5: Commit shared result support.** `74c31a8`
 
 ### Task 2: Benchmark native routing versus vNET local routing
 
@@ -63,9 +64,10 @@
 
 - [ ] **Step 1: Write failing parser tests** for TCP and UDP JSON, malformed output, missing intervals, unit conversion, and RTT loss/percentiles.
 - [ ] **Step 2: Run the parser tests** and confirm failures identify absent validation.
-- [ ] **Step 3: Implement iperf and ping parsers and routing harness** with fixed defaults (MTU 1500, warmup 5 seconds, throughput measurement 30 seconds, 100 RTT probes, one TCP flow); allow explicit overrides and record them. Run baseline then vNET on the same host/kernel and calculate throughput ratio.
-- [ ] **Step 4: Run shell syntax and parser tests**; run one short root Linux smoke scenario when the environment supports namespaces.
-- [ ] **Step 5: Commit routing benchmark.**
+- [x] **Step 3: Implement iperf and ping parsers** with validation for aggregate and per-stream throughput, retransmit/loss counts, CPU utilization, RTT percentiles, sub-millisecond upper bounds, and sample-count consistency. Packet-rate absence is represented by `packets_per_second_status`.
+- [ ] **Step 4: Implement routing harness and run focused parser tests** with fixed defaults (MTU 1500, warmup 5 seconds, throughput measurement 30 seconds, 100 RTT probes, one TCP flow); allow explicit overrides and record them. Run baseline then vNET on the same host/kernel and calculate throughput ratio.
+- [ ] **Step 5: Run shell syntax and parser tests**; run one short root Linux smoke scenario when the environment supports namespaces.
+- [ ] **Step 6: Commit routing benchmark.**
 
 ### Task 3: Measure encrypted overlay and gateway datapaths
 

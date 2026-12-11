@@ -28,6 +28,8 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(metadata["schema_version"], 1)
         for key in ("timestamp_utc", "os", "kernel", "cpu", "virtualization", "tools"):
             self.assertIn(key, metadata)
+        self.assertIn(metadata["virtualization"]["status"], ("unknown", "virtualized"))
+        self.assertFalse(metadata["virtualization"]["native_hardware_confirmed"])
 
     def test_writes_versioned_json_result(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -38,6 +40,14 @@ class ResultTests(unittest.TestCase):
         self.assertEqual(payload["scenario"]["name"], "routing")
         self.assertEqual(payload["samples"][0]["mbps"], 10)
         self.assertEqual(payload["summary"]["count"], 1)
+
+    def test_rejects_non_json_metrics_without_changing_existing_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            path.write_text("previous result", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                write_result(path, {"name": "routing"}, [], {"bad": math.inf})
+            self.assertEqual(path.read_text(encoding="utf-8"), "previous result")
 
 
 if __name__ == "__main__":

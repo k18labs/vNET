@@ -55,7 +55,11 @@ def _virtualization() -> dict[str, Any]:
             indicators.append(product)
     except OSError:
         pass
-    return {"virtualized": bool(indicators), "indicators": indicators}
+    return {
+        "status": "virtualized" if indicators else "unknown",
+        "indicators": indicators,
+        "native_hardware_confirmed": False,
+    }
 
 
 def host_metadata() -> dict[str, Any]:
