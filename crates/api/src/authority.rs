@@ -303,7 +303,10 @@ fn withdrawn_payload(endpoints: &[Endpoint]) -> Result<serde_json::Value, Author
 mod tests {
     use super::*;
     use ipnet::IpNet;
-    use std::str::FromStr;
+    use std::{
+        str::FromStr,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
     const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
@@ -625,6 +628,80 @@ mod tests {
         assert_eq!(payload("node-a")["removedEndpoints"][0]["id"], a.id);
         drop(store);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn revocation_recovers_after_both_persistent_stores_reopen() {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir();
+        let controller_path = root.join(format!(
+            "vnet-authority-restart-controller-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let identity_path = root.join(format!(
+            "vnet-authority-restart-identity-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+
+        let store = Store::open(&controller_path).unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        store.apply(&config()).unwrap();
+        let identity = IdentityStore::open(&identity_path).unwrap();
+        add_member(&identity, "node-a", KEY_A, "10.1.0.0/24");
+        add_member(&identity, "node-b", KEY_B, "10.2.0.0/24");
+        let endpoint = store.create_endpoint("blue", "workloads", "api").unwrap();
+        store
+            .set_agent_endpoints("node-a", "blue", std::slice::from_ref(&endpoint.id))
+            .unwrap();
+        recover_all(&store, &identity).unwrap();
+
+        // Simulate a process crash after the source database commits but before
+        // the new authority snapshots are published.
+        mark_network_dirty(&store, &identity, "blue").unwrap();
+        identity.revoke("node-a").unwrap();
+        drop(identity);
+        drop(store);
+
+        let store = Store::open(&controller_path).unwrap();
+        let identity = IdentityStore::open(&identity_path).unwrap();
+        recover_all(&store, &identity).unwrap();
+
+        let retired = store.current_authority("node-a", "blue").unwrap().unwrap();
+        let retired_payload: serde_json::Value = serde_json::from_str(&retired.payload).unwrap();
+        assert_eq!(retired_payload["state"], "withdrawn");
+        assert_eq!(retired_payload["endpoints"][0]["id"], endpoint.id);
+
+        let remaining = store.current_authority("node-b", "blue").unwrap().unwrap();
+        let remaining_payload: serde_json::Value =
+            serde_json::from_str(&remaining.payload).unwrap();
+        assert!(remaining_payload["peers"].as_array().unwrap().is_empty());
+
+        let recovered_revisions = (retired.revision, remaining.revision);
+        recover_all(&store, &identity).unwrap();
+        assert_eq!(
+            store
+                .current_authority("node-a", "blue")
+                .unwrap()
+                .unwrap()
+                .revision,
+            recovered_revisions.0
+        );
+        assert_eq!(
+            store
+                .current_authority("node-b", "blue")
+                .unwrap()
+                .unwrap()
+                .revision,
+            recovered_revisions.1
+        );
+
+        drop(identity);
+        drop(store);
+        std::fs::remove_file(controller_path).unwrap();
+        std::fs::remove_file(identity_path).unwrap();
     }
 
     #[test]
