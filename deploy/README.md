@@ -106,8 +106,9 @@ endpoint and that the node can reach the controller's mTLS API.
 Remote router ownership records are stored in the root-only
 `/var/lib/vnet-agent/remote-routers` directory. The Debian installer migrates
 records from a protected legacy `/var/lib/vnet/remote-routers` before setting
-the shared local database directory's operator-group permissions. Resolve any
-conflicting or untrusted legacy records before installing the package.
+the shared local database directory's operator-group permissions. Multiple
+copies for the same router must match byte-for-byte. Resolve conflicting or
+untrusted legacy records before installing the package.
 
 Install and enable `vnet-suspend-guard.service` on remote agent hosts. The
 Debian package enables it during installation. Before systemd sleep, the guard

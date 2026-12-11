@@ -13,6 +13,61 @@ operator_gid="$(getent group vnet-operators | cut -d: -f3)"
 legacy_owners=/var/lib/vnet/remote-routers
 owners=/var/lib/vnet-agent/remote-routers
 restart_intent=/var/lib/vnet-agent/restart-after-owner-migration
+writer_locks=/run/vnet-writers
+
+check_owner_record() {
+    if [ -L "$1" ] || [ ! -f "$1" ] || [ "$(stat -c %u:%a "$1")" != 0:600 ]; then
+        echo "cannot migrate untrusted remote router ownership record $1" >&2
+        exit 1
+    fi
+}
+
+check_owner_destination() {
+    if [ -e "$2" ] || [ -L "$2" ]; then
+        check_owner_record "$2"
+        # The owner writer emits canonical JSON. Preserve both files for review
+        # if two records for the same router differ in any way.
+        if ! cmp -s "$1" "$2"; then
+            echo "conflicting remote router ownership record $2" >&2
+            exit 1
+        fi
+    fi
+}
+
+move_owner_record() (
+    source=$1
+    name=${source##*/}
+    destination=$owners/$name
+    lock=$writer_locks/${name%.json}
+    # Match the dataplane's persistent per-router lock. Never truncate or
+    # replace an existing inode, even when retrying a partial migration.
+    if [ ! -e "$lock" ] && [ ! -L "$lock" ]; then
+        (umask 077; set -C; : >"$lock") 2>/dev/null || test -f "$lock"
+    fi
+    lock_identity="$(stat -c %u:%a:%h:%d:%i "$lock")"
+    case "$lock_identity" in
+        0:600:1:*) ;;
+        *) echo "untrusted vNET writer lock file: $lock" >&2; exit 1 ;;
+    esac
+    if [ -L "$lock" ] || [ ! -f "$lock" ]; then
+        echo "untrusted vNET writer lock file: $lock" >&2
+        exit 1
+    fi
+    exec 9<>"$lock"
+    if [ "$(stat -Lc %u:%a:%h:%d:%i /proc/self/fd/9)" != "$lock_identity" ]; then
+        echo "vNET writer lock changed while opening: $lock" >&2
+        exit 1
+    fi
+    flock -x 9
+    check_owner_record "$source"
+    check_owner_destination "$source" "$destination"
+    if [ -f "$destination" ]; then
+        rm -f "$source"
+    else
+        mv -T "$source" "$destination"
+    fi
+)
+
 for path in /var/lib/vnet /etc/vnet /var/lib/vnet-agent "$legacy_owners"; do
     if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
         echo "refusing unsafe vNET directory path: $path" >&2
@@ -64,7 +119,14 @@ if [ "$legacy_parent_trusted" = yes ] && [ -d /run/systemd/system ] && command -
     esac
 fi
 
-if [ -d "$legacy_owners" ] && [ -n "$(find "$legacy_owners" -mindepth 1 -maxdepth 1 -name '*.json' -print -quit)" ]; then
+legacy_record=
+if [ -d "$legacy_owners" ]; then
+    if ! legacy_record="$(find "$legacy_owners" -mindepth 1 -maxdepth 1 -name '*.json' -print -quit)"; then
+        echo "cannot scan remote router ownership directory $legacy_owners" >&2
+        exit 1
+    fi
+fi
+if [ -n "$legacy_record" ]; then
     legacy_owner_mode="$(stat -c %a "$legacy_owners")"
     if [ "$legacy_parent_trusted" != yes ] || [ -L "$legacy_owners" ] ||
         [ "$(stat -c %u "$legacy_owners")" != 0 ] || [ "$((0$legacy_owner_mode & 0777))" -ne $((0700)) ]; then
@@ -86,28 +148,22 @@ if [ -d "$legacy_owners" ] && [ -n "$(find "$legacy_owners" -mindepth 1 -maxdept
         case "$hash" in
             *[!0123456789abcdef]*) echo "invalid remote router ownership filename: $source" >&2; exit 1 ;;
         esac
-        if [ -L "$source" ] || [ ! -f "$source" ] || [ "$(stat -c %u:%a "$source")" != 0:600 ]; then
-            echo "cannot migrate untrusted remote router ownership record $source" >&2
-            exit 1
-        fi
-        destination=$owners/$name
-        if [ -e "$destination" ] || [ -L "$destination" ]; then
-            if [ -L "$destination" ] || [ ! -f "$destination" ] ||
-                [ "$(stat -c %u:%a "$destination")" != 0:600 ] || ! cmp -s "$source" "$destination"; then
-                echo "conflicting or untrusted remote router ownership record $destination" >&2
-                exit 1
-            fi
-        fi
+        check_owner_record "$source"
+        check_owner_destination "$source" "$owners/$name"
     done
+    if [ ! -d "$writer_locks" ]; then
+        mkdir -m 0755 "$writer_locks" 2>/dev/null || test -d "$writer_locks"
+    fi
+    writer_mode="$(stat -c %a "$writer_locks")"
+    if [ -L "$writer_locks" ] || [ "$(stat -c %u "$writer_locks")" != 0 ] || [ "$((0$writer_mode & 022))" -ne 0 ]; then
+        echo "untrusted vNET writer lock directory: $writer_locks" >&2
+        exit 1
+    fi
     for source in "$legacy_owners"/*.json; do
-        destination=$owners/${source##*/}
-        if [ -f "$destination" ]; then
-            rm -f "$source"
-        else
-            mv -T "$source" "$destination"
-        fi
+        move_owner_record "$source"
     done
     rmdir "$legacy_owners" 2>/dev/null || true
+    sync -f "$owners"
 fi
 install -d -o root -g "$operator_gid" -m 2770 /var/lib/vnet
 install -d -o vnet-operator -g vnet-operators -m 0700 /etc/vnet
@@ -163,7 +219,9 @@ fi
 # Retain the intent until systemd confirms the agent is running again.
 if [ -f "$restart_intent" ] && [ -d /run/systemd/system ]; then
     if ! systemctl is-active --quiet vnet-agent.service; then
-        if ! deb-systemd-invoke start vnet-agent.service || ! systemctl is-active --quiet vnet-agent.service; then
+        # Reproduce the original running state even if the unit was started
+        # manually and is disabled for future boots.
+        if ! systemctl start vnet-agent.service || ! systemctl is-active --quiet vnet-agent.service; then
             echo "cannot restore vnet-agent.service after remote router ownership migration" >&2
             exit 1
         fi

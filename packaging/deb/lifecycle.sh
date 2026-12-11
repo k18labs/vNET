@@ -24,6 +24,8 @@ STUB
 #!/bin/sh
 printf "invoke %s\\n" "$*" >>/tmp/vnet-service.log
 if [ "$*" = "start vnet-agent.service" ] && [ -d /run/systemd/system ]; then
+    # deb-systemd-invoke skips starts of disabled and inactive units.
+    test -L /etc/systemd/system/multi-user.target.wants/vnet-agent.service || exit 0
     exec systemctl "$@"
 fi
 STUB
@@ -72,6 +74,9 @@ STUB
     # Drop the first start after migration. A later configure invocation
     # must remember the formerly active agent even after the legacy path moved.
     test ! -e /usr/bin/systemctl
+    agent_link=/etc/systemd/system/multi-user.target.wants/vnet-agent.service
+    test -L "$agent_link"
+    rm "$agent_link"
     mkdir -p /run/systemd/system
     cat >/usr/bin/systemctl <<"STUB"
 #!/bin/sh
@@ -85,6 +90,10 @@ case "$*" in
         test -f /var/lib/vnet-agent/restart-after-owner-migration
         install -o root -g root -m 0600 /tmp/vnet-last-legacy-owner \
             /var/lib/vnet/remote-routers/vnet-r-0123456789abcdef.json
+        # A byte-identical copy of a canonical record can be deduplicated.
+        install -o root -g root -m 0600 \
+            /var/lib/vnet-agent/remote-routers/vnet-r-fedcba9876543210.json \
+            /var/lib/vnet/remote-routers/vnet-r-fedcba9876543210.json
         printf "inactive\n" >"$state"
         ;;
     "start vnet-agent.service")
@@ -97,11 +106,65 @@ esac
 STUB
     chmod 0755 /usr/bin/systemctl
     printf "active\n" >/tmp/vnet-migrating-agent-state
-    touch /tmp/vnet-migration-start-fails
+
+    mv /usr/bin/find /usr/bin/find.real
+    cat >/usr/bin/find <<"STUB"
+#!/bin/sh
+if [ "$1" = /var/lib/vnet/remote-routers ] && [ -e /tmp/vnet-fail-legacy-scan ]; then
+    exit 1
+fi
+exec /usr/bin/find.real "$@"
+STUB
+    chmod 0755 /usr/bin/find
+    touch /tmp/vnet-fail-legacy-scan
     if dpkg --install --force-confold /tmp/vnet-upgrade.deb; then
-        echo "package upgrade succeeded before the migrated agent restarted" >&2
+        echo "package upgrade ignored a failed legacy ownership scan" >&2
         exit 1
     fi
+    test "$(cat "$legacy/$owner_marker")" = "$owner"
+    test ! -e "$owners/$owner_marker"
+    test "$((0$(stat -c %a /var/lib/vnet) & 022))" -eq 0
+    rm /tmp/vnet-fail-legacy-scan
+    mv /usr/bin/find.real /usr/bin/find
+
+    # Hold the same inode used by the real dataplane writers. Observe the
+    # package request the native flock before checking it has not moved data.
+    mkdir -m 0755 /run/vnet-writers
+    writer_lock=/run/vnet-writers/${owner_marker%.json}
+    (umask 077; printf "existing writer lock\n" >"$writer_lock")
+    original_inode="$(stat -c %d:%i "$writer_lock")"
+    exec 8<>"$writer_lock"
+    flock -x 8
+    mv /usr/bin/flock /usr/bin/flock.real
+    cat >/usr/bin/flock <<"STUB"
+#!/bin/sh
+if [ "$*" = "-x 9" ]; then
+    touch /tmp/vnet-writer-lock-requested
+fi
+exec /usr/bin/flock.real "$@"
+STUB
+    chmod 0755 /usr/bin/flock
+    touch /tmp/vnet-migration-start-fails
+    dpkg --configure vnet 8>&- >/tmp/vnet-migration.log 2>&1 &
+    upgrade_pid=$!
+    for _ in $(seq 1 50); do
+        if [ -e /tmp/vnet-writer-lock-requested ] || ! kill -0 "$upgrade_pid" 2>/dev/null; then break; fi
+        sleep 0.1
+    done
+    test -e /tmp/vnet-writer-lock-requested
+    test -f "$legacy/$owner_marker"
+    test ! -e "$owners/$owner_marker"
+    flock -u 8
+    exec 8>&-
+    if wait "$upgrade_pid"; then
+        echo "package configure succeeded before the migrated agent restarted" >&2
+        exit 1
+    fi
+    cat /tmp/vnet-migration.log
+    mv /usr/bin/flock.real /usr/bin/flock
+    test "$(stat -c %d:%i "$writer_lock")" = "$original_inode"
+    test "$(cat "$writer_lock")" = "existing writer lock"
+    test "$(stat -c %a:%U:%h "/run/vnet-writers/${canonical_marker%.json}")" = "600:root:1"
     test ! -e "$legacy"
     test "$(cat "$owners/$owner_marker")" = "$owner"
     test "$(cat "$owners/$canonical_marker")" = "$canonical_owner"
@@ -133,6 +196,7 @@ STUB
     dpkg --configure vnet
     test "$(cat /tmp/vnet-migrating-agent-state)" = active
     test ! -e "$restart_pending"
+    test ! -L "$agent_link"
     rm /usr/bin/systemctl
     rmdir /run/systemd/system
 
