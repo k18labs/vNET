@@ -55,6 +55,13 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux networking tools
         run: sudo apt-get update && sudo apt-get install -y iproute2 nftables conntrack curl python3 iputils-ping wireguard-tools
+      - name: Record Linux host compatibility metadata
+        run: |
+          cat /etc/os-release
+          uname -a
+          ip -Version
+          nft --version
+          wg --version
       - run: cargo build --locked -p vnet-cli -p vnet-helper
       - name: Exercise privileged local helper with an unprivileged operator
         run: sudo bash tests/integration/privileged_helper.sh target/debug/vnet target/debug/vnet-helper
@@ -120,6 +127,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 debootstrap e2fsprogs \
             openssh-client iproute2 nftables wireguard-tools curl openssl python3
+      - name: Record Linux host compatibility metadata
+        run: |
+          cat /etc/os-release
+          uname -a
+          qemu-system-x86_64 --version
+          nft --version
+          wg --version
       - name: Exercise peering and systemd suspend across two Ubuntu guests
         run: sudo env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" bash tests/integration/qemu_remote_peering.sh
   docker-plugin:
@@ -135,6 +149,12 @@ jobs:
           sudo apt-get install -y --no-install-recommends iproute2 nftables conntrack curl python3
           sudo systemctl start docker
           sudo docker info
+      - name: Record Linux host compatibility metadata
+        run: |
+          cat /etc/os-release
+          uname -a
+          docker version
+          nft --version
       - run: cargo build --locked -p vnet-cli -p vnet-helper
       - name: Exercise Docker Engine network, IPAM, DNS, and policy
         run: sudo bash tests/integration/docker_plugin.sh target/debug/vnet target/debug/vnet-helper
@@ -151,6 +171,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends libvirt-daemon-system libvirt-clients qemu-system-x86 \
             linux-image-virtual busybox-static cpio kmod gzip xz-utils zstd jq iproute2 nftables procps conntrack curl python3
           sudo systemctl start libvirtd.socket
+      - name: Record Linux host compatibility metadata
+        run: |
+          cat /etc/os-release
+          uname -a
+          virsh --version
+          qemu-system-x86_64 --version
+          nft --version
       - run: cargo build --locked -p vnet-cli -p vnet-helper
       - name: Exercise local IPv4 and IPv6 VM endpoints
         run: |

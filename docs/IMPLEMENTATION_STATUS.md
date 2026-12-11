@@ -45,6 +45,20 @@ The remote authority control plane is implemented behind optional mTLS agent API
 
 The Linux `vnet-agent` can pull and validate controller snapshots over mTLS, persist a revision watermark, apply assigned policy and WireGuard peers using explicit local key/address settings, check policy, endpoint link pairing, addresses and routes, DNS, overlay, tunnel handshake and gate health, and arm the dual-stack gate only for the remaining grant time. It closes the gate before withdrawal and reports applied, degraded, expired or withdrawn status. A remote peer with an explicit endpoint uses a 25-second persistent keepalive; a missing first handshake is tolerated for 180 seconds after configuration, and an established tunnel is degraded after 180 seconds without a successful handshake. Tunnel loss leaves traffic routed through WireGuard and does not install a plaintext route. Same-revision renewal inspects the live dataplane and repairs observed drift before extending the lease. The timed nftables expiry test passes in privileged CI. A privileged integration script emulates two isolated router/workload views on one kernel and verifies initial encrypted cross-router traffic, endpoint link, address and route drift repair, policy deny/restore, tunnel loss and recovery, grant expiry, agent restart recovery, and certificate revocation. The emulation shares a kernel root UDP underlay and does not establish physical multi-host security acceptance.
 
+## Linux kernel and distribution evidence
+
+vNET currently targets Linux. There is no declared minimum kernel release or general supported-distribution list yet; the entries below describe tested environments and feature scope, not a compatibility guarantee. CI now prints the runner distribution, kernel release, and relevant networking tool versions for privileged Linux networking jobs; those fields will be available from runs of the updated workflow.
+
+| Environment | Kernel / tools | Verified scope |
+|---|---|---|
+| Debian 12 guests under WSL QEMU/KVM | Linux 6.1.0-58, nftables 1.0.6 | Independent-kernel remote-agent encrypted traffic, policy deny/restore, relay loss/recovery, lease expiry, and credential revocation. WireGuard UDP was relayed through the WSL host; this is not physical-underlay acceptance. |
+| Ubuntu 24.04 guests in GitHub Actions QEMU | Guest kernel is installed from the Ubuntu 24.04 image at job time and printed by the guest fixture; exact release is recorded in the completed job log | Two-guest peering, policy and suspend/resume lease behavior for IPv4 and IPv6. The job does not pin a guest kernel package version. |
+| Ubuntu 24.04 GitHub Actions Linux hosts | Runner kernel and package versions are printed in updated CI logs | Privileged namespace, dataplane recovery, remote-agent, Docker Engine, and system-libvirt integration jobs, according to each job's coverage. Runner image/kernel updates can change the tested version. |
+
+Cross-process DNS control and local helper peer-process verification require runtime `SO_PEERPIDFD` support, available in upstream Linux 6.5 or compatible backports. `vnet doctor` reports this feature; its absence does not make every command unavailable, but those cross-process trust paths are not supported on that host. WireGuard operation also requires kernel WireGuard support plus `wireguard-tools`. The Debian 12 acceptance exposed nftables 1.0.6's lack of `ct original proto-dst` and `ct reply proto-src`; vNET now uses packet-level port selectors for new and established flows and tracks related ICMP separately.
+
+The next compatibility work is to test and name specific supported distribution/kernel combinations, including older kernels with and without `SO_PEERPIDFD`, then state a minimum for each feature where results justify it. Until then, the project makes no blanket minimum-kernel claim.
+
 ## Roadmap coverage
 
 | Design area | State | Remaining work |
