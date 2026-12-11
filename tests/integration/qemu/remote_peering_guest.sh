@@ -107,8 +107,17 @@ printf 'CONTROLLER_REACHABLE name=%s kernel=%s boot_id=%s over=ssh-management-ni
 
 if [[ ${7:-} == local-acceptance ]]; then
   echo "LOCAL_ACCEPTANCE_BEGIN helper kernel=$kernel"
-  bash /var/tmp/vnet-acceptance/privileged_helper.sh \
-    /usr/bin/vnet /usr/sbin/vnet-helper
+  unshare --mount --propagation private bash -euo pipefail -c '
+    isolated_state=$(mktemp -d /run/vnet-helper-acceptance-state.XXXXXX)
+    cleanup_isolated_state() {
+      umount /var/lib/vnet 2>/dev/null || true
+      rmdir "$isolated_state"
+    }
+    trap cleanup_isolated_state EXIT
+    mount --bind "$isolated_state" /var/lib/vnet
+    chmod 0755 /var/lib/vnet
+    bash /var/tmp/vnet-acceptance/privileged_helper.sh /usr/bin/vnet /usr/sbin/vnet-helper
+  '
   echo "LOCAL_ACCEPTANCE_PASS helper"
   for test_name in \
     linux::tests::dns_process::cross_process_dns_owner_lifecycle \
