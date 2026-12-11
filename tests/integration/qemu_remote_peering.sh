@@ -9,7 +9,7 @@ umask 077
 
 [[ $EUID == 0 ]] || { echo "run as root; this fixture builds ext4 guest images" >&2; exit 2; }
 [[ $(uname -m) == x86_64 ]] || { echo "requires an x86_64 Linux host" >&2; exit 2; }
-for cmd in qemu-system-x86_64 debootstrap mkfs.ext4 python3 ssh ssh-keygen scp timeout ip nft sysctl openssl curl sha256sum wg tar; do
+for cmd in qemu-system-x86_64 debootstrap dpkg-deb mkfs.ext4 python3 ssh ssh-keygen scp timeout ip nft sysctl openssl curl sha256sum wg tar; do
   command -v "$cmd" >/dev/null || { echo "missing prerequisite: $cmd" >&2; exit 2; }
 done
 
@@ -18,10 +18,24 @@ guest_check="$repo_root/tests/integration/qemu/remote_peering_guest.sh"
 mirror=${VNET_UBUNTU_MIRROR:-http://archive.ubuntu.com/ubuntu}
 target_dir=${VNET_TARGET_DIR:-target}
 [[ $target_dir == /* ]] || target_dir="$repo_root/$target_dir"
-target_bin_dir="$target_dir/debug"
-vnetd_bin="$target_bin_dir/vnetd"
-agent_bin="$target_bin_dir/vnet-agent"
-[[ -x $vnetd_bin && -x $agent_bin ]] || { echo "build Linux vnetd/vnet-agent binaries before running this fixture" >&2; exit 2; }
+version=$(awk -F '"' '/^version = / { print $2; exit }' "$repo_root/Cargo.toml")
+package=${VNET_QEMU_PACKAGE:-"$target_dir/packages/vnet_${version}_amd64.deb"}
+[[ -r $package ]] || { echo "build the Debian package with bash packaging/deb/build.sh, or set VNET_QEMU_PACKAGE" >&2; exit 2; }
+workload_family=${VNET_QEMU_WORKLOAD_FAMILY:-4}
+case "$workload_family" in
+  4)
+    cidr_a=10.90.0.0/16; subnet_a=10.90.1.0/24; tunnel_a=172.31.2.1/32
+    cidr_b=10.91.0.0/16; subnet_b=10.91.1.0/24; tunnel_b=172.31.2.2/32
+    host_prefix=32
+    ;;
+  6)
+    cidr_a=fd42:90::/32; subnet_a=fd42:90:1::/64; tunnel_a=fd42:ffff::1/128
+    cidr_b=fd42:91::/32; subnet_b=fd42:91:1::/64; tunnel_b=fd42:ffff::2/128
+    host_prefix=128
+    ;;
+  *) echo "VNET_QEMU_WORKLOAD_FAMILY must be 4 or 6" >&2; exit 2 ;;
+esac
+echo "QEMU_WORKLOAD_FAMILY: IPv$workload_family"
 echo "QEMU_VERSION: $(qemu-system-x86_64 --version | sed -n '1p')"
 source_revision=${VNET_SOURCE_REVISION:-}
 source_dirty=${VNET_SOURCE_DIRTY:-}
@@ -31,8 +45,6 @@ if [[ -z $source_revision ]] && command -v git >/dev/null && git -C "$repo_root"
 fi
 echo "VNET_SOURCE_REVISION: ${source_revision:-unavailable}"
 echo "VNET_SOURCE_DIRTY: ${source_dirty:-unknown}"
-echo "VNETD_SHA256: $(sha256sum "$vnetd_bin" | awk '{print $1}')"
-echo "VNET_AGENT_SHA256: $(sha256sum "$agent_bin" | awk '{print $1}')"
 tmp=$(mktemp -d /var/tmp/vnet-qemu-peering.XXXXXXXX)
 chmod 700 "$tmp"
 tag=$(( $$ % 1000000 ))
@@ -110,6 +122,11 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+dpkg-deb -x "$package" "$tmp/package"
+vnetd_bin="$tmp/package/usr/sbin/vnetd"
+echo "VNETD_SHA256: $(sha256sum "$vnetd_bin" | awk '{print $1}')"
+echo "VNET_AGENT_SHA256: $(sha256sum "$tmp/package/usr/sbin/vnet-agent" | awk '{print $1}')"
 
 ip netns add "$relay_ns"
 relay_created=true
@@ -223,7 +240,7 @@ template=${VNET_UBUNTU_ROOTFS_CACHE:-"$tmp/noble-template"}
 if [[ -z ${VNET_UBUNTU_ROOTFS_CACHE:-} ]]; then
   mkdir -p "$template"
   debootstrap --arch=amd64 --variant=minbase \
-    --include=systemd-sysv,initramfs-tools,openssh-server,iproute2,nftables,wireguard-tools,conntrack,curl,ca-certificates,python3,procps \
+    --include=systemd-sysv,dbus,initramfs-tools,openssh-server,iproute2,nftables,wireguard-tools,conntrack,curl,ca-certificates,python3,procps \
     noble "$template" "$mirror" >"$tmp/provision.log" 2>&1 || {
       tail -n 100 "$tmp/provision.log" >&2
       exit 1
@@ -249,8 +266,12 @@ echo "GUEST_ROOTFS_SHA256: $(tar -C "$template" --sort=name --mtime='@0' --owner
 prepare_guest() {
   local name="$1" mgmt_mac="$2" underlay_mac="$3" underlay_ip="$4" root="$tmp/root-$1" disk="$tmp/$1-root.ext4"
   cp -a "$template" "$root"
+  install -m 644 "$package" "$root/tmp/vnet.deb"
+  chroot "$root" dpkg -i /tmp/vnet.deb >>"$tmp/provision.log" 2>&1 || return
+  rm -- "$root/tmp/vnet.deb"
+  # Only the host runs vnetd, and the agent needs its per-guest configuration.
+  chroot "$root" systemctl disable vnetd.service vnet-agent.service >>"$tmp/provision.log" 2>&1 || return
   install -D -m 755 "$guest_check" "$root/usr/local/sbin/vnet-qemu-guest-check"
-  install -D -m 755 "$agent_bin" "$root/usr/local/bin/vnet-agent"
   install -d -m 700 "$root/root/.ssh" "$root/etc/ssh/sshd_config.d" "$root/etc/systemd/network" "$root/etc/vnet"
   install -m 600 "$tmp/ssh_key.pub" "$root/root/.ssh/authorized_keys"
   install -m 644 "$tmp/ca.crt" "$root/etc/vnet/ca.crt"
@@ -380,9 +401,9 @@ start_guest() {
   local pid_file="$tmp/guest-$name.timeout.pid"
   ip netns exec "$relay_ns" bash -c 'pid_file=$1; shift; timeout 900 "$@" & child=$!; printf "%s\n" "$child" >"$pid_file"; wait "$child"' \
     _ "$pid_file" qemu-system-x86_64 \
-    -machine q35,accel=tcg -cpu max -m 1536 -smp 2 \
+    -machine q35,accel=tcg -global ICH9-LPC.disable_s3=0 -cpu max -m 1536 -smp 2 \
     -kernel "$guest_kernel" -initrd "$guest_initrd" \
-    -append 'root=/dev/vda rw console=ttyS0 net.ifnames=0 biosdevname=0 ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off panic=-1' \
+    -append 'root=/dev/vda rw console=ttyS0 net.ifnames=0 biosdevname=0 ip=10.0.2.15::10.0.2.2:255.255.255.0::eth0:off mem_sleep_default=deep panic=-1' \
     -drive "file=$disk,format=raw,if=virtio" \
     -netdev "user,id=management,hostfwd=tcp:$relay_ctrl_ip:$ssh_port-10.0.2.15:22" \
     -device "e1000,netdev=management,mac=$mgmt_mac" \
@@ -406,6 +427,7 @@ ssh_guest() {
   local port="$1"; shift
   ssh -q -i "$tmp/ssh_key" -p "$port" \
     -o BatchMode=yes -o ConnectTimeout=2 -o StrictHostKeyChecking=no \
+    -o ServerAliveInterval=5 -o ServerAliveCountMax=3 \
     -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null \
     "root@$relay_ctrl_ip" "$@"
 }
@@ -461,10 +483,10 @@ grep -Fq 'CONTROLLER_REACHABLE name=b' "$tmp/guest-b.ssh.log"
 # relay forwards only the corresponding fixed WireGuard UDP ports.
 echo "QEMU_STAGE: create peer networks"
 cat >"$tmp/network-a.json" <<EOF
-{"network":{"name":"$net_a","cidr":"10.90.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"frontend","cidr":"10.90.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081,18082],"action":"allow"}]}
+{"network":{"name":"$net_a","cidr":"$cidr_a","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"frontend","cidr":"$subnet_a"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081,18082],"action":"allow"}]}
 EOF
 cat >"$tmp/network-b.json" <<EOF
-{"network":{"name":"$net_b","cidr":"10.91.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"database","cidr":"10.91.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081,18082],"action":"allow"}]}
+{"network":{"name":"$net_b","cidr":"$cidr_b","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"database","cidr":"$subnet_b"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081,18082],"action":"allow"}]}
 EOF
 admin_curl -fsS -D "$tmp/network-a.h" -o /dev/null -H 'Content-Type: application/json' -d @"$tmp/network-a.json" \
   "https://$host_ctrl_ip:$controller_port/v1/networks"
@@ -482,6 +504,12 @@ admin_curl -fsS -D "$tmp/endpoint-b.h" -H "If-Match: $rev_b" -H 'Content-Type: a
 rev_b=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b.h" | tail -1)
 addr_a=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-a.json")
 addr_b=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b.json")
+http_a="http://$addr_a:18081/"
+http_b="http://$addr_b:18081/"
+if [[ $workload_family == 6 ]]; then
+  http_a="http://[$addr_a]:18081/"
+  http_b="http://[$addr_b]:18081/"
+fi
 id_a=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-a.json")
 id_b=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b.json")
 echo "QEMU_STAGE: endpoints created"
@@ -490,7 +518,7 @@ enroll_peer() {
   local network="$1" identity="$2" public_key="$3" address="$4" issued secret fingerprint
   echo "QEMU_STAGE: issue enrollment for $identity"
   issued=$(admin_curl -fsS -H 'Content-Type: application/json' -d \
-    "{\"network\":\"$network\",\"identity\":\"$identity\",\"prefixes\":[\"$address/32\"],\"expiresInSeconds\":300}" \
+    "{\"network\":\"$network\",\"identity\":\"$identity\",\"prefixes\":[\"$address/$host_prefix\"],\"expiresInSeconds\":300}" \
     "https://$host_ctrl_ip:$controller_port/v1/identity/enrollments")
   secret=$(python3 -c 'import json,sys;print(json.load(sys.stdin)["token"])' <<<"$issued")
   admin_curl -fsS -H 'Content-Type: application/json' -d \
@@ -518,48 +546,33 @@ admin_curl -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":
   "https://$host_ctrl_ip:$controller_port/v1/identity/networks/$net_b/nodes/peer-b/endpoints" >/dev/null
 echo "QEMU_STAGE: endpoint IDs assigned"
 
-write_agent_unit() {
-  local name="$1" network="$2" address="$3" port="$4" unit
-  unit="$tmp/agent-$name.service"
-  cat >"$unit" <<EOF
-[Unit]
-Description=vNET QEMU remote agent for $name
-After=network-online.target vnet-qemu-underlay.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/vnet-agent --interval-ms 500 --remote-controller-url https://$host_ctrl_ip:$controller_port --remote-controller-id $controller_id --remote-node $name --remote-network $network --remote-ca-certificate /etc/vnet/ca.crt --remote-client-certificate /etc/vnet/peer.crt --remote-client-private-key /etc/vnet/peer.key --remote-wireguard-private-key /etc/vnet/wg.key --remote-tunnel-address $address/32 --remote-listen-port $port --remote-accepted-state /var/lib/vnet/remote-agent/accepted --remote-max-lease-seconds 300
-Restart=on-failure
-RestartSec=1
-
-[Install]
-WantedBy=multi-user.target
+write_agent_env() {
+  local name="$1" network="$2" address="$3" port="$4"
+  cat >"$tmp/agent-$name.env" <<EOF
+VNET_AGENT_OPTIONS="--interval-ms 500 --remote-controller-url https://$host_ctrl_ip:$controller_port --remote-controller-id $controller_id --remote-node $name --remote-network $network --remote-ca-certificate /etc/vnet/ca.crt --remote-client-certificate /etc/vnet/peer.crt --remote-client-private-key /etc/vnet/peer.key --remote-wireguard-private-key /etc/vnet/wg.key --remote-tunnel-address $address --remote-listen-port $port --remote-accepted-state /var/lib/vnet-agent/accepted --remote-max-lease-seconds 300"
 EOF
 }
-write_agent_unit peer-a "$net_a" 172.31.2.1 "$port_a"
-write_agent_unit peer-b "$net_b" 172.31.2.2 "$port_b"
-install -d -m 755 "$tmp/guest-units"
-install -m 644 "$tmp/agent-peer-a.service" "$tmp/guest-units/agent-peer-a.service"
-install -m 644 "$tmp/agent-peer-b.service" "$tmp/guest-units/agent-peer-b.service"
-scp_guest "$ssh_port_a" "$tmp/guest-units/agent-peer-a.service" /etc/systemd/system/vnet-remote-agent.service
-scp_guest "$ssh_port_b" "$tmp/guest-units/agent-peer-b.service" /etc/systemd/system/vnet-remote-agent.service
+write_agent_env peer-a "$net_a" "$tunnel_a" "$port_a"
+write_agent_env peer-b "$net_b" "$tunnel_b" "$port_b"
+scp_guest "$ssh_port_a" "$tmp/agent-peer-a.env" /etc/default/vnet-agent
+scp_guest "$ssh_port_b" "$tmp/agent-peer-b.env" /etc/default/vnet-agent
 echo "QEMU_TIMING host-before-agent-start=$(date -u +%s.%N)"
-ssh_guest "$ssh_port_a" 'date -u +guest-before-agent-start=%s.%N; cat /proc/uptime; install -d -m 700 /var/lib/vnet/remote-agent; systemctl daemon-reload; systemctl enable --now vnet-remote-agent.service; date -u +guest-after-agent-start=%s.%N; cat /proc/uptime'
-ssh_guest "$ssh_port_b" 'date -u +guest-before-agent-start=%s.%N; cat /proc/uptime; install -d -m 700 /var/lib/vnet/remote-agent; systemctl daemon-reload; systemctl enable --now vnet-remote-agent.service; date -u +guest-after-agent-start=%s.%N; cat /proc/uptime'
+for port in "$ssh_port_a" "$ssh_port_b"; do
+  ssh_guest "$port" 'set -e; date -u +guest-before-agent-start=%s.%N; systemctl enable --now vnet-agent.service; date -u +guest-after-agent-start=%s.%N'
+done
 echo "QEMU_TIMING host-after-agent-start=$(date -u +%s.%N)"
 
 peer_status() {
   admin_curl -fsS "https://$host_ctrl_ip:$controller_port/v1/identity/networks/$2/nodes/$1/status"
 }
 wait_peer_applied() {
-  local node="$1" network="$2"
+  local node="$1" network="$2" grant_after="${3:-0}"
   for _ in $(seq 1 600); do
-    if peer_status "$node" "$network" | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if x["freshness"]=="recent" and not x["publicationPending"] and r.get("status")=="applied" and r.get("appliedRevision")==x["desiredRevision"] else 1)' 2>/dev/null; then return; fi
+    if peer_status "$node" "$network" | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if x["freshness"]=="recent" and not x["publicationPending"] and r.get("status")=="applied" and r.get("appliedRevision")==x["desiredRevision"] and r["grantExpiresAt"]>int(sys.argv[1]) else 1)' "$grant_after" 2>/dev/null; then return; fi
     sleep .2
   done
   echo "$node did not report applied state for $network" >&2
-  ssh_guest "$([[ $node == peer-a ]] && echo "$ssh_port_a" || echo "$ssh_port_b")" 'systemctl status vnet-remote-agent.service --no-pager; journalctl -u vnet-remote-agent.service --no-pager -n 80' >&2 || true
+  ssh_guest "$([[ $node == peer-a ]] && echo "$ssh_port_a" || echo "$ssh_port_b")" 'systemctl status vnet-agent.service --no-pager; journalctl -u vnet-agent.service --no-pager -n 80' >&2 || true
   return 1
 }
 peer_report_has_status() {
@@ -592,8 +605,8 @@ epns_b=$(find_endpoint_ns "$ssh_port_b" "$addr_b")
 ssh_guest "$ssh_port_a" "nohup ip netns exec '$epns_a' python3 -u -m http.server 18081 --bind '$addr_a' >/var/log/vnet-qemu-http.log 2>&1 </dev/null &"
 ssh_guest "$ssh_port_b" "nohup ip netns exec '$epns_b' python3 -u -m http.server 18081 --bind '$addr_b' >/var/log/vnet-qemu-http.log 2>&1 </dev/null &"
 for _ in $(seq 1 60); do
-  if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 1 http://$addr_a:18081/ >/dev/null" 2>/dev/null \
-    && ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 1 http://$addr_b:18081/ >/dev/null" 2>/dev/null; then break; fi
+  if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 1 '$http_a' >/dev/null" 2>/dev/null \
+    && ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 1 '$http_b' >/dev/null" 2>/dev/null; then break; fi
   sleep .1
 done
 
@@ -603,14 +616,14 @@ python3 -c 'import json,sys; assert json.load(sys.stdin)["peering"]["active"] is
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
 for route in \
-  "$(ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' ip -4 route show")" \
-  "$(ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' ip -4 route show")"; do
+  "$(ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' ip -$workload_family route show")" \
+  "$(ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' ip -$workload_family route show")"; do
   if grep -q 'proto 243.*metric 4243' <<<"$route"; then
     echo "pending peering installed a workload route: $route" >&2; exit 1
   fi
 done
-if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http://$addr_b:18081/" >/dev/null 2>&1 \
-  || ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 2 http://$addr_a:18081/" >/dev/null 2>&1; then
+if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_b'" >/dev/null 2>&1 \
+  || ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 2 '$http_a'" >/dev/null 2>&1; then
   echo "pending peering passed workload traffic in one direction" >&2; exit 1
 fi
 
@@ -620,12 +633,12 @@ peering_active=$(admin_curl -fsS -X POST "https://$host_ctrl_ip:$controller_port
 python3 -c 'import json,sys; assert json.load(sys.stdin)["peering"]["active"] is True' <<<"$peering_active"
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
-route_a=$(ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' ip -4 route show")
-grep -q "10.91.1.0/24.*proto 243.*metric 4243" <<<"$route_a" || {
+route_a=$(ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' ip -$workload_family route show")
+grep -q "^$subnet_b .*proto 243.*metric 4243" <<<"$route_a" || {
   echo "bilateral approval did not install direct workload route; routes: $route_a" >&2; exit 1;
 }
-ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 http://$addr_b:18081/" >/dev/null
-if ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 2 http://$addr_a:18081/" >/dev/null 2>&1; then
+ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b'" >/dev/null
+if ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 2 '$http_a'" >/dev/null 2>&1; then
   echo "one-way policy unexpectedly allowed reverse initiation" >&2; exit 1
 fi
 
@@ -639,7 +652,7 @@ admin_curl -fsS -D "$tmp/network-b-deny.h" -o /dev/null -H "If-Match: $rev_b" \
 rev_b=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-b-deny.h" | tail -1)
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
-if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http://$addr_b:18081/" >/dev/null 2>&1; then
+if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_b'" >/dev/null 2>&1; then
   echo "destination-side deny did not block workload traffic" >&2; exit 1
 fi
 
@@ -653,7 +666,7 @@ admin_curl -fsS -D "$tmp/network-b-allow.h" -o /dev/null -H "If-Match: $rev_b" \
 rev_b=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-b-allow.h" | tail -1)
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
-ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 http://$addr_b:18081/" >/dev/null
+ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b'" >/dev/null
 
 cat >"$tmp/qemu_echo_server.py" <<'PY'
 import socket,sys,time
@@ -666,7 +679,8 @@ def read_exact(conn,size):
         if not part: return None
         data.extend(part)
     return bytes(data)
-server=socket.socket(); server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+server=socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET)
+server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
 server.bind((host,port)); server.listen(8)
 log=open(log_path,'a',buffering=1)
 def handle(conn):
@@ -751,17 +765,108 @@ assert_no_traffic_after() {
 }
 conntrack_rows() {
   local port="$1" router="$2"
-  ssh_guest "$port" "ip netns exec '$router' conntrack -L -p tcp --orig-src '$addr_a' --orig-dst '$addr_b' 2>/dev/null | grep -E 'dport=18082([[:space:]]|\$)' || true"
+  ssh_guest "$port" "ip netns exec '$router' conntrack -L -f ipv$workload_family -p tcp --orig-src '$addr_a' --orig-dst '$addr_b' 2>/dev/null | grep -E 'dport=18082([[:space:]]|\$)' || true"
 }
 guest_route_table() {
-  ssh_guest "$1" "ip netns exec '$2' ip -4 route show"
+  ssh_guest "$1" "ip netns exec '$2' ip -$workload_family route show"
 }
+
+router_ns_a=$(ssh_guest "$ssh_port_a" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')
+router_ns_b=$(ssh_guest "$ssh_port_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')
+[[ -n $router_ns_a && -n $router_ns_b ]] || { echo "agent router namespaces missing before suspend and relay-loss tests" >&2; exit 1; }
+
+# Put only A's controller TCP connection behind a guest-local rule. The
+# firewall and RTC alarm belong to the disposable guest and end with it.
+echo "QEMU_STAGE: exercise systemd suspend with an active IPv$workload_family flow"
+controller_health="curl --noproxy '*' --config /etc/vnet/peer.curl -fsS --connect-timeout 2 --max-time 3 'https://$host_ctrl_ip:$controller_port/healthz'"
+ssh_guest "$ssh_port_a" "$controller_health" >/dev/null
+ssh_guest "$ssh_port_a" "systemctl is-enabled --quiet vnet-suspend-guard.service &&
+  systemctl is-active --quiet vnet-agent.service && grep -Fq '[deep]' /sys/power/mem_sleep" || {
+  echo "peer A needs the enabled sleep guard, active agent and deep sleep mode" >&2; exit 1
+}
+start_traffic_client suspend 120
+wait_for_traffic_successes suspend 5
+lease_map=$(ssh_guest "$ssh_port_a" "ip netns exec '$router_ns_a' nft list map inet vnet_lease active_family")
+for family in ipv4 ipv6; do
+  grep -Eq "(${family} timeout|${family} : accept)" <<<"$lease_map" || {
+    echo "peer A's $family lease gate was not open before suspend: $lease_map" >&2; exit 1
+  }
+done
+
+ssh_guest "$ssh_port_a" nft -f - <<EOF
+table inet qemu_controller_cut {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    ip daddr $host_ctrl_ip tcp dport $controller_port reject with tcp reset
+  }
+}
+EOF
+assert_peer_a_controller_unreachable() {
+  local status=0
+  ssh_guest "$ssh_port_a" "$controller_health" >/dev/null 2>&1 || status=$?
+  [[ $status == 7 || $status == 28 ]] || {
+    echo "peer A controller probe returned $status instead of failing to connect" >&2; return 1
+  }
+  ssh_guest "$ssh_port_b" "$controller_health" >/dev/null
+}
+assert_peer_a_controller_unreachable
+agent_invocation() {
+  ssh_guest "$ssh_port_a" systemctl show --property=InvocationID --value vnet-agent.service
+}
+suspend_time() {
+  ssh_guest "$ssh_port_a" "python3 -c 'import time; print(time.clock_gettime(time.CLOCK_BOOTTIME)-time.monotonic())'"
+}
+before_invocation=$(agent_invocation)
+before_suspend_time=$(suspend_time)
+[[ -n $before_invocation ]]
+ssh_guest "$ssh_port_a" 'rtcwake -m no -s 5 && systemctl suspend'
+wake_complete=false
+for _ in $(seq 1 30); do
+  if after_invocation=$(agent_invocation 2>/dev/null) && [[ -n $after_invocation && $after_invocation != "$before_invocation" ]] &&
+    after_suspend_time=$(suspend_time 2>/dev/null) &&
+    python3 -c 'import sys; sys.exit(float(sys.argv[2])-float(sys.argv[1]) < 1)' "$before_suspend_time" "$after_suspend_time" &&
+    ssh_guest "$ssh_port_a" 'systemctl is-active --quiet vnet-agent.service &&
+      test "$(systemctl show --property=ActiveState --value vnet-suspend-guard.service)" = inactive &&
+      test ! -e /run/vnet/suspend-agent-active && test ! -e /run/vnet/suspend-agent-block-start'; then
+    wake_complete=true
+    break
+  fi
+  sleep .5
+done
+ssh_guest "$ssh_port_a" 'journalctl -b --no-pager -n 35 -u vnet-suspend-guard.service -u systemd-suspend.service' >&2 || true
+$wake_complete || {
+  ssh_guest "$ssh_port_a" 'systemctl show --property=ActiveState,Result,ExecMainCode,ExecMainStatus vnet-agent.service;
+    journalctl -b --no-pager -n 50 -u vnet-agent.service' >"$tmp/guest-a.suspend.ssh.log" 2>&1 || true
+  echo "peer A did not complete deep suspend and restart the agent through the sleep guard" >&2; exit 1
+}
+[[ $(ssh_guest "$ssh_port_a" cat /proc/sys/kernel/random/boot_id) == "$boot_a" ]]
+suspend_cut_a=$(guest_monotonic "$ssh_port_a")
+suspend_cut_b=$(guest_monotonic "$ssh_port_b")
+assert_peer_a_controller_unreachable
+
+lease_map=$(ssh_guest "$ssh_port_a" "ip netns exec '$router_ns_a' nft list map inet vnet_lease active_family")
+if grep -Fq 'elements = {' <<<"$lease_map"; then
+  echo "peer A retained a lease gate entry after wake: $lease_map" >&2; exit 1
+fi
+status=0
+ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_b'" >/dev/null 2>&1 || status=$?
+[[ $status == 7 || $status == 28 ]] || {
+  echo "IPv$workload_family workload probe returned $status while peer A lacked a fresh grant" >&2; exit 1
+}
+ssh_guest "$ssh_port_a" 'kill -0 "$(cat /run/vnet-qemu-suspend.pid)"'
+assert_no_traffic_after suspend "$suspend_cut_a" "$suspend_cut_b"
+stop_traffic_client suspend
+
+outage_grant_expiry=$(peer_status peer-a "$net_a" |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')
+ssh_guest "$ssh_port_a" nft delete table inet qemu_controller_cut
+ssh_guest "$ssh_port_a" "$controller_health" >/dev/null
+wait_peer_applied peer-a "$net_a" "$outage_grant_expiry"
+ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b'" >/dev/null
+echo "QEMU_SUSPEND_PASSED: IPv$workload_family workload blocked without controller access and recovered after a fresh grant"
 
 # Stop only the fixed-port UDP process. The separate SSH and HTTPS management
 # path must remain available throughout the handshake-staleness window.
-router_ns_a=$(ssh_guest "$ssh_port_a" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')
-router_ns_b=$(ssh_guest "$ssh_port_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')
-[[ -n $router_ns_a && -n $router_ns_b ]] || { echo "agent router namespaces missing before relay-loss test" >&2; exit 1; }
 start_traffic_client loss 300
 wait_for_traffic_successes loss 5
 kill -STOP "$relay_pid"
@@ -781,10 +886,10 @@ wait_both_peer_reports degraded
 sleep 1
 assert_no_traffic_after loss "$loss_cut_a" "$loss_cut_b"
 route_during_loss=$(guest_route_table "$ssh_port_a" "$epns_a")
-grep -q '10.91.1.0/24.*proto 243.*metric 4243' <<<"$route_during_loss" || {
+grep -q "^$subnet_b .*proto 243.*metric 4243" <<<"$route_during_loss" || {
   echo "relay loss removed the route instead of failing closed at WireGuard; routes: $route_during_loss" >&2; exit 1;
 }
-if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http://$addr_b:18081/" >/dev/null 2>&1; then
+if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_b'" >/dev/null 2>&1; then
   echo "workload traffic passed while the only UDP relay process was stopped" >&2; exit 1
 fi
 stop_traffic_client loss
@@ -792,12 +897,12 @@ kill -CONT "$relay_pid"
 for _ in $(seq 1 240); do
   if peer_report_has_status peer-a "$net_a" applied \
     && peer_report_has_status peer-b "$net_b" applied \
-    && ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http://$addr_b:18081/" >/dev/null 2>&1; then break; fi
+    && ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_b'" >/dev/null 2>&1; then break; fi
   sleep 1
 done
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
-ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 http://$addr_b:18081/" >/dev/null || {
+ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b'" >/dev/null || {
   echo "encrypted workload traffic did not recover after the UDP relay resumed" >&2; exit 1;
 }
 
@@ -832,9 +937,9 @@ if [[ -n $rows_a || -n $rows_b ]]; then
   echo "acknowledged peering revocation left conntrack state" >&2
   echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
 fi
-if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http://$addr_b:18081/" >/dev/null 2>&1; then
+if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_b'" >/dev/null 2>&1; then
   echo "fresh workload traffic passed after acknowledged peering revocation" >&2; exit 1
 fi
 stop_traffic_client revoke
 
-echo "Ubuntu 24.04 guest peering passed: bilateral policy, active TCP conntrack withdrawal after both revoke acknowledgments, UDP relay loss with independent management, degraded fail-closed traffic, and encrypted recovery. Underlay remains virtual host-relayed UDP; boot IDs $boot_a / $boot_b."
+echo "Ubuntu 24.04 guest IPv$workload_family peering passed: bilateral policy, active TCP conntrack withdrawal after both revoke acknowledgments, UDP relay loss with independent management, systemd suspend fencing, and encrypted recovery. Underlay remains virtual host-relayed UDP. Boot IDs $boot_a / $boot_b."

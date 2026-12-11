@@ -100,6 +100,28 @@ jobs:
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --bin vnet guarded_cli_applies_api_endpoint_removals -- --ignored --test-threads=1
       - name: Exercise workload incarnation and DNS owner recovery
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test workload_lifecycle -- --ignored --test-threads=1
+  linux-network-qemu:
+    name: Linux QEMU peering and suspend (IPv${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    needs: package-deb
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [4, 6]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vnet-debian-amd64
+          path: target/packages
+      - name: Install QEMU and Linux networking tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 debootstrap e2fsprogs \
+            openssh-client iproute2 nftables wireguard-tools curl openssl python3
+      - name: Exercise peering and systemd suspend across two Ubuntu guests
+        run: sudo env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" bash tests/integration/qemu_remote_peering.sh
   docker-plugin:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

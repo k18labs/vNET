@@ -6,7 +6,7 @@ set -euo pipefail
 if [[ ${1:-} == endpoint-ns ]]; then
   expected_address=${2:?endpoint address required}
   while read -r namespace _; do
-    if ip -n "$namespace" -o -4 addr show dev eth0 2>/dev/null | grep -Fq " $expected_address/"; then
+    if ip -n "$namespace" -o addr show dev eth0 2>/dev/null | grep -Fq " $expected_address/"; then
       printf '%s\n' "$namespace"
       exit 0
     fi
