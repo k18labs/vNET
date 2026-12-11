@@ -162,23 +162,25 @@ Task 3 commits: `a8492d2`, `e49562e`. Independent review verified generic cleanu
 - Add `vnet vm detach --domain UUID --network NAME --name NAME`.
 - Successful attach prints endpoint details, guest static network settings, and an XML stanza with `type='ethernet'`, fixed MAC, target device, and `managed='no'`.
 
-- [ ] **Step 1: Write CLI tests for JSON/text output, XML escaping/format, helper failures, and no direct fallback**
+- [x] **Step 1: Write CLI tests for JSON/text output, XML escaping/format, helper failures, and no direct fallback**
 
 Assert the generated XML references the deterministic owned TAP and exact MAC, and guest settings include the assigned address, subnet gateway, DNS address, and domain.
 
-- [ ] **Step 2: Run CLI VM tests and confirm the subcommand is unavailable**
+- [x] **Step 2: Run CLI VM tests and confirm the subcommand is unavailable**
 
 Run: `cargo test --locked -p vnet-cli --test vm_endpoint`
 
-- [ ] **Step 3: Implement command parsing, typed helper calls, and output**
+- [x] **Step 3: Implement command parsing, typed helper calls, and output**
 
 Send all privileged operations through the helper; do not add a root direct-dataplane fallback for VM operations.
 
-- [ ] **Step 4: Run CLI VM tests and all affected crate tests**
+- [x] **Step 4: Run CLI VM tests and all affected crate tests**
 
 Run: `cargo test --locked -p vnet-cli --test vm_endpoint && cargo test --locked -p vnet-cli`
 
-- [ ] **Step 5: Commit the CLI interface**
+- [x] **Step 5: Commit the CLI interface**
+
+Task 4 commit: `841599f`. Seven CLI integration tests cover typed helper messages, JSON/text output, exact MAC/TAP XML, XML escaping, IPv6, optional DNS, helper errors, and missing-helper behavior including root. CLI tests, workspace tests, Clippy, and formatting passed.
 
 ### Task 5: Document and verify libvirt/QEMU acceptance
 
