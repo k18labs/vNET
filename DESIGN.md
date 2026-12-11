@@ -338,7 +338,9 @@ Baseline isolation is a v0.1 requirement, not a feature to postpone until v0.2. 
 
 ## 16. Competitive positioning
 
-| Capability | vNET (planned) | Tailscale | Docker networking | Azure VNet |
+This table describes the intended vNET target architecture, not verified current capabilities. See [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) for implementation and acceptance status.
+
+| Capability | vNET target | Tailscale | Docker networking | Azure VNet |
 |---|---|---|---|---|
 | Self-hosted control plane | Yes | Via alternatives | Local management | No |
 | Virtual subnets | Yes | Subnet routing | Yes | Yes |
