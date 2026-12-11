@@ -32,6 +32,39 @@ jobs:
           name: vnet-debian-amd64
           path: target/packages/*.deb
           if-no-files-found: error
+  package-deb-bookworm:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl dpkg-dev pkg-config
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build Debian 12 package with Debian 12 glibc
+        run: bash packaging/deb/build.sh
+      - name: Verify package contents and scripts
+        run: |
+          package="$(find target/packages -maxdepth 1 -name '*.deb' -print -quit)"
+          test -n "$package"
+          bash packaging/deb/verify.sh "$package"
+      - name: Check binaries do not require newer glibc
+        run: |
+          for binary in target/release/vnet target/release/vnetd target/release/vnet-agent target/release/vnet-helper; do
+            if readelf --version-info "$binary" | grep -Eq 'Name: GLIBC_2\.(3[7-9]|[4-9][0-9])'; then
+              echo "$binary requires glibc newer than Debian 12's glibc 2.36" >&2
+              exit 1
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vnet-debian-bookworm-amd64
+          path: target/packages/*.deb
+          if-no-files-found: error
   rust:
     runs-on: ubuntu-latest
     steps:

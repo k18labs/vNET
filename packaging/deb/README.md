@@ -14,7 +14,10 @@ a disposable Debian container with
 check requires Docker and pulls `debian:bookworm-slim` if it is not present.
 
 The builder supports native Debian `amd64` and `arm64` hosts; CI currently emits
-an `amd64` artifact only. It installs the CLI, controller,
+`amd64` artifacts from Ubuntu 24.04 and Debian 12 Bookworm. The Bookworm build
+checks that packaged binaries do not require glibc newer than Debian 12's 2.36,
+so the package's compatibility floor is verified by the build environment. It
+installs the CLI, controller,
 local agent, optional privileged helper, systemd units, and default configuration.
 First install creates the `vnet-operator` account and `vnet-operators` group,
 provisions `/var/lib/vnet` with the required setgid permissions, and creates an
