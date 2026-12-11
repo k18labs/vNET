@@ -230,6 +230,31 @@ impl<D: Dataplane> Agent<D> {
         let network = desired.name().to_owned();
         let revision = desired.revision();
         let previous = self.store.reconciliation_status(&network)?;
+        let vm = |ep: &Endpoint| ep.attachment == vnet_core::EndpointAttachment::VmTap;
+        let requires_helper = match &desired {
+            DesiredState::Present(state) => state
+                .endpoints
+                .iter()
+                .chain(&state.removed_endpoints)
+                .any(vm),
+            DesiredState::Removed(state) => state.endpoints.iter().any(vm),
+        };
+        if requires_helper {
+            // Only the helper can attest and acknowledge this snapshot. Preserve
+            // its successful acknowledgment when the agent observes it later.
+            if previous
+                .as_ref()
+                .is_some_and(|status| status.applied_revision == Some(revision))
+            {
+                return Ok(());
+            }
+            return self.record_failure(
+                &network,
+                revision,
+                previous.and_then(|s| s.applied_revision),
+                "VM endpoint reconciliation requires the local helper",
+            );
+        }
         if self
             .applied
             .lock()
@@ -496,6 +521,46 @@ mod tests {
         fn remove_network(&self, network: &str, _endpoints: &[Endpoint]) -> Result<(), String> {
             self.result(format!("remove-network:{network}"))
         }
+    }
+
+    #[test]
+    fn local_agent_leaves_vm_snapshots_and_their_tombstones_to_helper() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .create_vm_endpoint(
+                "production",
+                "frontend",
+                "guest",
+                "bccd0000-1000-2000-3000-000000000001",
+                "52:54:00:11:22:33",
+                None,
+            )
+            .unwrap();
+        let agent = Agent::with_dataplane(
+            store.clone(),
+            FakeDataplane::default(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        agent.reconcile_once().unwrap();
+        assert!(agent.dataplane().calls.lock().unwrap().is_empty());
+        store
+            .request_endpoint_removal("production", "guest")
+            .unwrap();
+        agent.reconcile_once().unwrap();
+        assert!(agent.dataplane().calls.lock().unwrap().is_empty());
+        let Some(DesiredState::Present(state)) = store.desired_state("production").unwrap() else {
+            panic!()
+        };
+        assert_eq!(state.removed_endpoints.len(), 1);
+        store.request_network_removal("production").unwrap();
+        agent.reconcile_once().unwrap();
+        assert!(agent.dataplane().calls.lock().unwrap().is_empty());
+        assert!(matches!(
+            store.desired_state("production").unwrap(),
+            Some(DesiredState::Removed(_))
+        ));
     }
 
     fn config() -> NetworkConfig {

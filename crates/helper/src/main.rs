@@ -11,6 +11,7 @@ mod trampoline;
 mod linux {
     #[path = "docker.rs"]
     mod docker;
+    mod libvirt_vm;
 
     use crate::{
         deadline::{read_deadline, write_deadline},
@@ -389,6 +390,7 @@ mod linux {
                 validate_desired_state(network, &state)?;
                 return Ok(Receipt {
                     revision: state.revision(),
+                    vm_endpoint: None,
                     status: match state {
                         DesiredState::Present(_) => ReconcileStatus::Applied,
                         DesiredState::Removed(_) => ReconcileStatus::Removed,
@@ -416,8 +418,32 @@ mod linux {
             network: &str,
             writer: &NetworkWriter<'_>,
         ) -> Result<Receipt, ProtocolError> {
+            self.reconcile_locked_with_domains(network, writer, &libvirt_vm::inspect_system_domain)
+        }
+
+        fn reconcile_locked_with_domains(
+            &self,
+            network: &str,
+            writer: &NetworkWriter<'_>,
+            inspect: libvirt_vm::Inspect<'_>,
+        ) -> Result<Receipt, ProtocolError> {
             let state = current_desired_state(&self.store, network)?;
             validate_desired_state(network, &state)?;
+            let (live, removed) = match &state {
+                DesiredState::Present(present) => (
+                    present.endpoints.as_slice(),
+                    present.removed_endpoints.as_slice(),
+                ),
+                DesiredState::Removed(removed) => (&[][..], removed.endpoints.as_slice()),
+            };
+            if live
+                .iter()
+                .chain(removed)
+                .any(|e| e.attachment == vnet_core::EndpointAttachment::VmTap)
+            {
+                self.require_local_authority()?;
+            }
+            libvirt_vm::guard_removals(writer, removed, inspect)?;
             let revision = state.revision();
             let (status, operation) = match &state {
                 DesiredState::Present(present) => (
@@ -456,17 +482,28 @@ mod linux {
                 DesiredState::Removed(s) => self.store.acknowledge_removed(&s.name, s.revision),
             }
             .map_err(|_| ProtocolError::Internal)?;
-            Ok(Receipt { revision, status })
+            Ok(Receipt {
+                revision,
+                status,
+                vm_endpoint: None,
+            })
         }
 
         fn require_local(&self) -> Result<(), WorkloadError> {
+            self.require_local_authority().map_err(|e| match e {
+                ProtocolError::RemoteOwned => WorkloadError::RemoteOwned,
+                _ => WorkloadError::Internal,
+            })
+        }
+
+        fn require_local_authority(&self) -> Result<(), ProtocolError> {
             if self
                 .store
                 .authority_controller()
-                .map_err(|_| WorkloadError::Internal)?
+                .map_err(|_| ProtocolError::Internal)?
                 .is_some()
             {
-                return Err(WorkloadError::RemoteOwned);
+                return Err(ProtocolError::RemoteOwned);
             }
             Ok(())
         }
@@ -728,6 +765,7 @@ mod linux {
                 return Ok(Receipt {
                     revision: state.revision(),
                     status: ReconcileStatus::Applied,
+                    vm_endpoint: None,
                 });
             }
             let desired = desired
@@ -740,6 +778,7 @@ mod linux {
             Ok(Receipt {
                 revision: state.revision(),
                 status: ReconcileStatus::Applied,
+                vm_endpoint: None,
             })
         }
 
@@ -805,6 +844,12 @@ mod linux {
                 Err(ProtocolError::InvalidRequest)
             } else {
                 match request.operation {
+                    Operation::VmAttach(request) => {
+                        self.vm_attach(&request, libvirt_vm::inspect_system_domain)
+                    }
+                    Operation::VmDetach(request) => {
+                        self.vm_detach(&request, libvirt_vm::inspect_system_domain)
+                    }
                     Operation::ReconcileNetwork { network } if valid_network(&network) => {
                         self.reconcile_audited(actor_uid, &request_id, &network)
                     }

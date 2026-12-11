@@ -943,6 +943,16 @@ fn effective_uid() -> u32 {
     u32::MAX
 }
 
+fn require_direct_endpoints<'a>(
+    mut endpoints: impl Iterator<Item = &'a vnet_core::Endpoint>,
+) -> Result<()> {
+    anyhow::ensure!(
+        !endpoints.any(|e| e.attachment == vnet_core::EndpointAttachment::VmTap),
+        "VM endpoint reconciliation requires the local helper"
+    );
+    Ok(())
+}
+
 fn reconcile_local_direct(
     store: &Store,
     publisher: &AuthorityPublisher,
@@ -978,6 +988,7 @@ fn reconcile_local_direct(
                         .all(|endpoint| endpoint.network == network),
                 "stored desired state for `{network}` has inconsistent network names"
             );
+            require_direct_endpoints(present.endpoints.iter().chain(&present.removed_endpoints))?;
             validate_config(&present.config)?;
             writer.reconcile_with_removals(
                 &present.config,
@@ -1005,6 +1016,7 @@ fn reconcile_local_direct(
                     .all(|endpoint| endpoint.network == network),
                 "stored removal state for `{network}` has inconsistent endpoint names"
             );
+            require_direct_endpoints(removed.endpoints.iter())?;
             writer.remove_network(&removed.endpoints)?;
             store.record_reconciliation(
                 network,
@@ -1128,6 +1140,7 @@ fn reconcile_held(
     else {
         anyhow::bail!("network `{network}` is no longer present");
     };
+    require_direct_endpoints(desired.endpoints.iter().chain(&desired.removed_endpoints))?;
     if let Err(error) = writer.reconcile_with_removals(
         &desired.config,
         &desired.endpoints,
@@ -2258,6 +2271,62 @@ mod tests {
     fn local_run_uses_helper_and_remote_authority_keeps_existing_path() {
         assert!(use_local_run_helper(false));
         assert!(!use_local_run_helper(true));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[ignore = "requires a local network writer"]
+    fn direct_vm_reconciliation_preserves_endpoint_and_network_tombstones() {
+        let network = format!("vm-fallback-{}", std::process::id());
+        let store = Store::in_memory().unwrap();
+        store.apply(&config(&network)).unwrap();
+        store
+            .create_vm_endpoint(
+                &network,
+                "app",
+                "guest",
+                "bccd0000-1000-2000-3000-000000000001",
+                "52:54:00:11:22:33",
+                None,
+            )
+            .unwrap();
+        let publisher = AuthorityPublisher::default();
+        store.request_endpoint_removal(&network, "guest").unwrap();
+        let revision = store.desired_state(&network).unwrap().unwrap().revision();
+        let refused = reconcile_local_direct(
+            &store,
+            &publisher,
+            &network,
+            revision,
+            &vnet_helper_protocol::ReconcileStatus::Applied,
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("helper"), "{refused}");
+        let writer = vnet_dataplane::NetworkWriter::acquire(&network).unwrap();
+        let refused = reconcile_held(&store, &network, &writer).unwrap_err();
+        assert!(refused.to_string().contains("helper"), "{refused}");
+        drop(writer);
+        let Some(vnet_controller::DesiredState::Present(state)) =
+            store.desired_state(&network).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(state.removed_endpoints.len(), 1);
+        store.request_network_removal(&network).unwrap();
+        let revision = store.desired_state(&network).unwrap().unwrap().revision();
+        let refused = reconcile_local_direct(
+            &store,
+            &publisher,
+            &network,
+            revision,
+            &vnet_helper_protocol::ReconcileStatus::Removed,
+        )
+        .unwrap_err();
+        assert!(refused.to_string().contains("helper"), "{refused}");
+        assert!(matches!(
+            store.desired_state(&network).unwrap(),
+            Some(vnet_controller::DesiredState::Removed(_))
+        ));
     }
 
     fn config(name: &str) -> NetworkConfig {

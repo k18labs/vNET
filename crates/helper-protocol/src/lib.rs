@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use thiserror::Error;
 
 pub const VERSION: u16 = 1;
@@ -26,6 +27,67 @@ pub enum Operation {
     ReconcileNetwork { network: String },
     ReconcileOverlay { network: String },
     RunWorkload(RunWorkload),
+    VmAttach(VmAttach),
+    VmDetach(VmDetach),
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmAttach {
+    pub network: String,
+    pub subnet: String,
+    pub endpoint: String,
+    pub domain_uuid: String,
+    pub mac: String,
+    pub requested_address: Option<IpAddr>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmDetach {
+    pub network: String,
+    pub endpoint: String,
+    pub domain_uuid: String,
+}
+
+fn hex_groups(value: &str, separator: char, widths: &[usize]) -> bool {
+    let mut groups = value.split(separator);
+    widths.iter().all(|width| {
+        groups
+            .next()
+            .is_some_and(|g| g.len() == *width && g.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) && groups.next().is_none()
+}
+
+pub fn valid_domain_uuid(value: &str) -> bool {
+    hex_groups(value, '-', &[8, 4, 4, 4, 12])
+}
+
+pub fn valid_mac(value: &str) -> bool {
+    hex_groups(value, ':', &[2; 6])
+}
+
+impl Operation {
+    fn validate(&self) -> Result<(), FrameError> {
+        let (network, endpoint, domain) = match self {
+            Self::RunWorkload(run) => return run.validate(),
+            Self::VmAttach(vm) => {
+                if vnet_core::validate_name(&vm.subnet).is_err() || !valid_mac(&vm.mac) {
+                    return Err(FrameError::InvalidVm);
+                }
+                (&vm.network, &vm.endpoint, &vm.domain_uuid)
+            }
+            Self::VmDetach(vm) => (&vm.network, &vm.endpoint, &vm.domain_uuid),
+            _ => return Ok(()),
+        };
+        if vnet_core::validate_name(network).is_err()
+            || vnet_core::validate_name(endpoint).is_err()
+            || !valid_domain_uuid(domain)
+        {
+            return Err(FrameError::InvalidVm);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -193,6 +255,19 @@ pub struct Response {
 pub struct Receipt {
     pub revision: i64,
     pub status: ReconcileStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_endpoint: Option<VmEndpointReceipt>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VmEndpointReceipt {
+    pub tap_name: String,
+    pub address: IpAddr,
+    pub prefix_length: u8,
+    pub gateway: IpAddr,
+    pub dns_address: Option<IpAddr>,
+    pub dns_domain: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -205,6 +280,11 @@ pub enum ReconcileStatus {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ProtocolError {
+    VmInspectionFailed,
+    VmDomainAbsent,
+    VmDomainActive,
+    VmInterfaceInUse,
+    VmIdentityConflict,
     UnsupportedVersion,
     InvalidRequest,
     Unauthorized,
@@ -218,6 +298,8 @@ pub enum ProtocolError {
 
 #[derive(Debug, Error)]
 pub enum FrameError {
+    #[error("invalid VM request")]
+    InvalidVm,
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
     #[error("frame length is invalid")]
@@ -232,9 +314,7 @@ pub enum FrameError {
 
 /// Encode the initial JSON request body for `write_frame`.
 pub fn encode_request(request: &Request) -> Result<Vec<u8>, FrameError> {
-    if let Operation::RunWorkload(workload) = &request.operation {
-        workload.validate()?;
-    }
+    request.operation.validate()?;
     encode_json(request)
 }
 
@@ -393,9 +473,7 @@ pub fn decode_request(body: &[u8]) -> Result<Request, FrameError> {
         return Err(FrameError::Length);
     }
     let request: Request = serde_json::from_slice(body)?;
-    if let Operation::RunWorkload(workload) = &request.operation {
-        workload.validate()?;
-    }
+    request.operation.validate()?;
     Ok(request)
 }
 
@@ -473,6 +551,60 @@ mod tests {
             read_frame(&mut Cursor::new([0, 0, 0, 2, b'x'])),
             Err(FrameError::Io(_))
         ));
+    }
+
+    #[test]
+    fn vm_requests_round_trip_and_validate_selectors() {
+        let attach = serde_json::json!({"kind":"VmAttach","network":"blue","subnet":"app",
+            "endpoint":"api","domain_uuid":"BCCD0000-1000-2000-3000-000000000001",
+            "mac":"52:54:00:01:02:03","requested_address":"2001:db8::2"});
+        let detach = serde_json::json!({"kind":"VmDetach","network":"blue","endpoint":"api",
+            "domain_uuid":"BCCD0000-1000-2000-3000-000000000001"});
+        for op in [attach, detach] {
+            let request = serde_json::json!({"version":1,"request_id":"vm-1","operation":op});
+            let body = serde_json::to_vec(&request).unwrap();
+            let decoded = decode_request(&body).expect("valid VM operation");
+            assert_eq!(serde_json::to_value(&decoded).unwrap(), request);
+            assert_eq!(
+                decode_request(&encode_request(&decoded).unwrap()).unwrap(),
+                decoded
+            );
+            for (field, value) in [
+                ("network", "../etc"),
+                ("subnet", "UPPER"),
+                ("endpoint", ""),
+                ("domain_uuid", "--connect"),
+                ("domain_uuid", "zzzz0000-1000-2000-3000-000000000001"),
+                ("mac", "52:54:00:01:2:03"),
+                ("requested_address", "2001:db8::2/64"),
+            ] {
+                if op.get(field).is_none() {
+                    continue;
+                }
+                let mut bad = request.clone();
+                bad["operation"][field] = value.into();
+                assert!(
+                    decode_request(&serde_json::to_vec(&bad).unwrap()).is_err(),
+                    "{field}"
+                );
+                if let Ok(typed) = serde_json::from_value::<Request>(bad) {
+                    assert!(encode_request(&typed).is_err(), "{field}");
+                }
+            }
+            let mut oversized_name = request.clone();
+            oversized_name["operation"]["endpoint"] = "x".repeat(64).into();
+            assert!(decode_request(&serde_json::to_vec(&oversized_name).unwrap()).is_err());
+            let mut body = body;
+            body.resize(MAX_FRAME + 1, b' ');
+            assert!(matches!(decode_request(&body), Err(FrameError::Length)));
+        }
+    }
+
+    #[test]
+    fn plain_receipt_keeps_its_original_wire_shape() {
+        let body = r#"{"revision":21,"status":"applied"}"#;
+        let receipt: Receipt = serde_json::from_str(body).unwrap();
+        assert_eq!(serde_json::to_string(&receipt).unwrap(), body);
     }
 
     fn workload_request() -> Request {

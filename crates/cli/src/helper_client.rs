@@ -78,7 +78,7 @@ mod linux {
                 Operation::ReconcileNetwork {
                     network: network.to_owned(),
                 },
-                expected_revision,
+                Some(expected_revision),
                 expected_status,
             )
         }
@@ -92,9 +92,27 @@ mod linux {
                 Operation::ReconcileOverlay {
                     network: network.to_owned(),
                 },
-                expected_revision,
+                Some(expected_revision),
                 ReconcileStatus::Applied,
             )
+        }
+
+        #[allow(dead_code)] // Used by the VM subcommand in the next change.
+        pub fn vm_attach(
+            &self,
+            request: vnet_helper_protocol::VmAttach,
+        ) -> Result<vnet_helper_protocol::VmEndpointReceipt, HelperClientError> {
+            self.reconcile_operation(Operation::VmAttach(request), None, ReconcileStatus::Applied)?
+                .vm_endpoint
+                .ok_or(HelperClientError::UnexpectedReceipt)
+        }
+
+        #[allow(dead_code)] // Used by the VM subcommand in the next change.
+        pub fn vm_detach(
+            &self,
+            request: vnet_helper_protocol::VmDetach,
+        ) -> Result<Receipt, HelperClientError> {
+            self.reconcile_operation(Operation::VmDetach(request), None, ReconcileStatus::Applied)
         }
 
         pub fn run(&self, workload: RunWorkload) -> Result<u8, HelperClientError> {
@@ -122,7 +140,7 @@ mod linux {
         fn reconcile_operation(
             &self,
             operation: Operation,
-            expected_revision: i64,
+            expected_revision: Option<i64>,
             expected_status: ReconcileStatus,
         ) -> Result<Receipt, HelperClientError> {
             let mut stream = UnixStream::connect(&self.socket).map_err(map_connect_error)?;
@@ -158,15 +176,13 @@ mod linux {
     fn exchange(
         stream: &mut UnixStream,
         request: Request,
-        expected_revision: i64,
+        expected_revision: Option<i64>,
         expected_status: ReconcileStatus,
         timeout: Duration,
     ) -> Result<Receipt, HelperClientError> {
         stream.set_nonblocking(true).map_err(map_transport_error)?;
-        let body = serde_json::to_vec(&request).map_err(|_| HelperClientError::InvalidResponse)?;
-        if body.is_empty() || body.len() > MAX_FRAME {
-            return Err(HelperClientError::InvalidResponse);
-        }
+        let body = vnet_helper_protocol::encode_request(&request)
+            .map_err(|_| HelperClientError::InvalidResponse)?;
         let deadline = Instant::now() + timeout;
         write_deadline(stream, &(body.len() as u32).to_be_bytes(), deadline)?;
         write_deadline(stream, &body, deadline)?;
@@ -184,7 +200,14 @@ mod linux {
             return Err(HelperClientError::InvalidResponse);
         }
         let receipt = response.result.map_err(HelperClientError::Service)?;
-        if receipt.revision != expected_revision || receipt.status != expected_status {
+        let wrong_revision = match expected_revision {
+            Some(expected) => receipt.revision != expected,
+            None => receipt.revision <= 0,
+        };
+        if wrong_revision
+            || receipt.status != expected_status
+            || receipt.vm_endpoint.is_some() != matches!(request.operation, Operation::VmAttach(_))
+        {
             return Err(HelperClientError::UnexpectedReceipt);
         }
         Ok(receipt)
@@ -665,6 +688,63 @@ mod linux {
         use super::*;
         use vnet_helper_protocol::{ProtocolError, WorkloadFrame, read_frame, write_frame};
 
+        #[test]
+        fn vm_client_checks_operation_specific_receipts() {
+            use std::os::unix::net::UnixListener;
+            use vnet_helper_protocol::{VmAttach, VmDetach};
+            let socket =
+                std::env::temp_dir().join(format!("vnet-vm-client-{}", std::process::id()));
+            let listener = UnixListener::bind(&socket).unwrap();
+            let client = HelperClient::new(socket.clone());
+            let attach = VmAttach {
+                network: "blue".into(),
+                subnet: "apps".into(),
+                endpoint: "api".into(),
+                domain_uuid: "bccd0000-1000-2000-3000-000000000001".into(),
+                mac: "52:54:00:11:22:33".into(),
+                requested_address: None,
+            };
+            let detach = VmDetach {
+                network: "blue".into(),
+                endpoint: "api".into(),
+                domain_uuid: attach.domain_uuid.clone(),
+            };
+            let respond = std::thread::spawn(move || {
+                for (kind, vm_payload) in [
+                    ("VmAttach", true),
+                    ("VmAttach", false),
+                    ("VmDetach", true),
+                    ("VmDetach", false),
+                ] {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let request: serde_json::Value =
+                        serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                    assert_eq!(request["operation"]["kind"], kind);
+                    let mut receipt = serde_json::json!({"revision":3,"status":"applied"});
+                    if vm_payload {
+                        receipt["vm_endpoint"] = serde_json::json!({"tap_name":"vtguest","address":"10.0.0.2","prefix_length":24,"gateway":"10.0.0.1","dns_address":null,"dns_domain":null});
+                    }
+                    let body = serde_json::json!({"version":1,"request_id":request["request_id"],"result":{"Ok":receipt}});
+                    write_frame(&mut stream, &serde_json::to_vec(&body).unwrap()).unwrap();
+                }
+            });
+            assert_eq!(
+                client.vm_attach(attach.clone()).unwrap().tap_name,
+                "vtguest"
+            );
+            assert_eq!(
+                client.vm_attach(attach),
+                Err(HelperClientError::UnexpectedReceipt)
+            );
+            assert_eq!(
+                client.vm_detach(detach.clone()),
+                Err(HelperClientError::UnexpectedReceipt)
+            );
+            assert_eq!(client.vm_detach(detach).unwrap().revision, 3);
+            respond.join().unwrap();
+            std::fs::remove_file(socket).unwrap();
+        }
+
         fn request() -> Request {
             Request {
                 version: VERSION,
@@ -979,7 +1059,7 @@ mod linux {
             let error = exchange(
                 &mut client,
                 request(),
-                1,
+                Some(1),
                 ReconcileStatus::Applied,
                 Duration::from_millis(10),
             )
@@ -997,7 +1077,7 @@ mod linux {
             let error = exchange(
                 &mut client,
                 request(),
-                1,
+                Some(1),
                 ReconcileStatus::Applied,
                 Duration::from_secs(1),
             )
@@ -1026,6 +1106,7 @@ mod linux {
                     version: VERSION,
                     request_id: request.request_id,
                     result: Ok(Receipt {
+                        vm_endpoint: None,
                         revision,
                         status: response_status,
                     }),
@@ -1035,7 +1116,7 @@ mod linux {
             let receipt = exchange(
                 &mut client,
                 request(),
-                revision,
+                Some(revision),
                 status.clone(),
                 Duration::from_secs(1),
             )
@@ -1055,6 +1136,7 @@ mod linux {
                     version: VERSION,
                     request_id: request.request_id,
                     result: Ok(Receipt {
+                        vm_endpoint: None,
                         revision: 8,
                         status: ReconcileStatus::Removed,
                     }),
@@ -1064,7 +1146,7 @@ mod linux {
             let error = exchange(
                 &mut client,
                 request(),
-                7,
+                Some(7),
                 ReconcileStatus::Applied,
                 Duration::from_secs(1),
             )
@@ -1089,7 +1171,7 @@ mod linux {
             let error = exchange(
                 &mut client,
                 request(),
-                1,
+                Some(1),
                 ReconcileStatus::Applied,
                 Duration::from_secs(1),
             )
@@ -1116,7 +1198,7 @@ mod linux {
             let error = exchange(
                 &mut client,
                 request(),
-                1,
+                Some(1),
                 ReconcileStatus::Applied,
                 Duration::from_secs(1),
             )
@@ -1139,6 +1221,7 @@ mod linux {
                         version,
                         request_id: request_id.into(),
                         result: Ok(Receipt {
+                            vm_endpoint: None,
                             revision: 1,
                             status: ReconcileStatus::Applied,
                         }),
@@ -1148,7 +1231,7 @@ mod linux {
                 let error = exchange(
                     &mut client,
                     request(),
-                    1,
+                    Some(1),
                     ReconcileStatus::Applied,
                     Duration::from_secs(1),
                 )
@@ -1165,6 +1248,21 @@ mod other {
     use super::*;
 
     impl HelperClient {
+        #[allow(dead_code)]
+        pub fn vm_attach(
+            &self,
+            _request: vnet_helper_protocol::VmAttach,
+        ) -> Result<vnet_helper_protocol::VmEndpointReceipt, HelperClientError> {
+            Err(HelperClientError::Unavailable)
+        }
+
+        #[allow(dead_code)]
+        pub fn vm_detach(
+            &self,
+            _request: vnet_helper_protocol::VmDetach,
+        ) -> Result<vnet_helper_protocol::Receipt, HelperClientError> {
+            Err(HelperClientError::Unavailable)
+        }
         pub fn new(_socket: PathBuf) -> Self {
             Self
         }

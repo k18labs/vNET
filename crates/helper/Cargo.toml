@@ -27,6 +27,7 @@ axum.workspace = true
 tokio.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+roxmltree = "0.21"
 libc = "0.2"
 
 [dev-dependencies]
