@@ -544,6 +544,10 @@ pub(super) fn append_ingress(script: &mut String, ep: &Endpoint) -> Result<(), D
     Ok(())
 }
 
+pub(crate) fn name(ep: &Endpoint) -> Result<String, DataplaneError> {
+    Ok(Path::new(ep)?.tap)
+}
+
 pub(crate) fn info(config: &NetworkConfig, ep: &Endpoint) -> Result<VmTapInfo, DataplaneError> {
     let info = settings(config, ep)?;
     if !ready(ep)?

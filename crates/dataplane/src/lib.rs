@@ -304,6 +304,19 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    /// Derive the persisted endpoint's target name even if its TAP is absent.
+    pub fn vm_tap_name(&self, endpoint: &Endpoint) -> Result<String, DataplaneError> {
+        self.check_scope(&endpoint.network)?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::vm_tap::name(endpoint)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     pub fn vm_tap_info(
         &self,
         config: &NetworkConfig,

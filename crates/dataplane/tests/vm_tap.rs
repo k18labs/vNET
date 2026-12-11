@@ -122,6 +122,13 @@ fn vm_tap_isolated_path_and_restart() {
     let (config, endpoint) = fixture(false);
     let writer = NetworkWriter::acquire(&config.network.name).unwrap();
     let endpoints = std::slice::from_ref(&endpoint);
+    let expected_tap = writer.vm_tap_name(&endpoint).unwrap();
+    assert!(writer.vm_tap_info(&config, &endpoint).is_err());
+    let foreign = Endpoint {
+        network: "another-network".into(),
+        ..endpoint.clone()
+    };
+    assert!(writer.vm_tap_name(&foreign).is_err());
     writer.reconcile(&config, endpoints).unwrap();
     assert!(writer.endpoints_ready(endpoints).unwrap());
     assert!(writer.endpoint_addresses_ready(&config, endpoints).unwrap());
@@ -138,6 +145,7 @@ fn vm_tap_isolated_path_and_restart() {
         })
         .unwrap();
     let tap_name = tap["ifname"].as_str().unwrap();
+    assert_eq!(tap_name, expected_tap);
     let bridge = tap["master"].as_str().unwrap();
     assert!(tap_name.len() <= 15 && bridge.len() <= 15);
     assert_eq!(
