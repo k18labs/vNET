@@ -6,9 +6,23 @@ command -v docker >/dev/null || { echo "docker is required" >&2; exit 2; }
 package="$(realpath "$package")"
 test -f "$package"
 
+image=debian:bookworm-slim
+if ! docker image inspect "$image" >/dev/null 2>&1; then
+  for attempt in 1 2 3; do
+    if docker pull "$image"; then
+      break
+    fi
+    if (( attempt == 3 )); then
+      echo "failed to pull $image after $attempt attempts" >&2
+      exit 1
+    fi
+    sleep "$((attempt * 10))"
+  done
+fi
+
 docker run --rm \
   -v "$package:/tmp/vnet.deb:ro" \
-  debian:bookworm-slim \
+  "$image" \
   bash -euc '
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq
