@@ -237,6 +237,26 @@ done
 nsrun "$worker_b" ip -n "$router_b" -j -4 route show table main | python3 -c 'import json,sys; addr=sys.argv[1]; sys.exit(0 if any(r.get("dst") in (addr,addr+"/32") for r in json.load(sys.stdin)) else 1)' "$addr_b" || { echo "remote agent did not repair endpoint route drift" >&2; exit 1; }
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
 
+# Same-revision endpoint-address drift must also trigger repair before the
+# remote lease is renewed; the router host route alone is not sufficient.
+nsrun "$worker_b" ip -n "$epns_b" addr show dev eth0 | grep -Fq "$addr_b/32" || {
+  echo "endpoint address was absent before the drift injection" >&2; exit 1;
+}
+nsrun "$worker_b" ip -n "$epns_b" addr flush dev eth0
+if nsrun "$worker_b" ip -n "$epns_b" -o -4 addr show dev eth0 | grep -Fq "$addr_b/32"; then
+  echo "endpoint address drift injection did not remove the assigned address" >&2; exit 1
+fi
+echo "Injected same-revision endpoint address drift on $epns_b"
+for _ in $(seq 1 60); do
+  nsrun "$worker_b" ip -n "$epns_b" -o -4 addr show dev eth0 | grep -Fq " $addr_b/32 " && break
+  sleep .2
+done
+nsrun "$worker_b" ip -n "$epns_b" -o -4 addr show dev eth0 | grep -Fq " $addr_b/32 " || {
+  echo "remote agent renewed the same revision without repairing endpoint address drift" >&2; exit 1;
+}
+echo "Remote agent repaired same-revision endpoint address drift"
+nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
+
 # Propagate a deny then restore the allowed policy and confirm traffic follows it.
 python3 - "$tmp/network.json" <<'PY'
 import json,sys

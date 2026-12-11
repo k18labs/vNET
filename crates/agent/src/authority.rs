@@ -334,7 +334,11 @@ pub(super) trait RouterWriter {
         desired: &OverlayConfig,
         configured_for: Duration,
     ) -> Result<bool, Error>;
-    fn endpoint_routes_ready(&self, endpoints: &[Endpoint]) -> Result<bool, Error>;
+    fn endpoint_state_ready(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, Error>;
     fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error>;
     fn gateway_ready(
         &self,
@@ -410,8 +414,14 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
             OVERLAY_HANDSHAKE_TIMEOUT,
         )?)
     }
-    fn endpoint_routes_ready(&self, endpoints: &[Endpoint]) -> Result<bool, Error> {
-        Ok(RemoteNetworkWriter::endpoint_routes_ready(self, endpoints)?)
+    fn endpoint_state_ready(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+    ) -> Result<bool, Error> {
+        Ok(RemoteNetworkWriter::endpoint_state_ready(
+            self, config, endpoints,
+        )?)
     }
     fn policy_health(&self, config: &NetworkConfig) -> Result<String, Error> {
         let namespace = router_namespace_name(&config.network.name);
@@ -603,7 +613,7 @@ pub(super) fn apply(
                     && gate.open_ipv4
                     && gate.open_ipv6
                     && writer.inspect_overlay(&desired)?
-                    && writer.endpoint_routes_ready(&endpoints)?
+                    && writer.endpoint_state_ready(&node_network_config, &endpoints)?
                     && dns_ready()?
                     && gateway_ready()?
                     && writer
@@ -642,7 +652,7 @@ pub(super) fn apply(
                 || !dns_ready()?
                 || !gateway_ready()?
                 || !writer.inspect_overlay(&desired)?
-                || !writer.endpoint_routes_ready(&endpoints)?
+                || !writer.endpoint_state_ready(&node_network_config, &endpoints)?
             {
                 return Err(Error::Authority(
                     "staged DNS, overlay or gate is unhealthy".into(),

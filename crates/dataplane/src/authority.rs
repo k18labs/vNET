@@ -349,6 +349,20 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
         self.inner.endpoint_routes_ready(endpoints)
     }
 
+    /// Verify endpoint assigned addresses and network routes before a
+    /// remote agent reuses a same-revision lease.
+    pub fn endpoint_state_ready(
+        &self,
+        config: &vnet_core::NetworkConfig,
+        endpoints: &[vnet_core::Endpoint],
+    ) -> Result<bool, DataplaneError> {
+        Ok(self.inner.endpoint_addresses_ready(config, endpoints)?
+            && self.inner.endpoint_routes_ready(endpoints)?
+            && self
+                .inner
+                .endpoint_network_routes_ready(config, endpoints)?)
+    }
+
     /// Whether the private DNS listeners are owned by this process.
     pub fn owns_dns(&self) -> bool {
         super::linux::owns_dns(self.inner.network)
@@ -845,6 +859,62 @@ mod tests {
             lease_install_reserve(Duration::from_secs(1)),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]
+    fn remote_endpoint_readiness_detects_removed_endpoint_address() {
+        use vnet_core::{Endpoint, EndpointAttachment, NetworkConfig, NetworkSpec, SubnetSpec};
+
+        let fixture = TestRouter::new("vnet-remote-endpoint-ready");
+        let config = NetworkConfig {
+            network: NetworkSpec {
+                name: fixture.network.clone(),
+                cidr: "10.211.0.0/16".parse().unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![SubnetSpec {
+                name: "guest".into(),
+                cidr: "10.211.1.0/24".parse().unwrap(),
+            }],
+            policies: vec![],
+            peering_policies: vec![],
+            dns: None,
+            gateway: None,
+        };
+        let endpoint = Endpoint {
+            id: "remote-endpoint-ready".into(),
+            name: "guest".into(),
+            network: fixture.network.clone(),
+            subnet: "guest".into(),
+            address: "10.211.1.2".parse().unwrap(),
+            attachment: EndpointAttachment::Namespace,
+            mac: None,
+            domain_uuid: None,
+        };
+        let writer = RemoteNetworkWriter::claim(&fixture.network, "controller", "node").unwrap();
+        let endpoints = std::slice::from_ref(&endpoint);
+        writer.reconcile(&config, endpoints).unwrap();
+        assert!(
+            writer
+                .inner
+                .endpoint_addresses_ready(&config, endpoints)
+                .unwrap()
+        );
+        assert!(writer.endpoint_routes_ready(endpoints).unwrap());
+        assert!(writer.endpoint_state_ready(&config, endpoints).unwrap());
+
+        let namespace = super::super::endpoint_namespace(&endpoint);
+        super::super::linux::checked("ip", &["-n", &namespace, "addr", "flush", "dev", "eth0"])
+            .unwrap();
+        assert!(
+            !writer
+                .inner
+                .endpoint_addresses_ready(&config, endpoints)
+                .unwrap()
+        );
+        assert!(!writer.endpoint_state_ready(&config, endpoints).unwrap());
     }
 
     #[test]

@@ -76,6 +76,9 @@
 
 **Files:** Create `tests/integration/remote_agent_authority.sh` and its two-host or two-VM setup notes. Update `docs/API.md`, `docs/IMPLEMENTATION_STATUS.md`, and the Linux CI configuration where the environment supports the checks.
 
+- [x] Run the same-kernel two-host emulation in `tests/integration/remote_agents.sh` for policy propagation, endpoint route and address drift repair, tunnel loss/recovery, bounded controller outage, agent expiry/recovery, and credential revocation. This provides Linux integration evidence but does not complete the separate-kernel acceptance below.
+- [x] Add a same-revision endpoint readiness check for assigned addresses and endpoint/router network routes. The integration probe removes an endpoint address and observes repair before traffic resumes.
+
 - [ ] Run both nodes from separate credential files, agent state databases and host network namespaces. Verify a permitted encrypted flow reaches the assigned remote endpoint and a denied flow stays blocked. Verify status reads show each node separately. Change policy or revoke a member and observe automatic propagation and termination of an affected established flow.
 - [ ] Disconnect the controller and measure traffic before and after the existing deadline. Kill an agent and confirm the affected traffic stops by that deadline for both address families. Recover from fresh authority, and demonstrate that neither an old response nor a manual local reconcile opens forwarding.
 - [ ] Verify startup, credential mismatch, downtime, delayed deployment and partial failure cases from the design. Preserve run evidence and document supported kernel/version requirements, operator-configured lease duration and the remaining cross-host acceptance gaps.

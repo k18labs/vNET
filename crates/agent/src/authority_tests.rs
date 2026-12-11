@@ -208,7 +208,11 @@ impl RouterWriter for Router {
         self.step("tunnel-health")?;
         Ok(self.tunnel_health.get().unwrap_or(true))
     }
-    fn endpoint_routes_ready(&self, _: &[Endpoint]) -> Result<bool, RemoteAgentError> {
+    fn endpoint_state_ready(
+        &self,
+        _: &NetworkConfig,
+        _: &[Endpoint],
+    ) -> Result<bool, RemoteAgentError> {
         self.step("endpoint-routes")?;
         Ok(self
             .endpoint_routes
@@ -293,7 +297,7 @@ fn changed_authority_and_same_revision_healthy_renewal() {
 }
 
 #[test]
-fn same_revision_endpoint_route_drift_closes_gate_before_reconcile() {
+fn same_revision_endpoint_state_drift_closes_gate_before_reconcile() {
     let f = Fixture::new();
     let router = Router::default();
     let mut session = Session::default();
