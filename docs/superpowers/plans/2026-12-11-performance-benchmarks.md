@@ -95,19 +95,23 @@
 
 **Files:**
 - Create: `benchmarks/idle_agent.sh`
+- Create: `benchmarks/idle_agent_result.py`
+- Create: `benchmarks/local_process.py`
+- Create: `benchmarks/endpoint_result.py`
 - Modify: `benchmarks/endpoint_creation.sh`
-- Modify: vNET CLI endpoint operation result plumbing only if an internal accepted-to-ready duration can be exposed without changing the user-visible output contract.
+- Modify: `crates/controller/src/lib.rs` and `crates/cli/src/main.rs` to expose the operation duration through a private, opt-in benchmark sidecar.
 - Test: `benchmarks/test_endpoint_result.py`
+- Test: `benchmarks/test_idle_agent_result.py`
 
 **Interfaces:**
 - `idle_agent.sh [agent-binary] [warmup-seconds] [sample-seconds] [output.json]` reports RSS after a 30-second default warmup and CPU percent of one logical core over a 60-second default sample.
-- Endpoint benchmark output records CLI end-to-end latency and internal accepted-to-reconciled duration separately when available.
+- `endpoint_creation.sh [vnet-binary] [iterations] [output.json]` records CLI end-to-end latency and internal accepted-to-reconciled duration separately when available.
 
-- [ ] **Step 1: Write failing tests** for idle sample calculations and separate endpoint duration fields.
-- [ ] **Step 2: Run focused tests** and confirm failures expose missing metrics.
-- [ ] **Step 3: Implement process sampling** from `/proc` and endpoint JSON output while preserving existing human-readable summary.
-- [ ] **Step 4: Run focused tests and shell syntax checks**; verify agent cleanup on interruption.
-- [ ] **Step 5: Commit idle and endpoint metrics.**
+- [x] **Step 1: Write failing tests** for idle sample calculations and separate endpoint duration fields.
+- [x] **Step 2: Run focused tests** and confirm failures expose missing metrics.
+- [x] **Step 3: Implement process sampling** from `/proc` and endpoint JSON output while preserving existing human-readable summary.
+- [x] **Step 4: Run focused tests and shell syntax checks.** Ubuntu Docker on WSL2 verified opt-in endpoint timing, missing timing with an older CLI, default idle sampling, and agent cleanup after SIGTERM.
+- [x] **Step 5: Commit idle and endpoint metrics.**
 
 ### Task 5: Add optional runner, documentation and acceptance evidence
 

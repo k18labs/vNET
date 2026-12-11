@@ -1061,6 +1061,21 @@ fn present_network_revision(store: &Store, network: &str) -> Result<i64> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn write_endpoint_benchmark_timing(
+    path: &Path,
+    elapsed: std::time::Duration,
+) -> std::io::Result<()> {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+
+    let mut timing = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    writeln!(timing, "{}", elapsed.as_nanos())
+}
+
 fn root_fallback_allowed(error: &helper_client::HelperClientError, effective_uid: u32) -> bool {
     effective_uid == 0 && matches!(error, helper_client::HelperClientError::Unavailable)
 }
@@ -1824,21 +1839,26 @@ fn main() -> Result<ExitCode> {
                         &store,
                         cli.publication_lock_gid,
                     )?;
-                    let endpoint = publisher.mutate_network(&store, &network, || {
-                        audit_local_mutation(
-                            &store,
-                            vnet_controller::LocalAuditOperation::EndpointCreate,
-                            &format!("{network}/{name}"),
-                            || Ok(store.create_endpoint(&network, &subnet, &name)?),
-                            |endpoint| {
-                                store
-                                    .desired_state(&endpoint.network)
-                                    .ok()
-                                    .flatten()
-                                    .map(|state| state.revision())
-                            },
-                        )
-                    })?;
+                    let (endpoint, accepted_at) =
+                        publisher.mutate_network(&store, &network, || {
+                            audit_local_mutation(
+                                &store,
+                                vnet_controller::LocalAuditOperation::EndpointCreate,
+                                &format!("{network}/{name}"),
+                                || {
+                                    Ok(store.create_endpoint_with_acceptance(
+                                        &network, &subnet, &name,
+                                    )?)
+                                },
+                                |(endpoint, _)| {
+                                    store
+                                        .desired_state(&endpoint.network)
+                                        .ok()
+                                        .flatten()
+                                        .map(|state| state.revision())
+                                },
+                            )
+                        })?;
                     if publisher.identity.is_none() {
                         let revision = present_network_revision(&store, &network)?;
                         if let Err(error) = reconcile_local_with_helper(
@@ -1879,7 +1899,18 @@ fn main() -> Result<ExitCode> {
                             }
                             return Err(error);
                         }
+                        #[cfg(target_os = "linux")]
+                        {
+                            let elapsed = accepted_at.elapsed();
+                            if let Some(path) = std::env::var_os("VNET_BENCH_ENDPOINT_TIMING_FILE")
+                            {
+                                // Benchmark output must not change the CLI's output or result.
+                                let _ = write_endpoint_benchmark_timing(Path::new(&path), elapsed);
+                            }
+                        }
                     }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = accepted_at;
                     println!("{}", serde_json::to_string_pretty(&endpoint)?);
                 }
                 EndpointCommand::Delete { network, name } => {

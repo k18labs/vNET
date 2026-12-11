@@ -8,6 +8,7 @@ use std::{
     path::Path,
     str::FromStr,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use thiserror::Error;
 use vnet_core::{ApplyResult, Endpoint, EndpointAttachment, NetworkConfig, validate_config};
@@ -1892,6 +1893,17 @@ impl Store {
         subnet_name: &str,
         name: &str,
     ) -> Result<Endpoint, StoreError> {
+        self.create_endpoint_with_acceptance(network, subnet_name, name)
+            .map(|(endpoint, _)| endpoint)
+    }
+
+    /// Create an endpoint and return the monotonic instant immediately before its first write.
+    pub fn create_endpoint_with_acceptance(
+        &self,
+        network: &str,
+        subnet_name: &str,
+        name: &str,
+    ) -> Result<(Endpoint, Instant), StoreError> {
         self.create_endpoint_inner(network, subnet_name, name, None, random_endpoint_id)
     }
 
@@ -1910,6 +1922,7 @@ impl Store {
             Some(expected_revision),
             random_endpoint_id,
         )
+        .map(|(endpoint, _)| endpoint)
     }
 
     fn create_endpoint_inner(
@@ -1919,10 +1932,10 @@ impl Store {
         name: &str,
         expected_revision: Option<i64>,
         next_id: impl FnMut(&Connection) -> Result<String, StoreError>,
-    ) -> Result<Endpoint, StoreError> {
+    ) -> Result<(Endpoint, Instant), StoreError> {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let endpoint = Self::allocate_endpoint(
+        let allocation = Self::allocate_endpoint(
             &tx,
             network,
             subnet_name,
@@ -1932,7 +1945,7 @@ impl Store {
             None,
         )?;
         tx.commit()?;
-        Ok(endpoint)
+        Ok(allocation)
     }
 
     /// Neither the endpoint allocation nor its revision can commit without a durable cleanup intent.
@@ -1945,7 +1958,7 @@ impl Store {
     ) -> Result<RunSession, StoreError> {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let endpoint =
+        let (endpoint, _) =
             Self::allocate_endpoint(&tx, network, subnet, name, None, random_endpoint_id, None)?;
         let session = RunSession {
             invocation_id,
@@ -1975,7 +1988,7 @@ impl Store {
         };
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let endpoint = Self::allocate_endpoint(
+        let (endpoint, _) = Self::allocate_endpoint(
             &tx,
             network,
             subnet,
@@ -1996,7 +2009,7 @@ impl Store {
         expected_revision: Option<i64>,
         mut next_id: impl FnMut(&Connection) -> Result<String, StoreError>,
         vm: Option<&VmEndpointIdentity>,
-    ) -> Result<Endpoint, StoreError> {
+    ) -> Result<(Endpoint, Instant), StoreError> {
         vnet_core::validate_name(name)?;
         let row: Option<(i64, String)> = tx
             .query_row(
@@ -2034,7 +2047,7 @@ impl Store {
                 && endpoint.domain_uuid.as_deref() == Some(&vm.domain_uuid)
                 && address_requested.then_some(endpoint.address) == vm.requested_address
             {
-                return Ok(endpoint);
+                return Ok((endpoint, Instant::now()));
             }
             return Err(StoreError::EndpointExists(name.into()));
         }
@@ -2104,6 +2117,7 @@ impl Store {
             ),
             None => (EndpointAttachment::Namespace, "namespace", None, None),
         };
+        let accepted_at = Instant::now();
         tx.execute(
             "INSERT INTO endpoints(id,network,subnet,name,address,attachment,mac,domain_uuid,address_requested)
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
@@ -2113,16 +2127,19 @@ impl Store {
             "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
             [network],
         )?;
-        Ok(Endpoint {
-            id,
-            network: network.into(),
-            subnet: subnet_name.into(),
-            name: name.into(),
-            address,
-            attachment,
-            mac,
-            domain_uuid,
-        })
+        Ok((
+            Endpoint {
+                id,
+                network: network.into(),
+                subnet: subnet_name.into(),
+                name: name.into(),
+                address,
+                attachment,
+                mac,
+                domain_uuid,
+            },
+            accepted_at,
+        ))
     }
 
     pub fn endpoints(&self, network: Option<&str>) -> Result<Vec<Endpoint>, StoreError> {
@@ -5785,7 +5802,7 @@ mod tests {
             vnet_core::ipv4_transit_slot(pending)
         );
         let mut candidates = [hit_live, hit_pending, free].into_iter();
-        let allocated = store
+        let (allocated, _) = store
             .create_endpoint_inner("production", "frontend", "new", None, |_| {
                 Ok(candidates.next().unwrap().into())
             })
