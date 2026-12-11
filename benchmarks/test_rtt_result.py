@@ -40,6 +40,19 @@ class PingParserTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_ping("64 bytes from host: time=1.2 ms")
 
+    def test_rejects_truncated_or_missing_probe_counts_when_requested(self):
+        for output in ("1 packets transmitted, 0 received, 100% packet loss", "100% packet loss"):
+            with self.subTest(output=output), self.assertRaisesRegex(ValueError, "sent probe count"):
+                parse_ping(output, expected_probes=3)
+
+    def test_preserves_raw_rtt_observations(self):
+        result = parse_ping(
+            "64 bytes from host: icmp_seq=1 time=1.2 ms\n"
+            "2 packets transmitted, 1 received, 50% packet loss",
+            expected_probes=2,
+        )
+        self.assertEqual(result["rtt_observations_ms"], [1.2])
+
 
 if __name__ == "__main__":
     unittest.main()

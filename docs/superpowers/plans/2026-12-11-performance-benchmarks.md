@@ -67,14 +67,17 @@
 - [x] **Step 3: Implement iperf and ping parsers** with validation for aggregate and per-stream throughput, retransmit/loss counts, CPU utilization, RTT percentiles, sub-millisecond upper bounds, and sample-count consistency. Packet-rate absence is represented by `packets_per_second_status`.
 - [x] **Step 4: Implement routing harness** with fixed defaults (MTU 1500, warmup 5 seconds, throughput measurement 30 seconds, 100 RTT probes, one UDP flow, 1,400-byte payload, 10 Gbit/s offered rate); record all parameters and compute throughput ratio. The TCP control policy is allowed separately from UDP benchmark traffic.
 - [x] **Step 5: Run shell syntax and parser tests**; run two short privileged Docker scenarios per IP family. Ubuntu 24.04 Docker on WSL2 kernel 6.18.58 passed both scripts and emitted valid JSON; smoke ratios were 0.565/0.576 for IPv4 and 0.655/0.803 for IPv6, diagnostic only. IPv6 baseline addresses use `nodad` to match vNET's test endpoint address setup. Checked normal cleanup and implemented scoped cleanup of namespace processes.
-- [ ] **Step 6: Commit routing benchmark.**
+- [x] **Step 6: Commit routing benchmark.** `ade41d6` — IPv4/IPv6 short privileged Docker smoke runs and shell/parser checks recorded above; output is explicitly virtualized diagnostic evidence.
 
 ### Task 3: Measure encrypted overlay and gateway datapaths
 
 **Files:**
 - Create: `benchmarks/overlay.sh`
 - Create: `benchmarks/gateway.sh`
-- Create: `benchmarks/rtt_result.py`
+- Create: `benchmarks/topology_common.sh`
+- Create: `benchmarks/topology_result.py`
+- Modify: `benchmarks/rtt_result.py`
+- Test: `benchmarks/test_rtt_result.py`
 - Test: `benchmarks/test_topology_validation.py`
 
 **Interfaces:**
@@ -82,11 +85,11 @@
 - `gateway.sh [nat|filtering|both]` measures authorized IPv4 NAT separately from default-deny filtering and records policy conditions.
 - Both scripts use the shared result schema, validated iperf parser, and matching RTT probe collection.
 
-- [ ] **Step 1: Write failing validation tests** for family, MTU, flow-count, and scenario-label mismatch.
-- [ ] **Step 2: Run focused tests** and confirm invalid configurations are rejected.
-- [ ] **Step 3: Implement separate scenario topologies** with clear prerequisite checks and cleanup traps; record exact WireGuard/NAT/filtering settings.
-- [ ] **Step 4: Run focused tests and shell syntax checks**; run privileged short smoke scenarios where supported.
-- [ ] **Step 5: Commit overlay and gateway benchmarks.**
+- [x] **Step 1: Write failing validation tests** for family, MTU, flow-count, and scenario-label mismatch.
+- [x] **Step 2: Run focused tests** and confirm invalid configurations are rejected.
+- [x] **Step 3: Implement separate scenario topologies** with prerequisite checks and ownership-scoped cleanup. Record WireGuard endpoint and MTU settings, IPv4 masquerade conditions, and the applied nftables policy.
+- [x] **Step 4: Run focused tests and shell syntax checks.** Privileged Ubuntu Docker on WSL2 ran both overlay families, IPv4 NAT, and both filtering families. Injected WireGuard and nftables setup errors and sent SIGTERM during iperf3 to verify cleanup.
+- [x] **Step 5: Commit overlay and gateway benchmarks.**
 
 ### Task 4: Measure idle agent RSS/CPU and improve endpoint benchmark metrics
 
