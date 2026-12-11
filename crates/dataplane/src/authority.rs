@@ -13,6 +13,16 @@ use std::{
 
 const OWNER_DIRECTORY: &str = "/var/lib/vnet/remote-routers";
 const MAX_LEASE: Duration = Duration::from_secs(24 * 60 * 60);
+const LEASE_INSTALL_RESERVE: Duration = Duration::from_millis(250);
+const LEASE_COARSE_READBACK_RESERVE: Duration = Duration::from_millis(1_250);
+
+fn lease_install_reserve(remaining: Duration) -> Duration {
+    if remaining >= Duration::from_millis(2_250) {
+        LEASE_COARSE_READBACK_RESERVE
+    } else {
+        LEASE_INSTALL_RESERVE
+    }
+}
 
 #[derive(Clone, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -205,7 +215,7 @@ impl<'a> RemoteNetworkWriter<'a> {
                     // not be allowed to age the timeout before nft receives it.
                     after_spawn()?;
                     remaining()
-                        .and_then(|time| time.checked_sub(Duration::from_millis(25)))
+                        .and_then(|time| time.checked_sub(lease_install_reserve(time)))
                         .filter(|time| time.as_millis() > 0)
                         .map(|_| ())
                         .ok_or(DataplaneError::LeaseExpired)
@@ -217,10 +227,10 @@ impl<'a> RemoteNetworkWriter<'a> {
                             "lease exceeds the supported maximum".into(),
                         ));
                     }
-                    // Keep the reserve out of the installed timeout too. The
-                    // kernel readback below confirms it fits the grant clock.
+                    // Longer timeouts get reserve for whole-second nft
+                    // readback, plus dispatch and verification time.
                     let milliseconds = time
-                        .checked_sub(Duration::from_millis(25))
+                        .checked_sub(lease_install_reserve(time))
                         .filter(|time| time.as_millis() > 0)
                         .ok_or(DataplaneError::LeaseExpired)?
                         .as_millis();
@@ -236,10 +246,13 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
                     "kernel did not arm both lease families".into(),
                 ));
             }
-            // nft prints the remaining time at millisecond resolution. Comparing
-            // the earlier kernel sample against the later clock is conservative.
+            // nft rounds expiry text down to the finest unit it prints. Add
+            // that unit so the parsed value becomes an upper bound before
+            // comparing it to the grant clock. The install reserve covers
+            // time between the kernel readback and this later clock sample.
             if longest
-                .checked_add(Duration::from_millis(1))
+                .0
+                .checked_add(longest.1)
                 .is_none_or(|ttl| ttl > left)
             {
                 return Err(DataplaneError::LeaseExpired);
@@ -589,7 +602,9 @@ fn inspect_guard(router: &str) -> Result<LeaseGateState, DataplaneError> {
     Ok(inspect_guard_expiry(router)?.0)
 }
 
-fn inspect_guard_expiry(router: &str) -> Result<(LeaseGateState, Duration), DataplaneError> {
+fn inspect_guard_expiry(
+    router: &str,
+) -> Result<(LeaseGateState, (Duration, Duration)), DataplaneError> {
     let output = super::linux::checked(
         "ip",
         &[
@@ -612,7 +627,7 @@ fn inspect_guard_expiry(router: &str) -> Result<(LeaseGateState, Duration), Data
                 open_ipv4: false,
                 open_ipv6: false,
             },
-            Duration::ZERO,
+            (Duration::ZERO, Duration::ZERO),
         ));
     }
     let entries = rules
@@ -627,23 +642,39 @@ fn inspect_guard_expiry(router: &str) -> Result<(LeaseGateState, Duration), Data
             open_ipv4: ipv4.is_some(),
             open_ipv6: ipv6.is_some(),
         },
-        ipv4.max(ipv6).unwrap_or_default(),
+        match (ipv4, ipv6) {
+            (Some(a), Some(b)) => {
+                if a.0 >= b.0 {
+                    a
+                } else {
+                    b
+                }
+            }
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => (Duration::ZERO, Duration::ZERO),
+        },
     ))
 }
 
-fn timed_accept(entries: &str, family: &str) -> Option<Duration> {
+fn timed_accept(entries: &str, family: &str) -> Option<(Duration, Duration)> {
     entries.split(',').find_map(|entry| {
         let mut words = entry.split_whitespace();
         if words.next()? != family || !entry.contains(": accept") {
             return None;
         }
         words.find(|w| *w == "expires")?;
-        nft_duration(words.next()?)
+        nft_duration_with_resolution(words.next()?)
     })
 }
 
-fn nft_duration(mut text: &str) -> Option<Duration> {
+#[cfg(test)]
+fn nft_duration(text: &str) -> Option<Duration> {
+    nft_duration_with_resolution(text).map(|(duration, _)| duration)
+}
+
+fn nft_duration_with_resolution(mut text: &str) -> Option<(Duration, Duration)> {
     let mut millis = 0_u64;
+    let mut resolution = Duration::from_millis(1);
     while !text.is_empty() {
         let digits = text.find(|c: char| !c.is_ascii_digit())?;
         let value = text[..digits].parse::<u64>().ok()?;
@@ -657,10 +688,14 @@ fn nft_duration(mut text: &str) -> Option<Duration> {
         ]
         .into_iter()
         .find(|(unit, _)| suffix.starts_with(unit))?;
+        // Later, smaller units make the displayed value more precise (for
+        // example `59s996ms` has millisecond resolution, while `59s` has
+        // whole-second resolution).
+        resolution = Duration::from_millis(factor);
         millis = millis.checked_add(value.checked_mul(factor)?)?;
         text = &suffix[unit.len()..];
     }
-    (millis > 0).then(|| Duration::from_millis(millis))
+    (millis > 0).then(|| (Duration::from_millis(millis), resolution))
 }
 
 fn guard_structure_valid(rules: &str) -> bool {
@@ -790,6 +825,26 @@ mod tests {
             Some(Duration::from_millis(62_340))
         );
         assert_eq!(nft_duration("0ms"), None);
+        assert_eq!(
+            nft_duration_with_resolution("59m54s968ms"),
+            Some((Duration::from_millis(3_594_968), Duration::from_millis(1)))
+        );
+        assert_eq!(
+            nft_duration_with_resolution("844ms"),
+            Some((Duration::from_millis(844), Duration::from_millis(1)))
+        );
+        assert_eq!(
+            nft_duration_with_resolution("59s"),
+            Some((Duration::from_secs(59), Duration::from_secs(1)))
+        );
+        assert_eq!(
+            lease_install_reserve(Duration::from_secs(300)),
+            Duration::from_millis(1_250)
+        );
+        assert_eq!(
+            lease_install_reserve(Duration::from_secs(1)),
+            Duration::from_millis(250)
+        );
     }
 
     #[test]
@@ -835,12 +890,9 @@ mod tests {
             Ok(())
         });
         assert!(result.is_ok(), "lease arm failed: {result:?}");
-        let (_, ttl) = inspect_guard_expiry(&fixture.router).unwrap();
+        let (_, (ttl, resolution)) = inspect_guard_expiry(&fixture.router).unwrap();
         let left = remaining().unwrap();
-        assert!(
-            ttl.checked_add(Duration::from_millis(1))
-                .is_some_and(|ttl| ttl <= left)
-        );
+        assert!(ttl.checked_add(resolution).is_some_and(|ttl| ttl <= left));
         writer.close().unwrap();
     }
 
