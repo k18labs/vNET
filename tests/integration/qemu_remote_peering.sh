@@ -80,7 +80,10 @@ cleanup() {
       fi
     fi
   done
-  [[ -z $relay_pid ]] || kill "$relay_pid" 2>/dev/null
+  if [[ -n $relay_pid ]]; then
+    kill -CONT "$relay_pid" 2>/dev/null
+    kill "$relay_pid" 2>/dev/null
+  fi
   [[ -z $daemon_pid ]] || kill "$daemon_pid" 2>/dev/null
   for pid in "${qemu_pids[@]}" "$relay_pid" "$daemon_pid"; do
     [[ -z $pid ]] || wait "$pid" 2>/dev/null
@@ -375,7 +378,7 @@ disk_b=$(prepare_guest b 52:54:00:00:00:0b 52:54:00:00:01:0b "$guest_b_underlay"
 start_guest() {
   local name="$1" ssh_port="$2" disk="$3" mgmt_mac="$4" underlay_mac="$5" tap="$6"
   local pid_file="$tmp/guest-$name.timeout.pid"
-  ip netns exec "$relay_ns" bash -c 'pid_file=$1; shift; timeout 300 "$@" & child=$!; printf "%s\n" "$child" >"$pid_file"; wait "$child"' \
+  ip netns exec "$relay_ns" bash -c 'pid_file=$1; shift; timeout 900 "$@" & child=$!; printf "%s\n" "$child" >"$pid_file"; wait "$child"' \
     _ "$pid_file" qemu-system-x86_64 \
     -machine q35,accel=tcg -cpu max -m 1536 -smp 2 \
     -kernel "$guest_kernel" -initrd "$guest_initrd" \
@@ -416,7 +419,7 @@ scp_guest() {
 wait_ssh() {
   local name="$1" port="$2" index=0
   [[ $name == b ]] && index=1
-  for _ in $(seq 1 120); do
+  for _ in $(seq 1 300); do
     if ssh_guest "$port" true 2>/dev/null; then return 0; fi
     if ! kill -0 "${qemu_pids[$index]}" 2>/dev/null; then
       echo "QEMU guest $name exited before SSH became ready" >&2
@@ -425,6 +428,8 @@ wait_ssh() {
     sleep .5
   done
   echo "QEMU guest $name did not expose SSH within the boot timeout" >&2
+  echo "Guest serial tail for $name:" >&2
+  tail -n 45 "$tmp/guest-$name.serial" >&2 || true
   echo "SSH forward listener in relay namespace ($relay_ctrl_ip:$port):" >&2
   ip netns exec "$relay_ns" ss -lntp 2>&1 >&2
   python3 - "$relay_ctrl_ip" "$port" <<'PY' >&2
@@ -456,10 +461,10 @@ grep -Fq 'CONTROLLER_REACHABLE name=b' "$tmp/guest-b.ssh.log"
 # relay forwards only the corresponding fixed WireGuard UDP ports.
 echo "QEMU_STAGE: create peer networks"
 cat >"$tmp/network-a.json" <<EOF
-{"network":{"name":"$net_a","cidr":"10.90.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"frontend","cidr":"10.90.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081],"action":"allow"}]}
+{"network":{"name":"$net_a","cidr":"10.90.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"frontend","cidr":"10.90.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081,18082],"action":"allow"}]}
 EOF
 cat >"$tmp/network-b.json" <<EOF
-{"network":{"name":"$net_b","cidr":"10.91.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"database","cidr":"10.91.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081],"action":"allow"}]}
+{"network":{"name":"$net_b","cidr":"10.91.0.0/16","default_policy":"deny","encryption":"wireguard"},"subnets":[{"name":"database","cidr":"10.91.1.0/24"}],"policies":[],"peering_policies":[{"name":"frontend-to-database","source_network":"$net_a","source_subnet":"frontend","destination_network":"$net_b","destination_subnet":"database","protocol":"tcp","ports":[18081,18082],"action":"allow"}]}
 EOF
 admin_curl -fsS -D "$tmp/network-a.h" -o /dev/null -H 'Content-Type: application/json' -d @"$tmp/network-a.json" \
   "https://$host_ctrl_ip:$controller_port/v1/networks"
@@ -557,6 +562,23 @@ wait_peer_applied() {
   ssh_guest "$([[ $node == peer-a ]] && echo "$ssh_port_a" || echo "$ssh_port_b")" 'systemctl status vnet-remote-agent.service --no-pager; journalctl -u vnet-remote-agent.service --no-pager -n 80' >&2 || true
   return 1
 }
+peer_report_has_status() {
+  local node="$1" network="$2" expected="$3"
+  peer_status "$node" "$network" \
+    | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if x["freshness"]=="recent" and not x["publicationPending"] and r.get("status")==sys.argv[1] else 1)' "$expected" 2>/dev/null
+}
+wait_both_peer_reports() {
+  local expected="$1"
+  for _ in $(seq 1 240); do
+    if peer_report_has_status peer-a "$net_a" "$expected" \
+      && peer_report_has_status peer-b "$net_b" "$expected"; then return 0; fi
+    sleep 1
+  done
+  echo "both agents did not report $expected within 240 seconds" >&2
+  peer_status peer-a "$net_a" >&2 || true
+  peer_status peer-b "$net_b" >&2 || true
+  return 1
+}
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
 
@@ -621,4 +643,198 @@ if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http:
   echo "destination-side deny did not block workload traffic" >&2; exit 1
 fi
 
-echo "Ubuntu 24.04 guest agent peering passed: one-sided pending/no route, bilateral direct route/allowed traffic, reverse-initiation denial, and destination-side deny. Underlay is virtual host-relayed UDP, not physical multi-host connectivity; boot IDs $boot_a / $boot_b."
+# Restore the allow policy before exercising the active encrypted tunnel.
+python3 - "$tmp/network-b.json" <<'PY'
+import json,sys
+path=sys.argv[1]; value=json.load(open(path)); value['peering_policies'][0]['action']='allow'; json.dump(value,open(path,'w'))
+PY
+admin_curl -fsS -D "$tmp/network-b-allow.h" -o /dev/null -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-b.json" "https://$host_ctrl_ip:$controller_port/v1/networks"
+rev_b=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-b-allow.h" | tail -1)
+wait_peer_applied peer-a "$net_a"
+wait_peer_applied peer-b "$net_b"
+ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 http://$addr_b:18081/" >/dev/null
+
+cat >"$tmp/qemu_echo_server.py" <<'PY'
+import socket,sys,time
+from threading import Thread
+host,port,log_path=sys.argv[1],int(sys.argv[2]),sys.argv[3]
+def read_exact(conn,size):
+    data=bytearray()
+    while len(data)<size:
+        part=conn.recv(size-len(data))
+        if not part: return None
+        data.extend(part)
+    return bytes(data)
+server=socket.socket(); server.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+server.bind((host,port)); server.listen(8)
+log=open(log_path,'a',buffering=1)
+def handle(conn):
+    with conn:
+        while True:
+            payload=read_exact(conn,4)
+            if payload is None: break
+            log.write(f'{time.monotonic():.6f},{int.from_bytes(payload,"big")}\n')
+            conn.sendall(payload)
+while True:
+    conn,_=server.accept()
+    Thread(target=handle,args=(conn,),daemon=True).start()
+PY
+cat >"$tmp/qemu_traffic_client.py" <<'PY'
+import socket,sys,time
+host,port,log_path,duration=sys.argv[1],int(sys.argv[2]),sys.argv[3],float(sys.argv[4])
+def read_exact(conn,size):
+    data=bytearray()
+    while len(data)<size:
+        part=conn.recv(size-len(data))
+        if not part: return None
+        data.extend(part)
+    return bytes(data)
+sock=socket.create_connection((host,port),timeout=5); sock.settimeout(.15)
+deadline=time.monotonic()+duration; sequence=0
+with open(log_path,'a',buffering=1) as log:
+    while time.monotonic()<deadline:
+        payload=sequence.to_bytes(4,'big'); success=0
+        try:
+            sock.sendall(payload)
+            success=int(read_exact(sock,4)==payload)
+        except (OSError,TimeoutError):
+            pass
+        log.write(f'{time.monotonic():.6f},{sequence},{success}\n')
+        sequence+=1; time.sleep(.025)
+sock.close()
+PY
+scp_guest "$ssh_port_b" "$tmp/qemu_echo_server.py" /root/vnet-qemu-echo-server.py
+scp_guest "$ssh_port_a" "$tmp/qemu_traffic_client.py" /root/vnet-qemu-traffic-client.py
+ssh_guest "$ssh_port_b" "nohup ip netns exec '$epns_b' python3 -u /root/vnet-qemu-echo-server.py '$addr_b' 18082 /var/log/vnet-qemu-echo.csv >/var/log/vnet-qemu-echo.stdout 2>&1 </dev/null & echo \$! >/run/vnet-qemu-echo.pid"
+for _ in $(seq 1 60); do
+  ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' ss -lnt | grep -q ':18082'" 2>/dev/null && break
+  sleep .1
+done
+ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' ss -lnt | grep -q ':18082'" || {
+  echo "remote TCP echo server did not become ready" >&2; exit 1;
+}
+
+start_traffic_client() {
+  local label="$1" duration="$2"
+  ssh_guest "$ssh_port_a" "nohup ip netns exec '$epns_a' python3 -u /root/vnet-qemu-traffic-client.py '$addr_b' 18082 '/var/log/vnet-qemu-$label.csv' '$duration' >/var/log/vnet-qemu-$label.stdout 2>&1 </dev/null & echo \$! >/run/vnet-qemu-$label.pid"
+}
+stop_traffic_client() {
+  local label="$1"
+  ssh_guest "$ssh_port_a" "kill \$(cat '/run/vnet-qemu-$label.pid') 2>/dev/null || true" || true
+}
+traffic_success_count() {
+  local label="$1"
+  local code='import csv,os,sys; p=sys.argv[1]; rows=csv.reader(open(p)) if os.path.exists(p) else []; print(sum(1 for r in rows if len(r)==3 and r[2]=="1"))'
+  ssh_guest "$ssh_port_a" "python3 -c $(printf '%q' "$code") $(printf '%q' "/var/log/vnet-qemu-$label.csv")"
+}
+wait_for_traffic_successes() {
+  local label="$1" minimum="$2" count=0
+  for _ in $(seq 1 80); do
+    count=$(traffic_success_count "$label" 2>/dev/null || echo 0)
+    (( count >= minimum )) && return 0
+    sleep .2
+  done
+  echo "$label TCP flow did not record $minimum successful echoes; got $count" >&2
+  ssh_guest "$ssh_port_a" "tail -n 40 '/var/log/vnet-qemu-$label.stdout'; tail -n 40 '/var/log/vnet-qemu-$label.csv'" >&2 || true
+  return 1
+}
+guest_monotonic() {
+  ssh_guest "$1" "python3 -c 'import time; print(f\"{time.monotonic():.6f}\")'"
+}
+assert_no_traffic_after() {
+  local label="$1" cutoff_client="$2" cutoff_server="$3"
+  local client_code='import csv,os,sys; p=sys.argv[1]; cutoff=float(sys.argv[2])+0.5; rows=csv.reader(open(p)) if os.path.exists(p) else []; bad=[r for r in rows if len(r)==3 and r[2]=="1" and float(r[0])>cutoff]; print(f"post-cut successful client echoes after 500ms settling window: {len(bad)}"); sys.exit(bool(bad))'
+  local server_code='import csv,os,sys; p=sys.argv[1]; cutoff=float(sys.argv[2])+0.5; rows=csv.reader(open(p)) if os.path.exists(p) else []; bad=[r for r in rows if len(r)==2 and float(r[0])>cutoff]; print(f"post-cut server receives after 500ms settling window: {len(bad)}"); sys.exit(bool(bad))'
+  ssh_guest "$ssh_port_a" "python3 -c $(printf '%q' "$client_code") $(printf '%q' "/var/log/vnet-qemu-$label.csv") $(printf '%q' "$cutoff_client")"
+  ssh_guest "$ssh_port_b" "python3 -c $(printf '%q' "$server_code") $(printf '%q' /var/log/vnet-qemu-echo.csv) $(printf '%q' "$cutoff_server")"
+}
+conntrack_rows() {
+  local port="$1" router="$2"
+  ssh_guest "$port" "ip netns exec '$router' conntrack -L -p tcp --orig-src '$addr_a' --orig-dst '$addr_b' 2>/dev/null | grep -E 'dport=18082([[:space:]]|\$)' || true"
+}
+guest_route_table() {
+  ssh_guest "$1" "ip netns exec '$2' ip -4 route show"
+}
+
+# Stop only the fixed-port UDP process. The separate SSH and HTTPS management
+# path must remain available throughout the handshake-staleness window.
+router_ns_a=$(ssh_guest "$ssh_port_a" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')
+router_ns_b=$(ssh_guest "$ssh_port_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')
+[[ -n $router_ns_a && -n $router_ns_b ]] || { echo "agent router namespaces missing before relay-loss test" >&2; exit 1; }
+start_traffic_client loss 300
+wait_for_traffic_successes loss 5
+kill -STOP "$relay_pid"
+for _ in $(seq 1 40); do
+  relay_state=$(ps -o stat= -p "$relay_pid" 2>/dev/null || true)
+  [[ $relay_state == T* ]] && break
+  sleep .05
+done
+[[ $relay_state == T* ]] || { echo "UDP relay did not enter stopped state" >&2; exit 1; }
+loss_cut_a=$(guest_monotonic "$ssh_port_a")
+loss_cut_b=$(guest_monotonic "$ssh_port_b")
+ssh_guest "$ssh_port_a" true
+ssh_guest "$ssh_port_b" true
+peer_status peer-a "$net_a" >/dev/null
+peer_status peer-b "$net_b" >/dev/null
+wait_both_peer_reports degraded
+sleep 1
+assert_no_traffic_after loss "$loss_cut_a" "$loss_cut_b"
+route_during_loss=$(guest_route_table "$ssh_port_a" "$epns_a")
+grep -q '10.91.1.0/24.*proto 243.*metric 4243' <<<"$route_during_loss" || {
+  echo "relay loss removed the route instead of failing closed at WireGuard; routes: $route_during_loss" >&2; exit 1;
+}
+if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http://$addr_b:18081/" >/dev/null 2>&1; then
+  echo "workload traffic passed while the only UDP relay process was stopped" >&2; exit 1
+fi
+stop_traffic_client loss
+kill -CONT "$relay_pid"
+for _ in $(seq 1 240); do
+  if peer_report_has_status peer-a "$net_a" applied \
+    && peer_report_has_status peer-b "$net_b" applied \
+    && ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http://$addr_b:18081/" >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+wait_peer_applied peer-a "$net_a"
+wait_peer_applied peer-b "$net_b"
+ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 http://$addr_b:18081/" >/dev/null || {
+  echo "encrypted workload traffic did not recover after the UDP relay resumed" >&2; exit 1;
+}
+
+# Keep one TCP echo connection active while bilateral peering is revoked.
+start_traffic_client revoke 120
+wait_for_traffic_successes revoke 5
+for _ in $(seq 1 40); do
+  rows_a=$(conntrack_rows "$ssh_port_a" "$router_ns_a")
+  rows_b=$(conntrack_rows "$ssh_port_b" "$router_ns_b")
+  [[ -n $rows_a && -n $rows_b ]] && break
+  sleep .05
+done
+[[ -n $rows_a && -n $rows_b ]] || {
+  echo "active echo flow was absent from a peer router conntrack table before revoke" >&2
+  echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
+}
+admin_curl -fsS -X DELETE "https://$host_ctrl_ip:$controller_port/v1/networks/$net_a/peers/$net_b" >/dev/null
+wait_peer_applied peer-a "$net_a"
+wait_peer_applied peer-b "$net_b"
+revoke_cut_a=$(guest_monotonic "$ssh_port_a")
+revoke_cut_b=$(guest_monotonic "$ssh_port_b")
+sleep 1
+assert_no_traffic_after revoke "$revoke_cut_a" "$revoke_cut_b"
+for route in "$(guest_route_table "$ssh_port_a" "$epns_a")" "$(guest_route_table "$ssh_port_b" "$epns_b")"; do
+  if grep -q 'proto 243.*metric 4243' <<<"$route"; then
+    echo "acknowledged peering revocation left a managed workload route: $route" >&2; exit 1
+  fi
+done
+rows_a=$(conntrack_rows "$ssh_port_a" "$router_ns_a")
+rows_b=$(conntrack_rows "$ssh_port_b" "$router_ns_b")
+if [[ -n $rows_a || -n $rows_b ]]; then
+  echo "acknowledged peering revocation left conntrack state" >&2
+  echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
+fi
+if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 http://$addr_b:18081/" >/dev/null 2>&1; then
+  echo "fresh workload traffic passed after acknowledged peering revocation" >&2; exit 1
+fi
+stop_traffic_client revoke
+
+echo "Ubuntu 24.04 guest peering passed: bilateral policy, active TCP conntrack withdrawal after both revoke acknowledgments, UDP relay loss with independent management, degraded fail-closed traffic, and encrypted recovery. Underlay remains virtual host-relayed UDP; boot IDs $boot_a / $boot_b."
