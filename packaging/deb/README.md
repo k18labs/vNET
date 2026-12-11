@@ -1,10 +1,18 @@
 # Experimental Debian package
 
-Build a local package from the locked Rust workspace:
+Build a local package from the locked Rust workspace. Install the pinned
+third-party license report generator first:
 
 ```sh
+cargo install --locked --features cli cargo-about --version 0.9.3
 bash packaging/deb/build.sh
 ```
+
+The package includes vNET's Apache-2.0 license at
+`/usr/share/doc/vnet/copyright` and the generated dependency license report at
+`/usr/share/doc/vnet/third-party-licenses.html`. The report covers the resolved
+Linux amd64 and arm64 dependency graph and includes the selected license text
+and crate versions.
 
 Verify archive contents and maintainer-script syntax with
 `bash packaging/deb/verify.sh target/packages/vnet_*.deb`. Exercise first

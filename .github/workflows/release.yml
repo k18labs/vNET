@@ -20,6 +20,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.93.0
+      - name: Install third-party license report generator
+        run: cargo install --locked --features cli cargo-about --version 0.9.3
       - name: Build artifact twice in independent target directories
         run: |
           set -euo pipefail

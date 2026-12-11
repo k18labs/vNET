@@ -13,6 +13,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Install third-party license report generator
+        run: cargo install --locked --features cli cargo-about --version 0.9.3
       - name: Build experimental Debian package
         run: bash packaging/deb/build.sh
       - name: Verify package contents and scripts
@@ -45,6 +47,8 @@ jobs:
         run: |
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install third-party license report generator
+        run: cargo install --locked --features cli cargo-about --version 0.9.3
       - name: Build Debian 12 package with Debian 12 glibc
         run: bash packaging/deb/build.sh
       - name: Verify package contents and scripts

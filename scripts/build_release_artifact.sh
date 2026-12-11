@@ -26,6 +26,7 @@ install -m 0755 "$target_dir/release/vnet-agent" "$bundle/bin/vnet-agent"
 install -m 0755 "$target_dir/release/vnet-helper" "$bundle/bin/vnet-helper"
 install -m 0644 LICENSE README.md DESIGN.md SECURITY.md "$bundle/"
 install -m 0644 docs/API.md docs/IMPLEMENTATION_STATUS.md "$bundle/docs/"
+bash "$root/scripts/generate_third_party_licenses.sh" "$bundle/docs/third-party-licenses.html"
 
 epoch="${SOURCE_DATE_EPOCH:-}"
 if [[ -z "$epoch" ]]; then

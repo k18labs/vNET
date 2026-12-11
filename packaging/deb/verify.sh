@@ -42,6 +42,9 @@ for path in lib/systemd/system/vnetd.service lib/systemd/system/vnet-agent.servi
     test -f "$root/$path" || { echo "missing unit $path" >&2; exit 1; }
 done
 test -s "$root/usr/share/doc/vnet/copyright"
+test -s "$root/usr/share/doc/vnet/third-party-licenses.html"
+grep -qi 'third-party license notices' "$root/usr/share/doc/vnet/third-party-licenses.html"
+grep -q 'Apache-2.0' "$root/usr/share/doc/vnet/third-party-licenses.html"
 test -f "$root/etc/vnet/overlays.toml"
 grep -q '/usr/sbin/vnetd ' "$root/lib/systemd/system/vnetd.service"
 grep -q '/usr/sbin/vnet-agent ' "$root/lib/systemd/system/vnet-agent.service"
