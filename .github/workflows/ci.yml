@@ -98,6 +98,22 @@ jobs:
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --bin vnet guarded_cli_applies_api_endpoint_removals -- --ignored --test-threads=1
       - name: Exercise workload incarnation and DNS owner recovery
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test workload_lifecycle -- --ignored --test-threads=1
+  docker-plugin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install networking tools and start Docker Engine
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 nftables conntrack curl python3
+          sudo systemctl start docker
+          sudo docker info
+      - run: cargo build --locked -p vnet-cli -p vnet-helper
+      - name: Exercise Docker Engine network, IPAM, DNS, and policy
+        run: sudo bash tests/integration/docker_plugin.sh target/debug/vnet target/debug/vnet-helper
   libvirt-vm:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
