@@ -59,6 +59,19 @@ jobs:
               echo "$binary requires glibc newer than Debian 12's glibc 2.36" >&2
               exit 1
             fi
+            stderr_file="$(mktemp)"
+            if ! "$binary" --version 2>"$stderr_file"; then
+              cat "$stderr_file" >&2
+              rm -f "$stderr_file"
+              exit 1
+            fi
+            if grep -qi 'weak version' "$stderr_file"; then
+              cat "$stderr_file" >&2
+              rm -f "$stderr_file"
+              echo "$binary emitted a weak glibc symbol-version warning on Bookworm" >&2
+              exit 1
+            fi
+            rm -f "$stderr_file"
           done
       - uses: actions/upload-artifact@v4
         with:
