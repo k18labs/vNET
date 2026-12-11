@@ -4,7 +4,7 @@
 
 **Goal:** Make the existing independent-kernel QEMU remote-agent lab reproducibly verify bilateral peering, policy, revocation, and recovery under WSL2 or Docker.
 
-**Architecture:** Use a disposable QEMU/TCG fixture that boots two independent Linux guests from Ubuntu 24.04 Noble or Debian 12 Bookworm root filesystems, connects their WireGuard underlay through a fixed-port UDP process isolated in its own network namespace, and lets each guest run the same vNET remote agent and dataplane used in production. Give each guest a separate QEMU user-mode management NIC with SSH port forwarding so controller access stays available while the underlay relay is cut. Preserve guest artifacts and logs on failure. Physical multi-host connectivity remains a separate acceptance requirement.
+**Architecture:** Use a disposable QEMU/TCG fixture that boots two independent Linux guests from Ubuntu 22.04 Jammy, Ubuntu 24.04 Noble, or Debian 12 Bookworm root filesystems, connects their WireGuard underlay through a fixed-port UDP process isolated in its own network namespace, and lets each guest run the same vNET remote agent and dataplane used in production. Give each guest a separate QEMU user-mode management NIC with SSH port forwarding so controller access stays available while the underlay relay is cut. Preserve guest artifacts and logs on failure. Physical multi-host connectivity remains a separate acceptance requirement.
 
 **Tech Stack:** Bash, QEMU x86_64 TCG, Linux guests, vnetd, vnet-agent, WireGuard, nftables, iproute2, conntrack, curl, OpenSSL.
 
@@ -17,7 +17,7 @@
 - Assert distinct guest boot IDs and report each kernel release; the releases may match. Report that the underlay is virtual and host-relayed.
 - Keep controller management reachable independently of the WireGuard relay so tunnel loss and recovery remain observable.
 - Use isolated guest TAP links and a fixed-port UDP relay in a private namespace; do not bridge guest L2 networks or enable host IP forwarding as an overlay path.
-- Select guests with `VNET_QEMU_GUEST_DISTRIBUTION` (`ubuntu-24.04` or `debian-12`); report the rootfs content digest, exact guest kernel/package versions, QEMU version, vNET source revision, and binary hashes for each run. Fresh debootstrap uses the selected distribution's default mirror, configurable with `VNET_QEMU_MIRROR`; set `VNET_QEMU_ROOTFS_CACHE` to reuse a previously provisioned rootfs.
+- Select guests with `VNET_QEMU_GUEST_DISTRIBUTION` (`ubuntu-22.04`, `ubuntu-24.04`, or `debian-12`); report the rootfs content digest, exact guest kernel/package versions, QEMU version, vNET source revision, and binary hashes for each run. Fresh debootstrap uses the selected distribution's default mirror, configurable with `VNET_QEMU_MIRROR`; set `VNET_QEMU_ROOTFS_CACHE` to reuse a previously provisioned rootfs.
 - Do not claim physical-host acceptance from this fixture.
 - Keep test-created state under a unique temporary directory and clean up only resources owned by this run.
 - Test-first: each new guest/control interface must have a failing acceptance assertion before its implementation is added.
