@@ -11,6 +11,30 @@ mkdir "$root" "$control"
 dpkg-deb --extract "$package" "$root"
 dpkg-deb --control "$package" "$control"
 
+guard="$root/usr/lib/vnet/vnet-suspend-guard"
+guard_unit="$root/lib/systemd/system/vnet-suspend-guard.service"
+test -x "$guard" || { echo "missing executable usr/lib/vnet/vnet-suspend-guard" >&2; exit 1; }
+test -f "$guard_unit" || { echo "missing unit lib/systemd/system/vnet-suspend-guard.service" >&2; exit 1; }
+sh -n "$guard"
+if sh "$guard" || sh "$guard" prepare extra || sh "$guard" unknown; then
+    echo "suspend guard accepted an invalid command" >&2
+    exit 1
+fi
+if command -v systemd-analyze >/dev/null && command -v systemctl >/dev/null; then
+    # Mirror the merged /usr layout used by newer systemd installations.
+    mv "$root/lib/systemd" "$root/usr/lib/"
+    rmdir "$root/lib"
+    ln -s usr/lib "$root/lib"
+    # Stub the implicit targets so verification can resolve the actual unit
+    # and executable in a root containing no systemd base packages.
+    for target in basic shutdown sleep sysinit; do
+        printf '[Unit]\nDefaultDependencies=no\n' >"$root/lib/systemd/system/$target.target"
+    done
+    systemctl --root="$root" enable vnet-suspend-guard.service
+    test -L "$root/etc/systemd/system/sleep.target.requires/vnet-suspend-guard.service"
+    systemd-analyze --root="$root" verify vnet-suspend-guard.service
+fi
+
 for path in usr/bin/vnet usr/sbin/vnetd usr/sbin/vnet-agent usr/sbin/vnet-helper; do
     test -x "$root/$path" || { echo "missing executable $path" >&2; exit 1; }
 done

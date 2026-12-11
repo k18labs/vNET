@@ -2,6 +2,13 @@
 set -eu
 
 if command -v deb-systemd-helper >/dev/null 2>&1; then
+    case "${1:-}" in
+        remove|purge)
+            # Drop our enablement state so a later reinstall can enable the
+            # guard again even if the package's other configuration remains.
+            deb-systemd-helper purge vnet-suspend-guard.service >/dev/null || true
+            ;;
+    esac
     if [ "${1:-}" = purge ]; then
         deb-systemd-helper purge vnetd.service vnet-agent.service >/dev/null || true
     fi

@@ -103,6 +103,14 @@ restrictive permissions. Use a unique tunnel address and listen port per
 network membership. Ensure the controller can reach the node's WireGuard UDP
 endpoint and that the node can reach the controller's mTLS API.
 
+Install and enable `vnet-suspend-guard.service` on remote agent hosts. The
+Debian package enables it during installation. Before systemd sleep, the guard
+stops an active `vnet-agent.service` and requires a clean exit after lease gate
+closure. If preparation fails, systemd rejects the sleep request. After wake,
+the guard starts the agent only if it was active before sleep, and forwarding
+stays closed until the agent applies a fresh authenticated controller grant.
+Direct writes to `/sys/power/state`, `rtcwake -m mem`, and other sleep paths that bypass systemd's `sleep.target` are unsupported.
+
 ```sh
 sudo groupadd --gid 2001 vnet-operators
 sudo useradd --uid 1001 --gid 2001 --create-home vnet-operator
@@ -116,8 +124,11 @@ sudo install -o root -g root -m 0644 deploy/systemd/vnetd.env.example /etc/defau
 sudo install -o root -g root -m 0644 deploy/systemd/vnet-agent.env.example /etc/default/vnet-agent
 sudo install -o root -g root -m 0644 deploy/systemd/vnetd.service /etc/systemd/system/
 sudo install -o root -g root -m 0644 deploy/systemd/vnet-agent.service /etc/systemd/system/
+sudo install -D -o root -g root -m 0755 deploy/systemd/vnet-suspend-guard /usr/lib/vnet/vnet-suspend-guard
+sudo install -o root -g root -m 0644 deploy/systemd/vnet-suspend-guard.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now vnetd.service vnet-agent.service
+sudo systemctl enable vnet-suspend-guard.service
 ```
 
 The commands above generate the API token as `vnet-operator` with mode `0600`.

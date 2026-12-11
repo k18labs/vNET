@@ -21,12 +21,13 @@ stage="$(mktemp -d "${TMPDIR:-/tmp}/vnet-deb.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 root="$stage/root"
 mkdir -p \
-  "$root/DEBIAN" "$root/usr/bin" "$root/usr/sbin" \
+  "$root/DEBIAN" "$root/usr/bin" "$root/usr/sbin" "$root/usr/lib/vnet" \
   "$root/lib/systemd/system" "$root/etc/default" "$root/etc/vnet" "$root/usr/share/doc/vnet"
 install -m 0755 "$target_dir/release/vnet" "$root/usr/bin/vnet"
 install -m 0755 "$target_dir/release/vnetd" "$root/usr/sbin/vnetd"
 install -m 0755 "$target_dir/release/vnet-agent" "$root/usr/sbin/vnet-agent"
 install -m 0755 "$target_dir/release/vnet-helper" "$root/usr/sbin/vnet-helper"
+install -m 0755 "$repo_root/deploy/systemd/vnet-suspend-guard" "$root/usr/lib/vnet/vnet-suspend-guard"
 install -m 0644 "$repo_root"/deploy/systemd/*.service "$root/lib/systemd/system/"
 install -m 0644 "$repo_root/LICENSE" "$root/usr/share/doc/vnet/copyright"
 install -m 0644 "$repo_root/deploy/systemd/vnetd.env.example" "$root/etc/default/vnetd"

@@ -14,9 +14,11 @@ docker run --rm \
     apt-get update -qq
     apt-get install --no-install-recommends -y -qq adduser conntrack iproute2 nftables util-linux wireguard-tools
 
+    mv /usr/bin/deb-systemd-helper /usr/bin/deb-systemd-helper.real
     cat >/usr/bin/deb-systemd-helper <<"STUB"
 #!/bin/sh
 printf "helper %s\\n" "$*" >>/tmp/vnet-service.log
+exec /usr/bin/deb-systemd-helper.real "$@"
 STUB
     cat >/usr/bin/deb-systemd-invoke <<"STUB"
 #!/bin/sh
@@ -25,7 +27,11 @@ STUB
     chmod 0755 /usr/bin/deb-systemd-helper /usr/bin/deb-systemd-invoke
     dpkg --install /tmp/vnet.deb
     grep -q "^helper enable vnetd.service vnet-agent.service$" /tmp/vnet-service.log
+    grep -q "^helper enable vnet-suspend-guard.service$" /tmp/vnet-service.log
     grep -q "^invoke start vnetd.service vnet-agent.service$" /tmp/vnet-service.log
+    test "$(stat -c %a:%U:%G /usr/lib/vnet/vnet-suspend-guard)" = "755:root:root"
+    guard_link=/etc/systemd/system/sleep.target.requires/vnet-suspend-guard.service
+    test -L "$guard_link"
 
     test "$(getent group vnet-operators | cut -d: -f1)" = vnet-operators
     id vnet-operator >/dev/null
@@ -52,13 +58,105 @@ STUB
     test "$(stat -c %a:%U:%G /etc/vnet/api.token)" = "600:vnet-operator:vnet-operators"
     grep -q "^helper update-state vnetd.service vnet-agent.service$" /tmp/vnet-service.log
     grep -q "^invoke try-restart vnetd.service vnet-agent.service$" /tmp/vnet-service.log
+    test -L "$guard_link"
 
+    # Substitute the systemd bus at its CLI boundary in this systemd-free container.
+    test ! -e /usr/bin/systemctl
+    cat >/usr/bin/systemctl <<"STUB"
+#!/bin/sh
+set -eu
+state=/tmp/vnet-agent-state
+case "$*" in
+    "show --property=ActiveState,Result,ExecMainCode,ExecMainStatus vnet-agent.service")
+        cat "$state"
+        ;;
+    "stop vnet-agent.service")
+        test -f /run/vnet/suspend-agent-active
+        test ! -e /tmp/vnet-stop-fails
+        cp /tmp/vnet-agent-stopped "$state"
+        ;;
+    "start vnet-agent.service")
+        test ! -e /tmp/vnet-start-fails
+        if [ -e /tmp/vnet-start-skipped ]; then exit 0; fi
+        printf "ActiveState=active\nResult=success\nExecMainCode=0\nExecMainStatus=0\n" >"$state"
+        ;;
+    *) exit 2 ;;
+esac
+STUB
+    chmod 0755 /usr/bin/systemctl
+    guard=/usr/lib/vnet/vnet-suspend-guard
+    marker=/run/vnet/suspend-agent-active
+    agent_state=/tmp/vnet-agent-state
+    stopped=/tmp/vnet-agent-stopped
+    printf "ActiveState=inactive\nResult=success\nExecMainCode=1\nExecMainStatus=0\n" >"$stopped"
+    cp "$stopped" "$agent_state"
+    "$guard" prepare
+    "$guard" resume
+    cmp "$agent_state" "$stopped"
+    test ! -e "$marker"
+    test "$(stat -c %a:%U:%G /run/vnet)" = "700:root:root"
+    if runuser -u vnet-operator -- "$guard" resume; then exit 1; fi
+    chmod 0777 /run/vnet
+    if "$guard" prepare; then exit 1; fi
+    chmod 0700 /run/vnet
+
+    printf "ActiveState=active\nResult=success\nExecMainCode=0\nExecMainStatus=0\n" >/tmp/vnet-agent-active
+    cp /tmp/vnet-agent-active "$agent_state"
+    "$guard" prepare
+    cmp "$agent_state" "$stopped"
+    test "$(stat -c %a:%U:%G "$marker")" = "600:root:root"
+    touch /tmp/vnet-start-fails
+    if "$guard" resume; then exit 1; fi
+    test -f "$marker"
+    rm /tmp/vnet-start-fails
+    touch /tmp/vnet-start-skipped
+    if "$guard" resume; then exit 1; fi
+    test -f "$marker"
+    rm /tmp/vnet-start-skipped
+    "$guard" resume
+    cmp "$agent_state" /tmp/vnet-agent-active
+    test ! -e "$marker"
+
+    touch /tmp/vnet-stop-fails
+    if "$guard" prepare; then exit 1; fi
+    test ! -e "$marker"
+    rm /tmp/vnet-stop-fails
+
+    printf "ActiveState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=1\n" >"$stopped"
+    if "$guard" prepare; then exit 1; fi
+    test ! -e "$marker"
+    if "$guard" prepare; then exit 1; fi
+
+    cp /tmp/vnet-agent-active "$agent_state"
+    printf "ActiveState=inactive\nResult=success\nExecMainCode=2\nExecMainStatus=15\n" >"$stopped"
+    if "$guard" prepare; then exit 1; fi
+    test ! -e "$marker"
+
+    # A marker surviving an earlier resume must not restart an inactive agent
+    # after a later suspend attempt.
+    printf "ActiveState=inactive\nResult=success\nExecMainCode=1\nExecMainStatus=0\n" >"$stopped"
+    cp /tmp/vnet-agent-active "$agent_state"
+    "$guard" prepare
+    "$guard" prepare
+    "$guard" resume
+    cmp "$agent_state" "$stopped"
+    test ! -e "$marker"
+
+    rm /usr/bin/systemctl
     dpkg --remove vnet
+    grep -q "^invoke stop vnet-suspend-guard.service$" /tmp/vnet-service.log
     grep -q "^invoke stop vnet-agent.service vnetd.service$" /tmp/vnet-service.log
+    grep -q "^helper disable vnet-suspend-guard.service$" /tmp/vnet-service.log
+    test ! -L "$guard_link"
+    dpkg --install /tmp/vnet-upgrade.deb
+    test -L "$guard_link"
+    dpkg --remove vnet
     test -f /etc/vnet/api.token
     test -d /var/lib/vnet
     dpkg --purge vnet
     grep -q "^helper purge vnetd.service vnet-agent.service$" /tmp/vnet-service.log
+    grep -q "^helper purge vnet-suspend-guard.service$" /tmp/vnet-service.log
+    test ! -L "$guard_link"
     test -f /etc/vnet/api.token
     test -d /var/lib/vnet
     echo "Debian package install, upgrade, remove, and purge lifecycle passed"
