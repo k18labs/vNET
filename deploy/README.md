@@ -36,6 +36,10 @@ account with mode `0600`, and configure the helper's allowlisted UID to that
 account. The helper unit also needs the operator group ID and socket settings
 from `vnet-helper.env.example`. Run the helper only after provisioning its
 database; it refuses to initialize or adopt an unowned database.
+The helper and cross-process DNS owner control require `SO_PEERPIDFD` (upstream
+Linux 6.5 or a compatible backport). Verify `[ok] SO_PEERPIDFD` with `vnet
+doctor` before enabling the helper; without it, non-root helper operations are
+unsupported and fail closed.
 
 The helper also serves local `vnet run` for the allowlisted operator. Enable it
 before starting non-root workloads. The CLI streams stdin/stdout/stderr, or uses

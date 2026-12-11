@@ -526,7 +526,7 @@ mod linux {
             detail: match peer_pidfd {
                 Ok(()) => "available for cross-process DNS peer verification".into(),
                 Err(error) => format!(
-                    "cross-process DNS requires Linux 6.5 or a compatible backport: {error}"
+                    "the local privileged helper and cross-process DNS require SO_PEERPIDFD (upstream Linux 6.5 or a compatible backport); install it or use only the direct root CLI path: {error}"
                 ),
             },
         });
@@ -3047,6 +3047,20 @@ exec "$@""#,
             symlink(&target, &link).unwrap();
             assert!(!namespace_placeholder_is_unmounted_file(&link, owner, "").unwrap());
             fs::remove_dir_all(root).unwrap();
+        }
+
+        #[test]
+        fn doctor_names_helper_and_dns_requirement_when_peer_pidfd_is_missing() {
+            let checks = doctor();
+            let peer_pidfd = checks
+                .iter()
+                .find(|check| check.component == "SO_PEERPIDFD")
+                .expect("doctor reports peer pidfd support");
+            if !peer_pidfd.available {
+                assert!(peer_pidfd.detail.contains("local privileged helper"));
+                assert!(peer_pidfd.detail.contains("cross-process DNS"));
+                assert!(peer_pidfd.detail.contains("Linux 6.5"));
+            }
         }
 
         #[test]
