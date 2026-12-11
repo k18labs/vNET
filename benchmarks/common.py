@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import signal
+import stat
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -124,6 +125,12 @@ def write_result(
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     content = json.dumps(document, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    existing = None
+    if os.name == "posix":
+        try:
+            existing = destination.stat()
+        except FileNotFoundError:
+            pass
     temporary_path = destination.with_name(f".{destination.name}.{secrets.token_hex(8)}.tmp")
     temporary = None
     previous_mask = None
@@ -134,14 +141,23 @@ def write_result(
                 signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM, signal.SIGHUP},
             )
         try:
-            temporary = temporary_path.open("x", encoding="utf-8")
+            # Keep staged data private until the replacement's permissions are restored.
+            opener = (lambda path, flags: os.open(path, flags, 0o600)) if existing else None
+            temporary = open(temporary_path, "x", encoding="utf-8", opener=opener)
         finally:
             if previous_mask is not None:
                 signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         with temporary:
             temporary.write(content)
             temporary.flush()
-            os.fsync(temporary.fileno())
+            fd = temporary.fileno()
+            if existing is not None:
+                current = os.fstat(fd)
+                owner = (existing.st_uid, existing.st_gid)
+                if owner != (current.st_uid, current.st_gid):
+                    os.fchown(fd, *owner)
+                os.fchmod(fd, stat.S_IMODE(existing.st_mode))
+            os.fsync(fd)
         os.replace(temporary_path, destination)
     finally:
         if temporary is not None:

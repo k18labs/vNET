@@ -55,6 +55,34 @@ class ResultTests(unittest.TestCase):
                 os.umask(previous_mask)
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o640)
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX file modes")
+    def test_replacing_a_private_result_preserves_its_mode_and_cleans_staging_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            write_result(path, {"name": "previous"}, [], {})
+            path.chmod(0o600)
+            previous_mask = os.umask(0o022)
+            try:
+                write_result(path, {"name": "replacement"}, [], {})
+            finally:
+                os.umask(previous_mask)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["scenario"]["name"],
+                             "replacement")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    @unittest.skipUnless(hasattr(os, "geteuid") and os.geteuid() == 0,
+                         "requires root to assign a different owner and group")
+    def test_privileged_write_preserves_existing_owner_and_group(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "result.json"
+            write_result(path, {"name": "previous"}, [], {})
+            os.chown(path, 65534, 65534)
+            write_result(path, {"name": "replacement"}, [], {})
+            result = path.stat()
+            self.assertEqual((result.st_uid, result.st_gid), (65534, 65534))
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
     def test_rejects_non_json_metrics_without_changing_existing_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "result.json"

@@ -56,17 +56,20 @@ def parse_iperf3(document: str) -> dict[str, Any]:
             (packets - lost_packets) / seconds
             if packets is not None and lost_packets is not None else None
         )
-        sender = end.get("sum_sent", result)
-        if not isinstance(sender, dict):
-            raise ValueError("iperf3 sender summary must be an object")
-        sent_packets = number("packets", sender)
-        sent_seconds = number("seconds", sender)
-        if sent_packets is not None and (sent_packets < 0 or not sent_packets.is_integer()):
-            raise ValueError("iperf3 sender packets must be a non-negative integer")
-        if sent_seconds is not None and sent_seconds <= 0:
-            raise ValueError("iperf3 sender duration must be positive")
-        if sent_packets is not None and sent_seconds is not None:
-            offered_packet_rate = sent_packets / sent_seconds
+        sender = end.get("sum_sent")
+        if sender is None:
+            sender = end.get("sum")
+        if sender is not None:
+            if not isinstance(sender, dict):
+                raise ValueError("iperf3 sender summary must be an object")
+            sent_packets = number("packets", sender)
+            sent_seconds = number("seconds", sender)
+            if sent_packets is not None and (sent_packets < 0 or not sent_packets.is_integer()):
+                raise ValueError("iperf3 sender packets must be a non-negative integer")
+            if sent_seconds is not None and sent_seconds <= 0:
+                raise ValueError("iperf3 sender duration must be positive")
+            if sent_packets is not None and sent_seconds is not None:
+                offered_packet_rate = sent_packets / sent_seconds
 
     stream_results = end.get("streams", [])
     if not isinstance(stream_results, list):
