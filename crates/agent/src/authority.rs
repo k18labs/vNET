@@ -646,16 +646,30 @@ pub(super) fn apply(
             writer.overlay(&desired)?;
             session.overlay_configured_at = Some(Instant::now());
             let gate = writer.gate()?;
-            if !gate.installed
-                || gate.open_ipv4
-                || gate.open_ipv6
-                || !dns_ready()?
-                || !gateway_ready()?
-                || !writer.inspect_overlay(&desired)?
-                || !writer.endpoint_state_ready(&node_network_config, &endpoints)?
-            {
+            if !gate.installed {
                 return Err(Error::Authority(
-                    "staged DNS, overlay or gate is unhealthy".into(),
+                    "staged lease gate is not installed".into(),
+                ));
+            }
+            if gate.open_ipv4 || gate.open_ipv6 {
+                return Err(Error::Authority(
+                    "staged lease gate unexpectedly permits traffic".into(),
+                ));
+            }
+            if !dns_ready()? {
+                return Err(Error::Authority(
+                    "staged DNS owner or endpoint resolver state is unhealthy".into(),
+                ));
+            }
+            if !gateway_ready()? {
+                return Err(Error::Authority("staged gateway state is unhealthy".into()));
+            }
+            if !writer.inspect_overlay(&desired)? {
+                return Err(Error::Authority("staged overlay is unhealthy".into()));
+            }
+            if !writer.endpoint_state_ready(&node_network_config, &endpoints)? {
+                return Err(Error::Authority(
+                    "staged endpoint state is unhealthy".into(),
                 ));
             }
             let policy = writer.policy_health(&node_network_config)?;
