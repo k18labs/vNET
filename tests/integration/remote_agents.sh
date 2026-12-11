@@ -112,7 +112,7 @@ start_worker() {
   local ns="$1" name="$2" pidfile="$3" runtime="$4"
   ip netns exec "$ns" unshare --mount --propagation private bash -c '
     set -eu; mount --make-rprivate /
-    for spec in "/run/netns:$1/netns" "/run/vnet-writers:$1/vnet" "/run/vnet-overlay-owners:$1/vnet" "/run/vnet-dns-control:$1/dns" "/etc/netns:$1/etc" "/var/lib/vnet/remote-routers:$1/routers"; do
+    for spec in "/run/netns:$1/netns" "/run/vnet-writers:$1/vnet" "/run/vnet-overlay-owners:$1/vnet" "/run/vnet-dns-control:$1/dns" "/etc/netns:$1/etc" "/var/lib/vnet-agent:$1/routers"; do
       dest=${spec%%:*}; src=${spec#*:}; mkdir -p "$dest" "$src"; mount --bind "$src" "$dest"
     done
     echo $$ >"$2"; exec sleep infinity

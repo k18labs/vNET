@@ -40,6 +40,9 @@ STUB
     test "$(stat -c %a:%U:%G /var/lib/vnet)" = "2770:root:vnet-operators"
     test "$(stat -c %a:%U:%G /etc/vnet)" = "700:vnet-operator:vnet-operators"
     test "$(stat -c %a:%U:%G /var/lib/vnet-agent)" = "700:root:root"
+    owners=/var/lib/vnet-agent/remote-routers
+    test "$(stat -c %a:%U:%G "$owners")" = "700:root:root"
+    if runuser -u vnet-operator -- test -w "$owners"; then exit 1; fi
     test "$(stat -c %a:%U:%G /etc/vnet/api.token)" = "600:vnet-operator:vnet-operators"
     test "$(wc -c </etc/vnet/api.token)" -eq 65
     grep -q "^VNET_OPERATOR_GID=${operator_gid}$" /etc/default/vnetd
@@ -48,6 +51,13 @@ STUB
     printf "local token\n" >/etc/vnet/api.token
     chmod 0640 /etc/default/vnetd
     printf "# site managed\n" >>/etc/default/vnetd
+    # Recreate the private owner directory used by manual pre-upgrade installs.
+    chmod 0755 /var/lib/vnet
+    legacy=/var/lib/vnet/remote-routers
+    install -d -o root -g root -m 0700 "$legacy"
+    owner_marker=vnet-r-0123456789abcdef.json
+    owner="{\"network\":\"test-network\",\"controller\":\"test-controller\",\"node\":\"test-node\"}"
+    (umask 077; printf "%s\n" "$owner" >"$legacy/$owner_marker")
     dpkg-deb --raw-extract /tmp/vnet.deb /tmp/vnet-upgrade
     old_version="$(dpkg-deb --field /tmp/vnet.deb Version)"
     sed -i "s/^Version: .*/Version: ${old_version}+1/" /tmp/vnet-upgrade/DEBIAN/control
@@ -59,6 +69,9 @@ STUB
     grep -q "^helper update-state vnetd.service vnet-agent.service$" /tmp/vnet-service.log
     grep -q "^invoke try-restart vnetd.service vnet-agent.service$" /tmp/vnet-service.log
     test -L "$guard_link"
+    test ! -e "$legacy"
+    test "$(cat "$owners/$owner_marker")" = "$owner"
+    test "$(stat -c %a:%U:%G "$owners/$owner_marker")" = "600:root:root"
 
     # Substitute the systemd bus at its CLI boundary in this systemd-free container.
     test ! -e /usr/bin/systemctl
@@ -179,5 +192,6 @@ STUB
     test ! -L "$guard_link"
     test -f /etc/vnet/api.token
     test -d /var/lib/vnet
+    test "$(cat "$owners/$owner_marker")" = "$owner"
     echo "Debian package install, upgrade, remove, and purge lifecycle passed"
   '

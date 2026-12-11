@@ -103,6 +103,12 @@ restrictive permissions. Use a unique tunnel address and listen port per
 network membership. Ensure the controller can reach the node's WireGuard UDP
 endpoint and that the node can reach the controller's mTLS API.
 
+Remote router ownership records are stored in the root-only
+`/var/lib/vnet-agent/remote-routers` directory. The Debian installer migrates
+records from a protected legacy `/var/lib/vnet/remote-routers` before setting
+the shared local database directory's operator-group permissions. Resolve any
+conflicting or untrusted legacy records before installing the package.
+
 Install and enable `vnet-suspend-guard.service` on remote agent hosts. The
 Debian package enables it during installation. Before systemd sleep, the guard
 blocks starts of `vnet-agent.service`, stops it if active, and checks the kernel
@@ -120,6 +126,7 @@ sudo useradd --uid 1001 --gid 2001 --create-home vnet-operator
 sudo install -d -o root -g vnet-operators -m 2770 /var/lib/vnet
 sudo install -d -o vnet-operator -g vnet-operators -m 0700 /etc/vnet
 sudo install -d -o root -g root -m 0700 /var/lib/vnet-agent
+sudo install -d -o root -g root -m 0700 /var/lib/vnet-agent/remote-routers
 sudo -u vnet-operator sqlite3 /var/lib/vnet/vnet.db 'PRAGMA user_version;'
 sudo chmod 0600 /var/lib/vnet/vnet.db
 sudo -u vnet-operator sh -c 'umask 077; openssl rand -hex 32 > /etc/vnet/api.token'

@@ -13,7 +13,8 @@ RemainAfterExit=yes
 User=root
 Group=root
 ExecStart=/usr/lib/vnet/vnet-suspend-guard prepare
-ExecStop=/usr/lib/vnet/vnet-suspend-guard resume
+# Run cleanup even if the prepare process was terminated before it could trap.
+ExecStopPost=/usr/lib/vnet/vnet-suspend-guard resume
 NoNewPrivileges=yes
 
 [Install]

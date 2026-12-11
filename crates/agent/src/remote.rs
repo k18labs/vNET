@@ -624,7 +624,10 @@ mod tests {
         impl Drop for Cleanup {
             fn drop(&mut self) {
                 let _ = Command::new("ip").args(["netns", "del", &self.0]).output();
-                let _ = fs::remove_file(format!("/var/lib/vnet/remote-routers/{}.json", self.0));
+                let _ = fs::remove_file(format!(
+                    "/var/lib/vnet-agent/remote-routers/{}.json",
+                    self.0
+                ));
             }
         }
 

@@ -10,15 +10,54 @@ fi
 
 operator_uid="$(id -u vnet-operator)"
 operator_gid="$(getent group vnet-operators | cut -d: -f3)"
-for path in /var/lib/vnet /etc/vnet /var/lib/vnet-agent; do
+legacy_owners=/var/lib/vnet/remote-routers
+owners=/var/lib/vnet-agent/remote-routers
+restart_migrated_agent=no
+for path in /var/lib/vnet /etc/vnet /var/lib/vnet-agent "$legacy_owners"; do
     if [ -L "$path" ] || { [ -e "$path" ] && [ ! -d "$path" ]; }; then
         echo "refusing unsafe vNET directory path: $path" >&2
         exit 1
     fi
 done
+install -d -o root -g root -m 0700 /var/lib/vnet-agent
+if [ -L "$owners" ] || { [ -e "$owners" ] && [ ! -d "$owners" ]; }; then
+    echo "refusing unsafe vNET directory path: $owners" >&2
+    exit 1
+fi
+if [ -d "$legacy_owners" ] && [ -n "$(find "$legacy_owners" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+    # An earlier manual install may have claimed networks here. Migrate them
+    # before allowing the local database's operator group to write its parent.
+    legacy_parent_mode="$(stat -c %a /var/lib/vnet)"
+    legacy_owner_mode="$(stat -c %a "$legacy_owners")"
+    if [ "$(stat -c %u /var/lib/vnet)" != 0 ] || [ "$((0$legacy_parent_mode & 022))" -ne 0 ] ||
+        [ "$(stat -c %u "$legacy_owners")" != 0 ] || [ "$((0$legacy_owner_mode & 0777))" -ne $((0700)) ]; then
+        echo "cannot migrate untrusted remote router ownership directory $legacy_owners" >&2
+        exit 1
+    fi
+    if [ "$(stat -c %d "$legacy_owners")" != "$(stat -c %d /var/lib/vnet-agent)" ]; then
+        echo "move $legacy_owners to $owners before migrating across filesystems" >&2
+        exit 1
+    fi
+    if [ -d "$owners" ] && ! rmdir "$owners"; then
+        echo "cannot merge remote router ownership directories $legacy_owners and $owners" >&2
+        exit 1
+    fi
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        state="$(systemctl show --property=ActiveState --value vnet-agent.service)"
+        case "$state" in
+            active|activating|reloading) restart_migrated_agent=yes ;;
+        esac
+        case "$state" in
+            inactive|failed) ;;
+            *) systemctl stop vnet-agent.service ;;
+        esac
+    fi
+    mv -T "$legacy_owners" "$owners"
+fi
+install -d -o root -g root -m 0700 "$owners"
+chmod 00700 "$owners"
 install -d -o root -g "$operator_gid" -m 2770 /var/lib/vnet
 install -d -o vnet-operator -g vnet-operators -m 0700 /etc/vnet
-install -d -o root -g root -m 0700 /var/lib/vnet-agent
 
 if [ -f /etc/default/vnetd ] && [ ! -L /etc/default/vnetd ]; then
     sed -i "s/^VNET_OPERATOR_GID=2001$/VNET_OPERATOR_GID=$operator_gid/" /etc/default/vnetd
@@ -64,6 +103,9 @@ if command -v deb-systemd-invoke >/dev/null 2>&1; then
         deb-systemd-invoke start vnetd.service vnet-agent.service || true
     else
         deb-systemd-invoke try-restart vnetd.service vnet-agent.service || true
+        if [ "$restart_migrated_agent" = yes ]; then
+            deb-systemd-invoke start vnet-agent.service || true
+        fi
     fi
 fi
 

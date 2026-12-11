@@ -42,14 +42,14 @@ if [ "$1" = prepare ]; then
     prepared=no
     trap '[ "$prepared" = yes ] || rm -f "$marker" "$start_block"' EXIT
     trap 'exit 1' HUP INT TERM
-    # Stop a queued or concurrent agent start from passing its unit condition.
-    : >"$start_block"
     previous_failure=no
     if [ -e "$failed" ]; then
         previous_failure=yes
     fi
     # A manager reset cannot erase an unconfirmed stop or gate verification.
     : >"$failed"
+    # Stop a queued or concurrent agent start from passing its unit condition.
+    : >"$start_block"
     read_agent_state || fail "cannot read $agent state"
     if agent_has ActiveState=inactive && agent_has Result=success && agent_has ExecMainStatus=0 &&
         { agent_has ExecMainCode=0 || agent_has ExecMainCode=1; }; then
@@ -74,6 +74,10 @@ if [ "$1" = prepare ]; then
     prepared=yes
 else
     rm -f "$start_block"
+    # ExecStopPost receives the manager's result even after a killed prepare.
+    if [ "${SERVICE_RESULT:-success}" != success ]; then
+        exit 0
+    fi
     if [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
         exit 0
     fi

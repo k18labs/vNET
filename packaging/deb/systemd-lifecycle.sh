@@ -33,11 +33,13 @@ sed -e '1d' \
     "$repo_root/deploy/systemd/vnet-suspend-guard" >>"$stage/guard"
 {
     printf '#!/usr/bin/env sh\n'
+    printf ': >"%s/readback"\n' "$stage"
+    printf 'if [ -e "%s/abort-prepare" ]; then touch "%s/verifying"; sleep 30; fi\n' "$stage" "$stage"
     printf 'test ! -e "%s/gate-open"\n' "$stage"
 } >"$stage/verify"
 cat >"$stage/agent" <<'AGENT'
 #!/usr/bin/env sh
-trap 'touch "$2.stopped"; exit "$(cat "$1")"' TERM
+trap 'read -r code <"$1"; exit "$code"' TERM
 touch "$2"
 while :; do sleep 1 & wait "$!"; done
 AGENT
@@ -70,7 +72,7 @@ inactive() {
     [[ $(systemctl show -p ActiveState --value "$1") == inactive ]]
 }
 start_agent() {
-    rm -f "$stage/agent-ready" "$stage/agent-ready.stopped"
+    rm -f "$stage/agent-ready"
     systemctl start "$agent"
     wait_until test -f "$stage/agent-ready"
 }
@@ -89,7 +91,7 @@ systemctl start --no-block "$sleeper"
 wait_until test -f "$stage/asleep"
 systemctl start "$agent"
 inactive "$agent"
-rm -f "$stage/agent-ready" "$stage/agent-ready.stopped"
+rm -f "$stage/agent-ready"
 touch "$stage/wake"
 wait_until inactive "$guard"
 systemctl is-active --quiet "$agent"
@@ -97,9 +99,10 @@ wait_until test -f "$stage/agent-ready"
 
 # A legacy process may exit cleanly while a grant is still open.
 touch "$stage/gate-open"
+rm -f "$stage/readback"
 try_sleep
 inactive "$agent"
-test -f "$stage/agent-ready.stopped"
+test -f "$stage/readback"
 rm "$stage/gate-open"
 systemctl reset-failed "$guard"
 try_sleep
@@ -121,4 +124,17 @@ systemctl stop "$agent"
 systemctl start "$sleeper"
 wait_until inactive "$guard"
 inactive "$agent"
+
+# Killing the prepare process bypasses its shell trap. systemd must release
+# the start block and preserve the latch for the interrupted verification.
+touch "$stage/abort-prepare"
+systemctl start --no-block "$sleeper"
+wait_until test -f "$stage/verifying"
+systemctl kill --signal=KILL --kill-whom=main "$guard"
+wait_until test ! -e "$stage/state/suspend-agent-block-start"
+wait_until systemctl is-failed --quiet "$guard"
+rm "$stage/abort-prepare"
+systemctl reset-failed "$guard"
+try_sleep
+start_agent
 echo "systemd sleep guard lifecycle passed"

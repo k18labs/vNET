@@ -11,7 +11,12 @@ use std::{
     time::Duration,
 };
 
-const OWNER_DIRECTORY: &str = "/var/lib/vnet/remote-routers";
+const OWNER_BASE: &str = "/var/lib/vnet-agent";
+const OWNER_DIRECTORY: &str = "/var/lib/vnet-agent/remote-routers";
+#[cfg(target_os = "linux")]
+const LEGACY_OWNER_BASE: &str = "/var/lib/vnet";
+#[cfg(target_os = "linux")]
+const LEGACY_OWNER_DIRECTORY: &str = "/var/lib/vnet/remote-routers";
 const MAX_LEASE: Duration = Duration::from_secs(24 * 60 * 60);
 const LEASE_INSTALL_RESERVE: Duration = Duration::from_millis(250);
 const LEASE_COARSE_READBACK_RESERVE: Duration = Duration::from_millis(1_250);
@@ -442,28 +447,7 @@ pub fn verify_system_sleep_fenced() -> Result<(), DataplaneError> {
 
 #[cfg(target_os = "linux")]
 fn verify_router_fenced(router: &str) -> Result<(), DataplaneError> {
-    use std::os::unix::fs::MetadataExt;
-
-    let owner_directory = Path::new(OWNER_DIRECTORY);
-    let owner = match fs::symlink_metadata(owner_directory) {
-        Ok(metadata) if metadata.mode() & 0o7777 == 0o700 => {
-            if !secure_owner_directory(false)? {
-                return Err(DataplaneError::Authority(
-                    "cannot verify remote router ownership directory".into(),
-                ));
-            }
-            read_owner_marker(&owner_directory.join(format!("{router}.json")))?
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-        Ok(_) => {
-            return Err(DataplaneError::Authority(
-                "untrusted remote router ownership directory".into(),
-            ));
-        }
-    };
-
-    let Some(owner) = owner else {
+    let Some(owner) = read_router_owner(router)? else {
         let tables =
             super::linux::checked("ip", &["netns", "exec", router, "nft", "list", "tables"])?;
         if String::from_utf8_lossy(&tables.stdout)
@@ -585,16 +569,54 @@ fn marker_path(network: &str) -> PathBuf {
 
 #[cfg(target_os = "linux")]
 fn read_owner(network: &str) -> Result<Option<Owner>, DataplaneError> {
-    if !secure_owner_directory(false)? {
-        return Ok(None);
-    }
-    let owner = read_owner_marker(&marker_path(network))?;
+    let owner = read_router_owner(&super::linux::router_namespace_name(network))?;
     if owner.as_ref().is_some_and(|owner| owner.network != network) {
         return Err(DataplaneError::Authority(
             "remote router ownership marker has the wrong network".into(),
         ));
     }
     Ok(owner)
+}
+
+#[cfg(target_os = "linux")]
+fn read_router_owner(router: &str) -> Result<Option<Owner>, DataplaneError> {
+    let name = format!("{router}.json");
+    let owner = if protected_owner_directory(OWNER_BASE, OWNER_DIRECTORY, false)? {
+        read_owner_marker(&Path::new(OWNER_DIRECTORY).join(&name))?
+    } else {
+        None
+    };
+    // Packaged local deployments deliberately give operators write access to
+    // the old parent. Only earlier manually secured installs can use it.
+    let legacy_path = Path::new(LEGACY_OWNER_DIRECTORY).join(name);
+    let legacy = if trusted_owner_parent(Path::new(LEGACY_OWNER_BASE))?
+        && protected_owner_directory(LEGACY_OWNER_BASE, LEGACY_OWNER_DIRECTORY, false)?
+    {
+        read_owner_marker(&legacy_path)?
+    } else {
+        if owner.is_none() {
+            match fs::symlink_metadata(&legacy_path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+                Ok(_) => {
+                    return Err(DataplaneError::Authority(
+                        "remote router ownership record needs secure migration".into(),
+                    ));
+                }
+            }
+        }
+        None
+    };
+    if owner
+        .as_ref()
+        .zip(legacy.as_ref())
+        .is_some_and(|(a, b)| a != b)
+    {
+        return Err(DataplaneError::Authority(
+            "remote router ownership records disagree".into(),
+        ));
+    }
+    Ok(owner.or(legacy))
 }
 
 #[cfg(target_os = "linux")]
@@ -635,7 +657,7 @@ fn write_owner(owner: &Owner) -> Result<(), DataplaneError> {
     use std::os::unix::fs::OpenOptionsExt;
 
     let directory = Path::new(OWNER_DIRECTORY);
-    secure_owner_directory(true)?;
+    protected_owner_directory(OWNER_BASE, OWNER_DIRECTORY, true)?;
     let path = marker_path(&owner.network);
     if let Some(existing) = read_owner(&owner.network)? {
         if existing == *owner {
@@ -668,35 +690,55 @@ fn write_owner(owner: &Owner) -> Result<(), DataplaneError> {
 }
 
 #[cfg(target_os = "linux")]
-fn secure_owner_directory(create: bool) -> Result<bool, DataplaneError> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let base = Path::new("/var/lib/vnet");
-    let directory = Path::new(OWNER_DIRECTORY);
+fn trusted_owner_parent(base: &Path) -> Result<bool, DataplaneError> {
+    use std::os::unix::fs::MetadataExt;
+    match fs::symlink_metadata(base) {
+        Ok(metadata) => {
+            Ok(metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn protected_owner_directory(
+    base: &str,
+    directory: &str,
+    create: bool,
+) -> Result<bool, DataplaneError> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+
+    let create_directory = |path| match fs::DirBuilder::new().mode(0o700).create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    };
     if create {
-        fs::create_dir_all(directory)?;
-    } else {
-        match fs::symlink_metadata(directory) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
+        create_directory(base)?;
+    } else if !Path::new(base).try_exists()? {
+        return Ok(false);
+    }
+    if !trusted_owner_parent(Path::new(base))? {
+        return Err(DataplaneError::Authority(
+            "untrusted remote router ownership directory parent".into(),
+        ));
+    }
+    if create {
+        create_directory(directory)?;
+    }
+    match fs::symlink_metadata(directory) {
+        Ok(metadata)
+            if metadata.is_dir() && metadata.uid() == 0 && metadata.mode() & 0o777 == 0o700 =>
+        {
+            Ok(true)
         }
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !create => Ok(false),
+        Err(error) => Err(error.into()),
+        Ok(_) => Err(DataplaneError::Authority(
+            "untrusted remote router ownership directory".into(),
+        )),
     }
-    for path in [base, directory] {
-        let metadata = match fs::symlink_metadata(path) {
-            Ok(metadata) => metadata,
-            Err(error) if !create && error.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        if !metadata.is_dir() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(DataplaneError::Authority(
-                "untrusted remote router ownership directory".into(),
-            ));
-        }
-    }
-    if fs::symlink_metadata(directory)?.permissions().mode() & 0o777 != 0o700 {
-        fs::set_permissions(directory, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -853,6 +895,14 @@ fn nft_duration_with_resolution(mut text: &str) -> Option<(Duration, Duration)> 
 }
 
 fn guard_structure_valid(rules: &str) -> bool {
+    // A dormant table prints its base chains normally but has no registered hooks.
+    let table_active = !rules.lines().map(str::trim).any(|line| {
+        line.strip_prefix("flags ").is_some_and(|flags| {
+            flags
+                .split(|c: char| c == ',' || c.is_ascii_whitespace() || c == ';')
+                .any(|flag| flag == "dormant")
+        })
+    });
     let map_valid = rules.contains("map active_family")
         && rules.contains("type nf_proto : verdict")
         && rules.contains("flags timeout");
@@ -868,7 +918,8 @@ fn guard_structure_valid(rules: &str) -> bool {
         .map(|line| line.split('#').next().unwrap_or_default().trim())
         .filter(|line| !line.is_empty())
         .collect();
-    map_valid
+    table_active
+        && map_valid
         && statements.len() == 2
         && (statements[0] == "type filter hook forward priority -310; policy drop;"
             || statements[0] == "type filter hook forward priority raw - 10; policy drop;")
@@ -1009,6 +1060,25 @@ mod tests {
         verify_router_fenced(&fixture.router).unwrap();
 
         fs::remove_file(marker_path(&fixture.network)).unwrap();
+        assert!(verify_router_fenced(&fixture.router).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires root, a network namespace, and nftables"]
+    fn suspend_fence_rejects_a_dormant_guard_with_an_empty_gate() {
+        let fixture = TestRouter::new("vnet-sleep-dormant");
+        drop(RemoteNetworkWriter::claim(&fixture.network, "controller", "node").unwrap());
+        verify_router_fenced(&fixture.router).unwrap();
+        nft_batch(
+            &fixture.router,
+            "add table inet vnet_lease { flags dormant; }\n",
+        )
+        .unwrap();
+        assert!(
+            lease_guard_rules(&fixture.router)
+                .unwrap()
+                .contains("flags dormant")
+        );
         assert!(verify_router_fenced(&fixture.router).is_err());
     }
 
