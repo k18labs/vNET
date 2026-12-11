@@ -75,6 +75,8 @@ pub enum ValidationError {
     InvalidDnsDomain(String),
     #[error("policy `{0}` references an unknown subnet")]
     UnknownSubnet(String),
+    #[error("policy `{policy}` has an invalid {side} endpoint ID")]
+    InvalidPolicyEndpointId { policy: String, side: &'static str },
     #[error("policy `{0}` must specify at least one port")]
     EmptyPorts(String),
     #[error("policy `{0}` contains an invalid port (valid ports are 1-65535)")]
@@ -194,6 +196,10 @@ pub struct PolicySpec {
     pub name: String,
     pub source: String,
     pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_endpoint_id: Option<String>,
     pub protocol: Protocol,
     #[serde(default)]
     pub ports: Vec<u16>,
@@ -381,6 +387,22 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
         for endpoint in [&policy.source, &policy.destination] {
             if !names.contains(endpoint.as_str()) {
                 return Err(ValidationError::UnknownSubnet(endpoint.clone()));
+            }
+        }
+        for (side, endpoint_id) in [
+            ("source", &policy.source_endpoint_id),
+            ("destination", &policy.destination_endpoint_id),
+        ] {
+            if endpoint_id.as_ref().is_some_and(|id| {
+                id.len() != 32
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }) {
+                return Err(ValidationError::InvalidPolicyEndpointId {
+                    policy: policy.name.clone(),
+                    side,
+                });
             }
         }
         match policy.protocol {
@@ -743,9 +765,94 @@ mod tests {
         let parsed: NetworkConfig = toml::from_str(source).unwrap();
         assert_eq!(parsed.network.name, "production");
 
-        let serialized = serde_json::to_value(parsed).unwrap();
+        let serialized = serde_json::to_value(&parsed).unwrap();
         assert_eq!(serialized["schema_version"], CONFIG_SCHEMA_VERSION);
         assert_eq!(serialized["peering_policies"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn parses_optional_endpoint_policy_selectors_and_keeps_legacy_rules() {
+        let source = r#"
+            [network]
+            name = "production"
+            cidr = "10.100.0.0/16"
+
+            [[subnets]]
+            name = "frontend"
+            cidr = "10.100.1.0/24"
+
+            [[subnets]]
+            name = "backend"
+            cidr = "10.100.2.0/24"
+
+            [[policies]]
+            name = "frontend-to-backend"
+            source = "frontend"
+            destination = "backend"
+            protocol = "tcp"
+            ports = [443]
+            action = "allow"
+
+            [[policies]]
+            name = "web-to-db"
+            source = "frontend"
+            destination = "backend"
+            source_endpoint_id = "0123456789abcdef0123456789abcdef"
+            destination_endpoint_id = "fedcba9876543210fedcba9876543210"
+            protocol = "tcp"
+            ports = [5432]
+            action = "allow"
+        "#;
+        let parsed: NetworkConfig = toml::from_str(source).unwrap();
+        assert_eq!(parsed.policies[0].source_endpoint_id, None);
+        assert_eq!(parsed.policies[0].destination_endpoint_id, None);
+        assert_eq!(
+            parsed.policies[1].source_endpoint_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            parsed.policies[1].destination_endpoint_id.as_deref(),
+            Some("fedcba9876543210fedcba9876543210")
+        );
+        let serialized = toml::to_string(&parsed).unwrap();
+        assert_eq!(serialized.matches("source_endpoint_id =").count(), 1);
+        assert_eq!(serialized.matches("destination_endpoint_id =").count(), 1);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            serialized["policies"][0]
+                .get("source_endpoint_id")
+                .is_none()
+        );
+        assert_eq!(
+            serialized["policies"][1]["source_endpoint_id"],
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert!(validate_config(&parsed).is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_endpoint_policy_selector_ids() {
+        let mut config = config();
+        config.policies.push(PolicySpec {
+            name: "web-to-db".into(),
+            source: "frontend".into(),
+            destination: "backend".into(),
+            source_endpoint_id: Some("not-an-endpoint-id".into()),
+            destination_endpoint_id: None,
+            protocol: Protocol::Tcp,
+            ports: vec![5432],
+            action: PolicyAction::Allow,
+        });
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidPolicyEndpointId { side: "source", .. })
+        ));
+
+        config.policies[0].source_endpoint_id = Some("0123456789ABCDEF0123456789ABCDEF".into());
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidPolicyEndpointId { side: "source", .. })
+        ));
     }
 
     #[test]
@@ -838,6 +945,8 @@ mod tests {
             name: "https".into(),
             source: "frontend".into(),
             destination: "backend".into(),
+            source_endpoint_id: None,
+            destination_endpoint_id: None,
             protocol: Protocol::Tcp,
             ports: vec![443],
             action: PolicyAction::Allow,

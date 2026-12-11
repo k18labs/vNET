@@ -2598,6 +2598,8 @@ mod tests {
             name: "web".into(),
             source: "frontend".into(),
             destination: "frontend".into(),
+            source_endpoint_id: None,
+            destination_endpoint_id: None,
             protocol: vnet_core::Protocol::Tcp,
             ports: vec![443],
             action: vnet_core::PolicyAction::Allow,

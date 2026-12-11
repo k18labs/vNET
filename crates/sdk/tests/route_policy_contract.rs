@@ -23,6 +23,8 @@ fn config() -> NetworkConfig {
             name: "https".into(),
             source: "app".into(),
             destination: "app".into(),
+            source_endpoint_id: None,
+            destination_endpoint_id: None,
             protocol: Protocol::Tcp,
             ports: vec![443],
             action: PolicyAction::Allow,

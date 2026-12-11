@@ -4282,6 +4282,8 @@ mod tests {
             name: "allow-https".into(),
             source: "frontend".into(),
             destination: "frontend".into(),
+            source_endpoint_id: None,
+            destination_endpoint_id: None,
             protocol: Protocol::Tcp,
             ports: vec![443],
             action: PolicyAction::Allow,

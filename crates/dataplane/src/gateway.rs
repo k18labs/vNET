@@ -960,6 +960,8 @@ mod tests {
                 action,
                 source: "allowed".into(),
                 destination: "blocked".into(),
+                source_endpoint_id: None,
+                destination_endpoint_id: None,
                 protocol: Protocol::Tcp,
                 ports: vec![3000],
             });
