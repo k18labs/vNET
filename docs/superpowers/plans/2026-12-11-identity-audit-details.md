@@ -35,10 +35,11 @@ Make durable management audit rows identify identity and membership operations a
 - [x] API and implementation status documentation updated.
 - [x] Targeted controller and API tests pass; workspace Clippy and formatting pass.
 - [x] Independent review found no blocking migration or secret-exclusion issue. Fixed its minor audit-accuracy note: omitted-network key/endpoint changes record a network only when exactly one membership is known; the two-membership regression passes.
-- [ ] Full workspace test result is not clean in WSL: 2 existing helper run tests fail with `ENOTDIR` while operating on `/mnt/c` paths, and one unrelated test is ignored. Initial full test attempt also exhausted `/tmp`; retry with debug info/incremental disabled completed but hit those two environment-specific failures.
-- [ ] Parent task handles local commit, push, and hosted PR checks.
+- [x] Full workspace test, Docker, libvirt, Linux networking, package, Clippy, formatting, CodeQL and code-scanning checks passed in hosted CI on commit `9e64e9a` (CI run `48699384969`, CodeQL run `48699386282`). Local targeted API/controller tests also pass.
+- [x] Independent review and secret-exclusion follow-up complete; commits `0665d89` and `9e64e9a` are pushed.
 
 ## Known limits
 
 - This does not add per-packet decision logging, local CLI identity mutation auditing, or tamper-evident/WORM storage.
 - Identity state and controller audit rows live in separate SQLite stores; the audit is a durable record of the authenticated operation intent and HTTP result, not a cross-database atomic commit.
+- The full workspace test command is not clean when run from this WSL `/mnt/c` worktree: two existing helper run tests fail with `ENOTDIR`, and one unrelated test is ignored. The initial attempt also exhausted `/tmp`; the retry with debug info and incremental compilation disabled got past that and passed all hosted equivalents.
