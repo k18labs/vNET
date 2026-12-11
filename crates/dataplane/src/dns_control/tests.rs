@@ -4,6 +4,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::{io::AsyncWriteExt, net::UnixStream};
 use vnet_dns::{DNS_CONTROL_VERSION, DnsControlOperation};
 
+#[test]
+fn current_namespace_identity_reads_the_callers_namespace() {
+    let expected = Identity::from(&std::fs::metadata("/proc/self/ns/net").unwrap());
+    assert_eq!(current_namespace_identity().unwrap(), expected);
+}
+
 fn stop() -> DnsControlRequest {
     DnsControlRequest {
         version: DNS_CONTROL_VERSION,

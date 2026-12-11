@@ -55,6 +55,13 @@ impl From<&fs::Metadata> for Identity {
     }
 }
 
+fn current_namespace_identity() -> io::Result<Identity> {
+    // /proc/1/ns/net is ptrace-gated on Linux even when the caller has
+    // CAP_NET_ADMIN. The agent intentionally lacks CAP_SYS_PTRACE; identify
+    // the namespace in which this host-side dataplane process is running.
+    fs::metadata("/proc/thread-self/ns/net").map(|metadata| Identity::from(&metadata))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ListenerScope {
     namespace: Identity,
@@ -115,7 +122,7 @@ impl ControlEndpoint {
             &name,
             0,
             Some(ListenerScope::new(scope, bind)),
-            Identity::from(&fs::metadata("/proc/1/ns/net")?),
+            current_namespace_identity()?,
         )
     }
 
@@ -126,7 +133,7 @@ impl ControlEndpoint {
             Path::new(RUNTIME),
             &crate::linux::router_namespace_name(network),
             0,
-            Identity::from(&fs::metadata("/proc/1/ns/net")?),
+            current_namespace_identity()?,
         )
     }
 
