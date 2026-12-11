@@ -175,6 +175,31 @@ jobs:
         with:
           name: vnet-debian-amd64
           path: target/packages
+      - uses: dtolnay/rust-toolchain@stable
+        if: matrix.guest_distribution == 'ubuntu-24.04' && matrix.family == 4
+      - name: Build the guest dataplane acceptance tests
+        if: matrix.guest_distribution == 'ubuntu-24.04' && matrix.family == 4
+        run: |
+          cargo test --locked -p vnet-dataplane --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/dataplane-artifacts.jsonl"
+          python3 - "$RUNNER_TEMP/dataplane-artifacts.jsonl" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import sys
+
+          manifest = Path.cwd() / "crates/dataplane/Cargo.toml"
+          with open(sys.argv[1]) as stream:
+              executables = [msg["executable"] for msg in map(json.loads, stream)
+                             if msg["reason"] == "compiler-artifact" and msg["manifest_path"] == str(manifest)
+                             and msg["target"]["kind"] == ["lib"] and msg["profile"]["test"] and msg["executable"]]
+          if len(executables) != 1:
+              sys.exit(f"expected one dataplane library test executable, found {executables!r}")
+          binary = Path(executables[0])
+          if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+              sys.exit(f"invalid dataplane test executable: {binary}")
+          with open(os.environ["GITHUB_ENV"], "a") as output:
+              print(f"VNET_QEMU_DATAPLANE_TEST_BIN={binary}", file=output)
+          PY
       - name: Install QEMU and Linux networking tools
         run: |
           sudo apt-get update
@@ -188,7 +213,7 @@ jobs:
           nft --version
           wg --version
       - name: Exercise peering and systemd suspend across two guest kernels
-        run: sudo env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" VNET_QEMU_GUEST_DISTRIBUTION="${{ matrix.guest_distribution }}" bash tests/integration/qemu_remote_peering.sh
+        run: sudo --preserve-env=VNET_QEMU_DATAPLANE_TEST_BIN env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" VNET_QEMU_GUEST_DISTRIBUTION="${{ matrix.guest_distribution }}" bash tests/integration/qemu_remote_peering.sh
   docker-plugin:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

@@ -23,6 +23,10 @@ expected_id=${4:?expected distro ID required}
 expected_version=${5:?expected distro version required}
 kernel_package=${6:?guest kernel package name required}
 [[ $name == a || $name == b ]]
+if (( $# > 6 )) && [[ $# != 7 || $7 != local-acceptance || $name != a || $expected_id:$expected_version != ubuntu:24.04 ]]; then
+  echo "local-acceptance is supported only on Ubuntu 24.04 guest A" >&2
+  exit 2
+fi
 
 . /etc/os-release
 [[ ${ID:-} == "$expected_id" && ${VERSION_ID:-} == "$expected_version" ]] || {
@@ -68,6 +72,12 @@ case "$expected_id:$expected_version" in
     ;;
 esac
 printf 'KERNEL_CAPABILITY name=%s %s\n' "$name" "$peer_pidfd_line"
+if [[ ${7:-} == local-acceptance ]]; then
+  (
+    cd /var/tmp/vnet-acceptance
+    sha256sum privileged_helper.sh helper_workload.py vnet-dataplane-tests
+  )
+fi
 
 ip -o -4 addr show | grep -F '10.0.2.15/' >/dev/null || {
   echo "no guest interface has the QEMU user-net management address" >&2

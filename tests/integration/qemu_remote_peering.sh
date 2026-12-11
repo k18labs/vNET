@@ -38,6 +38,15 @@ case "$workload_family" in
     ;;
   *) echo "VNET_QEMU_WORKLOAD_FAMILY must be 4 or 6" >&2; exit 2 ;;
 esac
+guest_a_check_args=()
+if [[ $guest_distribution == ubuntu-24.04 && $workload_family == 4 ]]; then
+  dataplane_test_bin=${VNET_QEMU_DATAPLANE_TEST_BIN:-}
+  [[ -f $dataplane_test_bin && -r $dataplane_test_bin && -x $dataplane_test_bin ]] || {
+    echo "set VNET_QEMU_DATAPLANE_TEST_BIN to the executable built by cargo test -p vnet-dataplane --lib --no-run" >&2
+    exit 2
+  }
+  guest_a_check_args=(local-acceptance)
+fi
 echo "QEMU_WORKLOAD_FAMILY: IPv$workload_family"
 echo "QEMU_GUEST_DISTRIBUTION: $guest_distribution ($VNET_QEMU_GUEST_SUITE)"
 echo "QEMU_VERSION: $(qemu-system-x86_64 --version | sed -n '1p')"
@@ -290,6 +299,14 @@ prepare_guest() {
   # Only the host runs vnetd, and the agent needs its per-guest configuration.
   chroot "$root" systemctl disable vnetd.service vnet-agent.service >>"$tmp/provision.log" 2>&1 || return
   install -D -m 755 "$guest_check" "$root/usr/local/sbin/vnet-qemu-guest-check"
+  if [[ $name == a && ${#guest_a_check_args[@]} -gt 0 ]]; then
+    local acceptance_dir="$root/var/tmp/vnet-acceptance"
+    mkdir -m 0755 -- "$acceptance_dir" || return
+    chown root:root "$acceptance_dir" || return
+    install -o root -g root -m 0755 "$repo_root/tests/integration/privileged_helper.sh" "$acceptance_dir/" || return
+    install -o root -g root -m 0644 "$repo_root/tests/integration/helper_workload.py" "$acceptance_dir/" || return
+    install -o root -g root -m 0755 -- "$dataplane_test_bin" "$acceptance_dir/vnet-dataplane-tests" || return
+  fi
   install -d -m 700 "$root/root/.ssh" "$root/etc/ssh/sshd_config.d" "$root/etc/systemd/network" "$root/etc/vnet"
   install -m 600 "$tmp/ssh_key.pub" "$root/root/.ssh/authorized_keys"
   install -m 644 "$tmp/ca.crt" "$root/etc/vnet/ca.crt"
@@ -482,7 +499,7 @@ wait_ssh a "$ssh_port_a"
 wait_ssh b "$ssh_port_b"
 
 ssh_guest "$ssh_port_a" /usr/local/sbin/vnet-qemu-guest-check a "https://$host_ctrl_ip:$controller_port" "$guest_a_underlay" \
-  "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" \
+  "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" "${guest_a_check_args[@]}" \
   >"$tmp/guest-a.ssh.log" 2>&1
 ssh_guest "$ssh_port_b" /usr/local/sbin/vnet-qemu-guest-check b "https://$host_ctrl_ip:$controller_port" "$guest_b_underlay" \
   "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" \
