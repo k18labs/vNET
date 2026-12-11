@@ -494,6 +494,21 @@ mod linux {
         })
     }
 
+    fn peer_pidfd_diagnostic(result: std::io::Result<()>) -> (bool, String) {
+        match result {
+            Ok(()) => (
+                true,
+                "available for cross-process DNS peer verification".into(),
+            ),
+            Err(error) => (
+                false,
+                format!(
+                    "the local privileged helper and cross-process DNS require SO_PEERPIDFD (upstream Linux 6.5 or a compatible backport); install it or use only the direct root CLI path: {error}"
+                ),
+            ),
+        }
+    }
+
     pub fn doctor() -> Vec<Diagnostic> {
         let mut checks = Vec::new();
         for command in ["ip", "sysctl", "nft", "setpriv", "conntrack"] {
@@ -519,16 +534,12 @@ mod linux {
             }),
         });
 
-        let peer_pidfd = dns_control::probe_peer_pidfd();
+        let (peer_pidfd_available, peer_pidfd_detail) =
+            peer_pidfd_diagnostic(dns_control::probe_peer_pidfd());
         checks.push(Diagnostic {
             component: "SO_PEERPIDFD",
-            available: peer_pidfd.is_ok(),
-            detail: match peer_pidfd {
-                Ok(()) => "available for cross-process DNS peer verification".into(),
-                Err(error) => format!(
-                    "the local privileged helper and cross-process DNS require SO_PEERPIDFD (upstream Linux 6.5 or a compatible backport); install it or use only the direct root CLI path: {error}"
-                ),
-            },
+            available: peer_pidfd_available,
+            detail: peer_pidfd_detail,
         });
 
         let status = fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -3050,17 +3061,13 @@ exec "$@""#,
         }
 
         #[test]
-        fn doctor_names_helper_and_dns_requirement_when_peer_pidfd_is_missing() {
-            let checks = doctor();
-            let peer_pidfd = checks
-                .iter()
-                .find(|check| check.component == "SO_PEERPIDFD")
-                .expect("doctor reports peer pidfd support");
-            if !peer_pidfd.available {
-                assert!(peer_pidfd.detail.contains("local privileged helper"));
-                assert!(peer_pidfd.detail.contains("cross-process DNS"));
-                assert!(peer_pidfd.detail.contains("Linux 6.5"));
-            }
+        fn doctor_explains_unsupported_peer_pidfd_paths() {
+            let (available, detail) =
+                peer_pidfd_diagnostic(Err(std::io::Error::from(std::io::ErrorKind::Unsupported)));
+            assert!(!available);
+            assert!(detail.contains("local privileged helper"));
+            assert!(detail.contains("cross-process DNS"));
+            assert!(detail.contains("Linux 6.5"));
         }
 
         #[test]
