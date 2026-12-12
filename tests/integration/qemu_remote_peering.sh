@@ -39,12 +39,13 @@ case "$workload_family" in
   *) echo "VNET_QEMU_WORKLOAD_FAMILY must be 4 or 6" >&2; exit 2 ;;
 esac
 guest_a_check_args=()
+dataplane_test_bin=${VNET_QEMU_DATAPLANE_TEST_BIN:-}
+[[ -f $dataplane_test_bin && -r $dataplane_test_bin && -x $dataplane_test_bin ]] || {
+  echo "set VNET_QEMU_DATAPLANE_TEST_BIN to the executable built by cargo test -p vnet-dataplane --lib --no-run" >&2
+  exit 2
+}
+guest_a_check_args=(recovery-acceptance)
 if [[ $guest_distribution == ubuntu-24.04 && $workload_family == 4 ]]; then
-  dataplane_test_bin=${VNET_QEMU_DATAPLANE_TEST_BIN:-}
-  [[ -f $dataplane_test_bin && -r $dataplane_test_bin && -x $dataplane_test_bin ]] || {
-    echo "set VNET_QEMU_DATAPLANE_TEST_BIN to the executable built by cargo test -p vnet-dataplane --lib --no-run" >&2
-    exit 2
-  }
   guest_a_check_args=(local-acceptance)
 fi
 echo "QEMU_WORKLOAD_FAMILY: IPv$workload_family"

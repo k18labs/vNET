@@ -2,9 +2,9 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Prove local helper, cross-process DNS, and dataplane restart behavior on an Ubuntu 24.04 QEMU guest running Linux 6.8.
+**Goal:** Prove local helper and cross-process DNS on an Ubuntu 24.04 QEMU guest running Linux 6.8, and prove namespace/veth crash recovery across the Debian 12, Ubuntu 22.04, and Ubuntu 24.04 guest kernels for IPv4 and IPv6.
 
-**Architecture:** Extend the existing two-guest QEMU acceptance only for its Ubuntu 24.04/IPv4 matrix entry. Build the dataplane test harness on the host, pass its exact path to the runner, stage the package helper scripts and binary in a root-owned guest directory, then run the existing privileged tests before remote peering begins.
+**Architecture:** Extend the existing two-guest QEMU acceptance. Build the dataplane test harness in each matrix job, pass its exact path to the runner, and stage it in a root-owned guest directory. Run capability-independent namespace/veth recovery tests in every guest A; keep packaged-helper and cross-process DNS tests restricted to Ubuntu 24.04/IPv4.
 
 **Tech Stack:** Bash, GitHub Actions, Rust test harness, QEMU, Ubuntu 24.04.
 
@@ -20,7 +20,7 @@
 ## Review Focus
 
 - The test harness path must be explicit and validated before guest startup; do not guess among executables.
-- QEMU additions must run once, not once per workload family or unsupported-kernel distro.
+- Helper/DNS acceptance runs once on Ubuntu 24.04/IPv4. The recovery-only tests run in all six distro/family entries.
 - Guest scripts and binaries must be staged without weakening their permissions or the existing cleanup trap.
 - A failure in helper/DNS acceptance must preserve guest diagnostics and fail the matrix entry.
 
@@ -60,3 +60,16 @@
 - [x] **Step 3: Run helper, DNS-owner, namespace and staged-veth recovery cases in the guest; preserve useful diagnostics on failure.** Ubuntu 24.04 QEMU/Linux 6.8 passed with `[ok] SO_PEERPIDFD`. Installed helper acceptance reported `privileged helper integration passed (workload relay, exec locking, disconnect, recovery, reconciliation, unchanged host forwarding/firewall)`. Exact ignored filters passed: `linux::tests::dns_process::cross_process_dns_owner_lifecycle`, `linux::tests::ensure_namespace_recovers_an_interrupted_empty_placeholder`, `linux::tests::remove_endpoint_recovers_an_interrupted_empty_placeholder`, and `linux::tests::linux_backend_recovers_veth_ends_moved_before_rename_after_restart`. Guest diagnostics were retained in the SSH log.
 - [x] **Step 4: Record kernel/package versions, source revision, binary hashes and passing commands in implementation status.** `docs/IMPLEMENTATION_STATUS.md` records Linux `6.8.0-31-generic`, QEMU 8.2.2, exact networking package versions, source revision `4341f186516fb7537b5c99dfc688640b3429f118`, rootfs digest, and hashes of both staged acceptance artifacts and test binary.
 - [x] **Step 5: Run the full Ubuntu 24.04/IPv4 QEMU acceptance and existing relevant syntax/tests; commit and push the completed coverage.** The Ubuntu 24.04/IPv4 job passed on workflow run `48886306439`; the duplicate PR run `48886314516` passed the entire six-job distro/family QEMU matrix, including Ubuntu 24.04 IPv4 and IPv6. Newer CI runs are validating follow-up benchmark changes.
+
+### Task 3: Expand kernel-independent crash recovery across the QEMU matrix
+
+**Files:**
+- Modify: `.github/workflows/ci.yml`
+- Modify: `tests/integration/qemu_remote_peering.sh`
+- Modify: `tests/integration/qemu/remote_peering_guest.sh`
+- Modify: `docs/IMPLEMENTATION_STATUS.md`
+
+- [ ] Build and validate the exact dataplane test binary in all six matrix jobs.
+- [ ] Add a recovery-only guest mode for the two namespace-placeholder tests and staged-veth recovery test; do not invoke helper or DNS-owner tests in this mode.
+- [ ] Keep the Ubuntu 24.04/IPv4 capability-dependent helper/DNS acceptance intact.
+- [ ] Run the full six-job GitHub Actions matrix, record kernel and filter outcomes, and update the implementation status.

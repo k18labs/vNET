@@ -17,7 +17,8 @@ Exercise vNET's local privileged helper, cross-process DNS owner, and dataplane 
 
 - Run `tests/integration/privileged_helper.sh` against the packaged CLI and helper inside the Ubuntu 24.04 guest.
 - Run existing ignored DNS-owner lifecycle and namespace/veth crash-recovery tests from a host-built dataplane test binary inside that guest.
-- Execute these additions once, on the Ubuntu 24.04 / IPv4 QEMU matrix entry, after asserting `SO_PEERPIDFD` is available.
+- Keep privileged-helper and cross-process DNS acceptance once on the Ubuntu 24.04 / IPv4 QEMU entry, after asserting `SO_PEERPIDFD` is available.
+- Run the namespace-placeholder and staged-veth restart-recovery tests on every Debian 12/Linux 6.1, Ubuntu 22.04/Linux 5.15, and Ubuntu 24.04/Linux 6.8 QEMU matrix entry, for both workload families. These dataplane recovery checks do not use the helper or cross-process DNS owner.
 - Record guest kernel, tool versions, source revision and test outcomes.
 
 ## Constraints and non-goals
@@ -33,4 +34,5 @@ Exercise vNET's local privileged helper, cross-process DNS owner, and dataplane 
 - Packaged helper acceptance passes, including crash/restart recovery and host networking invariance.
 - DNS owner lifecycle and the selected placeholder/staged-veth recovery tests pass in the guest kernel.
 - Ubuntu 22.04 and Debian 12 behavior remains unchanged and explicitly fail-closed for the unavailable capability.
+- All six guest/kernel/family entries pass the recovery-only filters; only Ubuntu 24.04 IPv4 runs the additional capability-dependent helper and DNS tests.
 - Existing QEMU peering/suspend acceptance remains green.

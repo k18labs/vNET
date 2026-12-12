@@ -23,9 +23,22 @@ expected_id=${4:?expected distro ID required}
 expected_version=${5:?expected distro version required}
 kernel_package=${6:?guest kernel package name required}
 [[ $name == a || $name == b ]]
-if (( $# > 6 )) && [[ $# != 7 || $7 != local-acceptance || $name != a || $expected_id:$expected_version != ubuntu:24.04 ]]; then
-  echo "local-acceptance is supported only on Ubuntu 24.04 guest A" >&2
-  exit 2
+acceptance_mode=${7:-}
+if [[ -n $acceptance_mode ]]; then
+  if (( $# != 7 )) || [[ $name != a ]]; then
+    echo "guest acceptance mode requires exactly seven arguments and guest A" >&2
+    exit 2
+  fi
+  case "$acceptance_mode" in
+    recovery-acceptance) ;;
+    local-acceptance)
+      [[ $expected_id:$expected_version == ubuntu:24.04 ]] || {
+        echo "local-acceptance is supported only on Ubuntu 24.04 guest A" >&2
+        exit 2
+      }
+      ;;
+    *) echo "unknown guest acceptance mode: $acceptance_mode" >&2; exit 2 ;;
+  esac
 fi
 
 . /etc/os-release
@@ -72,16 +85,22 @@ case "$expected_id:$expected_version" in
     ;;
 esac
 printf 'KERNEL_CAPABILITY name=%s %s\n' "$name" "$peer_pidfd_line"
-if [[ ${7:-} == local-acceptance ]]; then
+if [[ -n $acceptance_mode ]]; then
   acceptance_dir=/var/tmp/vnet-acceptance
   [[ -d $acceptance_dir && ! -L $acceptance_dir && $(stat -c '%u:%g:%a' "$acceptance_dir") == 0:0:755 ]] || {
     echo "local acceptance directory is not root-owned mode 0755" >&2
     exit 1
   }
-  [[ -x $acceptance_dir/privileged_helper.sh && -r $acceptance_dir/helper_workload.py && -x $acceptance_dir/vnet-dataplane-tests ]] || {
-    echo "local acceptance artifacts are missing or not executable" >&2
+  [[ -x $acceptance_dir/vnet-dataplane-tests ]] || {
+    echo "dataplane acceptance test binary is missing or not executable" >&2
     exit 1
   }
+  if [[ $acceptance_mode == local-acceptance ]]; then
+    [[ -x $acceptance_dir/privileged_helper.sh && -r $acceptance_dir/helper_workload.py ]] || {
+      echo "Linux 6.8 helper acceptance artifacts are missing or not executable" >&2
+      exit 1
+    }
+  fi
   sha256sum "$acceptance_dir/privileged_helper.sh" "$acceptance_dir/helper_workload.py" "$acceptance_dir/vnet-dataplane-tests"
 fi
 
@@ -105,7 +124,7 @@ curl --noproxy '*' --config /etc/vnet/peer.curl -fsS --connect-timeout 2 --max-t
 printf 'CONTROLLER_REACHABLE name=%s kernel=%s boot_id=%s over=ssh-management-nic\n' \
   "$name" "$kernel" "$boot_id"
 
-if [[ ${7:-} == local-acceptance ]]; then
+if [[ $acceptance_mode == local-acceptance ]]; then
   echo "LOCAL_ACCEPTANCE_BEGIN helper kernel=$kernel"
   unshare --mount --propagation private bash -euo pipefail -c '
     isolated_state=$(mktemp -d /run/vnet-helper-acceptance-state.XXXXXX)
@@ -119,8 +138,15 @@ if [[ ${7:-} == local-acceptance ]]; then
     bash /var/tmp/vnet-acceptance/privileged_helper.sh /usr/bin/vnet /usr/sbin/vnet-helper
   '
   echo "LOCAL_ACCEPTANCE_PASS helper"
+  echo "LOCAL_ACCEPTANCE_BEGIN linux::tests::dns_process::cross_process_dns_owner_lifecycle kernel=$kernel"
+  /var/tmp/vnet-acceptance/vnet-dataplane-tests --ignored --exact \
+    linux::tests::dns_process::cross_process_dns_owner_lifecycle --nocapture
+  echo "LOCAL_ACCEPTANCE_PASS linux::tests::dns_process::cross_process_dns_owner_lifecycle"
+fi
+
+if [[ -n $acceptance_mode ]]; then
+  echo "RECOVERY_ACCEPTANCE_BEGIN mode=$acceptance_mode kernel=$kernel"
   for test_name in \
-    linux::tests::dns_process::cross_process_dns_owner_lifecycle \
     linux::tests::ensure_namespace_recovers_an_interrupted_empty_placeholder \
     linux::tests::remove_endpoint_recovers_an_interrupted_empty_placeholder \
     linux::tests::linux_backend_recovers_veth_ends_moved_before_rename_after_restart; do
@@ -128,4 +154,5 @@ if [[ ${7:-} == local-acceptance ]]; then
     /var/tmp/vnet-acceptance/vnet-dataplane-tests --ignored --exact "$test_name" --nocapture
     echo "LOCAL_ACCEPTANCE_PASS $test_name"
   done
+  echo "RECOVERY_ACCEPTANCE_PASS mode=$acceptance_mode kernel=$kernel"
 fi
