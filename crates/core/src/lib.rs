@@ -67,6 +67,8 @@ pub enum ValidationError {
     DuplicatePeeringPolicy(String),
     #[error("peering policy `{0}` must connect this network to one different network")]
     InvalidPeeringPolicyNetworks(String),
+    #[error("peering policy `{policy}` has an invalid {side} endpoint ID")]
+    InvalidPeeringPolicyEndpointId { policy: String, side: &'static str },
     #[error("duplicate gateway egress rule `{0}`")]
     DuplicateEgressRule(String),
     #[error("invalid gateway configuration: {0}")]
@@ -214,12 +216,25 @@ pub struct PeeringPolicySpec {
     pub name: String,
     pub source_network: String,
     pub source_subnet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_endpoint_id: Option<String>,
     pub destination_network: String,
     pub destination_subnet: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_endpoint_id: Option<String>,
     pub protocol: Protocol,
     #[serde(default)]
     pub ports: Vec<u16>,
     pub action: PolicyAction,
+}
+
+/// The least-privilege endpoint inventory needed to compile peering policies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeeringEndpointSpec {
+    pub id: String,
+    pub subnet: String,
+    pub address: IpAddr,
 }
 
 /// The policy-relevant portion of a directly connected network snapshot.
@@ -227,6 +242,7 @@ pub struct PeeringPolicySpec {
 pub struct PeeringNetworkSpec {
     pub network: String,
     pub subnets: Vec<SubnetSpec>,
+    pub endpoints: Vec<PeeringEndpointSpec>,
     pub policies: Vec<PeeringPolicySpec>,
 }
 
@@ -427,6 +443,22 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
         validate_name(&policy.destination_subnet)?;
         if !peering_policy_names.insert(policy.name.as_str()) {
             return Err(ValidationError::DuplicatePeeringPolicy(policy.name.clone()));
+        }
+        for (side, endpoint_id) in [
+            ("source", &policy.source_endpoint_id),
+            ("destination", &policy.destination_endpoint_id),
+        ] {
+            if endpoint_id.as_ref().is_some_and(|id| {
+                id.len() != 32
+                    || !id
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            }) {
+                return Err(ValidationError::InvalidPeeringPolicyEndpointId {
+                    policy: policy.name.clone(),
+                    side,
+                });
+            }
         }
         let source_is_local = policy.source_network == config.network.name;
         let destination_is_local = policy.destination_network == config.network.name;
@@ -963,12 +995,99 @@ mod tests {
             name: "frontend-to-analytics".into(),
             source_network: "production".into(),
             source_subnet: "frontend".into(),
+            source_endpoint_id: None,
             destination_network: "analytics".into(),
             destination_subnet: "database".into(),
+            destination_endpoint_id: None,
             protocol: Protocol::Tcp,
             ports: vec![5432],
             action: PolicyAction::Allow,
         }
+    }
+
+    #[test]
+    fn parses_optional_peering_endpoint_selectors_and_keeps_legacy_rules() {
+        let source = r#"
+            [network]
+            name = "production"
+            cidr = "10.100.0.0/16"
+
+            [[subnets]]
+            name = "frontend"
+            cidr = "10.100.1.0/24"
+
+            [[peering_policies]]
+            name = "frontend-to-analytics"
+            source_network = "production"
+            source_subnet = "frontend"
+            destination_network = "analytics"
+            destination_subnet = "database"
+            protocol = "tcp"
+            ports = [5432]
+            action = "allow"
+
+            [[peering_policies]]
+            name = "web-to-db"
+            source_network = "production"
+            source_subnet = "frontend"
+            source_endpoint_id = "0123456789abcdef0123456789abcdef"
+            destination_network = "analytics"
+            destination_subnet = "database"
+            destination_endpoint_id = "fedcba9876543210fedcba9876543210"
+            protocol = "tcp"
+            ports = [5432]
+            action = "allow"
+        "#;
+        let parsed: NetworkConfig = toml::from_str(source).unwrap();
+        assert_eq!(parsed.peering_policies[0].source_endpoint_id, None);
+        assert_eq!(parsed.peering_policies[0].destination_endpoint_id, None);
+        assert_eq!(
+            parsed.peering_policies[1].source_endpoint_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            parsed.peering_policies[1]
+                .destination_endpoint_id
+                .as_deref(),
+            Some("fedcba9876543210fedcba9876543210")
+        );
+        let serialized = toml::to_string(&parsed).unwrap();
+        assert_eq!(serialized.matches("source_endpoint_id =").count(), 1);
+        assert_eq!(serialized.matches("destination_endpoint_id =").count(), 1);
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert!(
+            serialized["peering_policies"][0]
+                .get("source_endpoint_id")
+                .is_none()
+        );
+        assert_eq!(
+            serialized["peering_policies"][1]["destination_endpoint_id"],
+            "fedcba9876543210fedcba9876543210"
+        );
+        assert!(validate_config(&parsed).is_ok());
+    }
+
+    #[test]
+    fn rejects_malformed_peering_endpoint_selector_ids() {
+        let mut config = config();
+        let mut policy = peering_policy();
+        policy.source_endpoint_id = Some("not-an-endpoint-id".into());
+        config.peering_policies = vec![policy];
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidPeeringPolicyEndpointId { side: "source", .. })
+        ));
+
+        let mut policy = peering_policy();
+        policy.destination_endpoint_id = Some("0123456789ABCDEF0123456789ABCDEF".into());
+        config.peering_policies = vec![policy];
+        assert!(matches!(
+            validate_config(&config),
+            Err(ValidationError::InvalidPeeringPolicyEndpointId {
+                side: "destination",
+                ..
+            })
+        ));
     }
 
     #[test]

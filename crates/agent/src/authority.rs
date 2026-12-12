@@ -388,6 +388,7 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
                 network: peer.network.clone(),
                 subnets: peer.subnets.clone(),
                 policies: peer.policies.clone(),
+                endpoints: peer.endpoints.clone(),
             })
             .collect::<Vec<_>>();
         Ok(self.reconcile_with_policy_endpoints(
@@ -590,6 +591,7 @@ pub(super) fn apply(
             }
             vnet_core::validate_config(&network_config)
                 .map_err(|e| Error::InvalidSnapshot(e.to_string()))?;
+            validate_direct_peer_inventory(&network_config, &direct_peers)?;
             let node_network_config =
                 network_config_for_node(&network_config, &local_node.identity);
             let desired =
@@ -698,11 +700,169 @@ pub(super) fn apply(
             "snapshot schema or network scope is invalid".into(),
         )),
     })();
-    if result.is_err() && !matches!(result, Err(Error::InvalidSnapshot(_))) {
+    if result.is_err() {
         session.policy_fingerprint = None;
         writer.close()?;
     }
     result
+}
+
+fn validate_direct_peer_inventory(
+    local: &NetworkConfig,
+    peers: &[super::DirectPeer],
+) -> Result<(), Error> {
+    let mut peer_names = std::collections::BTreeSet::new();
+    for peer in peers {
+        if !peer_names.insert(peer.network.as_str()) {
+            return Err(Error::InvalidSnapshot(format!(
+                "duplicate direct peer network `{}`",
+                peer.network
+            )));
+        }
+        let mut endpoint_ids = std::collections::BTreeSet::new();
+        for endpoint in &peer.endpoints {
+            if endpoint.id.len() != 32
+                || !endpoint
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(Error::InvalidSnapshot(format!(
+                    "peer `{}` contains an invalid endpoint ID",
+                    peer.network
+                )));
+            }
+            if !endpoint_ids.insert(endpoint.id.as_str()) {
+                return Err(Error::InvalidSnapshot(format!(
+                    "peer `{}` contains duplicate endpoint IDs",
+                    peer.network
+                )));
+            }
+            let subnet = peer
+                .subnets
+                .iter()
+                .find(|subnet| subnet.name == endpoint.subnet)
+                .ok_or_else(|| {
+                    Error::InvalidSnapshot(format!(
+                        "peer endpoint `{}` references unknown subnet `{}`",
+                        endpoint.id, endpoint.subnet
+                    ))
+                })?;
+            if !subnet.cidr.contains(&endpoint.address) {
+                return Err(Error::InvalidSnapshot(format!(
+                    "peer endpoint `{}` address is outside subnet `{}`",
+                    endpoint.id, endpoint.subnet
+                )));
+            }
+        }
+        for policy in &peer.policies {
+            for (network, subnet, endpoint_id) in [
+                (
+                    policy.source_network.as_str(),
+                    policy.source_subnet.as_str(),
+                    policy.source_endpoint_id.as_deref(),
+                ),
+                (
+                    policy.destination_network.as_str(),
+                    policy.destination_subnet.as_str(),
+                    policy.destination_endpoint_id.as_deref(),
+                ),
+            ] {
+                if let Some(endpoint_id) = endpoint_id
+                    && (endpoint_id.len() != 32
+                        || !endpoint_id
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+                {
+                    return Err(Error::InvalidSnapshot(format!(
+                        "peer `{}` policy contains an invalid endpoint ID",
+                        peer.network
+                    )));
+                }
+                if network == peer.network
+                    && let Some(endpoint_id) = endpoint_id
+                    && let Some(endpoint) = peer
+                        .endpoints
+                        .iter()
+                        .find(|endpoint| endpoint.id == endpoint_id)
+                    && endpoint.subnet != subnet
+                {
+                    return Err(Error::InvalidSnapshot(format!(
+                        "peer policy endpoint `{endpoint_id}` is outside subnet `{subnet}`"
+                    )));
+                }
+            }
+        }
+        if peer.network == local.network.name {
+            return Err(Error::InvalidSnapshot(
+                "direct peer inventory contains the local network".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod peer_inventory_tests {
+    use super::validate_direct_peer_inventory;
+    use crate::remote::DirectPeer;
+    use vnet_core::{NetworkConfig, NetworkSpec, SubnetSpec};
+
+    fn local() -> NetworkConfig {
+        NetworkConfig {
+            network: NetworkSpec {
+                name: "blue".into(),
+                cidr: "10.0.0.0/16".parse().unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![SubnetSpec {
+                name: "app".into(),
+                cidr: "10.0.1.0/24".parse().unwrap(),
+            }],
+            policies: vec![],
+            peering_policies: vec![],
+            dns: None,
+            gateway: None,
+        }
+    }
+
+    fn peer() -> DirectPeer {
+        DirectPeer {
+            network: "green".into(),
+            cidr: "10.1.0.0/16".parse().unwrap(),
+            subnets: vec![SubnetSpec {
+                name: "db".into(),
+                cidr: "10.1.1.0/24".parse().unwrap(),
+            }],
+            policies: vec![],
+            endpoints: vec![vnet_core::PeeringEndpointSpec {
+                id: "0123456789abcdef0123456789abcdef".into(),
+                subnet: "db".into(),
+                address: "10.1.1.9".parse().unwrap(),
+            }],
+            nodes: vec![],
+        }
+    }
+
+    #[test]
+    fn peer_endpoint_inventory_requires_unique_ids_and_matching_subnets() {
+        let local = local();
+        let valid = peer();
+        assert!(validate_direct_peer_inventory(&local, std::slice::from_ref(&valid)).is_ok());
+
+        let mut duplicate = valid.clone();
+        duplicate.endpoints.push(duplicate.endpoints[0].clone());
+        assert!(validate_direct_peer_inventory(&local, &[duplicate]).is_err());
+
+        let mut unknown_subnet = valid.clone();
+        unknown_subnet.endpoints[0].subnet = "missing".into();
+        assert!(validate_direct_peer_inventory(&local, &[unknown_subnet]).is_err());
+
+        let mut outside_subnet = valid;
+        outside_subnet.endpoints[0].address = "10.2.1.9".parse().unwrap();
+        assert!(validate_direct_peer_inventory(&local, &[outside_subnet]).is_err());
+    }
 }
 
 #[cfg(test)]

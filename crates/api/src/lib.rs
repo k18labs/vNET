@@ -1371,9 +1371,10 @@ async fn create_endpoint(
     Json(body): Json<CreateEndpoint>,
 ) -> Result<Response, ApiError> {
     let expected = required_if_match(&headers, &network)?;
-    let endpoint =
+    let endpoint = mutate_network_authority(&s, &network, || {
         s.store
-            .create_endpoint_if_revision(&network, &body.subnet, &body.name, expected)?;
+            .create_endpoint_if_revision(&network, &body.subnet, &body.name, expected)
+    })?;
     Ok((
         StatusCode::CREATED,
         [(header::ETAG, etag(expected + 1))],

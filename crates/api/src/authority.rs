@@ -281,11 +281,23 @@ fn direct_peers_for_network(
                         && policy.source_network == peering.peer)
             })
             .collect::<Vec<_>>();
+        let endpoints = store
+            .endpoints(Some(&peering.peer))?
+            .into_iter()
+            .map(|endpoint| {
+                serde_json::json!({
+                    "id": endpoint.id,
+                    "subnet": endpoint.subnet,
+                    "address": endpoint.address,
+                })
+            })
+            .collect::<Vec<_>>();
         direct.push(serde_json::json!({
             "network": peering.peer,
             "cidr": peer_config.network.cidr,
             "subnets": peer_config.subnets,
             "policies": policies,
+            "endpoints": endpoints,
             "nodes": nodes,
         }));
     }
@@ -439,6 +451,9 @@ mod tests {
             gateway: None,
         };
         store.apply(&green).unwrap();
+        let green_endpoint = store
+            .create_endpoint("green", "database", "db-private-name")
+            .unwrap();
         let red = NetworkConfig {
             network: vnet_core::NetworkSpec {
                 name: "red".into(),
@@ -486,6 +501,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(active["directPeers"][0]["network"], "green");
+        assert_eq!(
+            active["directPeers"][0]["endpoints"][0],
+            serde_json::json!({
+                "id": green_endpoint.id,
+                "subnet": "database",
+                "address": green_endpoint.address,
+            })
+        );
+        assert!(
+            active["directPeers"][0]["endpoints"][0]
+                .get("name")
+                .is_none()
+        );
+        assert!(
+            active["directPeers"][0]["endpoints"][0]
+                .get("mac")
+                .is_none()
+        );
+        assert!(
+            active["directPeers"][0]["endpoints"][0]
+                .get("domainUuid")
+                .is_none()
+        );
         assert_eq!(
             active["directPeers"][0]["nodes"][0]["identity"],
             "green-node"

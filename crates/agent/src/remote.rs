@@ -538,6 +538,8 @@ struct DirectPeer {
     cidr: ipnet::IpNet,
     subnets: Vec<vnet_core::SubnetSpec>,
     policies: Vec<vnet_core::PeeringPolicySpec>,
+    #[serde(default)]
+    endpoints: Vec<vnet_core::PeeringEndpointSpec>,
     nodes: Vec<Peer>,
 }
 

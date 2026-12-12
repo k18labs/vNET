@@ -170,6 +170,40 @@ fn policy_endpoint_inventory_reaches_router_without_local_assignment() {
     );
 }
 
+#[test]
+fn malformed_direct_peer_inventory_closes_the_authority_gate() {
+    let f = Fixture::new();
+    let router = Router::default();
+    let mut session = Session::default();
+    let first = f.response(8);
+    assert_eq!(
+        router.run(&f, &mut session, &first).unwrap(),
+        ReportStatus::Applied
+    );
+    assert!(router.open.get());
+
+    let mut malformed = f.response(9);
+    malformed.payload["directPeers"] = serde_json::json!([{
+        "network":"green",
+        "cidr":"10.1.0.0/16",
+        "subnets":[{"name":"db","cidr":"10.1.1.0/24"}],
+        "policies":[],
+        "endpoints":[
+            {"id":"0123456789abcdef0123456789abcdef","subnet":"db","address":"10.1.1.9"},
+            {"id":"0123456789abcdef0123456789abcdef","subnet":"db","address":"10.1.1.10"}
+        ],
+        "nodes":[]
+    }]);
+    malformed.digest = digest_payload(&malformed.payload).unwrap();
+
+    assert!(matches!(
+        router.run(&f, &mut session, &malformed),
+        Err(RemoteAgentError::InvalidSnapshot(_))
+    ));
+    assert!(!router.open.get());
+    assert!(router.events.borrow().contains(&"close"));
+}
+
 impl RouterWriter for Router {
     fn close(&self) -> Result<(), RemoteAgentError> {
         self.open.set(false);

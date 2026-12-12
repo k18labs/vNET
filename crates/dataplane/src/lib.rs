@@ -1964,6 +1964,7 @@ mod linux {
     fn append_peering_policy_rules(
         rules: &mut Vec<String>,
         config: &NetworkConfig,
+        policy_endpoints: &[Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
         action: &PolicyAction,
     ) {
@@ -1980,6 +1981,8 @@ mod linux {
                         && left.source_subnet == right.source_subnet
                         && left.destination_network == right.destination_network
                         && left.destination_subnet == right.destination_subnet
+                        && left.source_endpoint_id == right.source_endpoint_id
+                        && left.destination_endpoint_id == right.destination_endpoint_id
                         && left.protocol == right.protocol
                         && left.ports == right.ports
                 };
@@ -2020,11 +2023,13 @@ mod linux {
                     continue;
                 }
                 let key = format!(
-                    "{}:{}:{}:{}:{:?}:{:?}:{:?}",
+                    "{}:{}:{}:{}:{:?}:{:?}:{:?}:{:?}:{:?}",
                     policy.source_network,
                     policy.source_subnet,
                     policy.destination_network,
                     policy.destination_subnet,
+                    policy.source_endpoint_id,
+                    policy.destination_endpoint_id,
                     policy.protocol,
                     policy.ports,
                     action
@@ -2047,11 +2052,59 @@ mod linux {
                 ) else {
                     continue;
                 };
+                let endpoint_address =
+                    |network: &str, subnet: &str, endpoint_id: Option<&str>, cidr: ipnet::IpNet| {
+                        let endpoint_id = endpoint_id?;
+                        if network == config.network.name {
+                            policy_endpoints
+                                .iter()
+                                .find(|endpoint| {
+                                    endpoint.id == endpoint_id
+                                        && endpoint.subnet == subnet
+                                        && cidr.contains(&endpoint.address)
+                                })
+                                .map(|endpoint| endpoint.address)
+                        } else if network == peer.network {
+                            peer.endpoints
+                                .iter()
+                                .find(|endpoint| {
+                                    endpoint.id == endpoint_id
+                                        && endpoint.subnet == subnet
+                                        && cidr.contains(&endpoint.address)
+                                })
+                                .map(|endpoint| endpoint.address)
+                        } else {
+                            None
+                        }
+                    };
+                let source_endpoint = endpoint_address(
+                    &policy.source_network,
+                    &policy.source_subnet,
+                    policy.source_endpoint_id.as_deref(),
+                    source.cidr,
+                );
+                let destination_endpoint = endpoint_address(
+                    &policy.destination_network,
+                    &policy.destination_subnet,
+                    policy.destination_endpoint_id.as_deref(),
+                    destination.cidr,
+                );
+                if (policy.source_endpoint_id.is_some() && source_endpoint.is_none())
+                    || (policy.destination_endpoint_id.is_some() && destination_endpoint.is_none())
+                {
+                    continue;
+                }
                 let v4 = matches!(source.cidr, ipnet::IpNet::V4(_));
                 if v4 != matches!(destination.cidr, ipnet::IpNet::V4(_)) {
                     continue;
                 }
                 let family = if v4 { "ip" } else { "ip6" };
+                let source_match = source_endpoint
+                    .map(|address| address.to_string())
+                    .unwrap_or_else(|| source.cidr.to_string());
+                let destination_match = destination_endpoint
+                    .map(|address| address.to_string())
+                    .unwrap_or_else(|| destination.cidr.to_string());
                 let (protocol_match, protocol_ct) = match policy.protocol {
                     Protocol::Tcp => (Some("tcp"), Some("tcp")),
                     Protocol::Udp => (Some("udp"), Some("udp")),
@@ -2063,6 +2116,12 @@ mod linux {
                     "{family} saddr {} {family} daddr {}",
                     source.cidr, destination.cidr
                 );
+                if let Some(address) = source_endpoint {
+                    selector.push_str(&format!(" {family} saddr {address}"));
+                }
+                if let Some(address) = destination_endpoint {
+                    selector.push_str(&format!(" {family} daddr {address}"));
+                }
                 if let Some(proto) = protocol_match {
                     selector.push_str(&format!(" {proto}"));
                 }
@@ -2093,7 +2152,7 @@ mod linux {
                 // on nftables conntrack port selectors.
                 let mut established = format!(
                     "ct state established ct direction original ct original {family} saddr {} ct original {family} daddr {}",
-                    source.cidr, destination.cidr
+                    source_match, destination_match
                 );
                 if let Some(proto) = protocol_ct {
                     established.push_str(&format!(" ct original protocol {proto}"));
@@ -2108,7 +2167,7 @@ mod linux {
                 ));
                 let mut response = format!(
                     "ct state established ct direction reply ct original {family} saddr {} ct original {family} daddr {}",
-                    source.cidr, destination.cidr
+                    source_match, destination_match
                 );
                 if let Some(proto) = protocol_ct {
                     response.push_str(&format!(" ct original protocol {proto}"));
@@ -2209,7 +2268,7 @@ mod linux {
             }
             let mut rules = Vec::new();
             append_policy_rules(&mut rules, config, policy_endpoints, &action, state)?;
-            append_peering_policy_rules(&mut rules, config, peers, &action);
+            append_peering_policy_rules(&mut rules, config, policy_endpoints, peers, &action);
             for rule in rules {
                 script.push_str(&rule);
                 script.push('\n');
@@ -3803,7 +3862,7 @@ exec "$@""#,
 
         #[test]
         fn peering_requires_both_networks_to_allow_and_deny_wins() {
-            let (mut local, _) = fixture("peer-policy-test".into());
+            let (mut local, source_endpoint) = fixture("peer-policy-test".into());
             local.network.name = "blue".into();
             local.network.cidr = "10.0.0.0/16".parse().unwrap();
             local.subnets[0].name = "frontend".into();
@@ -3812,8 +3871,10 @@ exec "$@""#,
                 name: "frontend-to-database".into(),
                 source_network: "blue".into(),
                 source_subnet: "frontend".into(),
+                source_endpoint_id: None,
                 destination_network: "green".into(),
                 destination_subnet: "database".into(),
+                destination_endpoint_id: None,
                 protocol: Protocol::Tcp,
                 ports: vec![5432],
                 action: PolicyAction::Allow,
@@ -3827,6 +3888,7 @@ exec "$@""#,
                     cidr: "10.2.1.0/24".parse().unwrap(),
                 }],
                 policies: vec![peer_allow],
+                endpoints: vec![],
             };
             let script = firewall_script(&local, &[], None, std::slice::from_ref(&peer)).unwrap();
             assert!(script.contains(
@@ -3838,7 +3900,7 @@ exec "$@""#,
             let script = firewall_script(&local, &[], None, &[no_peer_allow]).unwrap();
             assert!(!script.contains("peering:green:frontend-to-database\""));
 
-            let mut peer_deny = peer;
+            let mut peer_deny = peer.clone();
             let mut deny = allow;
             deny.name = "database-deny".into();
             deny.action = PolicyAction::Deny;
@@ -3850,6 +3912,96 @@ exec "$@""#,
             assert!(!script.contains(
                 "tcp dport { 5432 } counter accept comment \"peering:green:frontend-to-database\""
             ));
+
+            let mut selected_policy = peer.policies[0].clone();
+            selected_policy.source_endpoint_id = Some("0123456789abcdef0123456789abcdef".into());
+            selected_policy.destination_endpoint_id =
+                Some("fedcba9876543210fedcba9876543210".into());
+            local.peering_policies = vec![selected_policy.clone()];
+            let mut selected_peer = peer.clone();
+            selected_peer.policies = vec![selected_policy];
+            selected_peer.endpoints = vec![vnet_core::PeeringEndpointSpec {
+                id: "fedcba9876543210fedcba9876543210".into(),
+                subnet: "database".into(),
+                address: "10.2.1.9".parse().unwrap(),
+            }];
+            let mut local_endpoint = source_endpoint;
+            local_endpoint.id = "0123456789abcdef0123456789abcdef".into();
+            local_endpoint.network = "blue".into();
+            local_endpoint.subnet = "frontend".into();
+            local_endpoint.address = "10.0.1.9".parse().unwrap();
+            let selected_script = firewall_script_with_policy_endpoints(
+                &local,
+                &[],
+                &[local_endpoint.clone()],
+                None,
+                std::slice::from_ref(&selected_peer),
+            )
+            .unwrap();
+            assert!(selected_script.contains(
+                "ip saddr 10.0.1.0/24 ip daddr 10.2.1.0/24 ip saddr 10.0.1.9 ip daddr 10.2.1.9 tcp"
+            ));
+            assert!(
+                selected_script
+                    .contains("ct original ip saddr 10.0.1.9 ct original ip daddr 10.2.1.9")
+            );
+            let mut mismatched_peer = selected_peer.clone();
+            mismatched_peer.policies[0].destination_endpoint_id =
+                Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());
+            let mismatch_script = firewall_script_with_policy_endpoints(
+                &local,
+                &[],
+                std::slice::from_ref(&local_endpoint),
+                None,
+                &[mismatched_peer],
+            )
+            .unwrap();
+            assert!(!mismatch_script.contains("peering:green:frontend-to-database\""));
+            selected_peer.endpoints.clear();
+            let missing_script =
+                firewall_script(&local, &[], None, std::slice::from_ref(&selected_peer)).unwrap();
+            assert!(!missing_script.contains("peering:green:frontend-to-database\""));
+
+            let (mut local_v6, mut source_v6) = fixture("peer-policy-v6-test".into());
+            local_v6.network.name = "blue".into();
+            local_v6.subnets[0].name = "frontend".into();
+            local_v6.subnets[0].cidr = "fd00:1::/64".parse().unwrap();
+            source_v6.id = "0123456789abcdef0123456789abcdef".into();
+            source_v6.network = "blue".into();
+            source_v6.subnet = "frontend".into();
+            source_v6.address = "fd00:1::9".parse().unwrap();
+            let mut v6_policy = selected_peer.policies[0].clone();
+            v6_policy.source_endpoint_id = Some(source_v6.id.clone());
+            v6_policy.destination_endpoint_id = Some("fedcba9876543210fedcba9876543210".into());
+            local_v6.peering_policies = vec![v6_policy.clone()];
+            let peer_v6 = vnet_core::PeeringNetworkSpec {
+                network: "green".into(),
+                subnets: vec![vnet_core::SubnetSpec {
+                    name: "database".into(),
+                    cidr: "fd00:2::/64".parse().unwrap(),
+                }],
+                policies: vec![v6_policy],
+                endpoints: vec![vnet_core::PeeringEndpointSpec {
+                    id: "fedcba9876543210fedcba9876543210".into(),
+                    subnet: "database".into(),
+                    address: "fd00:2::9".parse().unwrap(),
+                }],
+            };
+            let v6_script = firewall_script_with_policy_endpoints(
+                &local_v6,
+                &[],
+                &[source_v6],
+                None,
+                &[peer_v6],
+            )
+            .unwrap();
+            assert!(v6_script.contains(
+                "ip6 saddr fd00:1::/64 ip6 daddr fd00:2::/64 ip6 saddr fd00:1::9 ip6 daddr fd00:2::9 tcp"
+            ));
+            assert!(
+                v6_script
+                    .contains("ct original ip6 saddr fd00:1::9 ct original ip6 daddr fd00:2::9")
+            );
         }
 
         fn forwarding(namespace: Option<&str>) -> String {

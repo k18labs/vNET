@@ -85,6 +85,22 @@ pub enum StoreError {
         peer: String,
         subnet: String,
     },
+    #[error(
+        "peering policy in network `{network}` references missing endpoint `{endpoint}` in peer network `{peer}`"
+    )]
+    PeerEndpointNotFound {
+        network: String,
+        peer: String,
+        endpoint: String,
+    },
+    #[error(
+        "peering policy in network `{network}` references endpoint `{endpoint}` in the wrong peer subnet `{subnet}`"
+    )]
+    PeerEndpointSubnetMismatch {
+        network: String,
+        endpoint: String,
+        subnet: String,
+    },
     #[error("network peering between `{network}` and `{peer}` was not found")]
     PeeringNotFound { network: String, peer: String },
     #[error("a revision precondition is required for network `{0}`")]
@@ -1820,8 +1836,8 @@ impl Store {
         }) {
             return Err(StoreError::PeerPrefixOverlap);
         }
-        validate_peer_policy_subnets(&local, &remote)?;
-        validate_peer_policy_subnets(&remote, &local)?;
+        validate_peer_policy_subnets(&tx, &local, &remote)?;
+        validate_peer_policy_subnets(&tx, &remote, &local)?;
         let (a, b, local_is_a) = ordered_pair(network, peer);
         tx.execute(
             "INSERT INTO network_peerings(network_a,network_b,approved_a,approved_b) VALUES(?1,?2,?3,?4) ON CONFLICT(network_a,network_b) DO UPDATE SET approved_a=CASE WHEN ?5 THEN 1 ELSE network_peerings.approved_a END, approved_b=CASE WHEN ?5 THEN network_peerings.approved_b ELSE 1 END",
@@ -3623,33 +3639,76 @@ fn ensure_network_peer_prefixes(
         }) {
             return Err(StoreError::PeerPrefixOverlap);
         }
-        validate_peer_policy_subnets(config, &other)?;
+        validate_peer_policy_subnets(tx, config, &other)?;
     }
     Ok(())
 }
 
 fn validate_peer_policy_subnets(
+    tx: &Transaction<'_>,
     local: &NetworkConfig,
     peer: &NetworkConfig,
 ) -> Result<(), StoreError> {
     for policy in &local.peering_policies {
-        let (policy_peer, peer_subnet) = if policy.source_network == peer.network.name {
-            (&policy.source_network, &policy.source_subnet)
-        } else if policy.destination_network == peer.network.name {
-            (&policy.destination_network, &policy.destination_subnet)
-        } else {
-            continue;
-        };
-        if !peer
-            .subnets
-            .iter()
-            .any(|subnet| subnet.name == *peer_subnet)
+        let local_side = local.network.name.as_str();
+        if !((policy.source_network == local_side
+            && policy.destination_network == peer.network.name)
+            || (policy.destination_network == local_side
+                && policy.source_network == peer.network.name))
         {
-            return Err(StoreError::PeerSubnetNotFound {
-                network: local.network.name.clone(),
-                peer: policy_peer.clone(),
-                subnet: peer_subnet.clone(),
-            });
+            continue;
+        }
+        for (network, subnet_name, endpoint_id) in [
+            (
+                policy.source_network.as_str(),
+                policy.source_subnet.as_str(),
+                policy.source_endpoint_id.as_deref(),
+            ),
+            (
+                policy.destination_network.as_str(),
+                policy.destination_subnet.as_str(),
+                policy.destination_endpoint_id.as_deref(),
+            ),
+        ] {
+            let network_config = if network == local.network.name {
+                local
+            } else {
+                peer
+            };
+            if !network_config
+                .subnets
+                .iter()
+                .any(|subnet| subnet.name == subnet_name)
+            {
+                return Err(StoreError::PeerSubnetNotFound {
+                    network: local.network.name.clone(),
+                    peer: network.to_owned(),
+                    subnet: subnet_name.to_owned(),
+                });
+            }
+            if let Some(endpoint_id) = endpoint_id {
+                let endpoint_subnet: Option<String> = tx
+                    .query_row(
+                        "SELECT subnet FROM endpoints WHERE network=?1 AND id=?2",
+                        params![network, endpoint_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(endpoint_subnet) = endpoint_subnet else {
+                    return Err(StoreError::PeerEndpointNotFound {
+                        network: local.network.name.clone(),
+                        peer: network.to_owned(),
+                        endpoint: endpoint_id.to_owned(),
+                    });
+                };
+                if endpoint_subnet != subnet_name {
+                    return Err(StoreError::PeerEndpointSubnetMismatch {
+                        network: local.network.name.clone(),
+                        endpoint: endpoint_id.to_owned(),
+                        subnet: subnet_name.to_owned(),
+                    });
+                }
+            }
         }
     }
     Ok(())
@@ -4984,8 +5043,10 @@ mod tests {
             name: "frontend-to-database".into(),
             source_network: "production".into(),
             source_subnet: "frontend".into(),
+            source_endpoint_id: None,
             destination_network: "analytics".into(),
             destination_subnet: "missing".into(),
+            destination_endpoint_id: None,
             protocol: vnet_core::Protocol::Tcp,
             ports: vec![5432],
             action: vnet_core::PolicyAction::Allow,
@@ -5001,6 +5062,91 @@ mod tests {
         assert!(matches!(
             store.approve_network_peering("production", "analytics"),
             Err(StoreError::PeerSubnetNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn network_peering_requires_selected_peer_endpoint_in_policy_subnet() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .apply(&second_config(
+                "analytics",
+                "10.200.0.0/16",
+                "10.200.1.0/24",
+            ))
+            .unwrap();
+        let endpoint = store
+            .create_endpoint("analytics", "frontend", "db")
+            .unwrap();
+        let local_endpoint = store
+            .create_endpoint("production", "frontend", "web")
+            .unwrap();
+        let mut production = config();
+        production.peering_policies = vec![vnet_core::PeeringPolicySpec {
+            name: "frontend-to-database".into(),
+            source_network: "production".into(),
+            source_subnet: "frontend".into(),
+            source_endpoint_id: Some(local_endpoint.id.clone()),
+            destination_network: "analytics".into(),
+            destination_subnet: "frontend".into(),
+            destination_endpoint_id: Some(endpoint.id.clone()),
+            protocol: vnet_core::Protocol::Tcp,
+            ports: vec![5432],
+            action: vnet_core::PolicyAction::Allow,
+        }];
+        store.apply(&production).unwrap();
+        store
+            .approve_network_peering("production", "analytics")
+            .unwrap();
+
+        production.peering_policies[0].source_endpoint_id = Some("f".repeat(32));
+        assert!(matches!(
+            store.apply_if_revision(&production, Some(3)),
+            Err(StoreError::PeerEndpointNotFound { .. })
+        ));
+
+        production.peering_policies[0].source_endpoint_id = Some(local_endpoint.id);
+        production.peering_policies[0].destination_endpoint_id = Some("0".repeat(32));
+        assert!(matches!(
+            store.apply_if_revision(&production, Some(3)),
+            Err(StoreError::PeerEndpointNotFound { .. })
+        ));
+
+        production.peering_policies[0].destination_endpoint_id = Some(endpoint.id);
+        assert!(store.apply_if_revision(&production, Some(3)).is_ok());
+    }
+
+    #[test]
+    fn network_peering_rejects_endpoint_id_from_another_peer_subnet() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let mut analytics = second_config("analytics", "10.200.0.0/16", "10.200.1.0/24");
+        analytics.subnets.push(SubnetSpec {
+            name: "backend".into(),
+            cidr: "10.200.2.0/24".parse().unwrap(),
+        });
+        store.apply(&analytics).unwrap();
+        let endpoint = store
+            .create_endpoint("analytics", "frontend", "db")
+            .unwrap();
+        let mut production = config();
+        production.peering_policies = vec![vnet_core::PeeringPolicySpec {
+            name: "frontend-to-database".into(),
+            source_network: "production".into(),
+            source_subnet: "frontend".into(),
+            source_endpoint_id: None,
+            destination_network: "analytics".into(),
+            destination_subnet: "backend".into(),
+            destination_endpoint_id: Some(endpoint.id),
+            protocol: vnet_core::Protocol::Tcp,
+            ports: vec![5432],
+            action: vnet_core::PolicyAction::Allow,
+        }];
+        store.apply(&production).unwrap();
+        assert!(matches!(
+            store.approve_network_peering("production", "analytics"),
+            Err(StoreError::PeerEndpointSubnetMismatch { .. })
         ));
     }
 

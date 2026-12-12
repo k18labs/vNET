@@ -50,13 +50,14 @@ agent_a=""
 agent_b=""
 http_pid=""
 http_pid_a=""
+http_pid_b_unselected=""
 echo_pid=""
 traffic_pid=""
 cleanup() {
   local result=$?
   set +e
   if (( result != 0 )); then
-    for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log "$tmp"/echo-server.log "$tmp"/traffic-client.csv; do
+  for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log "$tmp"/http-a.log "$tmp"/http-b-unselected.log "$tmp"/echo-server.log "$tmp"/traffic-client.csv; do
       if [[ -f "$log" ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
     done
     for worker in "$worker_a" "$worker_b"; do
@@ -74,10 +75,10 @@ cleanup() {
     done
     echo "Preserving failed run data in $tmp" >&2
   fi
-  for p in "$http_pid" "$http_pid_a" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && kill "$p" 2>/dev/null
   done
-  for p in "$http_pid" "$http_pid_a" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && wait "$p" 2>/dev/null
   done
   ip netns del "$host_a" 2>/dev/null
@@ -170,6 +171,29 @@ id_a="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "
 rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b.h" | tail -1)"
 addr_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b.json")"
 id_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b.json")"
+"${admin[@]}" -fsS -D "$tmp/endpoint-a-unselected.h" -H "If-Match: $rev_a" -H 'Content-Type: application/json' -d '{"subnet":"frontend","name":"frontend-unselected"}' "https://198.18.78.254:18788/v1/networks/$net_a/endpoints" >"$tmp/endpoint-a-unselected.json"
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-a-unselected.h" | tail -1)"
+addr_a_unselected="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-a-unselected.json")"
+id_a_unselected="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-a-unselected.json")"
+"${admin[@]}" -fsS -D "$tmp/endpoint-b-unselected.h" -H "If-Match: $rev_b" -H 'Content-Type: application/json' -d '{"subnet":"database","name":"database-unselected"}' "https://198.18.78.254:18788/v1/networks/$net_b/endpoints" >"$tmp/endpoint-b-unselected.json"
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b-unselected.h" | tail -1)"
+addr_b_unselected="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b-unselected.json")"
+id_b_unselected="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b-unselected.json")"
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$net_a" "$id_a" "$id_b" <<'PY'
+import json,sys
+for path in sys.argv[1:3]:
+    data=json.load(open(path))
+    policy=data['peering_policies'][0]
+    policy['source_endpoint_id']=sys.argv[4]
+    policy['destination_endpoint_id']=sys.argv[5]
+    json.dump(data,open(path,'w'))
+PY
+selector_status="$("${admin[@]}" -sS -X POST -D "$tmp/network-a-selectors.h" -o "$tmp/network-a-selectors.json" -w '%{http_code}' -H "If-Match: $rev_a" -H 'Content-Type: application/json' -d @"$tmp/network-a.json" https://198.18.78.254:18788/v1/networks)"
+[[ "$selector_status" == 202 ]] || { cat "$tmp/network-a-selectors.json" >&2; echo "network A selector update returned HTTP $selector_status" >&2; exit 1; }
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-a-selectors.h" | tail -1)"
+selector_status="$("${admin[@]}" -sS -X POST -D "$tmp/network-b-selectors.h" -o "$tmp/network-b-selectors.json" -w '%{http_code}' -H "If-Match: $rev_b" -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks)"
+[[ "$selector_status" == 202 ]] || { cat "$tmp/network-b-selectors.json" >&2; echo "network B selector update returned HTTP $selector_status" >&2; exit 1; }
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-b-selectors.h" | tail -1)"
 
 enroll_peer() {
   local network="$1" identity="$2" pub="$3" address="$4"
@@ -187,8 +211,8 @@ for item in "peer-a:$net_a:peer-a.crt" "peer-b:$net_b:peer-b.crt"; do
   fingerprint="$(openssl x509 -in "$tmp/$certificate" -outform DER | sha256sum | cut -d' ' -f1)"
   "${admin[@]}" -fsS -H 'Content-Type: application/json' -d "{\"network\":\"$network\",\"identity\":\"$identity\",\"fingerprint\":\"$fingerprint\"}" https://198.18.78.254:18788/v1/identity/agent-credentials >/dev/null
 done
-"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_a\"]}" "https://198.18.78.254:18788/v1/identity/networks/$net_a/nodes/peer-a/endpoints" >/dev/null
-"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_b\"]}" "https://198.18.78.254:18788/v1/identity/networks/$net_b/nodes/peer-b/endpoints" >/dev/null
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_a\",\"$id_a_unselected\"]}" "https://198.18.78.254:18788/v1/identity/networks/$net_a/nodes/peer-a/endpoints" >/dev/null
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_b\",\"$id_b_unselected\"]}" "https://198.18.78.254:18788/v1/identity/networks/$net_b/nodes/peer-b/endpoints" >/dev/null
 
 start_peer_agent() {
   local node="$1" network="$2" worker="$3" key="$4" tunnel="$5" port="$6" pidvar="$7"
@@ -223,7 +247,9 @@ find_epns() {
 }
 epns_a="$(find_epns "$worker_a" "$addr_a")"
 epns_b="$(find_epns "$worker_b" "$addr_b")"
-[[ -n "$epns_a" && -n "$epns_b" ]] || { echo "direct-peering workload namespaces were not created" >&2; exit 1; }
+epns_a_unselected="$(find_epns "$worker_a" "$addr_a_unselected")"
+epns_b_unselected="$(find_epns "$worker_b" "$addr_b_unselected")"
+[[ -n "$epns_a" && -n "$epns_b" && -n "$epns_a_unselected" && -n "$epns_b_unselected" ]] || { echo "direct-peering workload namespaces were not created" >&2; exit 1; }
 router_ns_a="$(nsrun "$worker_a" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
 router_ns_b="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
 [[ -n "$router_ns_a" && -n "$router_ns_b" ]] || { echo "direct-peering router namespaces were not created" >&2; exit 1; }
@@ -234,6 +260,7 @@ conntrack_rows() {
 }
 nsrun "$worker_b" ip netns exec "$epns_b" python3 -u -m http.server 18081 --bind "$addr_b" >"$tmp/http.log" 2>&1 & http_pid=$!
 nsrun "$worker_a" ip netns exec "$epns_a" python3 -u -m http.server 18082 --bind "$addr_a" >"$tmp/http-a.log" 2>&1 & http_pid_a=$!
+nsrun "$worker_b" ip netns exec "$epns_b_unselected" python3 -u -m http.server 18081 --bind "$addr_b_unselected" >"$tmp/http-b-unselected.log" 2>&1 & http_pid_b_unselected=$!
 cat >"$tmp/echo_server.py" <<'PY'
 import socket,sys,time
 host,port,log=sys.argv[1],int(sys.argv[2]),sys.argv[3]
@@ -310,6 +337,13 @@ if ! nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show | grep -q '10.91
   exit 1
 fi
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18081/" >/dev/null
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b_unselected:18081/" >/dev/null 2>&1; then
+  echo "endpoint selector allowed an unselected destination in the authorized subnet" >&2; exit 1
+fi
+if nsrun "$worker_a" ip netns exec "$epns_a_unselected" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1; then
+  echo "endpoint selector allowed an unselected source in the authorized subnet" >&2; exit 1
+fi
+
 if nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$addr_a:18082/" >/dev/null 2>&1; then
   echo "one-way peering policy unexpectedly allowed reverse initiation" >&2; exit 1
 fi
@@ -415,4 +449,4 @@ kill "$traffic_pid" "$echo_pid" 2>/dev/null || true
 wait "$traffic_pid" "$echo_pid" 2>/dev/null || true
 traffic_pid=""; echo_pid=""
 
-echo "direct peering emulation passed (pending approval, remote route installation, bilateral policy, destination deny, and active-flow route/conntrack withdrawal after both-agent acknowledgment); physical multi-host acceptance remains pending"
+echo "direct peering emulation passed (pending approval, endpoint-scoped bilateral policy with same-subnet unselected hosts denied, destination deny, and active-flow route/conntrack withdrawal after both-agent acknowledgment); physical multi-host acceptance remains pending"
