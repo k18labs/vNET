@@ -5,8 +5,10 @@ import stat
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from subprocess import CompletedProcess
+from unittest.mock import call, patch
 
+from benchmarks import common
 from benchmarks.common import host_metadata, summarize, write_result
 
 
@@ -26,6 +28,23 @@ class SummaryTests(unittest.TestCase):
 
 
 class ResultTests(unittest.TestCase):
+    @patch("benchmarks.common.shutil.which", return_value="/usr/sbin/ip")
+    @patch(
+        "benchmarks.common.subprocess.run",
+        side_effect=[
+            CompletedProcess(["ip", "--version"], 255, "", "Option --version is unknown"),
+            CompletedProcess(["ip", "-V"], 0, "ip utility, iproute2-6.15.0", ""),
+        ],
+    )
+    def test_tool_version_skips_error_text_and_uses_successful_fallback(
+        self, run, _which
+    ):
+        self.assertEqual(common._tool_version("ip"), "ip utility, iproute2-6.15.0")
+        self.assertEqual(
+            [entry.args[0] for entry in run.call_args_list],
+            [["/usr/sbin/ip", "--version"], ["/usr/sbin/ip", "-V"]],
+        )
+
     def test_host_metadata_has_schema_and_platform_fields(self):
         metadata = host_metadata()
         self.assertEqual(metadata["schema_version"], 1)

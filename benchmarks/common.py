@@ -28,6 +28,8 @@ def _tool_version(name: str) -> str | None:
             )
         except (OSError, subprocess.TimeoutExpired):
             continue
+        if result.returncode != 0:
+            continue
         text = (result.stdout or result.stderr).strip().splitlines()
         if text:
             return text[0][:300]
