@@ -92,4 +92,4 @@
 
 - [x] Add `linux_backend_quarantines_on_staging_and_activation_failures` to the exact recovery-filter preflight and guest execution loop. It injects link, nftables, sysctl-disable, sysctl-activation, and rollback failures; verifies forwarding remains disabled or an emergency drop chain is installed; checks host forwarding is unchanged; and retries guarded cases to convergence.
 - [x] Run the exact ignored filter in privileged Ubuntu 24.04 Docker on WSL2; all five injected failure cases passed. Parse the workflow YAML, check the guest shell with Git Bash, confirm the filter exists in the Linux test binary, and run `git diff --check`.
-- [ ] Run the hosted QEMU matrix on the follow-up commit and record outcomes for all eight distribution/family entries.
+- [x] Run the hosted QEMU matrix on the follow-up commit and record outcomes for all eight distribution/family entries. [Run 48973664653](https://github.com/k18labs/vNET/actions/runs/48973664653) passed all 14 jobs. Each of the eight guest logs contains `LOCAL_ACCEPTANCE_PASS linux::tests::linux_backend_quarantines_on_staging_and_activation_failures`; all eight guest jobs completed successfully.
