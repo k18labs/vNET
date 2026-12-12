@@ -69,7 +69,7 @@
 - Modify: `tests/integration/qemu/remote_peering_guest.sh`
 - Modify: `docs/IMPLEMENTATION_STATUS.md`
 
-- [ ] Build and validate the exact dataplane test binary in all six matrix jobs.
-- [ ] Add a recovery-only guest mode for the two namespace-placeholder tests and staged-veth recovery test; do not invoke helper or DNS-owner tests in this mode.
-- [ ] Keep the Ubuntu 24.04/IPv4 capability-dependent helper/DNS acceptance intact.
-- [ ] Run the full six-job GitHub Actions matrix, record kernel and filter outcomes, and update the implementation status.
+- [x] Build and validate the exact dataplane test binary in all six matrix jobs.
+- [x] Add a recovery-only guest mode for the two namespace-placeholder tests and staged-veth recovery test; do not invoke helper or DNS-owner tests in this mode.
+- [x] Keep the Ubuntu 24.04/IPv4 capability-dependent helper/DNS acceptance intact.
+- [x] Run the full six-job GitHub Actions matrix, record kernel and filter outcomes, and update the implementation status. Push run [48949479827](https://github.com/k18labs/vNET/actions/runs/48949479827) and PR run [48949485008](https://github.com/k18labs/vNET/actions/runs/48949485008) passed. Recovery-only mode passed on all six guests (Linux 5.15.0-25, 6.1.0-50, and 6.8.0-31); Ubuntu 24.04/IPv4 additionally passed the privileged helper and cross-process DNS lifecycle cases.
