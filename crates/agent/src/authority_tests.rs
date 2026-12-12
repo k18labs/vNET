@@ -586,10 +586,10 @@ impl Default for Server {
 }
 impl Transport for Server {
     async fn pull(&self, challenge: &str) -> Result<PullResponse, RemoteAgentError> {
-        let mut response = self
-            .response
-            .take()
-            .ok_or(RemoteAgentError::Rejected(StatusCode::FORBIDDEN))?;
+        let mut response = self.response.take().ok_or(RemoteAgentError::Rejected(
+            StatusCode::FORBIDDEN,
+            String::new(),
+        ))?;
         let prior = self.previous_challenge.replace(Some(challenge.into()));
         assert_ne!(prior.as_deref(), Some(challenge));
         response.challenge = if self.replay.get() {
@@ -609,7 +609,10 @@ impl Transport for Server {
             .borrow_mut()
             .push((receipt.revision, status, applied));
         if self.reject_status.get() {
-            Err(RemoteAgentError::Rejected(StatusCode::FORBIDDEN))
+            Err(RemoteAgentError::Rejected(
+                StatusCode::FORBIDDEN,
+                String::new(),
+            ))
         } else {
             Ok(())
         }

@@ -72,6 +72,7 @@ cleanup() {
           nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -4 route show table 254 >&2
           nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -6 route show table 254 >&2
           nsenter -t "$worker" -m -- ip netns exec "$namespace" wg show >&2
+          nsenter -t "$worker" -m -- ip netns exec "$namespace" nft list table inet vnet >&2
           nsenter -t "$worker" -m -- ip netns exec "$namespace" nft list table inet vnet_lease >&2
         done < <(nsenter -t "$worker" -m -- ip netns list)
       fi

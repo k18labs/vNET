@@ -47,8 +47,8 @@ pub enum RemoteAgentError {
     Config(&'static str),
     #[error("remote controller request failed: {0}")]
     Http(#[from] reqwest::Error),
-    #[error("remote controller rejected the request with HTTP {0}")]
-    Rejected(StatusCode),
+    #[error("remote controller rejected the request with HTTP {0}: {1}")]
+    Rejected(StatusCode, String),
     #[error("remote authority response is invalid: {0}")]
     Authority(String),
     #[error("protected file or overlay inspection failed: {0}")]
@@ -440,7 +440,12 @@ impl Transport for RemoteAgent {
             .send()
             .await?;
         if !response.status().is_success() {
-            return Err(RemoteAgentError::Rejected(response.status()));
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            return Err(RemoteAgentError::Rejected(
+                status,
+                body.chars().take(512).collect(),
+            ));
         }
         Ok(())
     }
