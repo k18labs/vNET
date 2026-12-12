@@ -155,7 +155,8 @@ if [[ -n $acceptance_mode ]]; then
   for test_name in \
     linux::tests::ensure_namespace_recovers_an_interrupted_empty_placeholder \
     linux::tests::remove_endpoint_recovers_an_interrupted_empty_placeholder \
-    linux::tests::linux_backend_recovers_veth_ends_moved_before_rename_after_restart; do
+    linux::tests::linux_backend_recovers_veth_ends_moved_before_rename_after_restart \
+    linux::tests::linux_backend_repairs_a_partial_endpoint_link_after_restart; do
     echo "LOCAL_ACCEPTANCE_BEGIN $test_name kernel=$kernel"
     /var/tmp/vnet-acceptance/vnet-dataplane-tests --ignored --exact "$test_name" --nocapture
     echo "LOCAL_ACCEPTANCE_PASS $test_name"
