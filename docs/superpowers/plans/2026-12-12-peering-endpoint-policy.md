@@ -100,7 +100,7 @@
 
 - [x] Run `cargo fmt --all -- --check`, workspace Clippy with warnings denied, `cargo test --workspace`, and `tests/integration/remote_peering.sh`.
 - [x] Document accepted selector behavior and remaining physical-host limitations based on results.
-- [ ] Commit the verified implementation and push the active feature branch; confirm GitHub CI result.
+- [x] Commit the verified implementation as `18042bb` and push the active feature branch; GitHub push run `48936232713` and draft PR #1 run `48936236263` both passed all CI jobs.
 
 ## Completion Audit
 
