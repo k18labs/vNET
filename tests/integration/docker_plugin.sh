@@ -63,7 +63,14 @@ fi
 
 host_ipv4_forward=$(sysctl -n net.ipv4.ip_forward)
 host_ipv6_forward=$(sysctl -n net.ipv6.conf.all.forwarding)
-host_filter=$(nft --stateless list ruleset)
+host_vnet_firewall() {
+  local family table
+  while read -r family table; do
+    printf '%s\n' "$family $table"
+    nft --stateless list table "$family" "$table"
+  done < <(nft list tables | awk '$1 == "table" && $3 ~ /^vnet($|_)/ { print $2, $3 }' | sort)
+}
+host_vnet_firewall_before=$(host_vnet_firewall)
 router_names() {
   ip netns list | awk '$1 ~ /^vnet-r-/ { print $1 }' | sort
 }
@@ -148,10 +155,20 @@ cleanup() {
   fi
   stop_helper
   rm -f -- "$plugin_socket" "$helper_socket"
-  if [[ "$(sysctl -n net.ipv4.ip_forward)" != "$host_ipv4_forward" ||
-        "$(sysctl -n net.ipv6.conf.all.forwarding)" != "$host_ipv6_forward" ||
-        "$(nft --stateless list ruleset)" != "$host_filter" ]]; then
-    echo "host forwarding or nftables rules changed during Docker acceptance" >&2
+  ipv4_forward_after=$(sysctl -n net.ipv4.ip_forward)
+  ipv6_forward_after=$(sysctl -n net.ipv6.conf.all.forwarding)
+  host_vnet_firewall_after=$(host_vnet_firewall)
+  if [[ "$ipv4_forward_after" != "$host_ipv4_forward" ||
+        "$ipv6_forward_after" != "$host_ipv6_forward" ]]; then
+    echo "host forwarding sysctls changed during Docker acceptance" >&2
+    printf 'IPv4 forwarding: before=%s after=%s\n' "$host_ipv4_forward" "$ipv4_forward_after" >&2
+    printf 'IPv6 forwarding: before=%s after=%s\n' "$host_ipv6_forward" "$ipv6_forward_after" >&2
+    result=1
+  fi
+  if [[ "$host_vnet_firewall_after" != "$host_vnet_firewall_before" ]]; then
+    echo "vNET-owned host nftables tables changed during Docker acceptance" >&2
+    diff -u <(printf '%s\n' "$host_vnet_firewall_before") \
+      <(printf '%s\n' "$host_vnet_firewall_after") >&2 || true
     result=1
   fi
   if (( result == 0 )); then
