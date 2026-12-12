@@ -163,10 +163,74 @@ jobs:
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --bin vnet guarded_cli_applies_api_endpoint_removals -- --ignored --test-threads=1
       - name: Exercise workload incarnation and DNS owner recovery
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test workload_lifecycle -- --ignored --test-threads=1
+  qemu-dataplane-test-binary:
+    name: Build QEMU test harness with Ubuntu 22.04 glibc
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Confirm builder glibc baseline
+        run: |
+          getconf GNU_LIBC_VERSION
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
+      - name: Build dataplane guest acceptance tests
+        run: |
+          cargo test --locked -p vnet-dataplane --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/dataplane-artifacts.jsonl"
+          python3 - "$RUNNER_TEMP/dataplane-artifacts.jsonl" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import sys
+
+          manifest = Path.cwd() / "crates/dataplane/Cargo.toml"
+          with open(sys.argv[1]) as stream:
+              executables = [msg["executable"] for msg in map(json.loads, stream)
+                             if msg["reason"] == "compiler-artifact" and msg["manifest_path"] == str(manifest)
+                             and msg["target"]["kind"] == ["lib"] and msg["profile"]["test"] and msg["executable"]]
+          if len(executables) != 1:
+              sys.exit(f"expected one dataplane library test executable, found {executables!r}")
+          binary = Path(executables[0])
+          if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+              sys.exit(f"invalid dataplane test executable: {binary}")
+          output = Path("target/qemu-test")
+          output.mkdir(parents=True, exist_ok=True)
+          staged = output / "dataplane-tests"
+          shutil.copyfile(binary, staged)
+          staged.chmod(0o755)
+          PY
+      - name: Enforce the guest glibc symbol ceiling
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          binary = "target/qemu-test/dataplane-tests"
+          result = subprocess.run(["readelf", "--version-info", binary], check=True, capture_output=True, text=True)
+          versions = [tuple(map(int, version.split("."))) for version in re.findall(r"Name: GLIBC_(\d+\.\d+)", result.stdout)]
+          newest = max(versions, default=(0, 0))
+          print(f"Highest referenced glibc symbol version: GLIBC_{newest[0]}.{newest[1]}")
+          if newest > (2, 35):
+              sys.exit(f"QEMU test harness requires GLIBC_{newest[0]}.{newest[1]}, above the Ubuntu 22.04 baseline")
+          PY
+      - name: Package the test binary and checksum with executable mode
+        run: |
+          cd target/qemu-test
+          sha256sum dataplane-tests > dataplane-tests.sha256
+          tar -czf "$RUNNER_TEMP/vnet-qemu-dataplane-tests.tar.gz" dataplane-tests dataplane-tests.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vnet-qemu-dataplane-tests
+          path: ${{ runner.temp }}/vnet-qemu-dataplane-tests.tar.gz
+          if-no-files-found: error
+
   linux-network-qemu:
     name: Linux QEMU ${{ matrix.guest_distribution }} peering and suspend (IPv${{ matrix.family }})
     runs-on: ubuntu-24.04
-    needs: package-deb
+    needs: [package-deb, qemu-dataplane-test-binary]
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -180,26 +244,21 @@ jobs:
         with:
           name: vnet-debian-amd64
           path: target/packages
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build the guest dataplane acceptance tests
+      - uses: actions/download-artifact@v4
+        with:
+          name: vnet-qemu-dataplane-tests
+          path: target/qemu-test-artifact
+      - name: Verify the shared guest test artifact
         run: |
-          cargo test --locked -p vnet-dataplane --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/dataplane-artifacts.jsonl"
-          python3 - "$RUNNER_TEMP/dataplane-artifacts.jsonl" <<'PY'
-          import json
+          mkdir -p target/qemu-test
+          tar -xzf target/qemu-test-artifact/vnet-qemu-dataplane-tests.tar.gz -C target/qemu-test
+          (cd target/qemu-test && sha256sum --check dataplane-tests.sha256)
+          test -x target/qemu-test/dataplane-tests
+          python3 - <<'PY'
           import os
           from pathlib import Path
-          import sys
 
-          manifest = Path.cwd() / "crates/dataplane/Cargo.toml"
-          with open(sys.argv[1]) as stream:
-              executables = [msg["executable"] for msg in map(json.loads, stream)
-                             if msg["reason"] == "compiler-artifact" and msg["manifest_path"] == str(manifest)
-                             and msg["target"]["kind"] == ["lib"] and msg["profile"]["test"] and msg["executable"]]
-          if len(executables) != 1:
-              sys.exit(f"expected one dataplane library test executable, found {executables!r}")
-          binary = Path(executables[0])
-          if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
-              sys.exit(f"invalid dataplane test executable: {binary}")
+          binary = Path.cwd() / "target/qemu-test/dataplane-tests"
           with open(os.environ["GITHUB_ENV"], "a") as output:
               print(f"VNET_QEMU_DATAPLANE_TEST_BIN={binary}", file=output)
           PY

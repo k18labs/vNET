@@ -4,7 +4,7 @@
 
 **Goal:** Prove local helper and cross-process DNS on SO_PEERPIDFD-capable QEMU guests, and prove namespace/veth crash recovery across supported Debian and Ubuntu guest kernels for IPv4 and IPv6.
 
-**Architecture:** Extend the existing two-guest QEMU acceptance. Build the dataplane test harness in each matrix job, pass its exact path to the runner, and stage it in a root-owned guest directory. Run capability-independent namespace/veth recovery tests in every guest A; keep packaged-helper and cross-process DNS tests restricted to Ubuntu 24.04/IPv4.
+**Architecture:** Extend the existing two-guest QEMU acceptance. Build one dataplane test harness on Ubuntu 22.04 (glibc 2.35), enforce the glibc symbol ceiling, checksum and package it while preserving executable mode, then pass the exact downloaded binary to each matrix guest. Stage it in a root-owned guest directory. Run capability-independent namespace/veth recovery tests in every guest A; keep packaged-helper and cross-process DNS tests restricted to capable guest kernels.
 
 **Tech Stack:** Bash, GitHub Actions, Rust test harness, QEMU, Ubuntu 24.04.
 
@@ -22,6 +22,7 @@
 - The test harness path must be explicit and validated before guest startup; do not guess among executables.
 - Helper/DNS acceptance runs once on Ubuntu 24.04/IPv4. The recovery-only tests run in all six distro/family entries.
 - Guest scripts and binaries must be staged without weakening their permissions or the existing cleanup trap.
+- The shared QEMU binary must not reference GLIBC symbols newer than 2.35; every matrix consumer verifies the packaged SHA-256 before execution.
 - A failure in helper/DNS acceptance must preserve guest diagnostics and fail the matrix entry.
 
 ---
@@ -93,3 +94,9 @@
 - [x] Add `linux_backend_quarantines_on_staging_and_activation_failures` to the exact recovery-filter preflight and guest execution loop. It injects link, nftables, sysctl-disable, sysctl-activation, and rollback failures; verifies forwarding remains disabled or an emergency drop chain is installed; checks host forwarding is unchanged; and retries guarded cases to convergence.
 - [x] Run the exact ignored filter in privileged Ubuntu 24.04 Docker on WSL2; all five injected failure cases passed. Parse the workflow YAML, check the guest shell with Git Bash, confirm the filter exists in the Linux test binary, and run `git diff --check`.
 - [x] Run the hosted QEMU matrix on the follow-up commit and record outcomes for all eight distribution/family entries. [Run 48973664653](https://github.com/k18labs/vNET/actions/runs/48973664653) passed all 14 jobs. Each of the eight guest logs contains `LOCAL_ACCEPTANCE_PASS linux::tests::linux_backend_quarantines_on_staging_and_activation_failures`; all eight guest jobs completed successfully.
+
+### Task 7: Make the QEMU harness portable to the oldest tested glibc
+
+- [x] Build the dataplane test executable once on Ubuntu 22.04, assert the builder glibc version and reject ELF GLIBC symbols above 2.35.
+- [x] Preserve executable mode in a tar archive, publish its SHA-256, and require every guest job to verify the checksum and executable bit before running it.
+- [ ] Run all eight Debian/Ubuntu IPv4/IPv6 QEMU jobs with the same binary; record the shared binary digest and results here and in `docs/IMPLEMENTATION_STATUS.md`.
