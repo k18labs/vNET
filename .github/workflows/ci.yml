@@ -106,7 +106,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux networking tools
-        run: sudo apt-get update && sudo apt-get install -y iproute2 nftables conntrack curl python3 iputils-ping wireguard-tools
+        run: sudo apt-get update && sudo apt-get install -y iproute2 nftables conntrack curl python3 iputils-ping wireguard-tools tcpdump
       - name: Record Linux host compatibility metadata
         run: |
           cat /etc/os-release
