@@ -99,4 +99,4 @@
 
 - [x] Build the dataplane test executable once on Ubuntu 22.04, assert the builder glibc version and reject ELF GLIBC symbols above 2.35.
 - [x] Preserve executable mode in a tar archive, publish its SHA-256, and require every guest job to verify the checksum and executable bit before running it.
-- [ ] Run all eight Debian/Ubuntu IPv4/IPv6 QEMU jobs with the same binary; record the shared binary digest and results here and in `docs/IMPLEMENTATION_STATUS.md`.
+- [x] Run all eight Debian/Ubuntu IPv4/IPv6 QEMU jobs with the same binary; [run 48992282202](https://github.com/k18labs/vNET/actions/runs/48992282202) passed all eight guest jobs and all standard jobs. The uploaded harness SHA-256 is `e80dbadd43acf1b15dafb75bf4fdeb3485f63df7a59a950c4281557c3461f650`; the artifact verified after download and the 2.35 GLIBC symbol ceiling passed. The implementation status and design ledger record the result.

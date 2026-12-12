@@ -35,6 +35,6 @@ Exercise vNET's local privileged helper, cross-process DNS owner, and dataplane 
 - Packaged helper acceptance passes, including crash/restart recovery and host networking invariance.
 - DNS owner lifecycle and the selected placeholder/staged-veth recovery tests pass in the guest kernel.
 - Ubuntu 22.04 and Debian 12 behavior remains unchanged and explicitly fail-closed for the unavailable capability.
-- All six guest/kernel/family entries pass the recovery-only filters; only Ubuntu 24.04 IPv4 runs the additional capability-dependent helper and DNS tests.
+- All eight guest/kernel/family entries pass the recovery-only filters; capable Ubuntu 24.04 and Debian 13 IPv4 guests also run the additional helper and DNS tests.
 - The shared test artifact retains executable mode through a tar archive, passes SHA-256 verification after download, and passes all eight IPv4/IPv6 guest matrix entries.
 - Existing QEMU peering/suspend acceptance remains green.
