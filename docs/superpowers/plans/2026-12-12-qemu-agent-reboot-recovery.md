@@ -35,8 +35,20 @@
 - Consume the existing guest SSH helper, `wait_peer_applied`, `peer_status`, endpoint namespace lookup, workload addresses, and peering policy state.
 - Add a reboot wait helper that takes guest name, SSH port, and old boot ID, and succeeds only after SSH returns with a different boot ID while the QEMU supervisor remains live.
 
-- [ ] **Step 1: Add acceptance assertions** for a rebooted guest with an unavailable controller, absent endpoint namespace and WireGuard tunnel, fresh-grant recovery, restored direct route, allowed forward traffic, and denied reverse traffic.
-- [ ] **Step 2: Run the targeted guest acceptance** and confirm it fails because the QEMU guest currently exits on reboot or recovery behavior is not yet exercised.
-- [ ] **Step 3: Allow guest-requested QEMU reboot and implement reboot/recovery sequencing** while preserving SSH/QEMU failure diagnostics.
-- [ ] **Step 4: Run QEMU workflow acceptance and existing shell syntax checks.** Expected: all distro/family peering and suspend jobs pass; the rebooted guest reports a new boot ID and only recovers traffic after fresh authority.
-- [ ] **Step 5: Record kernel and acceptance evidence in implementation status, then commit and push the verified change.**
+- [x] **Step 1: Add acceptance assertions.** Check a new guest boot ID, the offline controller poll, the persisted authority watermark, absence of workload networking while offline, and recovery of the direct WireGuard route and allowed traffic only after a fresh grant. Verify reverse initiation stays denied.
+- [x] **Step 2: Run the targeted guest acceptance with the original QEMU reboot setting.** Local Debian 12 IPv4 passed peering and suspend. The guest serial console printed `reboot: Restarting system`, and QEMU exited before SSH returned. The fixture exited 1 as expected with `-no-reboot` still set on guest A.
+- [x] **Step 3: Allow guest-requested QEMU reboot and implement recovery sequencing.** Commit `606d6f74` enables reset for guest A and waits for a changed boot ID while its QEMU supervisor stays live. Failures retain the existing QEMU and SSH logs.
+- [x] **Step 4: Run local QEMU acceptance and shell checks.** `bash -n tests/integration/qemu_remote_peering.sh`, `bash tests/integration/qemu/test_guest_distribution.sh`, and `git diff --check` passed. The full Debian 12 IPv4 fixture exited 0 with `QEMU_REBOOT_PASSED`, suspend fencing, UDP relay loss and encrypted recovery, active-flow revocation and conntrack withdrawal, and host networking cleanup.
+- [x] **Step 5: Record the local kernel and acceptance evidence and commit the implementation.** [Implementation status](../../IMPLEMENTATION_STATUS.md#linux-kernel-and-distribution-evidence) records the result from QEMU 8.2.2 and Linux `6.1.0-50-amd64`. Guest A changed from `61825b9f-cd89-4b09-afaa-681b8a21b673` to `bd29c88d-98c4-43d1-b651-facfe69b520e`, while guest B kept `29590f4f-a93d-4b60-a418-555a2a2d6a0b`.
+- [ ] **Step 6: Push the change and verify the six GitHub Actions matrix jobs.** Confirm `QEMU_REBOOT_PASSED` and the final pass in each Debian 12, Ubuntu 22.04, and Ubuntu 24.04 IPv4 and IPv6 job. Record the run links once verified.
+
+The local run used the package built from source revision `8abc86ab4ae7d4c90d9f80ee8ef4ad86302d537c` with the updated fixture. In the privileged Docker environment, the package build and passing fixture commands were:
+
+```bash
+CARGO_TARGET_DIR=/tmp/vnet-suspend-task3-target CARGO_BUILD_JOBS=2 \
+  bash packaging/deb/build.sh /var/tmp/vnet-reboot-current-package
+VNET_QEMU_WORKLOAD_FAMILY=4 VNET_QEMU_GUEST_DISTRIBUTION=debian-12 \
+  VNET_QEMU_GUEST_ROOTFS_CACHE=/var/tmp/vnet-qemu-peering.gIJ6wInT/bookworm-template \
+  VNET_QEMU_PACKAGE=/var/tmp/vnet-reboot-current-package/vnet_0.1.0_amd64.deb \
+  bash tests/integration/qemu_remote_peering.sh
+```
