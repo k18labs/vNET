@@ -558,16 +558,51 @@ admin_curl -fsS -D "$tmp/endpoint-b.h" -H "If-Match: $rev_b" -H 'Content-Type: a
   -d '{"subnet":"database","name":"database"}' \
   "https://$host_ctrl_ip:$controller_port/v1/networks/$net_b/endpoints" >"$tmp/endpoint-b.json"
 rev_b=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b.h" | tail -1)
+admin_curl -fsS -D "$tmp/endpoint-a-unselected.h" -H "If-Match: $rev_a" -H 'Content-Type: application/json' \
+  -d '{"subnet":"frontend","name":"frontend-unselected"}' \
+  "https://$host_ctrl_ip:$controller_port/v1/networks/$net_a/endpoints" >"$tmp/endpoint-a-unselected.json"
+rev_a=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-a-unselected.h" | tail -1)
+admin_curl -fsS -D "$tmp/endpoint-b-unselected.h" -H "If-Match: $rev_b" -H 'Content-Type: application/json' \
+  -d '{"subnet":"database","name":"database-unselected"}' \
+  "https://$host_ctrl_ip:$controller_port/v1/networks/$net_b/endpoints" >"$tmp/endpoint-b-unselected.json"
+rev_b=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b-unselected.h" | tail -1)
 addr_a=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-a.json")
 addr_b=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b.json")
+addr_a_unselected=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-a-unselected.json")
+addr_b_unselected=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b-unselected.json")
 http_a="http://$addr_a:18081/"
 http_b="http://$addr_b:18081/"
+http_b_unselected="http://$addr_b_unselected:18081/"
 if [[ $workload_family == 6 ]]; then
   http_a="http://[$addr_a]:18081/"
   http_b="http://[$addr_b]:18081/"
+  http_b_unselected="http://[$addr_b_unselected]:18081/"
 fi
 id_a=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-a.json")
 id_b=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b.json")
+id_a_unselected=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-a-unselected.json")
+id_b_unselected=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b-unselected.json")
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$id_a" "$id_b" <<'PY'
+import json
+import sys
+
+for path in sys.argv[1:3]:
+    with open(path) as stream:
+        data = json.load(stream)
+    policy = data["peering_policies"][0]
+    policy["source_endpoint_id"] = sys.argv[3]
+    policy["destination_endpoint_id"] = sys.argv[4]
+    with open(path, "w") as stream:
+        json.dump(data, stream)
+PY
+admin_curl -fsS -D "$tmp/network-a-selectors.h" -o /dev/null -X POST -H "If-Match: $rev_a" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-a.json" \
+  "https://$host_ctrl_ip:$controller_port/v1/networks"
+rev_a=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-a-selectors.h" | tail -1)
+admin_curl -fsS -D "$tmp/network-b-selectors.h" -o /dev/null -X POST -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-b.json" \
+  "https://$host_ctrl_ip:$controller_port/v1/networks"
+rev_b=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-b-selectors.h" | tail -1)
 echo "QEMU_STAGE: endpoints created"
 
 enroll_peer() {
@@ -596,9 +631,9 @@ admin_curl -fsS -X PUT -H 'Content-Type: application/json' \
 admin_curl -fsS -X PUT -H 'Content-Type: application/json' \
   -d "{\"network\":\"$net_b\",\"endpoint\":\"$relay_a_ip:$port_a\"}" \
   "https://$host_ctrl_ip:$controller_port/v1/identity/nodes/peer-b/endpoint" >/dev/null
-admin_curl -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_a\"]}" \
+admin_curl -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_a\",\"$id_a_unselected\"]}" \
   "https://$host_ctrl_ip:$controller_port/v1/identity/networks/$net_a/nodes/peer-a/endpoints" >/dev/null
-admin_curl -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_b\"]}" \
+admin_curl -fsS -X PUT -H 'Content-Type: application/json' -d "{\"endpointIds\":[\"$id_b\",\"$id_b_unselected\"]}" \
   "https://$host_ctrl_ip:$controller_port/v1/identity/networks/$net_b/nodes/peer-b/endpoints" >/dev/null
 echo "QEMU_STAGE: endpoint IDs assigned"
 
@@ -657,12 +692,18 @@ find_endpoint_ns() {
 }
 epns_a=$(find_endpoint_ns "$ssh_port_a" "$addr_a")
 epns_b=$(find_endpoint_ns "$ssh_port_b" "$addr_b")
-[[ -n $epns_a && -n $epns_b ]] || { echo "vNET workload namespaces were not created" >&2; exit 1; }
+epns_a_unselected=$(find_endpoint_ns "$ssh_port_a" "$addr_a_unselected")
+epns_b_unselected=$(find_endpoint_ns "$ssh_port_b" "$addr_b_unselected")
+[[ -n $epns_a && -n $epns_b && -n $epns_a_unselected && -n $epns_b_unselected ]] || {
+  echo "vNET selected and unselected workload namespaces were not created" >&2; exit 1;
+}
 ssh_guest "$ssh_port_a" "nohup ip netns exec '$epns_a' python3 -u -m http.server 18081 --bind '$addr_a' >/var/log/vnet-qemu-http.log 2>&1 </dev/null &"
 ssh_guest "$ssh_port_b" "nohup ip netns exec '$epns_b' python3 -u -m http.server 18081 --bind '$addr_b' >/var/log/vnet-qemu-http.log 2>&1 </dev/null &"
+ssh_guest "$ssh_port_b" "nohup ip netns exec '$epns_b_unselected' python3 -u -m http.server 18081 --bind '$addr_b_unselected' >/var/log/vnet-qemu-http-unselected.log 2>&1 </dev/null &"
 for _ in $(seq 1 60); do
   if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 1 '$http_a' >/dev/null" 2>/dev/null \
-    && ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 1 '$http_b' >/dev/null" 2>/dev/null; then break; fi
+    && ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 1 '$http_b' >/dev/null" 2>/dev/null \
+    && ssh_guest "$ssh_port_b" "ip netns exec '$epns_b_unselected' curl -fsS --max-time 1 '$http_b_unselected' >/dev/null" 2>/dev/null; then break; fi
   sleep .1
 done
 
@@ -684,7 +725,8 @@ if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$htt
 fi
 
 # Bilateral approval installs the direct remote subnet route and allows only
-# frontend-to-database initiation on the policy's TCP port.
+# the selected frontend endpoint to initiate traffic to the selected database
+# endpoint on the policy's TCP port.
 peering_active=$(admin_curl -fsS -X POST "https://$host_ctrl_ip:$controller_port/v1/networks/$net_b/peers/$net_a")
 python3 -c 'import json,sys; assert json.load(sys.stdin)["peering"]["active"] is True' <<<"$peering_active"
 wait_peer_applied peer-a "$net_a"
@@ -694,6 +736,12 @@ grep -q "^$subnet_b .*proto 243.*metric 4243" <<<"$route_a" || {
   echo "bilateral approval did not install direct workload route; routes: $route_a" >&2; exit 1;
 }
 ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b'" >/dev/null
+if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_b_unselected'" >/dev/null 2>&1; then
+  echo "endpoint-ID peering selector allowed an unselected destination endpoint" >&2; exit 1
+fi
+if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a_unselected' curl -fsS --max-time 2 '$http_b'" >/dev/null 2>&1; then
+  echo "endpoint-ID peering selector allowed an unselected source endpoint" >&2; exit 1
+fi
 if ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 2 '$http_a'" >/dev/null 2>&1; then
   echo "one-way policy unexpectedly allowed reverse initiation" >&2; exit 1
 fi
