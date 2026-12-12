@@ -218,6 +218,7 @@ jobs:
               "linux::tests::remove_endpoint_recovers_an_interrupted_empty_placeholder",
               "linux::tests::linux_backend_recovers_veth_ends_moved_before_rename_after_restart",
               "linux::tests::linux_backend_repairs_a_partial_endpoint_link_after_restart",
+              "linux::tests::linux_backend_quarantines_on_staging_and_activation_failures",
           }
           missing = sorted(required - available)
           if missing:

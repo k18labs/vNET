@@ -87,3 +87,9 @@
 - [x] Validate the guest script with Git Bash, parse the workflow YAML, and run `git diff --check`.
 - [x] Run all four exact namespace/veth recovery filters in privileged Docker on WSL2 Linux `6.18.58.1` (iproute2 `6.1.0`, nftables `1.0.9`); each passed.
 - [x] Run the hosted QEMU matrix on the follow-up commit and record its outcome. Run [48964572518](https://github.com/k18labs/vNET/actions/runs/48964572518) passed all jobs on attempt 2. The only attempt-1 failure was Ubuntu 24.04/IPv6: its guest completed the recovery filters and peering setup, then failed to return from QEMU RTC suspend. The isolated retry completed IPv6 systemd suspend fencing, reboot fencing, and encrypted recovery; the Ubuntu 24.04/IPv6 job passed. All four recovery filters were included in the matrix preflight and guest run.
+
+### Task 6: Exercise firewall quarantine and retry across guest kernels
+
+- [x] Add `linux_backend_quarantines_on_staging_and_activation_failures` to the exact recovery-filter preflight and guest execution loop. It injects link, nftables, sysctl-disable, sysctl-activation, and rollback failures; verifies forwarding remains disabled or an emergency drop chain is installed; checks host forwarding is unchanged; and retries guarded cases to convergence.
+- [x] Run the exact ignored filter in privileged Ubuntu 24.04 Docker on WSL2; all five injected failure cases passed. Parse the workflow YAML, check the guest shell with Git Bash, confirm the filter exists in the Linux test binary, and run `git diff --check`.
+- [ ] Run the hosted QEMU matrix on the follow-up commit and record outcomes for all eight distribution/family entries.
