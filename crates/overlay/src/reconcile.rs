@@ -27,6 +27,25 @@ fn desired_peers(desired: &OverlayConfig) -> BTreeSet<PeerState> {
         .collect()
 }
 
+fn peers_are_applied(desired: &BTreeSet<PeerState>, observed: &BackendState) -> bool {
+    observed.peers.len() == desired.len()
+        && desired.iter().all(|wanted| {
+            observed
+                .peers
+                .iter()
+                .find(|actual| actual.public_key == wanted.public_key)
+                .is_some_and(|actual| {
+                    actual.allowed_prefixes == wanted.allowed_prefixes
+                        && actual.persistent_keepalive == wanted.persistent_keepalive
+                        && (actual.endpoint == wanted.endpoint
+                            || observed
+                                .latest_handshakes
+                                .get(&wanted.public_key)
+                                .is_some_and(Option::is_some))
+                })
+        })
+}
+
 /// Check the owned interface and authorized routing without changing the dataplane.
 pub fn is_applied<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Result<bool, B::Error> {
     let mtu = effective_mtu(backend, desired)?;
@@ -36,12 +55,12 @@ pub fn is_applied<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Resul
         .iter()
         .flat_map(|p| p.allowed_prefixes.iter().copied())
         .collect();
-    Ok(current.interface_configured
+    let applied = current.interface_configured
         && current.local_public_key == Some(desired.private_key.public_key())
         && current.listen_port == desired.listen_port
         && current.mtu == Some(mtu)
         && current.local_addresses == desired.local_addresses
-        && current.peers == peers
+        && peers_are_applied(&peers, &current)
         && current
             .routes
             .iter()
@@ -49,7 +68,8 @@ pub fn is_applied<B: Backend>(backend: &mut B, desired: &OverlayConfig) -> Resul
             .collect::<BTreeSet<_>>()
             == prefixes
         && current.ambiguous_routes.is_empty()
-        && check_destinations::<B::Error>(&current, desired, &prefixes).is_ok())
+        && check_destinations::<B::Error>(&current, desired, &prefixes).is_ok();
+    Ok(applied)
 }
 
 /// Report whether every configured remote peer has handshaken recently.

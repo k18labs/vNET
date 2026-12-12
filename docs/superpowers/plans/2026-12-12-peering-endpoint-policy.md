@@ -88,9 +88,11 @@
 
 - [x] Add test policy fixtures selecting one endpoint on each network; assert selected IPv4 traffic passes and same-subnet unselected source and destination hosts are denied.
 - [ ] Change a selected endpoint address and verify old address denied and new address allowed after acknowledged reconciliation.
-- [ ] Delete and recreate a selected endpoint with the same name and a new ID; verify it remains denied until both policies select the new ID.
+- [x] Delete and recreate selected endpoints with the same names and preserved addresses; verify each receives a new ID and remains denied until both policies select the new IDs.
 - [ ] Maintain an established TCP flow during selector removal and verify both agents acknowledge removal; current acceptance covers whole-peering revocation with active-flow conntrack cleanup.
 - [x] Run focused WSL Linux acceptance; retain existing subnet-wide peering cases.
+- [x] Fix endpoint mutation publication across both directly peered networks and compact endpoint tombstones only after every assigned agent acknowledges the removal snapshot.
+- [x] Treat a handshaken WireGuard endpoint learned through roaming as applied while still requiring exact peer keys, allowed prefixes, keepalive, and routes.
 
 ### Task 6: Full Verification and Documentation
 

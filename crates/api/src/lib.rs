@@ -1923,6 +1923,15 @@ fn publish_after_store_mutation<T>(
 ) -> Result<T, ApiError> {
     let _authority_guard = state.lock_publication()?;
     let networks = peered_networks(&state.store, &[network.to_owned()])?;
+    if let Some(identity) = state.identity.as_ref() {
+        // Removing an endpoint changes direct-peer inventories in every active
+        // peered network, so fence all affected assignments before the store
+        // transaction. The endpoint removal transaction also advances its own
+        // network's generation; publication below reloads the final values.
+        for affected_network in &networks {
+            authority::mark_network_dirty(&state.store, identity, affected_network)?;
+        }
+    }
     let result = operation();
     if let Some(identity) = state.identity.as_ref() {
         for network in &networks {

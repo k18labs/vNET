@@ -231,6 +231,37 @@ fn reconcile_caps_wireguard_mtu_to_discovered_ipv6_underlay_path() {
 }
 
 #[test]
+fn applied_overlay_accepts_a_handshaken_wireguard_endpoint_roam() {
+    let desired = config(vec![peer("remote", KEY_B, &["10.42.0.2/32"])]);
+    let mut backend = MockBackend::default();
+    reconcile(&mut backend, &desired).unwrap();
+
+    let mut learned = backend.state.peers.iter().next().unwrap().clone();
+    learned.endpoint = Some("192.0.2.2:51820".parse().unwrap());
+    backend.state.peers.clear();
+    backend.state.peers.insert(learned.clone());
+    backend
+        .state
+        .latest_handshakes
+        .insert(learned.public_key.clone(), Some(1_700_000_000));
+    assert!(is_applied(&mut backend, &desired).unwrap());
+
+    // An endpoint difference without a successful handshake is not an applied
+    // overlay, and roaming never relaxes the peer's route authorization.
+    backend.state.latest_handshakes.clear();
+    assert!(!is_applied(&mut backend, &desired).unwrap());
+    backend
+        .state
+        .latest_handshakes
+        .insert(learned.public_key.clone(), Some(1_700_000_000));
+    let mut unauthorized = learned;
+    unauthorized.allowed_prefixes = ["10.42.0.3/32".parse().unwrap()].into();
+    backend.state.peers.clear();
+    backend.state.peers.insert(unauthorized);
+    assert!(!is_applied(&mut backend, &desired).unwrap());
+}
+
+#[test]
 fn reconcile_caps_wireguard_mtu_to_discovered_ipv4_underlay_path() {
     let desired = config(vec![peer("remote", KEY_B, &["10.42.0.2/32"])])
         .with_mtu(1500)

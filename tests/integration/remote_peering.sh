@@ -68,6 +68,9 @@ cleanup() {
           [[ "$namespace" == vnet-r-* ]] || continue
           nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -br addr >&2
           nsenter -t "$worker" -m -- ip netns exec "$namespace" ip route >&2
+          nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -d link show dev vnet-wg0 >&2
+          nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -4 route show table 254 >&2
+          nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -6 route show table 254 >&2
           nsenter -t "$worker" -m -- ip netns exec "$namespace" wg show >&2
           nsenter -t "$worker" -m -- ip netns exec "$namespace" nft list table inet vnet_lease >&2
         done < <(nsenter -t "$worker" -m -- ip netns list)
@@ -234,6 +237,17 @@ wait_peer_applied() {
   done
   echo "$node did not report applied state for $network" >&2; return 1
 }
+wait_for_http() {
+  local worker="$1" namespace="$2" address="$3" port="$4"
+  for _ in $(seq 1 50); do
+    if nsrun "$worker" ip netns exec "$namespace" curl -fsS --max-time 1 "http://$address:$port/" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep .1
+  done
+  echo "workload HTTP did not recover from $namespace to $address:$port after applied policy" >&2
+  return 1
+}
 start_peer_agent peer-a "$net_a" "$worker_a" "$tmp/a.wg.key" 172.31.2.1 51830 agent_a
 wait_peer_applied peer-a "$net_a"
 start_peer_agent peer-b "$net_b" "$worker_b" "$tmp/b.wg.key" 172.31.2.2 51831 agent_b
@@ -344,6 +358,108 @@ if nsrun "$worker_a" ip netns exec "$epns_a_unselected" curl -fsS --max-time 1 "
   echo "endpoint selector allowed an unselected source in the authorized subnet" >&2; exit 1
 fi
 
+# A same-name replacement keeps the workload address when the prior deletion
+# has been acknowledged, but receives a new endpoint incarnation ID. The old
+# selector must remain denied until both network policies select the new IDs.
+kill "$http_pid" "$http_pid_a" 2>/dev/null || true
+wait "$http_pid" "$http_pid_a" 2>/dev/null || true
+http_pid=""; http_pid_a=""
+kill "$echo_pid" 2>/dev/null || true
+wait "$echo_pid" 2>/dev/null || true
+echo_pid=""
+old_addr_a="$addr_a"; old_addr_b="$addr_b"
+old_id_a="$id_a"; old_id_b="$id_b"
+# Remove the soon-to-be-deleted endpoint IDs from the active policy first.
+# Publishing a policy that references a tombstoned ID leaves the overlay
+# unhealthy and blocks the other peer's authority snapshot.
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$id_a_unselected" "$id_b_unselected" <<'PY'
+import json,sys
+for path,source,destination in ((sys.argv[1],sys.argv[3],sys.argv[4]),(sys.argv[2],sys.argv[3],sys.argv[4])):
+    data=json.load(open(path)); policy=data['peering_policies'][0]
+    policy['source_endpoint_id']=source
+    policy['destination_endpoint_id']=destination
+    json.dump(data,open(path,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/net-a-unselect.h" -o /dev/null -H "If-Match: $rev_a" \
+  -H 'Content-Type: application/json' -d "@$tmp/network-a.json" https://198.18.78.254:18788/v1/networks
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/net-a-unselect.h" | tail -1)"
+"${admin[@]}" -fsS -X POST -D "$tmp/net-b-unselect.h" -o /dev/null -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d "@$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/net-b-unselect.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+delete_and_ack_endpoint() {
+  local network="$1" name="$2" node_a="$3" node_b="$4" response="$5" headers="$6"
+  local code rev
+  code="$("${admin[@]}" -sS -D "$headers" -o "$response" -w '%{http_code}' -X DELETE \
+    -H "If-Match: $7" "https://198.18.78.254:18788/v1/networks/$network/endpoints/$name")"
+  if [[ "$code" != 202 && "$code" != 503 ]]; then
+    cat "$response" >&2; echo "endpoint deletion returned HTTP $code" >&2; return 1
+  fi
+  # Deletion is committed before authority publication. A transient 503 can
+  # mean one agent rejected the first staged snapshot; wait for both agents to
+  # apply the revision, then verify the tombstone was acknowledged and refresh
+  # the network ETag before proceeding.
+  wait_peer_applied "$node_a" "$net_a"; wait_peer_applied "$node_b" "$net_b"
+  "${admin[@]}" -fsS "https://198.18.78.254:18788/v1/networks/$network/endpoints" \
+    | python3 -c 'import json,sys; name=sys.argv[1]; items=json.load(sys.stdin)["items"]; sys.exit(1 if any(e["name"]==name for e in items) else 0)' "$name" || {
+      echo "endpoint $network/$name remains after both agents reported the deletion revision" >&2; return 1;
+    }
+  rev="$("${admin[@]}" -fsS -D - -o /dev/null "https://198.18.78.254:18788/v1/networks/$network" \
+    | awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' | tail -1)"
+  [[ -n "$rev" ]] || { echo "could not refresh $network revision after endpoint deletion" >&2; return 1; }
+  printf '%s' "$rev"
+}
+rev_a="$(delete_and_ack_endpoint "$net_a" frontend peer-a peer-b "$tmp/endpoint-a-delete.json" "$tmp/endpoint-a-delete.h" "$rev_a")"
+rev_b="$(delete_and_ack_endpoint "$net_b" database peer-a peer-b "$tmp/endpoint-b-delete.json" "$tmp/endpoint-b-delete.h" "$rev_b")"
+"${admin[@]}" -fsS -D "$tmp/endpoint-a-recreate.h" -H "If-Match: $rev_a" -H 'Content-Type: application/json' \
+  -d '{"subnet":"frontend","name":"frontend"}' "https://198.18.78.254:18788/v1/networks/$net_a/endpoints" >"$tmp/endpoint-a-recreate.json"
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-a-recreate.h" | tail -1)"
+addr_a="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-a-recreate.json")"
+id_a="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-a-recreate.json")"
+"${admin[@]}" -fsS -D "$tmp/endpoint-b-recreate.h" -H "If-Match: $rev_b" -H 'Content-Type: application/json' \
+  -d '{"subnet":"database","name":"database"}' "https://198.18.78.254:18788/v1/networks/$net_b/endpoints" >"$tmp/endpoint-b-recreate.json"
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b-recreate.h" | tail -1)"
+addr_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b-recreate.json")"
+id_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b-recreate.json")"
+[[ "$id_a" != "$old_id_a" && "$id_b" != "$old_id_b" ]] || { echo "same-name endpoint recreation reused an endpoint ID" >&2; exit 1; }
+[[ "$addr_a" == "$old_addr_a" && "$addr_b" == "$old_addr_b" ]] || {
+  echo "same-name endpoint recreation did not reuse the acknowledged addresses: old=$old_addr_a,$old_addr_b new=$addr_a,$addr_b" >&2; exit 1;
+}
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' \
+  -d "{\"endpointIds\":[\"$id_a\",\"$id_a_unselected\"]}" \
+  "https://198.18.78.254:18788/v1/identity/networks/$net_a/nodes/peer-a/endpoints" >/dev/null
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' \
+  -d "{\"endpointIds\":[\"$id_b\",\"$id_b_unselected\"]}" \
+  "https://198.18.78.254:18788/v1/identity/networks/$net_b/nodes/peer-b/endpoints" >/dev/null
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+epns_a="$(find_epns "$worker_a" "$addr_a")"
+epns_b="$(find_epns "$worker_b" "$addr_b")"
+[[ -n "$epns_a" && -n "$epns_b" ]] || { echo "same-name recreated endpoint namespaces were not created" >&2; exit 1; }
+nsrun "$worker_b" ip netns exec "$epns_b" python3 -u -m http.server 18081 --bind "$addr_b" >"$tmp/http.log" 2>&1 & http_pid=$!
+nsrun "$worker_a" ip netns exec "$epns_a" python3 -u -m http.server 18082 --bind "$addr_a" >"$tmp/http-a.log" 2>&1 & http_pid_a=$!
+nsrun "$worker_b" ip netns exec "$epns_b" python3 -u "$tmp/echo_server.py" "$addr_b" 18083 "$tmp/echo-server.log" >"$tmp/echo-server.log.stdout" 2>&1 & echo_pid=$!
+for _ in $(seq 1 60); do nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1 && break; sleep .1; done
+for _ in $(seq 1 60); do nsrun "$worker_b" ip netns exec "$epns_b" python3 -c 'import socket,sys;s=socket.create_connection((sys.argv[1],int(sys.argv[2])),timeout=1);s.close()' "$addr_b" 18083 >/dev/null 2>&1 && break; sleep .1; done
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1; then
+  echo "same-name endpoint replacement inherited the deleted endpoint's ID-scoped peering allow" >&2; exit 1
+fi
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$id_a" "$id_b" <<'PY'
+import json,sys
+for path in sys.argv[1:3]:
+    data=json.load(open(path)); policy=data['peering_policies'][0]
+    policy['source_endpoint_id']=sys.argv[3]
+    policy['destination_endpoint_id']=sys.argv[4]
+    json.dump(data,open(path,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/network-a-reselect.h" -o /dev/null -H "If-Match: $rev_a" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-a.json" https://198.18.78.254:18788/v1/networks
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-a-reselect.h" | tail -1)"
+"${admin[@]}" -fsS -X POST -D "$tmp/network-b-reselect.h" -o /dev/null -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-b-reselect.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+wait_for_http "$worker_a" "$epns_a" "$addr_b" 18081
+
 if nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$addr_a:18082/" >/dev/null 2>&1; then
   echo "one-way peering policy unexpectedly allowed reverse initiation" >&2; exit 1
 fi
@@ -369,7 +485,7 @@ PY
 "${admin[@]}" -fsS -X POST -D "$tmp/net-b-allow.h" -o /dev/null -H "If-Match: $rev_b" -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
 rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/net-b-allow.h" | tail -1)"
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
-nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18081/" >/dev/null
+wait_for_http "$worker_a" "$epns_a" "$addr_b" 18081
 
 # Keep one TCP flow active across revocation and record application-level echo
 # success, server receives, and conntrack state on both routers. The server
@@ -449,4 +565,4 @@ kill "$traffic_pid" "$echo_pid" 2>/dev/null || true
 wait "$traffic_pid" "$echo_pid" 2>/dev/null || true
 traffic_pid=""; echo_pid=""
 
-echo "direct peering emulation passed (pending approval, endpoint-scoped bilateral policy with same-subnet unselected hosts denied, destination deny, and active-flow route/conntrack withdrawal after both-agent acknowledgment); physical multi-host acceptance remains pending"
+echo "direct peering emulation passed (pending approval, endpoint-scoped policy with same-subnet unselected hosts denied, same-name replacement denied until reselected, destination deny, and active-flow route/conntrack withdrawal after both-agent acknowledgment); physical multi-host acceptance remains pending"

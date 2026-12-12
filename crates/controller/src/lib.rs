@@ -1727,6 +1727,7 @@ impl Store {
             "INSERT INTO authority_status(node,network,grant_id,report_sequence,observed_revision,applied_revision,status,received_at,grant_expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node,network) DO UPDATE SET grant_id=excluded.grant_id,report_sequence=excluded.report_sequence,observed_revision=excluded.observed_revision,applied_revision=excluded.applied_revision,status=excluded.status,received_at=excluded.received_at,grant_expires_at=excluded.grant_expires_at",
             params![report.node,report.network,report.grant_id,report.report_sequence,report.observed_revision,report.applied_revision,report.status,received_at,grant_expires_at],
         )?;
+        compact_acknowledged_endpoint_tombstones(&tx, &report.network)?;
         tx.commit()?;
         Ok(())
     }
@@ -3143,6 +3144,42 @@ fn compact_acknowledged_retirements(
              WHERE a.network=?1 AND a.dirty=0 AND s.observed_revision=a.revision
              AND ((s.status='applied' AND s.applied_revision=a.revision) OR s.status='withdrawn'))",
         params![network,node],
+    )?;
+    Ok(())
+}
+
+/// Retain endpoint tombstones until every assigned agent has applied a current
+/// snapshot that contains the tombstone (or a withdrawal snapshot that contains
+/// the endpoint cleanup). Remote agents acknowledge through authority status;
+/// local reconcilers continue to use `acknowledge_present`.
+fn compact_acknowledged_endpoint_tombstones(
+    tx: &rusqlite::Transaction<'_>,
+    network: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM removed_endpoints AS removed
+         WHERE removed.network=?1
+           AND EXISTS (SELECT 1 FROM authority_assignments a WHERE a.network=removed.network)
+           AND NOT EXISTS (
+             SELECT 1 FROM authority_assignments a
+             LEFT JOIN authority_status s ON s.node=a.node AND s.network=a.network
+             LEFT JOIN authority_snapshots p ON p.node=s.node AND p.network=s.network
+                  AND p.revision=s.observed_revision
+             WHERE a.network=removed.network AND (
+               a.dirty!=0 OR a.revision IS NULL OR s.node IS NULL OR
+               NOT (
+                 (s.status='applied' AND s.applied_revision=a.revision AND EXISTS (
+                   SELECT 1 FROM json_each(p.payload,'$.removedEndpoints') tombstone
+                   WHERE json_extract(tombstone.value,'$.id')=removed.id
+                 )) OR
+                 (s.status='withdrawn' AND EXISTS (
+                   SELECT 1 FROM json_each(p.payload,'$.endpoints') endpoint
+                   WHERE json_extract(endpoint.value,'$.id')=removed.id
+                 ))
+               )
+             )
+           )",
+        [network],
     )?;
     Ok(())
 }
@@ -5738,6 +5775,103 @@ mod tests {
         );
         b_report.applied_revision = Some(b_report.observed_revision + 1);
         assert!(store.record_agent_status(&b_report, 81).is_err());
+    }
+
+    #[test]
+    fn endpoint_tombstone_waits_for_every_assigned_agent_acknowledgment() {
+        let store = Store::in_memory().unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        let endpoint = serde_json::json!({
+            "id":"0123456789abcdef0123456789abcdef",
+            "network":"production",
+            "subnet":"frontend",
+            "name":"frontend",
+            "address":"10.0.0.2",
+            "attachment":"namespace"
+        });
+        let payload = serde_json::json!({
+            "schemaVersion":1,
+            "state":"present",
+            "endpoints":[],
+            "removedEndpoints":[endpoint]
+        });
+        let mut grants = Vec::new();
+        for node in ["node-a", "node-b"] {
+            store
+                .begin_authority_publication(node, "production")
+                .unwrap();
+            publish_current(&store, node, "production", &payload).unwrap();
+            grants.push((
+                node,
+                store
+                    .issue_lease(node, "production", &format!("challenge-{node}"), 60, 100)
+                    .unwrap(),
+            ));
+        }
+        {
+            let guard = store.0.lock().unwrap();
+            guard.execute(
+                "INSERT INTO removed_endpoints(network,id,revision,endpoint) VALUES('production',?1,2,?2)",
+                rusqlite::params![endpoint["id"].as_str().unwrap(),endpoint.to_string()],
+            ).unwrap();
+            for node in ["node-a", "node-b"] {
+                guard.execute(
+                    "INSERT INTO agent_endpoint_retirements(node,network,id,endpoint) VALUES(?1,'production',?2,?3)",
+                    rusqlite::params![node,endpoint["id"].as_str().unwrap(),endpoint.to_string()],
+                ).unwrap();
+            }
+        }
+        let report_for = |node: &str, grant_id: i64, revision: i64| AgentStatusReport {
+            controller: "controller-a".into(),
+            node: node.into(),
+            network: "production".into(),
+            grant_id,
+            report_sequence: 1,
+            observed_revision: revision,
+            applied_revision: Some(revision),
+            status: "applied".into(),
+            received_at: 101,
+        };
+        let (_, grant_a) = &grants[0];
+        store
+            .record_agent_status(
+                &report_for("node-a", grant_a.grant_id, grant_a.snapshot.revision),
+                101,
+            )
+            .unwrap();
+        {
+            let guard = store.0.lock().unwrap();
+            let tombstones: i64 = guard
+                .query_row("SELECT COUNT(*) FROM removed_endpoints", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(tombstones, 1, "node-b has not acknowledged the tombstone");
+        }
+        let (_, grant_b) = &grants[1];
+        store
+            .record_agent_status(
+                &report_for("node-b", grant_b.grant_id, grant_b.snapshot.revision),
+                102,
+            )
+            .unwrap();
+        let guard = store.0.lock().unwrap();
+        let tombstones: i64 = guard
+            .query_row("SELECT COUNT(*) FROM removed_endpoints", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let retirements: i64 = guard
+            .query_row(
+                "SELECT COUNT(*) FROM agent_endpoint_retirements",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstones, 0);
+        // Per-node cleanup remains part of its last published digest and is
+        // compacted by the next assignment change, not by status reporting.
+        assert_eq!(retirements, 2);
     }
 
     #[test]
