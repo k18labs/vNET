@@ -50,7 +50,7 @@ The Linux `vnet-agent` can pull and validate controller snapshots over mTLS, per
 
 ## Linux kernel and distribution evidence
 
-vNET currently targets Linux. There is no declared minimum kernel release or general supported-distribution list yet; the entries below describe tested environments and feature scope, not a compatibility guarantee. CI now prints the runner distribution, kernel release, and relevant networking tool versions for privileged Linux networking jobs; those fields will be available from runs of the updated workflow.
+Linux 5.15 is the lowest kernel in the current tested matrix for core networking and recovery features. The CI-tested distribution matrix is Ubuntu 22.04/Linux 5.15, Debian 12/Linux 6.1, Ubuntu 24.04/Linux 6.8, and Debian 13/Linux 6.12. This evidence does not guarantee compatibility with every kernel version between those points or with unlisted derivative distributions. The privileged local helper and cross-process DNS owner additionally require runtime `SO_PEERPIDFD` support (upstream Linux 6.5 or a compatible backport); these features fail closed when the capability is unavailable. The entries below describe the exact tested environments and feature scope. CI records runner distribution, kernel release, and relevant networking tool versions for privileged Linux jobs.
 
 | Environment | Kernel / tools | Verified scope |
 |---|---|---|
