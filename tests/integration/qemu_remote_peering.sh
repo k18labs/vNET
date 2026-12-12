@@ -973,10 +973,16 @@ for _ in $(seq 1 30); do
   fi
   sleep .5
 done
-ssh_guest "$ssh_port_a" 'journalctl -b --no-pager -n 35 -u vnet-suspend-guard.service -u systemd-suspend.service' >&2 || true
 $wake_complete || {
-  ssh_guest "$ssh_port_a" 'systemctl show --property=ActiveState,Result,ExecMainCode,ExecMainStatus vnet-agent.service;
-    journalctl -b --no-pager -n 50 -u vnet-agent.service' >"$tmp/guest-a.suspend.ssh.log" 2>&1 || true
+  for _ in $(seq 1 20); do
+    if ssh_guest "$ssh_port_a" 'systemctl show --property=ActiveState,Result,ExecMainCode,ExecMainStatus vnet-agent.service' \
+      >"$tmp/guest-a.suspend.ssh.log" 2>&1; then
+      ssh_guest "$ssh_port_a" 'journalctl -b --no-pager -n 50 -u vnet-suspend-guard.service -u systemd-suspend.service -u vnet-agent.service' \
+        >>"$tmp/guest-a.suspend.ssh.log" 2>&1 || true
+      break
+    fi
+    sleep .5
+  done
   cat "$tmp/guest-a.suspend.ssh.log" >&2
   echo "peer A did not complete deep suspend and restart the agent through the sleep guard" >&2; exit 1
 }
