@@ -6,14 +6,33 @@ if [[ "$(id -u)" != 0 ]]; then
   exit 2
 fi
 
-if ! command -v docker >/dev/null || ! command -v curl >/dev/null || ! command -v python3 >/dev/null; then
-  echo "docker, curl, and python3 are required" >&2
-  exit 2
-fi
+for command in docker curl python3 ip nft sysctl; do
+  command -v "$command" >/dev/null || { echo "$command is required" >&2; exit 2; }
+done
 
 cli_bin="${1:-target/debug/vnet}"
 helper_bin="${2:-target/debug/vnet-helper}"
-for binary in "$cli_bin" "$helper_bin"; do
+agent_bin="${3:-target/debug/vnet-agent}"
+restart_acceptance="${VNET_DOCKER_RESTART_ACCEPTANCE:-0}"
+docker_command=(docker)
+binaries=("$cli_bin" "$helper_bin")
+run_agent=false
+if [[ "$restart_acceptance" == 1 ]]; then
+  if [[ "${GITHUB_ACTIONS:-}" != true ]] || ! systemctl is-active --quiet docker.service; then
+    echo "restart acceptance requires an active Docker service on a disposable GitHub Actions runner" >&2
+    exit 2
+  fi
+  docker_command+=(--host unix:///var/run/docker.sock)
+  if [[ "$("${docker_command[@]}" info --format '{{.LiveRestoreEnabled}}')" != true ]]; then
+    echo "Docker live restore must be enabled for restart acceptance" >&2
+    exit 2
+  fi
+fi
+if [[ "$restart_acceptance" == 1 || $# -ge 3 ]]; then
+  binaries+=("$agent_bin")
+  run_agent=true
+fi
+for binary in "${binaries[@]}"; do
   if [[ ! -x "$binary" ]]; then
     echo "missing executable: $binary" >&2
     exit 2
@@ -25,33 +44,90 @@ vnet_network="dockeraccept${suffix}"
 docker_network="vnet-accept${suffix}"
 driver="vnet-accept${suffix}"
 server="vnet-accept-server-${suffix}"
+client="vnet-accept-client-${suffix}"
 plugin_socket="/run/docker/plugins/${driver}.sock"
 helper_socket="/run/vnet-helper/${driver}.sock"
+for socket in "$plugin_socket" "$helper_socket"; do
+  if [[ -e "$socket" || -L "$socket" ]]; then
+    echo "test socket path already exists: $socket" >&2
+    exit 2
+  fi
+done
+if "${docker_command[@]}" network inspect "$docker_network" >/dev/null 2>&1 ||
+   "${docker_command[@]}" container inspect "$server" >/dev/null 2>&1 ||
+   "${docker_command[@]}" container inspect "$client" >/dev/null 2>&1; then
+  echo "a test container or network name already exists" >&2
+  exit 2
+fi
+
+host_ipv4_forward=$(sysctl -n net.ipv4.ip_forward)
+host_ipv6_forward=$(sysctl -n net.ipv6.conf.all.forwarding)
+host_filter=$(nft --stateless list ruleset)
+router_names() {
+  ip netns list | awk '$1 ~ /^vnet-r-/ { print $1 }' | sort
+}
+routers_before=$(router_names)
+
 tmp="$(mktemp -d "/var/lib/vnet-docker-accept.${suffix}.XXXXXX")"
 db="$tmp/vnet.db"
 config="$tmp/network.toml"
-helper_pid=""
+helper_pid=
+agent_pid=
+network_removed=false
+cli=("$cli_bin" --db "$db" --publication-lock-gid 0 --helper-socket "$helper_socket")
 
-cleanup() {
-  docker rm -f "$server" >/dev/null 2>&1 || true
-  docker network rm "$docker_network" >/dev/null 2>&1 || true
+stop_helper() {
   if [[ -n "$helper_pid" ]]; then
     kill "$helper_pid" 2>/dev/null || true
     wait "$helper_pid" 2>/dev/null || true
+    helper_pid=
   fi
-  rm -f "$plugin_socket" "$helper_socket"
-  rm -rf "$tmp"
+}
+
+cleanup() {
+  local result=$?
+  trap - EXIT
+  set +e
+  if ! $network_removed; then
+    "${docker_command[@]}" container rm -f "$client" "$server" >/dev/null 2>&1
+    "${docker_command[@]}" network rm "$docker_network" >/dev/null 2>&1
+    if [[ -f "$db" ]]; then
+      "${cli[@]}" network delete "$vnet_network" >>"$tmp/cleanup.log" 2>&1
+    fi
+  fi
+  if [[ -n "$agent_pid" ]]; then
+    kill "$agent_pid" 2>/dev/null
+    wait "$agent_pid" 2>/dev/null
+  fi
+  stop_helper
+  rm -f -- "$plugin_socket" "$helper_socket"
+  if [[ "$(sysctl -n net.ipv4.ip_forward)" != "$host_ipv4_forward" ||
+        "$(sysctl -n net.ipv6.conf.all.forwarding)" != "$host_ipv6_forward" ||
+        "$(nft --stateless list ruleset)" != "$host_filter" ]]; then
+    echo "host forwarding or nftables rules changed during Docker acceptance" >&2
+    result=1
+  fi
+  if (( result == 0 )); then
+    rm -rf -- "$tmp"
+  else
+    for log in "$tmp"/*.log; do
+      [[ -f "$log" ]] && tail -n 70 "$log" >&2
+    done
+    if [[ "$restart_acceptance" == 1 ]]; then
+      journalctl -u docker.service --no-pager -n 70 >&2
+    fi
+    echo "Docker acceptance diagnostics retained in $tmp" >&2
+  fi
+  exit "$result"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 chown root:root "$tmp"
 chmod 2770 "$tmp"
-install -d -o root -g root -m 0750 /run/vnet-helper
-install -d -o root -g root -m 0700 /run/docker/plugins
-if [[ -e "$plugin_socket" || -e "$helper_socket" ]]; then
-  echo "test socket path already exists" >&2
-  exit 2
-fi
+[[ -d /run/vnet-helper ]] || install -d -o root -g root -m 0750 /run/vnet-helper
+[[ -d /run/docker/plugins ]] || install -d -o root -g root -m 0700 /run/docker/plugins
 
 cat >"$config" <<EOF
 schema_version = 1
@@ -79,32 +155,51 @@ enabled = true
 domain = "test.vnet.internal"
 EOF
 
-"$cli_bin" --db "$db" --publication-lock-gid 0 apply "$config" >/dev/null
-"$helper_bin" \
-  --database "$db" \
-  --socket "$helper_socket" \
-  --docker-socket "$plugin_socket" \
-  --socket-gid 0 \
-  --allow-uid 0 >"$tmp/helper.log" 2>&1 &
-helper_pid=$!
-
-for _ in $(seq 1 50); do
-  if [[ -S "$plugin_socket" ]]; then
-    break
-  fi
-  if ! kill -0 "$helper_pid" 2>/dev/null; then
-    cat "$tmp/helper.log" >&2
-    exit 1
-  fi
-  sleep 0.1
-done
-if [[ ! -S "$plugin_socket" ]]; then
-  cat "$tmp/helper.log" >&2
-  echo "Docker plugin socket did not become ready" >&2
+"${cli[@]}" apply "$config" >/dev/null
+routers_after=$(router_names)
+router=$(comm -13 <(printf '%s\n' "$routers_before" | sed '/^$/d') \
+  <(printf '%s\n' "$routers_after" | sed '/^$/d'))
+if [[ -z "$router" || "$router" == *$'\n'* ]]; then
+  echo "expected one new vNET router namespace, found: $router" >&2
   exit 1
 fi
 
-docker network create \
+start_helper() {
+  "$helper_bin" --database "$db" --socket "$helper_socket" \
+    --docker-socket "$plugin_socket" --socket-gid 0 --allow-uid 0 >>"$tmp/helper.log" 2>&1 &
+  helper_pid=$!
+  for _ in $(seq 1 60); do
+    if [[ -S "$helper_socket" ]] && curl -fsS --max-time 1 --unix-socket "$plugin_socket" \
+      -X POST http://localhost/Plugin.Activate >/dev/null 2>&1; then
+      return
+    fi
+    kill -0 "$helper_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  echo "Docker plugin socket did not become ready" >&2
+  return 1
+}
+
+if $run_agent; then
+  # Continuous DNS belongs to the local agent so helper downtime does not
+  # depend on a new Docker attachment to rebuild the private registry.
+  "$agent_bin" --db "$db" --interval-ms 500 >"$tmp/agent.log" 2>&1 &
+  agent_pid=$!
+  for _ in $(seq 1 60); do
+    if ip netns exec "$router" ss -H -lntp 'sport = :53' | grep -F "pid=$agent_pid," >/dev/null; then
+      break
+    fi
+    kill -0 "$agent_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  if ! ip netns exec "$router" ss -H -lntp 'sport = :53' | grep -F "pid=$agent_pid," >/dev/null; then
+    echo "the local vNET agent did not acquire the router DNS listener" >&2
+    exit 1
+  fi
+fi
+start_helper
+
+"${docker_command[@]}" network create \
   --driver "$driver" \
   --ipam-driver "$driver" \
   --opt "vnet.network=$vnet_network" \
@@ -113,16 +208,19 @@ docker network create \
   --ipam-opt vnet.subnet=apps \
   --subnet 10.231.1.0/24 "$docker_network" >/dev/null
 
-docker run -d \
-  --name "$server" \
-  --network "$docker_network" \
-  --dns 192.0.2.53 \
-  busybox:1.37 \
-  sh -c 'mkdir -p /www; printf "ok\\n" >/www/index.html; exec httpd -f -p 8080 -h /www' >/dev/null
+container_options=(--restart unless-stopped --network "$docker_network" --dns 192.0.2.53)
+"${docker_command[@]}" run -d --name "$server" "${container_options[@]}" busybox:1.37 sh -ec '
+  mkdir -p /www
+  printf "ok\n" >/www/index.html
+  httpd -f -p 8081 -h /www &
+  exec httpd -f -p 8080 -h /www
+' >/dev/null
+"${docker_command[@]}" run -d --name "$client" "${container_options[@]}" busybox:1.37 sleep infinity >/dev/null
 
-network_id="$(docker network inspect --format '{{.Id}}' "$docker_network")"
-endpoint_id="$(docker network inspect --format '{{range .Containers}}{{.EndpointID}}{{end}}' "$docker_network")"
-server_ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")"
+network_id="$("${docker_command[@]}" network inspect --format '{{.Id}}' "$docker_network")"
+endpoint_id="$("${docker_command[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.EndpointID}}{{end}}' "$server")"
+server_ip="$("${docker_command[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")"
+client_ip="$("${docker_command[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$client")"
 oper_info="$(curl --fail --silent --show-error \
   --unix-socket "$plugin_socket" \
   -H 'Content-Type: application/json' \
@@ -135,24 +233,150 @@ if [[ "$dns_server" != 192.0.2.53 || "$dns_name" != *.test.vnet.internal. ]]; th
   exit 1
 fi
 
-docker run --rm \
-  --network "$docker_network" \
-  --dns "$dns_server" \
-  busybox:1.37 \
-  sh -ec '
+snapshot() {
+  local current_network_id
+  current_network_id=$("${docker_command[@]}" network inspect --format '{{.Id}}' "$docker_network")
+  if [[ "$current_network_id" != "$network_id" ]]; then
+    echo "Docker network identity changed: $network_id -> $current_network_id" >&2
+    return 1
+  fi
+  "${docker_command[@]}" inspect "$server" "$client" >"$tmp/containers.json"
+  python3 - "$db" "$tmp/containers.json" "$docker_network" "$network_id" "$vnet_network" <<'PY'
+import json
+from pathlib import Path
+import sqlite3
+import sys
+
+db, container_file, docker_network, network_id, vnet_network = sys.argv[1:]
+containers = json.loads(Path(container_file).read_text())
+attachments = {}
+for container in containers:
+    net = container["NetworkSettings"]["Networks"][docker_network]
+    assert container["State"]["Running"] and container["State"]["Pid"] > 0, container["Name"]
+    assert net["NetworkID"] == network_id and net["IPPrefixLen"] == 32, net
+    assert net["EndpointID"] and net["IPAddress"] and net["MacAddress"], net
+    attachments[net["EndpointID"]] = [
+        net["IPAddress"], net["MacAddress"].lower(), container["Id"], container["State"]["Pid"]
+    ]
+assert len(attachments) == 2, attachments
+with sqlite3.connect(Path(db).as_uri() + "?mode=ro", uri=True) as conn:
+    mappings = conn.execute(
+        "SELECT docker_network_id, network, subnet, pool_id FROM docker_network_mappings"
+    ).fetchall()
+    assert len(mappings) == 1, mappings
+    mapped_id, network, subnet, mapped_pool = mappings[0]
+    assert (mapped_id, network, subnet) == (network_id, vnet_network, "apps"), mappings
+    pools = conn.execute("SELECT pool_id, network, subnet, family FROM docker_ipam_pools").fetchall()
+    assert len(pools) == 1, pools
+    pool_id, pool_network, pool_subnet, family = pools[0]
+    assert pool_id and (pool_network, pool_subnet, family) == (network, subnet, 4), pools
+    # Docker's CreateNetwork callback lacks the IPAM pool token. Confirm
+    # the association through the bound leases even when this column is null.
+    assert mapped_pool in (None, pool_id), mappings
+    endpoints = conn.execute(
+        """SELECT d.docker_endpoint_id, d.endpoint_id, e.address, e.attachment,
+                  l.pool_id, l.endpoint_mac, l.release_requested
+           FROM docker_endpoint_mappings d JOIN endpoints e ON e.id=d.endpoint_id
+           JOIN docker_address_leases l ON l.endpoint_id=e.id AND l.address=e.address
+           WHERE d.docker_network_id=? AND e.network=? AND e.subnet=?
+             AND l.network=e.network AND l.subnet=e.subnet
+           ORDER BY d.docker_endpoint_id""", (network_id, network, subnet)
+    ).fetchall()
+    assert {row[0] for row in endpoints} == attachments.keys(), endpoints
+    for docker_id, endpoint_id, address, attachment, pool, mac, release in endpoints:
+        assert endpoint_id and [address, mac] == attachments[docker_id][:2], (docker_id, address, mac)
+        assert (attachment, pool, release) == ("docker", pool_id, 0), endpoints
+    for table in ("docker_endpoint_mappings", "docker_address_leases", "endpoints"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone() == (2,), table
+print(json.dumps([network_id, attachments, mappings, pools, endpoints], sort_keys=True))
+PY
+}
+
+probe_traffic() {
+  for _ in $(seq 1 15); do
+    if [[ "$("${docker_command[@]}" exec "$server" wget -T 1 -qO- "http://$server_ip:8081/" 2>/dev/null)" == ok ]]; then
+      break
+    fi
+    sleep 0.2
+  done
+  if [[ "$("${docker_command[@]}" exec "$server" wget -T 2 -qO- "http://$server_ip:8081/")" != ok ]]; then
+    echo "server does not answer locally on the denied TCP/8081 port" >&2
+    return 1
+  fi
+
+  "${docker_command[@]}" exec "$client" sh -ec '
     answer="$(nslookup "$1" "$2")"
-    printf "%s\n" "$answer" | grep -Fq "$3"
+    printf "%s\n" "$answer" | awk -v address="$3" "\$1 == \"Address:\" && \$2 == address { found = 1 } END { exit !found }"
+    route="$(ip -4 route show default)"
+    printf "%s\n" "$route" | awk "\$1 == \"default\" && \$2 == \"via\" && \$3 == \"10.231.1.1\" { found = 1 } END { exit !found }"
     for _ in 1 2 3 4 5; do
-      if [[ "$(wget -T 2 -qO- "http://$3:8080/")" == ok ]]; then
+      if test "$(wget -T 2 -qO- "http://$3:8080/")" = ok; then
         break
       fi
-      sleep 1
+      sleep 0.2
     done
-    [[ "$(wget -T 2 -qO- "http://$3:8080/")" == ok ]]
+    test "$(wget -T 2 -qO- "http://$3:8080/")" = ok
     if wget -T 2 -qO- "http://$3:8081/" >/dev/null 2>&1; then
       echo "default-deny policy allowed TCP/8081" >&2
       exit 1
     fi
   ' sh "$dns_name" "$dns_server" "$server_ip"
+}
 
-echo "Docker network, endpoint policy, and private DNS acceptance passed"
+snapshot >"$tmp/before.json"
+probe_traffic
+if [[ "$restart_acceptance" == 1 ]]; then
+  stop_helper
+  start_helper
+  snapshot >"$tmp/after-helper.json"
+  diff -u "$tmp/before.json" "$tmp/after-helper.json"
+  probe_traffic
+  echo "Helper restart preserved Docker network, endpoint, and IPAM state"
+
+  old_invocation=$(systemctl show --property=InvocationID --value docker.service)
+  systemctl restart docker.service
+  new_invocation=$(systemctl show --property=InvocationID --value docker.service)
+  if [[ -z "$new_invocation" || "$new_invocation" == "$old_invocation" ]]; then
+    echo "Docker service did not restart" >&2
+    exit 1
+  fi
+  for _ in $(seq 1 60); do
+    if timeout 2 "${docker_command[@]}" info >/dev/null 2>&1; then
+      break
+    fi
+    sleep 0.5
+  done
+  timeout 5 "${docker_command[@]}" info --format 'Docker Engine {{.ServerVersion}}, live restore {{.LiveRestoreEnabled}}'
+  snapshot >"$tmp/after-docker.json"
+  diff -u "$tmp/before.json" "$tmp/after-docker.json"
+  probe_traffic
+  echo "Docker Engine restart preserved running containers, endpoint and IPAM state, DNS, and policy"
+fi
+
+"${docker_command[@]}" container rm -f "$client" "$server" >/dev/null
+"${docker_command[@]}" network rm "$docker_network" >/dev/null
+python3 - "$db" <<'PY'
+from pathlib import Path
+import sqlite3
+import sys
+
+with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as conn:
+    for table in ("docker_network_mappings", "docker_endpoint_mappings", "docker_ipam_pools",
+                  "docker_address_leases", "endpoints", "removed_endpoints"):
+        assert conn.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,), f"stale rows in {table}"
+PY
+reused_ip=$("${cli[@]}" endpoint create "$vnet_network" apps reused | \
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["address"])')
+if [[ "$reused_ip" != "$server_ip" && "$reused_ip" != "$client_ip" ]]; then
+  echo "native endpoint did not reuse a released Docker address: $reused_ip" >&2
+  exit 1
+fi
+"${cli[@]}" endpoint delete "$vnet_network" reused >/dev/null
+"${cli[@]}" network delete "$vnet_network" >/dev/null
+if [[ -e "/run/netns/$router" ]]; then
+  echo "vNET router namespace survived network deletion: $router" >&2
+  exit 1
+fi
+network_removed=true
+
+echo "Docker network, endpoint policy, private DNS, and IPAM teardown acceptance passed"

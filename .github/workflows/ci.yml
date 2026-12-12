@@ -245,12 +245,27 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Install networking tools and start Docker Engine
+      - name: Install networking tools and enable Docker live restore
         run: |
           sudo python3 scripts/disable-microsoft-apt-repositories.py
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 nftables conntrack curl python3
           sudo systemctl start docker
+          sudo python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path('/etc/docker/daemon.json')
+          config = json.loads(path.read_text()) if path.exists() else {}
+          config['live-restore'] = True
+          path.write_text(json.dumps(config, indent=2) + '\n')
+          PY
+          sudo systemctl reload docker
+          for _ in $(seq 1 20); do
+            if [[ $(sudo docker info --format '{{.LiveRestoreEnabled}}') == true ]]; then break; fi
+            sleep 0.5
+          done
+          test "$(sudo docker info --format '{{.LiveRestoreEnabled}}')" = true
           sudo docker info
       - name: Record Linux host compatibility metadata
         run: |
@@ -258,9 +273,11 @@ jobs:
           uname -a
           docker version
           nft --version
-      - run: cargo build --locked -p vnet-cli -p vnet-helper
-      - name: Exercise Docker Engine network, IPAM, DNS, and policy
-        run: sudo bash tests/integration/docker_plugin.sh target/debug/vnet target/debug/vnet-helper
+      - run: cargo build --locked -p vnet-cli -p vnet-helper -p vnet-agent
+      - name: Exercise Docker Engine lifecycle, restart, IPAM, DNS, and policy
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS env VNET_DOCKER_RESTART_ACCEPTANCE=1 \
+            bash tests/integration/docker_plugin.sh target/debug/vnet target/debug/vnet-helper target/debug/vnet-agent
   libvirt-vm:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
