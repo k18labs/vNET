@@ -65,6 +65,10 @@ cleanup() {
         echo "--- namespace diagnostics for worker $worker ---" >&2
         nsenter -t "$worker" -m -- ip netns list >&2
         while read -r namespace _; do
+          if [[ "$namespace" == vnet-e-* ]]; then
+            echo "--- endpoint firewall namespace $namespace ---" >&2
+            nsenter -t "$worker" -m -- ip netns exec "$namespace" nft list table inet vnet >&2
+          fi
           [[ "$namespace" == vnet-r-* ]] || continue
           nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -br addr >&2
           nsenter -t "$worker" -m -- ip netns exec "$namespace" ip route >&2
@@ -247,6 +251,10 @@ wait_for_http() {
     sleep .1
   done
   echo "workload HTTP did not recover from $namespace to $address:$port after applied policy" >&2
+  echo "--- peer-a authority status ---" >&2
+  peer_status peer-a "$net_a" | python3 -m json.tool >&2 || true
+  echo "--- peer-b authority status ---" >&2
+  peer_status peer-b "$net_b" | python3 -m json.tool >&2 || true
   return 1
 }
 start_peer_agent peer-a "$net_a" "$worker_a" "$tmp/a.wg.key" 172.31.2.1 51830 agent_a

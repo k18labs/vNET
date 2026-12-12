@@ -287,7 +287,13 @@ async fn report_status(
     state
         .store
         .record_agent_status(&report, received_at)
-        .map_err(|_| agent_error(StatusCode::CONFLICT, "agent_status_rejected"))?;
+        .map_err(|error| {
+            eprintln!(
+                "agent status rejected for {}/{}: {error}",
+                report.node, report.network
+            );
+            agent_error(StatusCode::CONFLICT, "agent_status_rejected")
+        })?;
     Ok(Json(AgentStatusResponse { accepted: true }))
 }
 
