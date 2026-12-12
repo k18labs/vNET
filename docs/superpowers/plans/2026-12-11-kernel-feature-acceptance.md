@@ -80,3 +80,10 @@
 - [x] Require capability-independent crash recovery on both Debian 13 family entries; require `SO_PEERPIDFD` and run packaged helper/DNS-owner acceptance on Debian 13 IPv4.
 - [x] Validate shell, YAML and distribution mapping locally, then run the full hosted CI matrix and record the observed Debian 13 kernel/tool versions. Push run [48956003124](https://github.com/k18labs/vNET/actions/runs/48956003124) passed all eight distro/family jobs. PR run [48956008402](https://github.com/k18labs/vNET/actions/runs/48956008402) passed all eight jobs after an isolated retry of the intermittent Ubuntu 22.04/IPv6 suspend case ([retry job](https://github.com/k18labs/vNET/actions/runs/48956008402/job/150585740241)). Debian 13 guests reported Linux `6.12.117+deb13-amd64`, nftables `1.1.3-1`, iproute2 `6.15.0-1`, and QEMU `8.2.2`; IPv4 also passed helper, cross-process DNS-owner, and all three restart-recovery filters.
 - [x] Update the compatibility evidence and push the completed matrix expansion.
+
+### Task 5: Cover partial endpoint-link recovery in the guest matrix
+
+- [x] Add `linux_backend_repairs_a_partial_endpoint_link_after_restart` to the exact recovery-filter preflight and guest execution loop.
+- [x] Validate the guest script with Git Bash, parse the workflow YAML, and run `git diff --check`.
+- [x] Run all four exact namespace/veth recovery filters in privileged Docker on WSL2 Linux `6.18.58.1` (iproute2 `6.1.0`, nftables `1.0.9`); each passed.
+- [ ] Run the hosted QEMU matrix on the follow-up commit and record its outcome.
