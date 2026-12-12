@@ -50,13 +50,14 @@ daemon_pid=""
 agent_a=""
 agent_b=""
 traffic_pid=""
-http_pid=""
+http_pid_a=""
+http_pid_b=""
 cleanup() {
   local result=$?
   set +e
   nft delete table inet vnet_test_tunnel_loss 2>/dev/null
   if (( result != 0 )); then
-    for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log; do
+    for log in "$tmp"/{vnetd,agent-a,agent-b,http-a,http-b}.log; do
       if [[ -f "$log" ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
     done
     for worker in "$worker_a" "$worker_b"; do
@@ -74,10 +75,10 @@ cleanup() {
     done
     echo "Preserving failed run data in $tmp" >&2
   fi
-  for p in "$traffic_pid" "$http_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$traffic_pid" "$http_pid_a" "$http_pid_b" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && kill "$p" 2>/dev/null
   done
-  for p in "$traffic_pid" "$http_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$traffic_pid" "$http_pid_a" "$http_pid_b" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && wait "$p" 2>/dev/null
   done
   ip netns del "$host_a" 2>/dev/null
@@ -208,7 +209,7 @@ start_agent() {
   printf -v "$pidvar" '%s' "$!"
 }
 start_agent a "$worker_a" "$tmp/a.wg.key" 172.31.0.1 51820 agent_a
-status_json() { "${admin[@]}" -fsS "https://198.18.77.254:18787/v1/identity/networks/$net/nodes/node-$1/status"; }
+status_json() { "${admin[@]}" -fsS --max-time 2 "https://198.18.77.254:18787/v1/identity/networks/$net/nodes/node-$1/status"; }
 wait_applied() {
   local n="$1"
   for _ in $(seq 1 100); do
@@ -216,6 +217,36 @@ wait_applied() {
     sleep .2
   done
   echo "node-$n did not report applied state" >&2; return 1
+}
+wait_revision() {
+  local expected="$1" b_after="${2:-0}" status_a status_b
+  for _ in $(seq 1 100); do
+    status_a="$(status_json a)" || status_a='unavailable'
+    status_b="$(status_json b)" || status_b='unavailable'
+    if python3 - "$expected" "$b_after" "$status_a" "$status_b" 2>/dev/null <<'PY'
+import json
+import sys
+
+def applied_at_revision(status, revision, report_after):
+    report = status.get("lastReport") or {}
+    return (
+        status["freshness"] == "recent"
+        and status["publicationPending"] is False
+        and report.get("status") == "applied"
+        and report.get("appliedRevision") == status["desiredRevision"] == revision
+        and report["receivedAt"] > report_after
+    )
+
+revision_a, revision_b = map(int, sys.argv[1].split())
+b_after = int(sys.argv[2])
+status_a, status_b = map(json.loads, sys.argv[3:5])
+sys.exit(0 if applied_at_revision(status_a, revision_a, 0) and applied_at_revision(status_b, revision_b, b_after) else 1)
+PY
+    then return; fi
+    sleep .2
+  done
+  printf 'Timed out waiting for applied revisions (A, B): %s\nnode-a: %s\nnode-b: %s\n' "$expected" "$status_a" "$status_b" >&2
+  return 1
 }
 wait_applied a
 start_agent b "$worker_b" "$tmp/b.wg.key" 172.31.0.2 51821 agent_b
@@ -229,7 +260,10 @@ find_epns() {
 }
 epns_a="$(find_epns "$worker_a" "$addr_a")"; epns_b="$(find_epns "$worker_b" "$addr_b")"
 [[ -n "$epns_a" && -n "$epns_b" ]] || { echo "remote workload namespaces were not created" >&2; exit 1; }
-nsrun "$worker_b" ip netns exec "$epns_b" python3 -u -m http.server 18080 --bind "$addr_b" >"$tmp/http.log" 2>&1 & http_pid=$!
+nsenter -t "$worker_a" -m -n -- ip netns exec "$epns_a" python3 -u -m http.server 18080 --bind "$addr_a" >"$tmp/http-a.log" 2>&1 & http_pid_a=$!
+nsenter -t "$worker_b" -m -n -- ip netns exec "$epns_b" python3 -u -m http.server 18080 --bind "$addr_b" >"$tmp/http-b.log" 2>&1 & http_pid_b=$!
+for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_a:18080/" >/dev/null 2>&1 && break; sleep .1; done
+nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_a:18080/" >/dev/null
 for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1 && break; sleep .1; done
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
 
@@ -286,25 +320,98 @@ nsrun "$worker_b" ip -n "$epns_b" -o -4 addr show dev eth0 | grep -Fq " $addr_b/
 echo "Remote agent repaired same-revision endpoint address drift"
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
 
-# Propagate a deny then restore the allowed policy and confirm traffic follows it.
-python3 - "$tmp/network.json" "$id_a" "$id_b" <<'PY'
-import json,sys
-p=sys.argv[1]; x=json.load(open(p)); x['policies']=[{'name':'deny-http','source':'workloads','source_endpoint_id':sys.argv[2],'destination':'workloads','destination_endpoint_id':sys.argv[3],'protocol':'tcp','ports':[18080],'action':'deny'}]; json.dump(x,open(p,'w'))
-PY
-"${admin[@]}" -fsS -D "$headers" -o /dev/null -H "If-Match: $rev" -H 'Content-Type: application/json' -d @"$tmp/network.json" "https://198.18.77.254:18787/v1/networks"
-rev="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | tail -1)"
-wait_applied a; wait_applied b
-for _ in $(seq 1 30); do if ! nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then break; fi; sleep .1; done
-if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then echo "propagated deny still allowed HTTP" >&2; exit 1; fi
+desired_revisions() {
+  local previous="${1:-0 0}" status_a status_b
+  status_a="$(status_json a)" || return 1
+  status_b="$(status_json b)" || return 1
+  python3 - "$previous" "$status_a" "$status_b" <<'PY'
+import json
+import sys
 
-python3 - "$tmp/network.json" "$id_a" "$id_b" <<'PY'
-import json,sys
-p=sys.argv[1]; x=json.load(open(p)); x['policies']=[{'name':'allow-http','source':'workloads','source_endpoint_id':sys.argv[2],'destination':'workloads','destination_endpoint_id':sys.argv[3],'protocol':'tcp','ports':[18080],'action':'allow'}]; json.dump(x,open(p,'w'))
+previous = list(map(int, sys.argv[1].split()))
+statuses = list(map(json.loads, sys.argv[2:4]))
+revisions = [status["desiredRevision"] for status in statuses]
+if any(status["publicationPending"] for status in statuses) or any(
+    current <= old for current, old in zip(revisions, previous)
+):
+    sys.exit(1)
+print(*revisions)
 PY
-"${admin[@]}" -fsS -D "$headers" -o /dev/null -H "If-Match: $rev" -H 'Content-Type: application/json' -d @"$tmp/network.json" "https://198.18.77.254:18787/v1/networks"
-rev="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | tail -1)"
-wait_applied a; wait_applied b
-nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null
+}
+
+publish_policy() {
+  local action="$1" previous_etag="$rev" previous_revisions
+  local -n published_revisions="$2"
+  previous_revisions="$(desired_revisions)"
+  python3 - "$tmp/network.json" "$action" <<'PY'
+import json
+import sys
+
+path, action = sys.argv[1:3]
+with open(path) as source:
+    config = json.load(source)
+policy = config["policies"][0]
+policy.update(name=f"{action}-http", action=action)
+config["policies"] = [policy]
+with open(path, "w") as target:
+    json.dump(config, target)
+PY
+  "${admin[@]}" -fsS --max-time 5 -D "$headers" -o /dev/null -H "If-Match: $rev" -H 'Content-Type: application/json' -d @"$tmp/network.json" "https://198.18.77.254:18787/v1/networks"
+  rev="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | tail -1)"
+  [[ -n "$rev" && "$rev" != "$previous_etag" ]] || { echo "policy update did not return a new ETag" >&2; return 1; }
+  # The ETag versions the network config. Each node gets its own authority revision.
+  for _ in $(seq 1 100); do
+    if published_revisions="$(desired_revisions "$previous_revisions" 2>/dev/null)"; then return; fi
+    sleep .2
+  done
+  echo "Both authority revisions did not advance past $previous_revisions for $action policy (ETag $rev)" >&2
+  status_json a >&2 || true
+  status_json b >&2 || true
+  return 1
+}
+
+expect_http_denied() {
+  local direction="$1" worker="$2" namespace="$3" address="$4" result=0
+  nsrun "$worker" ip netns exec "$namespace" curl -sS --max-time 2 "http://$address:18080/" >/dev/null 2>&1 || result=$?
+  case "$result" in
+    7|28) return 0 ;; # Connection failed or timed out.
+    0) echo "revisions (A, B) $expected_revisions unexpectedly allowed HTTP $direction" >&2 ;;
+    *) echo "revisions (A, B) $expected_revisions HTTP probe $direction failed with exit $result" >&2 ;;
+  esac
+  return 1
+}
+
+# Verify each directional policy after both agents acknowledge that revision.
+for round in 1 2 3; do
+  for action in deny allow; do
+    publish_policy "$action" expected_revisions
+    wait_revision "$expected_revisions"
+    nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_a:18080/" >/dev/null
+    nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null
+    if [[ "$action" == deny ]]; then
+      expect_http_denied A-to-B "$worker_a" "$epns_a" "$addr_b"
+      expect_http_denied B-to-A "$worker_b" "$epns_b" "$addr_a"
+      if [[ "$round" == 2 ]]; then
+        kill -KILL "$agent_b"
+        wait "$agent_b" 2>/dev/null || true
+        agent_b=""
+        # Require a report newer than the SIGKILL so B's old report cannot pass.
+        stopped_at="$(date +%s)"
+        start_agent b "$worker_b" "$tmp/b.wg.key" 172.31.0.2 51821 agent_b
+        wait_revision "$expected_revisions" "$stopped_at"
+        nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_a:18080/" >/dev/null
+        nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null
+        expect_http_denied A-to-B "$worker_a" "$epns_a" "$addr_b"
+        expect_http_denied B-to-A "$worker_b" "$epns_b" "$addr_a"
+        echo "Agent B restarted and both agents acknowledged deny revisions (A, B): $expected_revisions"
+      fi
+    else
+      nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null
+      expect_http_denied B-to-A "$worker_b" "$epns_b" "$addr_a"
+    fi
+    echo "Both agents applied $action revisions (A, B): $expected_revisions and enforced the expected HTTP policy"
+  done
+done
 
 # Block the WireGuard underlay and verify the agent reports degradation without
 # opening a plaintext path. Restore UDP and require status plus encrypted traffic
@@ -429,5 +536,4 @@ for _ in $(seq 1 80); do
 done
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then echo "revoked agent remained able to pass traffic" >&2; exit 1; fi
 
-kill "$http_pid" 2>/dev/null || true
 echo "remote agent emulation passed (initial apply, cross-host HTTP, policy propagation, tunnel loss and recovery, controller outage, SIGKILL/restart from accepted state without stale gate reopen, fresh-authority recovery, agent expiry/recovery, credential revocation)"
