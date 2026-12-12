@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Guest-side Ubuntu and management-channel acceptance invoked over SSH.
+# Guest-side Linux and management-channel acceptance invoked over SSH.
 set -euo pipefail
 
 if [[ ${1:-} == endpoint-ns ]]; then
@@ -32,8 +32,8 @@ if [[ -n $acceptance_mode ]]; then
   case "$acceptance_mode" in
     recovery-acceptance) ;;
     local-acceptance)
-      [[ $expected_id:$expected_version == ubuntu:24.04 ]] || {
-        echo "local-acceptance is supported only on Ubuntu 24.04 guest A" >&2
+      [[ $expected_id:$expected_version == ubuntu:24.04 || $expected_id:$expected_version == debian:13 ]] || {
+        echo "local-acceptance requires an accepted SO_PEERPIDFD-capable guest A" >&2
         exit 2
       }
       ;;
@@ -83,6 +83,12 @@ case "$expected_id:$expected_version" in
       exit 1
     }
     ;;
+  debian:13)
+    printf '%s\n' "$peer_pidfd_line" | grep -Fq '[ok] SO_PEERPIDFD:' || {
+      echo "Debian 13 guest kernel lacks SO_PEERPIDFD: $peer_pidfd_line" >&2
+      exit 1
+    }
+    ;;
 esac
 printf 'KERNEL_CAPABILITY name=%s %s\n' "$name" "$peer_pidfd_line"
 if [[ -n $acceptance_mode ]]; then
@@ -97,7 +103,7 @@ if [[ -n $acceptance_mode ]]; then
   }
   if [[ $acceptance_mode == local-acceptance ]]; then
     [[ -x $acceptance_dir/privileged_helper.sh && -r $acceptance_dir/helper_workload.py ]] || {
-      echo "Linux 6.8 helper acceptance artifacts are missing or not executable" >&2
+      echo "capable-kernel helper acceptance artifacts are missing or not executable" >&2
       exit 1
     }
   fi

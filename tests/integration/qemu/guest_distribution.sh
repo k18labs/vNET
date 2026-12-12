@@ -26,6 +26,14 @@ vnet_qemu_guest_config() {
       VNET_QEMU_KERNEL_PATTERN='vmlinuz-*-amd64'
       VNET_QEMU_DEFAULT_MIRROR=http://deb.debian.org/debian
       ;;
+    debian-13)
+      VNET_QEMU_GUEST_SUITE=trixie
+      VNET_QEMU_EXPECTED_ID=debian
+      VNET_QEMU_EXPECTED_VERSION_ID=13
+      VNET_QEMU_KERNEL_PACKAGE=linux-image-amd64
+      VNET_QEMU_KERNEL_PATTERN='vmlinuz-*-amd64'
+      VNET_QEMU_DEFAULT_MIRROR=http://deb.debian.org/debian
+      ;;
     *)
       echo "unsupported QEMU guest distribution: ${1:-<empty>}" >&2
       return 2

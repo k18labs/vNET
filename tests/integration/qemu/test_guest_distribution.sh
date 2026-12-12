@@ -26,6 +26,13 @@ vnet_qemu_guest_config debian-12
 [[ $VNET_QEMU_KERNEL_PACKAGE == linux-image-amd64 ]]
 [[ $VNET_QEMU_KERNEL_PATTERN == 'vmlinuz-*-amd64' ]]
 
+vnet_qemu_guest_config debian-13
+[[ $VNET_QEMU_GUEST_SUITE == trixie ]]
+[[ $VNET_QEMU_EXPECTED_ID == debian ]]
+[[ $VNET_QEMU_EXPECTED_VERSION_ID == 13 ]]
+[[ $VNET_QEMU_KERNEL_PACKAGE == linux-image-amd64 ]]
+[[ $VNET_QEMU_KERNEL_PATTERN == 'vmlinuz-*-amd64' ]]
+
 if vnet_qemu_guest_config unsupported; then
   echo "unsupported distribution unexpectedly accepted" >&2
   exit 1

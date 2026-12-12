@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Prove local helper and cross-process DNS on an Ubuntu 24.04 QEMU guest running Linux 6.8, and prove namespace/veth crash recovery across the Debian 12, Ubuntu 22.04, and Ubuntu 24.04 guest kernels for IPv4 and IPv6.
+**Goal:** Prove local helper and cross-process DNS on SO_PEERPIDFD-capable QEMU guests, and prove namespace/veth crash recovery across supported Debian and Ubuntu guest kernels for IPv4 and IPv6.
 
 **Architecture:** Extend the existing two-guest QEMU acceptance. Build the dataplane test harness in each matrix job, pass its exact path to the runner, and stage it in a root-owned guest directory. Run capability-independent namespace/veth recovery tests in every guest A; keep packaged-helper and cross-process DNS tests restricted to Ubuntu 24.04/IPv4.
 
@@ -73,3 +73,10 @@
 - [x] Add a recovery-only guest mode for the two namespace-placeholder tests and staged-veth recovery test; do not invoke helper or DNS-owner tests in this mode.
 - [x] Keep the Ubuntu 24.04/IPv4 capability-dependent helper/DNS acceptance intact.
 - [x] Run the full six-job GitHub Actions matrix, record kernel and filter outcomes, and update the implementation status. Push run [48949479827](https://github.com/k18labs/vNET/actions/runs/48949479827) and PR run [48949485008](https://github.com/k18labs/vNET/actions/runs/48949485008) passed. Recovery-only mode passed on all six guests (Linux 5.15.0-25, 6.1.0-50, and 6.8.0-31); Ubuntu 24.04/IPv4 additionally passed the privileged helper and cross-process DNS lifecycle cases.
+
+### Task 4: Add Debian 13/Linux 6.12 kernel acceptance
+
+- [x] Add Debian 13/Trixie to the guest selector and IPv4/IPv6 QEMU matrix.
+- [x] Require capability-independent crash recovery on both Debian 13 family entries; require `SO_PEERPIDFD` and run packaged helper/DNS-owner acceptance on Debian 13 IPv4.
+- [ ] Validate shell, YAML and distribution mapping locally, then run the full hosted CI matrix and record the observed Debian 13 kernel/tool versions. Local shell/YAML/mapping validation and complete Debian 13 IPv4 QEMU acceptance passed on Linux `6.12.117+deb13-amd64`; hosted matrix is pending. Hosted push/PR runs for commit `13511699` had a shared Ubuntu 22.04/IPv4 suspend failure under concurrent matrix load; the same Jammy fixture passed locally, and this matrix now limits each workflow to three concurrent QEMU jobs.
+- [ ] Update the compatibility evidence and push the completed matrix expansion.

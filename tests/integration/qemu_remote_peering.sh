@@ -45,7 +45,7 @@ dataplane_test_bin=${VNET_QEMU_DATAPLANE_TEST_BIN:-}
   exit 2
 }
 guest_a_check_args=(recovery-acceptance)
-if [[ $guest_distribution == ubuntu-24.04 && $workload_family == 4 ]]; then
+if [[ ( $guest_distribution == ubuntu-24.04 || $guest_distribution == debian-13 ) && $workload_family == 4 ]]; then
   guest_a_check_args=(local-acceptance)
 fi
 echo "QEMU_WORKLOAD_FAMILY: IPv$workload_family"

@@ -166,9 +166,10 @@ jobs:
     timeout-minutes: 25
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         family: [4, 6]
-        guest_distribution: [ubuntu-22.04, ubuntu-24.04, debian-12]
+        guest_distribution: [ubuntu-22.04, ubuntu-24.04, debian-12, debian-13]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -219,8 +220,8 @@ jobs:
           print("validated crash-recovery filters:")
           print(*sorted(required), sep="\n")
           PY
-      - name: Validate Linux 6.8 capability acceptance test filters
-        if: matrix.guest_distribution == 'ubuntu-24.04' && matrix.family == 4
+      - name: Validate SO_PEERPIDFD capability acceptance test filters
+        if: (matrix.guest_distribution == 'ubuntu-24.04' || matrix.guest_distribution == 'debian-13') && matrix.family == 4
         run: |
           python3 - <<'PY'
           import os
@@ -234,7 +235,7 @@ jobs:
           missing = sorted(required - available)
           if missing:
               sys.exit(f"dataplane test binary is missing required kernel acceptance filters: {missing!r}")
-          print("validated Linux 6.8 capability acceptance filter:")
+          print("validated SO_PEERPIDFD-capable-kernel acceptance filter:")
           print("\n".join(sorted(required)))
           PY
       - name: Install QEMU and Linux networking tools
