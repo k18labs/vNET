@@ -67,6 +67,9 @@ cleanup() {
         while read -r namespace _; do
           if [[ "$namespace" == vnet-e-* ]]; then
             echo "--- endpoint firewall namespace $namespace ---" >&2
+            nsenter -t "$worker" -m -- ip netns exec "$namespace" ip -br addr >&2
+            nsenter -t "$worker" -m -- ip netns exec "$namespace" ip route >&2
+            nsenter -t "$worker" -m -- ip netns exec "$namespace" ss -lntp >&2
             nsenter -t "$worker" -m -- ip netns exec "$namespace" nft list table inet vnet >&2
           fi
           [[ "$namespace" == vnet-r-* ]] || continue

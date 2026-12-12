@@ -1711,10 +1711,23 @@ impl Store {
         let Some((Some(revision), dirty, old_grant)) = current else {
             return Err(StoreError::NotFound(report.network.clone()));
         };
-        if dirty != 0 || revision != report.observed_revision || report.grant_id < old_grant {
-            return Err(StoreError::Stored(
-                "obsolete or dirty authority status report".into(),
-            ));
+        if dirty != 0 {
+            return Err(StoreError::Stored(format!(
+                "authority status rejected while {}/{} assignment is dirty",
+                report.node, report.network
+            )));
+        }
+        if revision != report.observed_revision {
+            return Err(StoreError::Stored(format!(
+                "authority status revision {} is stale for {}/{} current revision {}",
+                report.observed_revision, report.node, report.network, revision
+            )));
+        }
+        if report.grant_id < old_grant {
+            return Err(StoreError::Stored(format!(
+                "authority status grant {} is older than {}/{} accepted grant {}",
+                report.grant_id, report.node, report.network, old_grant
+            )));
         }
         let prior: Option<(i64,i64)> = tx.query_row("SELECT grant_id,report_sequence FROM authority_status WHERE node=?1 AND network=?2", params![report.node,report.network], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
         if prior.is_some_and(|(grant, sequence)| {
