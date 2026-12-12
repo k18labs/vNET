@@ -977,6 +977,7 @@ ssh_guest "$ssh_port_a" 'journalctl -b --no-pager -n 35 -u vnet-suspend-guard.se
 $wake_complete || {
   ssh_guest "$ssh_port_a" 'systemctl show --property=ActiveState,Result,ExecMainCode,ExecMainStatus vnet-agent.service;
     journalctl -b --no-pager -n 50 -u vnet-agent.service' >"$tmp/guest-a.suspend.ssh.log" 2>&1 || true
+  cat "$tmp/guest-a.suspend.ssh.log" >&2
   echo "peer A did not complete deep suspend and restart the agent through the sleep guard" >&2; exit 1
 }
 [[ $(ssh_guest "$ssh_port_a" cat /proc/sys/kernel/random/boot_id) == "$boot_a" ]]
