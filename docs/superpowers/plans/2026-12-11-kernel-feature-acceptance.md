@@ -86,4 +86,4 @@
 - [x] Add `linux_backend_repairs_a_partial_endpoint_link_after_restart` to the exact recovery-filter preflight and guest execution loop.
 - [x] Validate the guest script with Git Bash, parse the workflow YAML, and run `git diff --check`.
 - [x] Run all four exact namespace/veth recovery filters in privileged Docker on WSL2 Linux `6.18.58.1` (iproute2 `6.1.0`, nftables `1.0.9`); each passed.
-- [ ] Run the hosted QEMU matrix on the follow-up commit and record its outcome.
+- [x] Run the hosted QEMU matrix on the follow-up commit and record its outcome. Run [48964572518](https://github.com/k18labs/vNET/actions/runs/48964572518) passed all jobs on attempt 2. The only attempt-1 failure was Ubuntu 24.04/IPv6: its guest completed the recovery filters and peering setup, then failed to return from QEMU RTC suspend. The isolated retry completed IPv6 systemd suspend fencing, reboot fencing, and encrypted recovery; the Ubuntu 24.04/IPv6 job passed. All four recovery filters were included in the matrix preflight and guest run.
