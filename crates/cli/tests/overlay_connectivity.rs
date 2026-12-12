@@ -4,7 +4,7 @@ use std::{
     fs::{self, DirBuilder, OpenOptions, Permissions},
     io::Write,
     net::UdpSocket,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
@@ -1186,6 +1186,76 @@ fn legacy_cleanup_receipt_rejects_malformed_or_foreign_entries_before_revocation
                     .is_empty()
             );
         }
+    });
+}
+
+#[test]
+#[ignore = "requires root, iproute2 and WireGuard"]
+fn legacy_cleanup_receipt_rejects_namespace_mismatch_before_revocation() {
+    with_orphan_routes("namespace-receipt", |router, interface, mut command| {
+        let prefix = "10.254.3.0/24";
+        let peer = generate_key().public_key();
+        router.exec(
+            "wg",
+            &[
+                "set",
+                interface,
+                "peer",
+                peer.as_str(),
+                "allowed-ips",
+                prefix,
+            ],
+        );
+        router.exec(
+            "ip",
+            &["route", "add", prefix, "dev", interface, "proto", "boot"],
+        );
+        let context = OverlayContext::new(
+            InterfaceName::new(interface).unwrap(),
+            Some(NamespaceName::new(&router.0).unwrap()),
+            254,
+        )
+        .with_socket_namespace(vnet_overlay::SocketNamespace::Root)
+        .with_owner(vnet_overlay::NodeIdentity::new("local").unwrap());
+        let mut backend = LinuxBackend::new();
+        let claims = backend.inspect(&context).unwrap().routes;
+        assert_eq!(claims.len(), 1);
+        backend.retain_legacy_routes(&context, &claims).unwrap();
+
+        let foreign = RouterNamespace::new(&format!(
+            "overlay-namespace-receipt-foreign-{}",
+            std::process::id()
+        ));
+        let foreign_ns = fs::metadata(Path::new("/run/netns").join(&foreign.0)).unwrap();
+        let path =
+            Path::new("/run/vnet-overlay-owners").join(format!("ns-{}.membership", router.0));
+        let mut receipt: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        receipt["target"] = format!("{}:{}", foreign_ns.dev(), foreign_ns.ino()).into();
+        fs::write(&path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+
+        let verify_error = match backend.inspect(&context) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("a receipt for another network namespace was accepted"),
+        };
+        assert!(
+            verify_error.contains("interface ownership or socket namespace mismatch"),
+            "unexpected ownership verification error: {verify_error}"
+        );
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        assert_overlay_error(output, "ReconcileFailed");
+        assert_eq!(
+            router.exec("wg", &["show", interface, "peers"]).trim(),
+            peer.as_str(),
+            "namespace mismatch must not revoke the peer"
+        );
+        assert!(
+            !router
+                .exec("ip", &["route", "show", "exact", prefix])
+                .is_empty(),
+            "namespace mismatch must not remove the pending route"
+        );
     });
 }
 

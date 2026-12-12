@@ -43,12 +43,12 @@
 
 **Interfaces:** Preserve `inspect_routes(text, context, default, owners, state)` and `ObservedRoute` public shape.
 
-- [ ] Add a regression with a legacy metric-zero direct route plus a same destination/table/device/protocol candidate whose TOS differs; assert `ambiguous_routes` contains the managed legacy route and reconcile does no mutation.
-- [ ] Add a nexthop candidate regression matching Linux `ip route del` wildcard-metric selector behavior.
-- [ ] Run the focused Rust test and confirm it fails for the expected missing ambiguity.
-- [ ] Change inspection to build a broad candidate set for legacy IPv4 wildcard-metric matching before tagged-route TOS/nexthop qualifier filtering.
-- [ ] Run focused unit and privileged namespace tests; verify competing routes remain untouched.
-- [ ] Commit as `fix(overlay): reject broad legacy IPv4 delete ambiguity`.
+- [x] Add a regression with a legacy metric-zero direct route plus a same destination/table/device/protocol candidate whose TOS differs; assert `ambiguous_routes` contains the managed legacy route and reconcile does no mutation.
+- [x] Add a nexthop candidate regression matching Linux `ip route del` wildcard-metric selector behavior.
+- [x] Run the focused Rust test and confirm it fails for the expected missing ambiguity.
+- [x] Change inspection to build a broad candidate set for legacy IPv4 wildcard-metric matching before tagged-route TOS/nexthop qualifier filtering.
+- [x] Run focused unit and privileged namespace tests; verify competing routes remain untouched.
+- [x] Commit as `fix(overlay): reject broad legacy IPv4 delete ambiguity`.
 
 ## Task 2: Preserve legacy route cleanup ownership across retries
 
@@ -61,17 +61,17 @@
 
 **Interfaces:** Extend the private versioned ownership JSON record with pending cleanup route identities. Do not change the public `Backend` trait unless tests demonstrate no safe private implementation.
 
-- [ ] Add a mock regression: revoke a peer, encounter a protected-route conflict, then retry after removing the conflict and verify the owned legacy route is removed.
-- [ ] Run the regression and confirm it fails because route ownership is lost after peer removal.
-- [ ] Persist verified stale legacy route identities before peer removal; bind entries to the current ownership receipt and namespace/interface identity.
-- [ ] On inspection/retry, use saved entries only as candidate ownership evidence, then refresh full route state and deletion-selector ambiguity immediately before removal.
-- [ ] Remove entries only after successful cleanup or confirmed route absence; reject malformed records without mutation.
-- [ ] Add a privileged namespace test for peer revocation, conflict, retry cleanup, and preservation of a route modified between attempts.
-- [ ] Run focused unit and privileged namespace tests, then the overlay package and integration checks.
-- [ ] Commit as `fix(overlay): retain cleanup ownership across retries`.
+- [x] Add a mock regression: revoke a peer, encounter a protected-route conflict, then retry after removing the conflict and verify the owned legacy route is removed.
+- [x] Run the regression and confirm it fails because route ownership is lost after peer removal.
+- [x] Persist verified stale legacy route identities before peer removal; bind entries to the current ownership receipt and namespace/interface identity.
+- [x] On inspection/retry, use saved entries only as candidate ownership evidence, then refresh full route state and deletion-selector ambiguity immediately before removal.
+- [x] Remove entries only after successful cleanup or confirmed route absence; reject malformed records without mutation.
+- [x] Add a privileged namespace test for peer revocation, conflict, retry cleanup, preservation of a route modified between attempts, and rejection of a namespace-mismatched receipt before mutation.
+- [x] Run focused unit and privileged namespace tests, then the overlay package and integration checks. The new namespace-mismatch regression failed in a negative control with the target-namespace check removed and passed with the check restored in privileged Debian 12 Docker on WSL2.
+- [x] Commit as `fix(overlay): retain cleanup ownership across retries`.
 
 ## Completion
 
-- [ ] Review both commits against all Review Focus cases and `DESIGN.md` constraints.
-- [ ] Update the SDD ledger and implementation status.
+- [x] Review both commits against all Review Focus cases and `DESIGN.md` constraints; an independent read-only audit confirmed the route ambiguity and retry ownership fixes and identified the missing namespace-mismatch test added above.
+- [x] Update the SDD ledger and implementation status.
 - [ ] Push the feature branch and confirm hosted CI passes before proceeding to the next vNET milestone.
