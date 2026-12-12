@@ -224,7 +224,7 @@ domain = "production.vnet.internal"
 
 ```
 
-Gateway enablement and NAT configuration do not grant traffic permission. This example allows only the listed application flows plus necessary explicitly defined infrastructure traffic. Public exposure requires additional policy. Configuration must reject unknown security-sensitive fields, invalid CIDRs, missing references and ambiguous policies. Secrets must not be stored in ordinary TOML files. Add a schema version before stabilizing the format.
+Gateway enablement and NAT configuration do not grant traffic permission. This example allows only the listed application flows plus necessary explicitly defined infrastructure traffic. Public exposure requires additional policy. Configuration must reject unknown security-sensitive fields, invalid CIDRs, missing references and ambiguous policies. Secrets must not be stored in ordinary TOML files. TOML files carry schema version 1; unversioned files remain compatible as version 1.
 
 ## 10. Management API and state
 
@@ -262,7 +262,7 @@ Default deny; explicit deny takes precedence over allow. Match network identity,
 | IPAM conflict | Reject allocation; never silently reuse an active address |
 | Partial deployment | Report per-node status; isolate incomplete endpoints |
 
-A disconnected node cannot receive immediate revocation; bounded leases trade availability for revocation latency. Exact lease defaults require testing and operator input.
+A disconnected node cannot receive immediate revocation; bounded leases trade availability for revocation latency. The operator configures the controller lease duration from 1 to 86,400 seconds, and each agent enforces its configured maximum.
 
 ## 12. Repository layout
 
@@ -368,7 +368,9 @@ vNET should remain independently deployable. Future integration with k18, relay 
 
 **Resolved kernel compatibility policy:** Linux 5.15 is the tested baseline for core Linux networking, IPv4/IPv6 peering, policy enforcement, namespace/veth/firewall recovery, and systemd suspend/reboot fencing. The CI-tested distribution matrix is Ubuntu 22.04/Linux 5.15, Debian 12/Linux 6.1, Ubuntu 24.04/Linux 6.8, and Debian 13/Linux 6.12. This is a tested matrix, not a claim that every kernel newer than 5.15 or every derivative distribution is compatible. Cross-process DNS ownership updates and the privileged local helper additionally require runtime `SO_PEERPIDFD` (upstream Linux 6.5 or a compatible backport); those paths fail closed when the capability is absent. The capability-dependent acceptance currently passes on Ubuntu 24.04/Linux 6.8 and Debian 13/Linux 6.12. See [implementation evidence](docs/IMPLEMENTATION_STATUS.md#linux-kernel-and-distribution-evidence).
 
-Remaining decisions include IPv6 release scope, controller HA strategy, gateway TLS ownership, endpoint identity model, enrollment mechanism, policy lease duration, API authentication, DNS suffix and performance test hardware. Debian 12-native package CI checks glibc symbol requirements and warning-free startup for all four binaries. Ubuntu-built QEMU test executables still emit a glibc weak-version warning for optional pidfd symbols on Debian 12 and Jammy; portability to distributions with older glibc remains unverified. Decide whether TOML remains the only configuration format. Validate overlapping network isolation before promising it in a stable release.
+Resolved decisions: IPv6 is implemented for the tested Linux local dataplane, peering, gateway and libvirt paths; Docker Engine networking remains IPv4-only and explicitly rejects dual-stack. Gateway TLS termination remains outside vNET; the gateway handles L4 TCP/UDP DNAT. Endpoint identity uses persistent opaque endpoint IDs, with same-name replacement creating a new ID. Enrollment uses expiring, one-time, network-scoped tokens. Remote policy leases are operator-configured, bounded to 1–86,400 seconds, and capped by the agent's configured maximum. API authorization uses scoped admin bearer credentials, with mTLS for remote administration and certificate-fingerprint-bound agent identities. Each network requires its own DNS suffix. TOML is the only declarative configuration format; schema version 1 is explicit and unversioned files remain compatible as version 1.
+
+Controller HA remains deferred to v1.0; no multi-controller consensus strategy has been selected. Performance reference hardware and dedicated native-host measurements remain open, and physical two-host operation remains unverified. Debian 12-native package CI checks glibc symbol requirements and warning-free startup for all four production binaries. Ubuntu-built QEMU test executables still emit a glibc weak-version warning for optional pidfd symbols on Debian 12 and Jammy; test-binary portability to distributions with older glibc remains unverified. Linux compatibility is limited to the tested matrix in [implementation status](docs/IMPLEMENTATION_STATUS.md#linux-kernel-and-distribution-evidence); it is not a blanket promise for every derivative or intermediate kernel. Baseline overlapping-network isolation has local acceptance; direct cross-network peering deliberately rejects overlapping subnet prefixes.
 
 ## 19. Project description
 

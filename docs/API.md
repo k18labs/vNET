@@ -134,7 +134,7 @@ ports = [5432]
 action = "allow"
 ```
 
-The IDs narrow their corresponding subnet selectors independently. If a selected endpoint is removed, its rule matches no endpoint; recreating the same display name gets a new ID and does not inherit the old permission. Reapply the desired network document with the new ID to authorize the replacement. An ID that resolves to an endpoint outside its configured subnet causes reconciliation to fail closed. Cross-network `peering_policies` remain subnet-scoped.
+The IDs narrow their corresponding subnet selectors independently. If a selected endpoint is removed, its rule matches no endpoint; recreating the same display name gets a new ID and does not inherit the old permission. Reapply the desired network document with the new ID to authorize the replacement. An ID that resolves to an endpoint outside its configured subnet causes reconciliation to fail closed. Cross-network peering policies can select whole subnets or narrow either side to a persistent endpoint ID. Endpoint inventory shared with direct peers is limited to endpoint ID, subnet, and IP address, and traffic still requires matching policy on both sides.
 
 ## Routes
 
