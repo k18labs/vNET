@@ -817,6 +817,16 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
+        let prior_config: Option<NetworkConfig> = if old.is_some() {
+            let prior_raw: String = tx.query_row(
+                "SELECT config FROM networks WHERE name=?1",
+                [&config.network.name],
+                |r| r.get(0),
+            )?;
+            Some(serde_json::from_str(&prior_raw).map_err(|e| StoreError::Stored(e.to_string()))?)
+        } else {
+            None
+        };
         if let Some(current) = old {
             match expected_revision {
                 Some(expected) if expected != current => {
@@ -841,13 +851,7 @@ impl Store {
             });
         }
         if old.is_some() {
-            let prior_raw: String = tx.query_row(
-                "SELECT config FROM networks WHERE name=?1",
-                [&config.network.name],
-                |r| r.get(0),
-            )?;
-            let prior: NetworkConfig =
-                serde_json::from_str(&prior_raw).map_err(|e| StoreError::Stored(e.to_string()))?;
+            let prior = prior_config.as_ref().expect("existing network has config");
             let mut pool_stmt =
                 tx.prepare("SELECT subnet,family FROM docker_ipam_pools WHERE network=?1")?;
             let pools = pool_stmt.query_map([&config.network.name], |r| {
@@ -903,7 +907,7 @@ impl Store {
                 }
             }
         }
-        ensure_network_peer_prefixes(&tx, &config.network.name, config)?;
+        ensure_network_peer_prefixes(&tx, &config.network.name, config, prior_config.as_ref())?;
         if old.is_none() {
             // A reused name starts a new incarnation at revision one.
             tx.execute(
@@ -1836,9 +1840,14 @@ impl Store {
         }) {
             return Err(StoreError::PeerPrefixOverlap);
         }
-        validate_peer_policy_subnets(&tx, &local, &remote)?;
-        validate_peer_policy_subnets(&tx, &remote, &local)?;
         let (a, b, local_is_a) = ordered_pair(network, peer);
+        let peering_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM network_peerings WHERE network_a=?1 AND network_b=?2)",
+            params![a, b],
+            |row| row.get(0),
+        )?;
+        validate_peer_policy_subnets(&tx, &local, &remote, None, peering_exists)?;
+        validate_peer_policy_subnets(&tx, &remote, &local, None, peering_exists)?;
         tx.execute(
             "INSERT INTO network_peerings(network_a,network_b,approved_a,approved_b) VALUES(?1,?2,?3,?4) ON CONFLICT(network_a,network_b) DO UPDATE SET approved_a=CASE WHEN ?5 THEN 1 ELSE network_peerings.approved_a END, approved_b=CASE WHEN ?5 THEN network_peerings.approved_b ELSE 1 END",
             params![a, b, local_is_a, !local_is_a, local_is_a],
@@ -3621,6 +3630,7 @@ fn ensure_network_peer_prefixes(
     tx: &rusqlite::Transaction<'_>,
     network: &str,
     config: &NetworkConfig,
+    prior_config: Option<&NetworkConfig>,
 ) -> Result<(), StoreError> {
     let mut stmt = tx.prepare(
         "SELECT CASE WHEN network_a=?1 THEN network_b ELSE network_a END FROM network_peerings WHERE network_a=?1 OR network_b=?1",
@@ -3639,7 +3649,7 @@ fn ensure_network_peer_prefixes(
         }) {
             return Err(StoreError::PeerPrefixOverlap);
         }
-        validate_peer_policy_subnets(tx, config, &other)?;
+        validate_peer_policy_subnets(tx, config, &other, prior_config, true)?;
     }
     Ok(())
 }
@@ -3648,6 +3658,8 @@ fn validate_peer_policy_subnets(
     tx: &Transaction<'_>,
     local: &NetworkConfig,
     peer: &NetworkConfig,
+    prior_config: Option<&NetworkConfig>,
+    allow_existing_missing: bool,
 ) -> Result<(), StoreError> {
     for policy in &local.peering_policies {
         let local_side = local.network.name.as_str();
@@ -3695,6 +3707,21 @@ fn validate_peer_policy_subnets(
                     )
                     .optional()?;
                 let Some(endpoint_subnet) = endpoint_subnet else {
+                    let unchanged_selector = allow_existing_missing
+                        && prior_config.is_some_and(|prior| {
+                            prior.peering_policies.iter().any(|old| {
+                                old.name == policy.name
+                                    && old.source_network == policy.source_network
+                                    && old.source_subnet == policy.source_subnet
+                                    && old.source_endpoint_id == policy.source_endpoint_id
+                                    && old.destination_network == policy.destination_network
+                                    && old.destination_subnet == policy.destination_subnet
+                                    && old.destination_endpoint_id == policy.destination_endpoint_id
+                            })
+                        });
+                    if unchanged_selector {
+                        continue;
+                    }
                     return Err(StoreError::PeerEndpointNotFound {
                         network: local.network.name.clone(),
                         peer: network.to_owned(),
@@ -5115,6 +5142,54 @@ mod tests {
 
         production.peering_policies[0].destination_endpoint_id = Some(endpoint.id);
         assert!(store.apply_if_revision(&production, Some(3)).is_ok());
+    }
+
+    #[test]
+    fn unchanged_stale_peering_selector_does_not_block_config_updates() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .apply(&second_config(
+                "analytics",
+                "10.200.0.0/16",
+                "10.200.1.0/24",
+            ))
+            .unwrap();
+        let endpoint = store
+            .create_endpoint("analytics", "frontend", "db")
+            .unwrap();
+        let local_endpoint = store
+            .create_endpoint("production", "frontend", "web")
+            .unwrap();
+        let mut production = config();
+        production.peering_policies = vec![vnet_core::PeeringPolicySpec {
+            name: "frontend-to-database".into(),
+            source_network: "production".into(),
+            source_subnet: "frontend".into(),
+            source_endpoint_id: Some(local_endpoint.id),
+            destination_network: "analytics".into(),
+            destination_subnet: "frontend".into(),
+            destination_endpoint_id: Some(endpoint.id),
+            protocol: vnet_core::Protocol::Tcp,
+            ports: vec![5432],
+            action: vnet_core::PolicyAction::Allow,
+        }];
+        store.apply(&production).unwrap();
+        store
+            .approve_network_peering("production", "analytics")
+            .unwrap();
+
+        store.remove_endpoint("analytics", "db").unwrap();
+        let (revision, mut updated) = store.get_network("production").unwrap();
+        updated.peering_policies[0].ports.push(5433);
+        assert!(store.apply_if_revision(&updated, Some(revision)).is_ok());
+
+        let (revision, mut changed_selector) = store.get_network("production").unwrap();
+        changed_selector.peering_policies[0].destination_endpoint_id = Some("f".repeat(32));
+        assert!(matches!(
+            store.apply_if_revision(&changed_selector, Some(revision)),
+            Err(StoreError::PeerEndpointNotFound { .. })
+        ));
     }
 
     #[test]
