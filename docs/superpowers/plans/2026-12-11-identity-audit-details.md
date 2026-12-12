@@ -40,6 +40,13 @@ Make durable management audit rows identify identity and membership operations a
 
 ## Known limits
 
-- This does not add per-packet decision logging, local CLI identity mutation auditing, or tamper-evident/WORM storage.
+- This does not add per-packet decision logging, auditing for identity mutations outside the local CLI endpoint command, or tamper-evident/WORM storage.
 - Identity state and controller audit rows live in separate SQLite stores; the audit is a durable record of the authenticated operation intent and HTTP result, not a cross-database atomic commit.
 - The full workspace test command is not clean when run from this WSL `/mnt/c` worktree: two existing helper run tests fail with `ENOTDIR`, and one unrelated test is ignored. The initial attempt also exhausted `/tmp`; the retry with debug info and incremental compilation disabled got past that and passed all hosted equivalents.
+
+## Local CLI identity endpoint audit extension
+
+- `vnet identity endpoint` now records a durable local audit attempt with the typed `membership.endpoint.set` action, validated identity, and optional explicit network before entering the existing publication-locked mutation path.
+- The configured endpoint address remains outside the audit target/context. Accepted and rejected results are completed with the standard local outcome; a crash leaves an unfinished attempt.
+- Existing modern audit tables are rebuilt only when their operation constraint lacks `identity.endpoint.set`; rows and deleted-ID AUTOINCREMENT watermark are preserved.
+- Focused controller migration/privacy test and CLI compile passed in WSL. Windows-target Rust test invocation is unavailable in this environment because the MinGW GCC runtime libraries are missing.

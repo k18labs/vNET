@@ -1447,6 +1447,67 @@ fn audit_local_mutation<T>(
     )
 }
 
+fn audit_local_identity_mutation<T>(
+    store: &Store,
+    identity: &str,
+    network: Option<&str>,
+    action: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let occurred_at = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_secs(),
+    )?;
+    let request_id = format!(
+        "cli-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_nanos()
+    );
+    let event = vnet_controller::LocalAuditEvent {
+        occurred_at,
+        request_id,
+        actor_uid: effective_uid(),
+        operation: vnet_controller::LocalAuditOperation::IdentityEndpointSet,
+        target: "identity/endpoint".into(),
+    };
+    let context = vnet_controller::IdentityAuditContext {
+        operation: vnet_controller::IdentityAuditOperation::MembershipEndpointSet,
+        network: network.map(str::to_owned),
+        identity: Some(identity.to_owned()),
+    };
+    let event_id = store.record_local_identity_audit_start(&event, &context)?;
+    let result = action();
+    let completed_at = i64::try_from(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("system clock is before the Unix epoch")?
+            .as_secs(),
+    )?;
+    let outcome = if result.is_ok() {
+        vnet_controller::LocalAuditOutcome::Accepted
+    } else {
+        vnet_controller::LocalAuditOutcome::Rejected
+    };
+    let completion = store
+        .complete_local_audit_event(event_id, completed_at, outcome, None)
+        .map_err(anyhow::Error::from);
+    match (result, completion) {
+        (Ok(value), Ok(())) => Ok(value),
+        (Ok(_), Err(error)) => Err(error.context(
+            "local identity mutation completed but its audit result could not be persisted",
+        )),
+        (Err(error), Ok(())) => Err(error),
+        (Err(error), Err(audit_error)) => Err(error.context(format!(
+            "the rejected identity mutation's audit result could not be persisted: {audit_error:#}"
+        ))),
+    }
+}
+
 fn audit_local_action<T>(
     store: &Store,
     operation: vnet_controller::LocalAuditOperation,
@@ -2127,20 +2188,22 @@ fn main() -> Result<ExitCode> {
                     identities.clone(),
                     cli.publication_lock_gid,
                 )?;
-                publisher.mutate_identity(
-                    &store,
-                    || match network.clone() {
-                        Some(network) => Ok(vec![network]),
-                        None => Ok(identities.membership_networks(&identity)?),
-                    },
-                    || {
-                        Ok(identities.set_membership_endpoint(
-                            network.as_deref(),
-                            &identity,
-                            address,
-                        )?)
-                    },
-                )?;
+                audit_local_identity_mutation(&store, &identity, network.as_deref(), || {
+                    publisher.mutate_identity(
+                        &store,
+                        || match network.clone() {
+                            Some(network) => Ok(vec![network]),
+                            None => Ok(identities.membership_networks(&identity)?),
+                        },
+                        || {
+                            Ok(identities.set_membership_endpoint(
+                                network.as_deref(),
+                                &identity,
+                                address,
+                            )?)
+                        },
+                    )
+                })?;
                 println!("updated WireGuard endpoint for {identity} to {address}");
             }
         },

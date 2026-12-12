@@ -308,6 +308,8 @@ pub enum LocalAuditOperation {
     NetworkReconcile,
     #[serde(rename = "overlay.reconcile")]
     OverlayReconcile,
+    #[serde(rename = "identity.endpoint.set")]
+    IdentityEndpointSet,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -413,7 +415,7 @@ const CREATE_AUDIT_EVENTS: &str = "CREATE TABLE audit_events(
     response_status INTEGER,
     source TEXT NOT NULL DEFAULT 'http' CHECK(source IN ('http','cli','helper')),
     actor_uid INTEGER CHECK(actor_uid BETWEEN 0 AND 4294967295),
-    operation TEXT CHECK(operation IN ('network.apply','network.delete','endpoint.create','endpoint.delete','endpoint.cleanup','network.reconcile','overlay.reconcile')),
+    operation TEXT CHECK(operation IN ('network.apply','network.delete','endpoint.create','endpoint.delete','endpoint.cleanup','network.reconcile','overlay.reconcile','identity.endpoint.set')),
     revision INTEGER CHECK(revision >= 0),
     outcome TEXT CHECK(outcome IN ('accepted','rejected','applied','failed')),
     identity_operation TEXT CHECK(identity_operation IN ('enrollment.issue','enrollment.consume','membership.endpoint.set','membership.key.rotate','membership.revoke','agent_credential.provision','agent_credential.replace','agent_credential.revoke','agent_endpoint.assignments.set')),
@@ -457,6 +459,36 @@ fn migrate_audit_events(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError
                 tx.execute_batch(&format!(
                     "ALTER TABLE audit_events ADD COLUMN {column} {declaration}"
                 ))?;
+            }
+        }
+        let schema: String = tx.query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='audit_events'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !schema.contains("identity.endpoint.set") {
+            let sequence: Option<i64> = tx
+                .query_row(
+                    "SELECT seq FROM sqlite_sequence WHERE name='audit_events'",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            tx.execute_batch("ALTER TABLE audit_events RENAME TO previous_audit_events")?;
+            tx.execute_batch(CREATE_AUDIT_EVENTS)?;
+            tx.execute_batch("INSERT INTO audit_events(id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status,source,actor_uid,operation,revision,outcome,identity_operation,identity_network,identity)
+                SELECT id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status,source,actor_uid,operation,revision,outcome,identity_operation,identity_network,identity FROM previous_audit_events;
+                DROP TABLE previous_audit_events;")?;
+            if let Some(sequence) = sequence
+                && tx.execute(
+                    "UPDATE sqlite_sequence SET seq=MAX(seq,?1) WHERE name='audit_events'",
+                    [sequence],
+                )? == 0
+            {
+                tx.execute(
+                    "INSERT INTO sqlite_sequence(name,seq) VALUES('audit_events',?1)",
+                    [sequence],
+                )?;
             }
         }
         return Ok(());
@@ -1276,6 +1308,36 @@ impl Store {
         self.record_unix_audit_start(event, AuditSource::Cli)
     }
 
+    /// Persist a local identity operation and its safe subject before mutation.
+    pub fn record_local_identity_audit_start(
+        &self,
+        event: &LocalAuditEvent,
+        context: &IdentityAuditContext,
+    ) -> Result<i64, StoreError> {
+        if event.operation != LocalAuditOperation::IdentityEndpointSet
+            || context.operation != IdentityAuditOperation::MembershipEndpointSet
+            || context.identity.is_none()
+            || context
+                .network
+                .as_deref()
+                .is_some_and(|network| vnet_core::validate_name(network).is_err())
+            || context.identity.as_deref().is_some_and(|identity| {
+                identity.is_empty()
+                    || identity.len() > 512
+                    || !identity.bytes().all(|byte| byte.is_ascii_graphic())
+            })
+        {
+            return Err(StoreError::Stored(
+                "invalid local identity audit context".into(),
+            ));
+        }
+        let (id, source, operation) =
+            self.record_unix_audit_start_inner(event, AuditSource::Cli, Some(context))?;
+        debug_assert_eq!(source, AuditSource::Cli);
+        debug_assert_eq!(operation, LocalAuditOperation::IdentityEndpointSet);
+        Ok(id)
+    }
+
     /// The helper must obtain actor_uid from its authenticated Unix peer.
     pub fn record_helper_audit_start(&self, event: &LocalAuditEvent) -> Result<i64, StoreError> {
         self.record_unix_audit_start(event, AuditSource::Helper)
@@ -1286,6 +1348,16 @@ impl Store {
         event: &LocalAuditEvent,
         source: AuditSource,
     ) -> Result<i64, StoreError> {
+        self.record_unix_audit_start_inner(event, source, None)
+            .map(|row| row.0)
+    }
+
+    fn record_unix_audit_start_inner(
+        &self,
+        event: &LocalAuditEvent,
+        source: AuditSource,
+        identity: Option<&IdentityAuditContext>,
+    ) -> Result<(i64, AuditSource, LocalAuditOperation), StoreError> {
         if event.occurred_at <= 0
             || event.request_id.is_empty()
             || event.request_id.len() > 128
@@ -1306,21 +1378,24 @@ impl Store {
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "INSERT INTO audit_events(occurred_at,request_id,target,source,actor_uid,operation)
-            VALUES(?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO audit_events(occurred_at,request_id,target,source,actor_uid,operation,identity_operation,identity_network,identity)
+            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![
                 event.occurred_at,
                 event.request_id,
                 event.target,
                 audit_enum_text(source)?,
                 event.actor_uid,
-                audit_enum_text(event.operation)?
+                audit_enum_text(event.operation)?,
+                identity.map(|context| context.operation.as_str()),
+                identity.and_then(|context| context.network.as_deref()),
+                identity.and_then(|context| context.identity.as_deref())
             ],
         )?;
         let id = tx.last_insert_rowid();
         trim_audit_events(&tx)?;
         tx.commit()?;
-        Ok(id)
+        Ok((id, source, event.operation))
     }
 
     /// Complete a local attempt once; persistence and deployment use distinct outcomes.
@@ -4853,6 +4928,59 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn local_identity_audit_records_safe_subject_and_preserves_old_schema_rows() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE audit_events(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,occurred_at INTEGER NOT NULL,completed_at INTEGER,
+            request_id TEXT NOT NULL,actor_fingerprint TEXT,method TEXT,target TEXT NOT NULL,
+            response_status INTEGER,source TEXT NOT NULL DEFAULT 'http' CHECK(source IN ('http','cli','helper')),
+            actor_uid INTEGER CHECK(actor_uid BETWEEN 0 AND 4294967295),
+            operation TEXT CHECK(operation IN ('network.apply','network.delete','endpoint.create','endpoint.delete','endpoint.cleanup','network.reconcile','overlay.reconcile')),
+            revision INTEGER CHECK(revision >= 0),outcome TEXT CHECK(outcome IN ('accepted','rejected','applied','failed')),
+            identity_operation TEXT CHECK(identity_operation IN ('enrollment.issue','enrollment.consume','membership.endpoint.set','membership.key.rotate','membership.revoke','agent_credential.provision','agent_credential.replace','agent_credential.revoke','agent_endpoint.assignments.set')),
+            identity_network TEXT,identity TEXT,
+            CHECK((source='http' AND actor_fingerprint IS NOT NULL AND method IS NOT NULL AND actor_uid IS NULL AND operation IS NULL AND revision IS NULL AND outcome IS NULL)
+            OR (source IN ('cli','helper') AND actor_uid IS NOT NULL AND operation IS NOT NULL AND actor_fingerprint IS NULL AND method IS NULL AND response_status IS NULL AND ((completed_at IS NULL AND outcome IS NULL AND revision IS NULL) OR (completed_at IS NOT NULL AND outcome IS NOT NULL))))
+        );
+        INSERT INTO audit_events(id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status) VALUES(9,10,11,'old','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','POST','/v1/networks',202);
+        INSERT INTO audit_events(id,occurred_at,completed_at,request_id,actor_fingerprint,method,target,response_status) VALUES(21,12,13,'deleted','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','POST','/v1/networks',202);
+        DELETE FROM audit_events WHERE id=21;")
+        .unwrap();
+        let store = Store::from_connection(conn).unwrap();
+        let id = store
+            .record_local_identity_audit_start(
+                &LocalAuditEvent {
+                    occurred_at: 20,
+                    request_id: "identity-local".into(),
+                    actor_uid: 1000,
+                    operation: LocalAuditOperation::IdentityEndpointSet,
+                    target: "identity/endpoint".into(),
+                },
+                &IdentityAuditContext {
+                    operation: IdentityAuditOperation::MembershipEndpointSet,
+                    network: Some("blue".into()),
+                    identity: Some("node-a".into()),
+                },
+            )
+            .unwrap();
+        assert_eq!(id, 22);
+        store
+            .complete_local_audit_event(id, 21, LocalAuditOutcome::Accepted, None)
+            .unwrap();
+        let events = store.audit_events(None, 10).unwrap();
+        assert_eq!(events[1].id, 9);
+        assert_eq!(events[0].identity, Some("node-a".into()));
+        assert_eq!(events[0].identity_network.as_deref(), Some("blue"));
+        assert_eq!(
+            events[0].identity_operation,
+            Some(IdentityAuditOperation::MembershipEndpointSet)
+        );
+        let serialized = serde_json::to_string(&events).unwrap();
+        assert!(!serialized.contains("198.51.100.20:51820"));
+        assert!(!serialized.contains("private-key"));
     }
 
     #[test]
