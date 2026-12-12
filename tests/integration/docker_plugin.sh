@@ -63,14 +63,73 @@ fi
 
 host_ipv4_forward=$(sysctl -n net.ipv4.ip_forward)
 host_ipv6_forward=$(sysctl -n net.ipv6.conf.all.forwarding)
-host_vnet_firewall() {
-  local family table
-  while read -r family table; do
-    printf '%s\n' "$family $table"
-    nft --stateless list table "$family" "$table"
-  done < <(nft list tables | awk '$1 == "table" && $3 ~ /^vnet($|_)/ { print $2, $3 }' | sort)
+host_firewall_snapshot() {
+  # Docker Engine recreates its DOCKER* chains and jump/goto references across
+  # restart. Normalize those mutations, counters, and volatile handles only;
+  # retain other shared-chain expressions so unrelated host changes still fail.
+  nft --json --stateless list ruleset | python3 -c '
+import json
+import re
+import sys
+
+docker_chain = re.compile(r"^DOCKER(?:$|[-_])")
+source = json.load(sys.stdin)
+tables = []
+chains = []
+rules = {}
+other = []
+
+def strip_handles(value):
+    if isinstance(value, dict):
+        return {key: strip_handles(item) for key, item in value.items() if key != "handle"}
+    if isinstance(value, list):
+        return [strip_handles(item) for item in value]
+    return value
+
+for entry in source.get("nftables", []):
+    for kind, value in entry.items():
+        if kind == "metainfo":
+            continue
+        value = strip_handles(value)
+        if kind == "table":
+            tables.append(value)
+        elif kind == "chain":
+            if not docker_chain.match(value.get("name", "")):
+                chains.append(value)
+        elif kind == "rule":
+            if docker_chain.match(value.get("chain", "")):
+                continue
+            expressions = value.get("expr", [])
+            value["expr"] = [
+                expression for expression in expressions
+                if "counter" not in expression
+                if not any(
+                    key in expression and docker_chain.match(expression[key].get("target", ""))
+                    for key in ("jump", "goto")
+                    if isinstance(expression.get(key), dict)
+                )
+            ]
+            if not value["expr"]:
+                continue
+            key = (value.get("family", ""), value.get("table", ""), value.get("chain", ""))
+            rules.setdefault(key, []).append(value)
+        else:
+            other.append({kind: value})
+
+normalized = {
+    "tables": sorted(tables, key=lambda item: (item.get("family", ""), item.get("name", ""))),
+    "chains": sorted(chains, key=lambda item: (item.get("family", ""), item.get("table", ""), item.get("name", ""))),
+    "rules": [
+        {"family": family, "table": table, "chain": chain, "rules": values}
+        for (family, table, chain), values in sorted(rules.items())
+    ],
+    "other": sorted(other, key=lambda item: json.dumps(item, sort_keys=True, separators=(",", ":"))),
 }
-host_vnet_firewall_before=$(host_vnet_firewall)
+json.dump(normalized, sys.stdout, sort_keys=True, indent=2)
+print()
+'
+}
+host_filter_before=$(host_firewall_snapshot)
 router_names() {
   ip netns list | awk '$1 ~ /^vnet-r-/ { print $1 }' | sort
 }
@@ -157,7 +216,7 @@ cleanup() {
   rm -f -- "$plugin_socket" "$helper_socket"
   ipv4_forward_after=$(sysctl -n net.ipv4.ip_forward)
   ipv6_forward_after=$(sysctl -n net.ipv6.conf.all.forwarding)
-  host_vnet_firewall_after=$(host_vnet_firewall)
+  host_filter_after=$(host_firewall_snapshot)
   if [[ "$ipv4_forward_after" != "$host_ipv4_forward" ||
         "$ipv6_forward_after" != "$host_ipv6_forward" ]]; then
     echo "host forwarding sysctls changed during Docker acceptance" >&2
@@ -165,10 +224,10 @@ cleanup() {
     printf 'IPv6 forwarding: before=%s after=%s\n' "$host_ipv6_forward" "$ipv6_forward_after" >&2
     result=1
   fi
-  if [[ "$host_vnet_firewall_after" != "$host_vnet_firewall_before" ]]; then
-    echo "vNET-owned host nftables tables changed during Docker acceptance" >&2
-    diff -u <(printf '%s\n' "$host_vnet_firewall_before") \
-      <(printf '%s\n' "$host_vnet_firewall_after") >&2 || true
+  if [[ "$host_filter_after" != "$host_filter_before" ]]; then
+    echo "host nftables rules changed outside the normalized Docker restart rules" >&2
+    diff -u <(printf '%s\n' "$host_filter_before") \
+      <(printf '%s\n' "$host_filter_after") >&2 || true
     result=1
   fi
   if (( result == 0 )); then
