@@ -2499,7 +2499,25 @@ mod linux {
         peers: &[vnet_core::PeeringNetworkSpec],
         registry: Option<dns_owner::Replacement>,
     ) -> Result<(), DataplaneError> {
-        let removals = EndpointRemoval::prepare(removed)?;
+        // Namespace and router-link names are stable for a network/endpoint
+        // name. A recreated endpoint can therefore share kernel names with an
+        // older incarnation whose authority tombstone is still being
+        // acknowledged. Never apply that old tombstone to the live endpoint.
+        let superseded = |old: &Endpoint| {
+            old.attachment == EndpointAttachment::Namespace
+                && endpoints.iter().any(|current| {
+                    current.attachment == EndpointAttachment::Namespace
+                        && current.network == old.network
+                        && current.name == old.name
+                        && current.id != old.id
+                })
+        };
+        let active_removals = removed
+            .iter()
+            .filter(|endpoint| !superseded(endpoint))
+            .cloned()
+            .collect::<Vec<_>>();
+        let removals = EndpointRemoval::prepare(&active_removals)?;
         let router = router_namespace_name(&config.network.name);
         ensure_namespace(&router)?;
         disable_forwarding(&router)?;

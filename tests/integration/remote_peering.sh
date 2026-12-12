@@ -53,12 +53,15 @@ http_pid_a=""
 http_pid_b_unselected=""
 echo_pid=""
 traffic_pid=""
-capture_pid=""
 cleanup() {
   local result=$?
   set +e
   if (( result != 0 )); then
-  for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log "$tmp"/http-a.log "$tmp"/http-b-unselected.log "$tmp"/echo-server.log "$tmp"/traffic-client.csv "$tmp"/http-capture.log; do
+    if [[ -n "${VNET_REMOTE_ARTIFACT_DIR:-}" ]]; then
+      mkdir -p "$VNET_REMOTE_ARTIFACT_DIR"
+      cp -a "$tmp" "$VNET_REMOTE_ARTIFACT_DIR/peering-$(date +%s)"
+    fi
+    for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log "$tmp"/http-a.log "$tmp"/http-b-unselected.log "$tmp"/echo-server.log "$tmp"/traffic-client.csv; do
       if [[ -f "$log" ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
     done
     for worker in "$worker_a" "$worker_b"; do
@@ -87,7 +90,7 @@ cleanup() {
     done
     echo "Preserving failed run data in $tmp" >&2
   fi
-  for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$echo_pid" "$traffic_pid" "$capture_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && kill "$p" 2>/dev/null
   done
   for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
@@ -272,6 +275,15 @@ find_epns() {
     if nsrun "$worker" ip -n "$ns" -o -4 addr show dev eth0 2>/dev/null | grep -q " $wanted/"; then echo "$ns"; return; fi
   done
 }
+assert_endpoint_namespace() {
+  local worker="$1" namespace="$2" address="$3" stage="$4"
+  if ! nsrun "$worker" ip -n "$namespace" -o -4 addr show dev eth0 | grep -q " $address/"; then
+    echo "endpoint namespace $namespace lost $address at stage: $stage" >&2
+    nsrun "$worker" ip netns list >&2 || true
+    nsrun "$worker" ip -n "$namespace" -d link show >&2 || true
+    return 1
+  fi
+}
 epns_a="$(find_epns "$worker_a" "$addr_a")"
 epns_b="$(find_epns "$worker_b" "$addr_b")"
 epns_a_unselected="$(find_epns "$worker_a" "$addr_a_unselected")"
@@ -449,7 +461,6 @@ epns_a="$(find_epns "$worker_a" "$addr_a")"
 epns_b="$(find_epns "$worker_b" "$addr_b")"
 [[ -n "$epns_a" && -n "$epns_b" ]] || { echo "same-name recreated endpoint namespaces were not created" >&2; exit 1; }
 nsrun "$worker_b" ip netns exec "$epns_b" python3 -u -m http.server 18081 --bind "$addr_b" >"$tmp/http.log" 2>&1 & http_pid=$!
-nsrun "$worker_b" ip netns exec "$epns_b" tcpdump -U -n -i eth0 'tcp port 18081' >"$tmp/http-capture.log" 2>&1 & capture_pid=$!
 nsrun "$worker_a" ip netns exec "$epns_a" python3 -u -m http.server 18082 --bind "$addr_a" >"$tmp/http-a.log" 2>&1 & http_pid_a=$!
 nsrun "$worker_b" ip netns exec "$epns_b" python3 -u "$tmp/echo_server.py" "$addr_b" 18083 "$tmp/echo-server.log" >"$tmp/echo-server.log.stdout" 2>&1 & echo_pid=$!
 for _ in $(seq 1 60); do nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1 && break; sleep .1; done
@@ -472,6 +483,7 @@ rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network
   -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
 rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/network-b-reselect.h" | tail -1)"
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+assert_endpoint_namespace "$worker_b" "$epns_b" "$addr_b" "initial allow policy applied"
 # Start with zeroed counters so the following restored-traffic probe is visible
 # separately from earlier peering traffic.
 nsrun "$worker_a" ip netns exec "$router_ns_a" nft reset counters table inet vnet
@@ -490,6 +502,7 @@ PY
 "${admin[@]}" -fsS -X POST -D "$tmp/net-b-deny.h" -o /dev/null -H "If-Match: $rev_b" -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
 rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/net-b-deny.h" | tail -1)"
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+assert_endpoint_namespace "$worker_b" "$epns_b" "$addr_b" "destination deny policy applied"
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1; then
   echo "destination-side deny did not block HTTP" >&2; exit 1
 fi
@@ -503,6 +516,7 @@ PY
 "${admin[@]}" -fsS -X POST -D "$tmp/net-b-allow.h" -o /dev/null -H "If-Match: $rev_b" -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
 rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/net-b-allow.h" | tail -1)"
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+assert_endpoint_namespace "$worker_b" "$epns_b" "$addr_b" "destination allow policy restored"
 wait_for_http "$worker_a" "$epns_a" "$addr_b" 18081
 
 # Keep one TCP flow active across revocation and record application-level echo
