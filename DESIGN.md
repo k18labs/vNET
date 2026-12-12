@@ -228,7 +228,7 @@ Gateway enablement and NAT configuration do not grant traffic permission. This e
 
 ## 10. Management API and state
 
-Use a versioned REST API, initially `/v1`, with resources for networks, subnets, nodes, endpoints, routes, policies, gateways and operations. Mutations return revision and reconciliation status; successful persistence does not imply successful deployment. Use scoped authorization, request limits, audit identifiers and optimistic concurrency. Define a stable error schema and idempotency semantics. SQLite transactions protect allocation and desired-state updates; back up state and test migrations. Multi-controller consensus is deferred until after single-controller correctness.
+Use a versioned REST API, initially `/v1`, with resources for networks, subnets, nodes, endpoints, routes, policies, gateways and operations. Mutations return revision and reconciliation status; successful persistence does not imply successful deployment. Use scoped authorization, request limits, audit identifiers and optimistic concurrency. Define a stable error schema and idempotency semantics, and keep the machine-readable OpenAPI contract aligned with every routed operation. SQLite transactions protect allocation and desired-state updates; back up state and test migrations. Multi-controller consensus is deferred until after single-controller correctness.
 
 ## 11. Security architecture and threat model
 

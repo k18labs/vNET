@@ -97,20 +97,28 @@ Remote administrator clients must validate the server certificate, present a cli
 
 ## Request authentication
 
-All `/v1` routes require:
+All `/v1` administrator routes require:
 
 ```http
 Authorization: Bearer <token>
 ```
 
 The unauthenticated `GET /healthz` endpoint returns `{"status":"ok","api":"v1"}`. Management request bodies are limited to 64 KiB.
-Every response carries an `X-Request-ID`. Clients may supply a 1–128 character safe ASCII ID; invalid IDs receive `400`. Mutations use `If-Match` revisions and responses expose numeric revisions as quoted ETags.
+Every administrator and liveness response carries an `X-Request-ID`. Clients may supply a 1–128 character safe ASCII ID; invalid IDs receive `400`. Agent routes are outside that middleware and do not return this header. Mutations use `If-Match` revisions where specified, and revisioned responses expose numeric revisions as quoted ETags.
+
+`POST /v1/agent/pull` and `POST /v1/agent/status` are available only on the separately configured agent listener. They require a provisioned mutual-TLS client certificate and do not use administrator bearer credentials. Identity administration routes are registered only when identity storage is configured.
+
+The machine-readable [OpenAPI 3.1 contract](openapi-v1.json) lists every route and method in the administrator and agent routers, including liveness and metrics, and records each operation's authentication and required administrator scope.
 
 Authenticated mutations may include an `Idempotency-Key` containing 1–128 ASCII letters, digits, or `-`, `_`, `.`, and `~`. The key is scoped to the bearer credential and request method, target, query, `If-Match`, content type, and exact body bytes. A matching successful request replays its original status, headers, and body for five minutes; the replay receives a fresh `X-Request-ID` and does not consume another rate-limit slot. Reusing a key for a different request returns `409 idempotency_key_reused`. Validation and other non-success responses are not cached, so a corrected request may reuse that key. Keys on reads are rejected with `400`.
 
 The Rust SDK exposes keyed variants for network and endpoint create/delete, peering approval/revocation, and identity enrollment, key rotation, credential, revocation, and endpoint-assignment writes. These methods send the supplied key and do not retry automatically; retry with the same key, request body, and `If-Match` value.
 
 The current replay cache is process-local, holds up to 1,024 entries, and is cleared when `vnetd` restarts. Separate daemon processes do not share it. When full, new keyed mutations receive `503 idempotency_capacity_exceeded` until entries expire. Use one authoritative daemon process when relying on replay behavior; `If-Match` remains the concurrency safeguard across processes.
+
+### `/v1` compatibility policy
+
+The `/v1` path is the stable API major version. Additive routes and optional response properties are backward compatible. Removing or renaming a route, changing an existing field's type or meaning, changing authentication or required scopes, or changing established status, ETag, precondition, or idempotency semantics requires a new major path such as `/v2`. The OpenAPI document and its CI route-parity check are part of this contract.
 
 Authenticated, authorized management mutation attempts are recorded durably before their handler runs. Each event contains the request ID, a SHA-256 fingerprint of the bearer credential, HTTP method, path, start time and final status. Identity writes also include a typed operation and validated network/identity subject when known. Request bodies, raw bearer tokens, enrollment tokens, keys, agent certificate fingerprints, endpoint addresses and endpoint ID lists are never stored. Idempotent replays are recorded as separate attempts with their fresh request IDs. The `/v1/audit` route requires `read` scope and accepts `limit` (1–200, default 50) and `before_id` pagination parameters; `nextCursor` is the ID to pass as `before_id` for the preceding page. The database retains the newest 10,000 events. An event without a completion time means handling did not record a final response, for example because the daemon stopped during the request. Invalid credentials and scope denials are not included. CLI changes and per-packet policy decisions are not recorded here.
 

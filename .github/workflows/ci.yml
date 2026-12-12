@@ -101,6 +101,10 @@ jobs:
       - run: cargo fmt --all -- --check
       - name: Check QEMU guest distribution mapping
         run: bash tests/integration/qemu/test_guest_distribution.sh
+      - name: Check stable API contract
+        run: |
+          python -m unittest tests/test_api_contract.py -v
+          python scripts/api_contract.py
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
   linux-network:
