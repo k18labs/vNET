@@ -18,7 +18,8 @@ docker_command=(docker)
 binaries=("$cli_bin" "$helper_bin")
 run_agent=false
 if [[ "$restart_acceptance" == 1 ]]; then
-  if [[ "${GITHUB_ACTIONS:-}" != true ]] || ! systemctl is-active --quiet docker.service; then
+  if [[ "${GITHUB_ACTIONS:-}" != true || "${RUNNER_ENVIRONMENT:-}" != github-hosted ]] ||
+     ! systemctl is-active --quiet docker.service; then
     echo "restart acceptance requires an active Docker service on a disposable GitHub Actions runner" >&2
     exit 2
   fi
@@ -69,6 +70,9 @@ router_names() {
 routers_before=$(router_names)
 
 tmp="$(mktemp -d "/var/lib/vnet-docker-accept.${suffix}.XXXXXX")"
+fixture_label_key=org.k18labs.vnet.acceptance
+fixture_label_value="${tmp##*/}"
+fixture_label="$fixture_label_key=$fixture_label_value"
 db="$tmp/vnet.db"
 config="$tmp/network.toml"
 helper_pid=
@@ -84,15 +88,58 @@ stop_helper() {
   fi
 }
 
+remove_fixture_object() {
+  local kind="$1" object_id="$2" label_template label
+  case "$kind" in
+    container) label_template="{{index .Config.Labels \"$fixture_label_key\"}}" ;;
+    network) label_template="{{index .Labels \"$fixture_label_key\"}}" ;;
+    *) return 1 ;;
+  esac
+  if ! label=$("${docker_command[@]}" "$kind" inspect --format "$label_template" "$object_id"); then
+    echo "could not inspect Docker $kind $object_id before removal" >&2
+    return 1
+  fi
+  if [[ "$label" != "$fixture_label_value" ]]; then
+    echo "refusing to remove Docker $kind $object_id without the fixture label" >&2
+    return 1
+  fi
+  if [[ "$kind" == container ]]; then
+    "${docker_command[@]}" container rm -f "$object_id" >/dev/null
+  else
+    "${docker_command[@]}" network rm "$object_id" >/dev/null
+  fi
+}
+
+remove_remaining_fixture_objects() {
+  local result=0 kind object_ids object_id
+  for kind in container network; do
+    local options=(--quiet --no-trunc --filter "label=$fixture_label")
+    [[ "$kind" != container ]] || options+=(--all)
+    if ! object_ids=$("${docker_command[@]}" "$kind" ls "${options[@]}"); then
+      echo "could not list Docker ${kind}s with fixture label $fixture_label" >&2
+      result=1
+      continue
+    fi
+    while IFS= read -r object_id; do
+      if [[ -n "$object_id" ]] && ! remove_fixture_object "$kind" "$object_id"; then
+        echo "could not remove fixture Docker $kind $object_id" >&2
+        result=1
+      fi
+    done <<<"$object_ids"
+  done
+  return "$result"
+}
+
 cleanup() {
   local result=$?
   trap - EXIT
   set +e
   if ! $network_removed; then
-    "${docker_command[@]}" container rm -f "$client" "$server" >/dev/null 2>&1
-    "${docker_command[@]}" network rm "$docker_network" >/dev/null 2>&1
-    if [[ -f "$db" ]]; then
-      "${cli[@]}" network delete "$vnet_network" >>"$tmp/cleanup.log" 2>&1
+    if ! remove_remaining_fixture_objects >>"$tmp/cleanup.log" 2>&1; then
+      result=1
+    fi
+    if [[ -f "$db" ]] && ! "${cli[@]}" network delete "$vnet_network" >>"$tmp/cleanup.log" 2>&1; then
+      result=1
     fi
   fi
   if [[ -n "$agent_pid" ]]; then
@@ -199,25 +246,25 @@ if $run_agent; then
 fi
 start_helper
 
-"${docker_command[@]}" network create \
+network_id=$("${docker_command[@]}" network create \
+  --label "$fixture_label" \
   --driver "$driver" \
   --ipam-driver "$driver" \
   --opt "vnet.network=$vnet_network" \
   --opt vnet.subnet=apps \
   --ipam-opt "vnet.network=$vnet_network" \
   --ipam-opt vnet.subnet=apps \
-  --subnet 10.231.1.0/24 "$docker_network" >/dev/null
+  --subnet 10.231.1.0/24 "$docker_network")
 
-container_options=(--restart unless-stopped --network "$docker_network" --dns 192.0.2.53)
-"${docker_command[@]}" run -d --name "$server" "${container_options[@]}" busybox:1.37 sh -ec '
+container_options=(--label "$fixture_label" --restart unless-stopped --network "$network_id" --dns 192.0.2.53)
+server_id=$("${docker_command[@]}" run -d --name "$server" "${container_options[@]}" busybox:1.37 sh -ec '
   mkdir -p /www
   printf "ok\n" >/www/index.html
   httpd -f -p 8081 -h /www &
   exec httpd -f -p 8080 -h /www
-' >/dev/null
-"${docker_command[@]}" run -d --name "$client" "${container_options[@]}" busybox:1.37 sleep infinity >/dev/null
+')
+client_id=$("${docker_command[@]}" run -d --name "$client" "${container_options[@]}" busybox:1.37 sleep infinity)
 
-network_id="$("${docker_command[@]}" network inspect --format '{{.Id}}' "$docker_network")"
 endpoint_id="$("${docker_command[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.EndpointID}}{{end}}' "$server")"
 server_ip="$("${docker_command[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")"
 client_ip="$("${docker_command[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$client")"
@@ -353,8 +400,9 @@ if [[ "$restart_acceptance" == 1 ]]; then
   echo "Docker Engine restart preserved running containers, endpoint and IPAM state, DNS, and policy"
 fi
 
-"${docker_command[@]}" container rm -f "$client" "$server" >/dev/null
-"${docker_command[@]}" network rm "$docker_network" >/dev/null
+remove_fixture_object container "$client_id"
+remove_fixture_object container "$server_id"
+remove_fixture_object network "$network_id"
 python3 - "$db" <<'PY'
 from pathlib import Path
 import sqlite3

@@ -247,6 +247,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install networking tools and enable Docker live restore
         run: |
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
           sudo python3 scripts/disable-microsoft-apt-repositories.py
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 nftables conntrack curl python3
@@ -276,7 +278,7 @@ jobs:
       - run: cargo build --locked -p vnet-cli -p vnet-helper -p vnet-agent
       - name: Exercise Docker Engine lifecycle, restart, IPAM, DNS, and policy
         run: |
-          sudo --preserve-env=GITHUB_ACTIONS env VNET_DOCKER_RESTART_ACCEPTANCE=1 \
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT env VNET_DOCKER_RESTART_ACCEPTANCE=1 \
             bash tests/integration/docker_plugin.sh target/debug/vnet target/debug/vnet-helper target/debug/vnet-agent
   libvirt-vm:
     runs-on: ubuntu-24.04
