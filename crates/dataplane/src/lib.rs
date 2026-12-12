@@ -3381,6 +3381,7 @@ exec "$@""#,
         fn docker_attachment_reconciles_and_removes_peer_after_sandbox_move() {
             let network = format!("docker-attach-{}", std::process::id());
             let (mut config, mut endpoint) = fixture(network.clone());
+            endpoint.id = "00000000000000000000000000000021".into();
             config.dns = Some(DnsSpec {
                 enabled: true,
                 domain: "test.vnet.internal".into(),

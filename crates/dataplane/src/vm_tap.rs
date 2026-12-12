@@ -7,6 +7,7 @@
 //! requires an unoccupied queue before any owned links can be deleted.
 use super::*;
 use serde_json::{Value, json};
+use std::io::Read;
 
 fn invalid(detail: impl Into<String>) -> DataplaneError {
     DataplaneError::InvalidEndpoint(detail.into())
@@ -163,6 +164,73 @@ fn port_vlan(port: &str) -> Result<bool, DataplaneError> {
     } else {
         Err(invalid(format!("unexpected VLAN configuration on {port}")))
     }
+}
+
+/// Adopt a bridge left between setting its owner alias and renaming it to its
+/// deterministic endpoint name. Unaliased staging bridges are deliberately
+/// ignored: a crash can leave one, but vNET cannot prove it owns that link.
+fn recover_staged_bridge(path: &Path, links: &[Value]) -> Result<bool, DataplaneError> {
+    let mut candidates = links.iter().filter(|link| {
+        link["ifname"]
+            .as_str()
+            .is_some_and(|name| name.starts_with("vbs"))
+            && link["ifalias"] == path.owner
+            && link["linkinfo"]["info_kind"] == "bridge"
+    });
+    let Some(staged) = candidates.next() else {
+        return Ok(false);
+    };
+    if candidates.next().is_some() {
+        return Err(invalid("multiple owned staged VM bridges"));
+    }
+    let name = staged["ifname"]
+        .as_str()
+        .ok_or_else(|| invalid("staged VM bridge has no name"))?;
+    let data = &staged["linkinfo"]["info_data"];
+    if data["vlan_filtering"] != 1
+        || data["vlan_default_pvid"] != 0
+        || staged.get("master").is_some_and(|master| !master.is_null())
+        || links.iter().any(|link| link["master"] == name)
+        || !inventory("bridge", &["-j", "vlan", "show", "dev", name])?.is_empty()
+    {
+        return Err(invalid("unexpected configuration on staged VM bridge"));
+    }
+    checked("ip", &["link", "set", "dev", name, "name", &path.bridge])?;
+    Ok(true)
+}
+
+fn create_owned_bridge(path: &Path, links: &[Value]) -> Result<(), DataplaneError> {
+    if recover_staged_bridge(path, links)? {
+        return Ok(());
+    }
+    let mut random = [0u8; 6];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut random))
+        .map_err(|error| invalid(format!("generate staged VM bridge name: {error}")))?;
+    let staged = format!(
+        "vbs{}",
+        random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    checked(
+        "ip",
+        &[
+            "link",
+            "add",
+            &staged,
+            "type",
+            "bridge",
+            "vlan_filtering",
+            "1",
+            "vlan_default_pvid",
+            "0",
+        ],
+    )?;
+    checked("ip", &["link", "set", "dev", &staged, "alias", &path.owner])?;
+    checked("ip", &["link", "set", "dev", &staged, "name", &path.bridge])?;
+    Ok(())
 }
 
 fn open_tap_queue(name: &str, extra_flags: i32) -> Result<fs::File, DataplaneError> {
@@ -354,21 +422,8 @@ pub(super) fn ensure_vm_tap_endpoint(
     let p = Path::new(ep)?;
     let links = p.inspect()?;
     if links.bridge.is_none() {
-        checked(
-            "ip",
-            &[
-                "link",
-                "add",
-                &p.bridge,
-                "type",
-                "bridge",
-                "vlan_filtering",
-                "1",
-                "vlan_default_pvid",
-                "0",
-            ],
-        )?;
-        checked("ip", &["link", "set", &p.bridge, "alias", &p.owner])?;
+        let host_links = inventory("ip", &["-j", "-d", "link", "show"])?;
+        create_owned_bridge(&p, &host_links)?;
     }
     if links.tap.is_none() {
         create_owned_tap(&p.tap, &p.owner)?;

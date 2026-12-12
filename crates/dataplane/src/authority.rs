@@ -1301,7 +1301,7 @@ mod tests {
             gateway: None,
         };
         let endpoint = Endpoint {
-            id: "remote-endpoint-ready".into(),
+            id: "00000000000000000000000000000011".into(),
             name: "guest".into(),
             network: fixture.network.clone(),
             subnet: "guest".into(),

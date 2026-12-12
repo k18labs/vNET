@@ -38,10 +38,18 @@ fn isolated(test: &str) -> bool {
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", test, "--nocapture"])
         .env("VNET_VM_TAP_TEST_NETNS", "1")
+        .env("VNET_VM_TAP_REAL_IP", which_ip())
         .status()
         .unwrap();
     assert!(result.success(), "{test} in isolated network namespace");
     false
+}
+
+fn which_ip() -> std::path::PathBuf {
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|path| path.join("ip"))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| "ip".into())
 }
 
 fn fixture(ipv6: bool) -> (NetworkConfig, Endpoint) {
@@ -241,6 +249,121 @@ fn vm_tap_isolated_path_and_restart() {
     writer.remove_endpoint(&endpoint).unwrap();
     let remaining = ip(&["-j", "link", "show"]);
     assert!(!remaining.contains(tap_name) && !remaining.contains(bridge));
+}
+
+#[test]
+fn vm_tap_bridge_creation_crash_recovers_without_claiming_foreign_bridge() {
+    if !isolated("vm_tap_bridge_creation_crash_recovers_without_claiming_foreign_bridge") {
+        return;
+    }
+    let (mut config, mut endpoint) = fixture(false);
+    if let Some(network) = std::env::var_os("VNET_VM_TAP_CRASH_NETWORK") {
+        let network = network.into_string().unwrap();
+        config.network.name = network.clone();
+        endpoint.network = network;
+    }
+    let writer = NetworkWriter::acquire(&config.network.name).unwrap();
+    let tap = writer.vm_tap_name(&endpoint).unwrap();
+    let bridge = format!("vb{}", &tap[2..]);
+    if std::env::var_os("VNET_VM_TAP_CRASH_CHILD").is_some() {
+        let _ = writer.reconcile(&config, std::slice::from_ref(&endpoint));
+        return;
+    }
+    drop(writer);
+    let test_dir =
+        std::env::temp_dir().join(format!("vnet-vm-tap-crash-{}", unsafe { libc::gettid() }));
+    std::fs::create_dir(&test_dir).unwrap();
+    let shim = test_dir.join("ip");
+    let network_shim = test_dir.join("unshare");
+    let real_ip = std::env::var_os("VNET_VM_TAP_REAL_IP")
+        .map(Into::into)
+        .unwrap_or_else(which_ip);
+    std::fs::write(
+        &shim,
+        "#!/bin/sh\ncase \"$3\" in vbs*) staged=1;; *) staged=;; esac\nif [ \"$1\" = link ] && [ \"$2\" = add ] && [ -n \"$staged\" ] && [ -z \"$VNET_VM_TAP_CRASH_AFTER_ALIAS\" ]; then\n  \"$VNET_VM_TAP_REAL_IP\" \"$@\" || exit $?\n  printf '%s' \"$3\" > \"$VNET_VM_TAP_CRASH_ORPHAN_FILE\"\n  kill -9 \"$$\"\nfi\nif [ \"$1\" = link ] && [ \"$2\" = set ] && [ \"$4\" = alias ] && [ -n \"$staged\" ] && [ -n \"$VNET_VM_TAP_CRASH_AFTER_ALIAS\" ]; then\n  \"$VNET_VM_TAP_REAL_IP\" \"$@\" || exit $?\n  printf '%s' \"$3\" > \"$VNET_VM_TAP_CRASH_ORPHAN_FILE\"\n  kill -9 \"$$\"\nfi\nexec \"$VNET_VM_TAP_REAL_IP\" \"$@\"\n",
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(&network_shim, "#!/bin/sh\nexec \"$@\"\n").unwrap();
+    std::fs::set_permissions(&network_shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let kill_shim = test_dir.join("kill");
+    std::fs::write(
+        &kill_shim,
+        "#!/bin/sh\nif [ \"$1\" = -9 ] && [ \"$2\" = \"$$\" ]; then exit 137; fi\nexec /bin/kill \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&kill_shim, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let old_path = std::env::var_os("PATH").unwrap_or_default();
+    let mut search = vec![test_dir.clone()];
+    search.extend(std::env::split_paths(&old_path));
+    let shim_path = std::env::join_paths(search).unwrap();
+    let orphan_file = test_dir.join("orphan-bridge-name");
+    let child = Command::new(&exe)
+        .args([
+            "--exact",
+            "vm_tap_bridge_creation_crash_recovers_without_claiming_foreign_bridge",
+            "--nocapture",
+        ])
+        .env("VNET_VM_TAP_TEST_NETNS", "1")
+        .env("VNET_VM_TAP_CRASH_CHILD", "1")
+        .env("VNET_VM_TAP_CRASH_NETWORK", &config.network.name)
+        .env("VNET_VM_TAP_CRASH_ORPHAN_FILE", &orphan_file)
+        .env("VNET_VM_TAP_REAL_IP", &real_ip)
+        .env("PATH", &shim_path)
+        .status()
+        .unwrap();
+    assert!(child.success(), "fault-injection child failed");
+
+    let orphan = std::fs::read_to_string(&orphan_file).unwrap();
+    let child = Command::new(exe)
+        .args([
+            "--exact",
+            "vm_tap_bridge_creation_crash_recovers_without_claiming_foreign_bridge",
+            "--nocapture",
+        ])
+        .env("VNET_VM_TAP_TEST_NETNS", "1")
+        .env("VNET_VM_TAP_CRASH_CHILD", "1")
+        .env("VNET_VM_TAP_CRASH_NETWORK", &config.network.name)
+        .env("VNET_VM_TAP_CRASH_ORPHAN_FILE", &orphan_file)
+        .env("VNET_VM_TAP_REAL_IP", &real_ip)
+        .env("VNET_VM_TAP_CRASH_AFTER_ALIAS", "1")
+        .env("PATH", &shim_path)
+        .status()
+        .unwrap();
+    assert!(child.success(), "post-alias fault-injection child failed");
+
+    let orphan_link: Vec<serde_json::Value> =
+        serde_json::from_str(&ip(&["-j", "-d", "link", "show", "dev", &orphan])).unwrap();
+    assert_eq!(orphan_link[0]["linkinfo"]["info_kind"], "bridge");
+    assert!(orphan_link[0]["ifalias"].is_null());
+
+    let writer = NetworkWriter::acquire(&config.network.name).unwrap();
+    let endpoints = std::slice::from_ref(&endpoint);
+    writer
+        .reconcile(&config, endpoints)
+        .expect("restart must adopt the bridge after its owner alias was set");
+    assert!(writer.endpoints_ready(endpoints).unwrap());
+    let links: Vec<serde_json::Value> =
+        serde_json::from_str(&ip(&["-j", "-d", "link", "show"])).unwrap();
+    let recovered = links.iter().find(|link| link["ifname"] == bridge).unwrap();
+    let owner = recovered["ifalias"].as_str().unwrap().to_owned();
+    ip(&["link", "set", &bridge, "alias", "foreign-vm-bridge"]);
+    assert!(writer.reconcile(&config, endpoints).is_err());
+    let links: Vec<serde_json::Value> =
+        serde_json::from_str(&ip(&["-j", "-d", "link", "show"])).unwrap();
+    assert_eq!(
+        links.iter().find(|link| link["ifname"] == bridge).unwrap()["ifalias"],
+        "foreign-vm-bridge",
+        "recovery must preserve a foreign object at the deterministic bridge name"
+    );
+    ip(&["link", "set", &bridge, "alias", &owner]);
+    writer.remove_network(endpoints).unwrap();
+    writer.remove_endpoint(&endpoint).unwrap();
+    assert!(!ip(&["-j", "link", "show"]).contains(&bridge));
+    ip(&["link", "del", &orphan]);
+    std::fs::remove_dir_all(test_dir).unwrap();
 }
 
 fn datagram(source: IpAddr, target: IpAddr) -> Vec<u8> {
