@@ -434,6 +434,8 @@ disk_b=$(prepare_guest b 52:54:00:00:00:0b 52:54:00:00:01:0b "$guest_b_underlay"
 start_guest() {
   local name="$1" ssh_port="$2" disk="$3" mgmt_mac="$4" underlay_mac="$5" tap="$6"
   local pid_file="$tmp/guest-$name.timeout.pid"
+  local reboot_options=()
+  if [[ $name == b ]]; then reboot_options=(-no-reboot); fi
   ip netns exec "$relay_ns" bash -c 'pid_file=$1; shift; timeout 900 "$@" & child=$!; printf "%s\n" "$child" >"$pid_file"; wait "$child"' \
     _ "$pid_file" qemu-system-x86_64 \
     -machine q35,accel=tcg -global ICH9-LPC.disable_s3=0 -cpu max -m 1536 -smp 2 \
@@ -444,7 +446,7 @@ start_guest() {
     -device "e1000,netdev=management,mac=$mgmt_mac" \
     -netdev "tap,id=underlay,ifname=$tap,script=no,downscript=no" \
     -device "e1000,netdev=underlay,mac=$underlay_mac" \
-    -display none -serial "file:$tmp/guest-$name.serial" -monitor none -no-reboot \
+    -display none -serial "file:$tmp/guest-$name.serial" -monitor none "${reboot_options[@]}" \
     >"$tmp/guest-$name.qemu.log" 2>&1 &
   qemu_pids+=("$!")
   for _ in $(seq 1 100); do
@@ -474,17 +476,26 @@ scp_guest() {
     "$source" "root@$relay_ctrl_ip:$destination"
 }
 wait_ssh() {
-  local name="$1" port="$2" index=0
+  local name="$1" port="$2" old_boot_id="${3:-}" index=0 boot_id
   [[ $name == b ]] && index=1
   for _ in $(seq 1 300); do
-    if ssh_guest "$port" true 2>/dev/null; then return 0; fi
     if ! kill -0 "${qemu_pids[$index]}" 2>/dev/null; then
       echo "QEMU guest $name exited before SSH became ready" >&2
       return 1
     fi
+    if boot_id=$(ssh_guest "$port" cat /proc/sys/kernel/random/boot_id 2>/dev/null) &&
+      [[ -n $boot_id && $boot_id != "$old_boot_id" ]] &&
+      kill -0 "${qemu_pids[$index]}" 2>/dev/null; then
+      if [[ -n $old_boot_id ]]; then printf '%s\n' "$boot_id"; fi
+      return 0
+    fi
     sleep .5
   done
-  echo "QEMU guest $name did not expose SSH within the boot timeout" >&2
+  if [[ -n $old_boot_id ]]; then
+    echo "QEMU guest $name did not expose SSH with a new boot ID (old boot $old_boot_id)" >&2
+  else
+    echo "QEMU guest $name did not expose SSH within the boot timeout" >&2
+  fi
   echo "Guest serial tail for $name:" >&2
   tail -n 45 "$tmp/guest-$name.serial" >&2 || true
   echo "SSH forward listener in relay namespace ($relay_ctrl_ip:$port):" >&2
@@ -977,6 +988,94 @@ wait_peer_applied peer-a "$net_a" "$outage_grant_expiry"
 ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b'" >/dev/null
 echo "QEMU_SUSPEND_PASSED: IPv$workload_family workload blocked without controller access and recovered after a fresh grant"
 
+# The unavailable URL survives a full reboot, unlike the temporary suspend
+# firewall rule. Leave the service enabled so systemd starts it on the new boot.
+echo "QEMU_STAGE: reboot peer A without controller access"
+accepted_state=/var/lib/vnet-agent/accepted
+accepted_before_reboot=$(ssh_guest "$ssh_port_a" sha256sum "$accepted_state")
+offline_controller_url=https://127.0.0.1:1
+sed "s|--remote-controller-url https://$host_ctrl_ip:$controller_port |--remote-controller-url $offline_controller_url |" \
+  "$tmp/agent-peer-a.env" >"$tmp/agent-peer-a-offline.env"
+scp_guest "$ssh_port_a" "$tmp/agent-peer-a-offline.env" /etc/default/vnet-agent
+ssh_guest "$ssh_port_a" systemctl is-enabled --quiet vnet-agent.service
+reboot_status=0
+ssh_guest "$ssh_port_a" systemctl --no-block reboot || reboot_status=$?
+[[ $reboot_status == 0 || $reboot_status == 255 ]] || {
+  echo "peer A reboot command returned $reboot_status" >&2; exit 1
+}
+rebooted_a=$(wait_ssh a "$ssh_port_a" "$boot_a")
+[[ $(ssh_guest "$ssh_port_b" cat /proc/sys/kernel/random/boot_id) == "$boot_b" ]]
+echo "QEMU_REBOOT: peer A boot IDs $boot_a -> $rebooted_a"
+ssh_guest "$ssh_port_a" bash -se -- "$offline_controller_url" "$addr_a" \
+  >"$tmp/guest-a.reboot.ssh.log" 2>&1 <<'BASH'
+set -o pipefail
+offline_controller_url=$1
+workload_address=$2
+systemctl is-enabled --quiet vnet-agent.service
+failed_poll=false
+for _ in $(seq 1 60); do
+  if systemctl is-active --quiet vnet-agent.service &&
+    journalctl -b -u vnet-agent.service --no-pager -o cat -n 40 | \
+      grep -F 'vnet-agent remote poll failed: remote controller request failed:' | \
+      grep -F "$offline_controller_url"; then
+    failed_poll=true
+    break
+  fi
+  sleep .5
+done
+if ! $failed_poll; then
+  echo "peer A did not start its enabled agent and attempt an offline controller poll after reboot" >&2
+  journalctl -b -u vnet-agent.service --no-pager -n 40 >&2
+  exit 1
+fi
+
+# The fixture has no other workloads on this guest. Check both the root
+# namespace and all named namespaces, where the router and tunnel would live.
+namespaces=$(ip netns list)
+tunnels=$(wg show interfaces)
+if [[ -n $namespaces || -n $tunnels ]]; then
+  echo "peer A created networking without fresh authority: namespaces='$namespaces' WireGuard='$tunnels'" >&2
+  exit 1
+fi
+ip -j addr show | python3 -c 'import json,sys; address=sys.argv[1]; assert all(info.get("local") != address for link in json.load(sys.stdin) for info in link.get("addr_info", [])), f"workload address {address} appeared in the root namespace"' "$workload_address"
+BASH
+[[ $(ssh_guest "$ssh_port_a" sha256sum "$accepted_state") == "$accepted_before_reboot" ]] || {
+  echo "peer A did not retain its accepted authority watermark across reboot" >&2; exit 1
+}
+reboot_grant_expiry=$(peer_status peer-a "$net_a" |
+  python3 -c 'import json,sys; print(json.load(sys.stdin)["lastReport"]["grantExpiresAt"])')
+ssh_guest "$ssh_port_b" "$controller_health" >/dev/null
+scp_guest "$ssh_port_a" "$tmp/agent-peer-a.env" /etc/default/vnet-agent
+ssh_guest "$ssh_port_a" systemctl restart vnet-agent.service
+wait_peer_applied peer-a "$net_a" "$reboot_grant_expiry"
+epns_a=$(find_endpoint_ns "$ssh_port_a" "$addr_a")
+router_ns_a=$(ssh_guest "$ssh_port_a" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')
+[[ -n $router_ns_a ]] || { echo "peer A did not restore its router namespace" >&2; exit 1; }
+route_a=$(guest_route_table "$ssh_port_a" "$epns_a")
+grep -q "^$subnet_b .*proto 243.*metric 4243" <<<"$route_a" || {
+  echo "peer A did not restore the direct workload route: $route_a" >&2; exit 1
+}
+router_route_a=$(ssh_guest "$ssh_port_a" "ip -n '$router_ns_a' -$workload_family route get '$addr_b'")
+grep -Eq '(^|[[:space:]])dev vnet-wg0([[:space:]]|$)' <<<"$router_route_a" || {
+  echo "peer A did not route the remote workload through WireGuard: $router_route_a" >&2; exit 1
+}
+ssh_guest "$ssh_port_a" "nohup ip netns exec '$epns_a' python3 -u -m http.server 18081 --bind '$addr_a' >/var/log/vnet-qemu-http.log 2>&1 </dev/null &"
+for _ in $(seq 1 60); do
+  if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 1 '$http_a' >/dev/null" 2>/dev/null &&
+    ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 1 '$http_b' >/dev/null" 2>/dev/null; then
+    break
+  fi
+  sleep .2
+done
+ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$http_a' >/dev/null &&
+  ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b' >/dev/null"
+reverse_status=0
+ssh_guest "$ssh_port_b" "ip netns exec '$epns_b' curl -fsS --max-time 2 '$http_a'" >/dev/null 2>&1 || reverse_status=$?
+[[ $reverse_status == 7 || $reverse_status == 28 ]] || {
+  echo "post-reboot reverse workload probe returned $reverse_status (expected connection failure or timeout)" >&2; exit 1
+}
+echo "QEMU_REBOOT_PASSED: IPv$workload_family peer A stayed closed without controller access and restored directional WireGuard traffic after a fresh grant"
+
 # Stop only the fixed-port UDP process. The separate SSH and HTTPS management
 # path must remain available throughout the handshake-staleness window.
 start_traffic_client loss 300
@@ -1054,4 +1153,4 @@ if ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 2 '$htt
 fi
 stop_traffic_client revoke
 
-echo "$guest_distribution guest IPv$workload_family peering passed: bilateral policy, active TCP conntrack withdrawal after both revoke acknowledgments, UDP relay loss with independent management, systemd suspend fencing, and encrypted recovery. Underlay remains virtual host-relayed UDP. Boot IDs $boot_a / $boot_b."
+echo "$guest_distribution guest IPv$workload_family peering passed: bilateral policy, active TCP conntrack withdrawal after both revoke acknowledgments, UDP relay loss with independent management, systemd suspend fencing, guest reboot fencing, and encrypted recovery. Underlay remains virtual host-relayed UDP. Boot IDs $boot_a -> $rebooted_a / $boot_b."
