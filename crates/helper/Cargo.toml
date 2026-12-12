@@ -1,0 +1,38 @@
+[package]
+name = "vnet-helper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "vnet-helper"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+vnet-helper-protocol = { path = "../helper-protocol" }
+vnet-controller = { path = "../controller" }
+vnet-dataplane = { path = "../dataplane" }
+vnet-api = { path = "../api" }
+vnet-core = { path = "../core" }
+vnet-identity = { path = "../identity" }
+vnet-overlay = { path = "../overlay" }
+serde_json.workspace = true
+serde.workspace = true
+toml.workspace = true
+ipnet.workspace = true
+axum.workspace = true
+tokio.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+roxmltree = "0.21"
+libc = "0.2"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+
+[[test]]
+name = "privileged_trampoline"
+harness = false

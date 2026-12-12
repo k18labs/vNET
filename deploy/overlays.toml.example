@@ -1,0 +1,13 @@
+# Root-owned configuration for privileged local WireGuard overlays.
+# Copy to /etc/vnet/overlays.toml and set ownership to root:root, mode 0644.
+# Private keys must be root:root mode 0600. The configured identity database
+# must remain operator-owned mode 0600.
+
+# [[overlays]]
+# network = "blue"
+# identity = "router-west"
+# private_key_file = "/etc/vnet/keys/router-west.key"
+# addresses = ["10.90.0.1/24"]
+# listen_port = 51820
+# mtu = 1420
+# interface = "vnet-wg0"

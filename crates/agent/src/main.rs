@@ -1,7 +1,11 @@
-use anyhow::Result;
+#[cfg(target_os = "linux")]
+use anyhow::Context;
+use anyhow::{Result, bail};
 use clap::Parser;
 use std::{path::PathBuf, time::Duration};
 use vnet_agent::Agent;
+#[cfg(target_os = "linux")]
+use vnet_agent::{RemoteAgent, RemoteAgentConfig};
 use vnet_controller::Store;
 
 #[cfg(feature = "memguard")]
@@ -22,6 +26,48 @@ struct Args {
     /// Reconcile all current state once and exit.
     #[arg(long)]
     once: bool,
+    /// Verify that no vNET remote lease gate is open before system sleep.
+    #[arg(long, hide = true)]
+    verify_suspend_fence: bool,
+    /// HTTPS base URL of the controller's mTLS agent API.
+    #[arg(long, env = "VNET_REMOTE_CONTROLLER_URL")]
+    remote_controller_url: Option<String>,
+    /// Expected stable controller ID.
+    #[arg(long, env = "VNET_REMOTE_CONTROLLER_ID")]
+    remote_controller_id: Option<String>,
+    /// Node identity enrolled with the controller.
+    #[arg(long, env = "VNET_REMOTE_NODE")]
+    remote_node: Option<String>,
+    /// Network membership to reconcile.
+    #[arg(long, env = "VNET_REMOTE_NETWORK")]
+    remote_network: Option<String>,
+    /// PEM certificate for verifying the controller server.
+    #[arg(long, env = "VNET_REMOTE_CA_CERT")]
+    remote_ca_certificate: Option<PathBuf>,
+    /// PEM client certificate registered with the controller.
+    #[arg(long, env = "VNET_REMOTE_CLIENT_CERT")]
+    remote_client_certificate: Option<PathBuf>,
+    /// PEM private key matching the remote client certificate.
+    #[arg(long, env = "VNET_REMOTE_CLIENT_KEY")]
+    remote_client_private_key: Option<PathBuf>,
+    /// Owner-only file containing the canonical local WireGuard private key.
+    #[arg(long, env = "VNET_REMOTE_WIREGUARD_PRIVATE_KEY")]
+    remote_wireguard_private_key: Option<PathBuf>,
+    /// Local tunnel interface addresses, including host bits and prefix lengths.
+    #[arg(long, env = "VNET_REMOTE_TUNNEL_ADDRESSES", value_delimiter = ',')]
+    remote_tunnel_address: Vec<ipnet::IpNet>,
+    /// Local WireGuard UDP listen port.
+    #[arg(long, env = "VNET_REMOTE_LISTEN_PORT", value_parser = clap::value_parser!(u16).range(1..))]
+    remote_listen_port: Option<u16>,
+    /// Local WireGuard interface MTU in bytes (minimum 1280 for IPv6).
+    #[arg(long, env = "VNET_REMOTE_TUNNEL_MTU", default_value_t = 1420)]
+    remote_tunnel_mtu: u32,
+    /// Durable watermark file inside a protected, agent-owned directory.
+    #[arg(long, env = "VNET_REMOTE_ACCEPTED_STATE")]
+    remote_accepted_state: Option<PathBuf>,
+    /// Maximum duration of any remote grant, from 1 to 86400 seconds.
+    #[arg(long, env = "VNET_REMOTE_MAX_LEASE_SECONDS", value_parser = clap::value_parser!(u32).range(1..=86400))]
+    remote_max_lease_seconds: Option<u32>,
 }
 
 #[tokio::main]
@@ -29,7 +75,64 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     #[cfg(feature = "memguard")]
     memguard_runtime::initialize()?;
-
+    if args.verify_suspend_fence {
+        #[cfg(target_os = "linux")]
+        return vnet_dataplane::verify_system_sleep_fenced()
+            .context("cannot verify system sleep fence");
+        #[cfg(not(target_os = "linux"))]
+        bail!("system sleep fence inspection requires Linux networking support");
+    }
+    let remote_values = [
+        args.remote_controller_url.is_some(),
+        args.remote_controller_id.is_some(),
+        args.remote_node.is_some(),
+        args.remote_network.is_some(),
+        args.remote_ca_certificate.is_some(),
+        args.remote_client_certificate.is_some(),
+        args.remote_client_private_key.is_some(),
+        args.remote_wireguard_private_key.is_some(),
+        !args.remote_tunnel_address.is_empty(),
+        args.remote_listen_port.is_some(),
+        args.remote_accepted_state.is_some(),
+        args.remote_max_lease_seconds.is_some(),
+    ];
+    #[cfg(target_os = "linux")]
+    if remote_values.iter().any(|value| *value) {
+        if remote_values.iter().any(|value| !*value) {
+            bail!(
+                "remote mode requires controller URL/ID, node, network, CA, client certificate/key, WireGuard key, tunnel addresses, listen port, accepted state file and maximum lease"
+            );
+        }
+        let remote = RemoteAgent::new(RemoteAgentConfig {
+            controller_url: args.remote_controller_url.unwrap(),
+            controller_id: args.remote_controller_id.unwrap(),
+            node: args.remote_node.unwrap(),
+            network: args.remote_network.unwrap(),
+            ca_certificate: args.remote_ca_certificate.unwrap(),
+            client_certificate: args.remote_client_certificate.unwrap(),
+            client_private_key: args.remote_client_private_key.unwrap(),
+            wireguard_private_key: args.remote_wireguard_private_key.unwrap(),
+            tunnel_addresses: args.remote_tunnel_address,
+            listen_port: args.remote_listen_port.unwrap(),
+            tunnel_mtu: args.remote_tunnel_mtu,
+            accepted_state: args.remote_accepted_state.unwrap(),
+            max_lease_seconds: args.remote_max_lease_seconds.unwrap(),
+        })
+        .context("failed to configure remote agent")?;
+        if args.once {
+            remote.poll_once().await?;
+            return Ok(());
+        }
+        eprintln!("vnet-agent following controller authority for the configured node and network");
+        remote
+            .run_until(Duration::from_millis(args.interval_ms), shutdown_signal())
+            .await?;
+        return Ok(());
+    }
+    #[cfg(not(target_os = "linux"))]
+    if remote_values.iter().any(|value| *value) {
+        bail!("remote agent mode requires Linux networking support");
+    }
     let store = Store::open(args.db)?;
     let agent = Agent::new(store, Duration::from_millis(args.interval_ms))?;
     if args.once {

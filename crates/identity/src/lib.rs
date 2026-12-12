@@ -47,8 +47,16 @@ pub enum IdentityError {
     RotationMismatch,
     #[error("WireGuard endpoint must use a nonzero port and a unicast address")]
     InvalidEndpoint,
+    #[error("specify a network for an identity with multiple memberships")]
+    NetworkRequired,
     #[error("existing node identity has a different tunnel public key")]
     IdentityKeyMismatch,
+    #[error("client certificate fingerprint must be 64 lowercase hexadecimal characters")]
+    InvalidCertificateFingerprint,
+    #[error("client certificate credential was not found")]
+    AgentCredentialNotFound,
+    #[error("client certificate credential did not match the expected current fingerprint")]
+    AgentCredentialMismatch,
     #[error("invalid stored identity data: {0}")]
     Stored(String),
 }
@@ -90,6 +98,14 @@ pub struct AuthorizedPeer {
     pub tunnel_public_key: String,
     pub endpoint: Option<SocketAddr>,
     pub allowed_prefixes: Vec<IpNet>,
+}
+
+/// A certificate fingerprint bound to one active node membership.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentCredential {
+    pub fingerprint: String,
+    pub network: String,
+    pub identity: String,
 }
 
 impl IdentityStore {
@@ -149,6 +165,39 @@ impl IdentityStore {
         })
     }
 
+    /// Reads the network scope stored for a token without consuming the token.
+    /// This lookup does not make an expired token usable; [`Self::enroll`] still
+    /// performs the authoritative expiry check and consumes expired tokens.
+    pub fn enrollment_network(&self, secret: &str) -> Result<String, IdentityError> {
+        validate_value(secret)?;
+        let hash = token_hash(secret);
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        guard
+            .query_row(
+                "SELECT network FROM enrollment_tokens WHERE token_hash=?1",
+                [hash.as_slice()],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(IdentityError::InvalidToken)
+    }
+
+    /// Returns the currently active network memberships for an identity in
+    /// sorted order. Call before revoking the identity when cleanup must visit
+    /// every affected network; inactive memberships are intentionally omitted.
+    pub fn membership_networks(&self, identity: &str) -> Result<Vec<String>, IdentityError> {
+        validate_value(identity)?;
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        let mut statement = guard.prepare(
+            "SELECT m.network FROM memberships m JOIN nodes n USING(identity)
+             WHERE m.identity=?1 AND n.active=1 ORDER BY m.network",
+        )?;
+        statement
+            .query_map([identity], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(IdentityError::from)
+    }
+
     /// Atomically consumes a token and creates its bound membership.
     pub fn enroll(
         &self,
@@ -183,24 +232,26 @@ impl IdentityStore {
         let prefixes = token_prefixes(&tx, &hash)?;
         let existing_key: Option<String> = tx
             .query_row(
-                "SELECT tunnel_key FROM nodes WHERE identity=?1",
-                [&identity],
+                "SELECT tunnel_key FROM memberships WHERE network=?1 AND identity=?2",
+                params![network, identity],
                 |row| row.get(0),
             )
             .optional()?;
-        match existing_key {
-            Some(current) if current != tunnel_public_key => {
-                return Err(IdentityError::IdentityKeyMismatch);
-            }
-            Some(_) => {}
-            None => {
-                ensure_key_available(&tx, tunnel_public_key, None)?;
-                tx.execute(
-                    "INSERT INTO nodes(identity,tunnel_key,active) VALUES(?1,?2,1)",
-                    params![identity, tunnel_public_key],
-                )?;
-            }
+        if existing_key
+            .as_deref()
+            .is_some_and(|k| k != tunnel_public_key)
+        {
+            return Err(IdentityError::IdentityKeyMismatch);
         }
+        bind_key(&tx, tunnel_public_key, &network, &identity)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO nodes(identity,active) VALUES(?1,1)",
+            [&identity],
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO memberships(network,identity,tunnel_key) VALUES(?1,?2,?3)",
+            params![network, identity, tunnel_public_key],
+        )?;
         ensure_prefixes_available(&tx, &network, &prefixes)?;
         for prefix in &prefixes {
             tx.execute(
@@ -228,6 +279,16 @@ impl IdentityStore {
         expected_current_key: &str,
         new_key: &str,
     ) -> Result<(), IdentityError> {
+        self.rotate_membership_key(None, identity, expected_current_key, new_key)
+    }
+
+    pub fn rotate_membership_key(
+        &self,
+        network: Option<&str>,
+        identity: &str,
+        expected_current_key: &str,
+        new_key: &str,
+    ) -> Result<(), IdentityError> {
         validate_value(identity)?;
         validate_value(expected_current_key)?;
         validate_value(new_key)?;
@@ -235,21 +296,19 @@ impl IdentityStore {
         validate_tunnel_key(new_key)?;
         let mut guard = self.0.lock().expect("identity database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current: Option<String> = tx
-            .query_row(
-                "SELECT tunnel_key FROM nodes WHERE identity=?1",
-                [identity],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let current = current.ok_or_else(|| IdentityError::NodeNotFound(identity.into()))?;
+        let network = membership_network(&tx, identity, network)?;
+        let current: String = tx.query_row(
+            "SELECT tunnel_key FROM memberships WHERE network=?1 AND identity=?2",
+            params![network, identity],
+            |row| row.get(0),
+        )?;
         if current != expected_current_key {
             return Err(IdentityError::RotationMismatch);
         }
-        ensure_key_available(&tx, new_key, Some(identity))?;
+        bind_key(&tx, new_key, &network, identity)?;
         tx.execute(
-            "UPDATE nodes SET tunnel_key=?2 WHERE identity=?1",
-            params![identity, new_key],
+            "UPDATE memberships SET tunnel_key=?1 WHERE network=?2 AND identity=?3",
+            params![new_key, network, identity],
         )?;
         tx.commit()?;
         Ok(())
@@ -257,29 +316,164 @@ impl IdentityStore {
 
     pub fn revoke(&self, identity: &str) -> Result<(), IdentityError> {
         validate_value(identity)?;
-        let guard = self.0.lock().expect("identity database mutex poisoned");
-        if guard.execute("UPDATE nodes SET active=0 WHERE identity=?1", [identity])? == 0 {
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute("UPDATE nodes SET active=0 WHERE identity=?1", [identity])? == 0 {
             return Err(IdentityError::NodeNotFound(identity.into()));
         }
+        tx.execute(
+            "UPDATE agent_credentials SET active=0 WHERE identity=?1",
+            [identity],
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Bind a SHA-256 leaf-certificate fingerprint to an active node membership.
+    /// The fingerprint is public identity data; the private key never enters this store.
+    pub fn provision_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+        fingerprint: &str,
+    ) -> Result<AgentCredential, IdentityError> {
+        validate_value(network)?;
+        validate_value(identity)?;
+        validate_certificate_fingerprint(fingerprint)?;
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let active: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships m JOIN nodes n USING(identity)
+             WHERE m.network=?1 AND m.identity=?2 AND n.active=1)",
+            params![network, identity],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Err(IdentityError::NodeNotFound(identity.into()));
+        }
+        tx.execute(
+            "INSERT INTO agent_credentials(fingerprint,network,identity,active)
+             VALUES(?1,?2,?3,1)",
+            params![fingerprint, network, identity],
+        )?;
+        tx.commit()?;
+        Ok(AgentCredential {
+            fingerprint: fingerprint.into(),
+            network: network.into(),
+            identity: identity.into(),
+        })
+    }
+
+    /// Replace the active certificate only when the expected current binding matches.
+    pub fn replace_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+        expected_fingerprint: &str,
+        new_fingerprint: &str,
+    ) -> Result<AgentCredential, IdentityError> {
+        validate_value(network)?;
+        validate_value(identity)?;
+        validate_certificate_fingerprint(expected_fingerprint)?;
+        validate_certificate_fingerprint(new_fingerprint)?;
+        if expected_fingerprint == new_fingerprint {
+            return Err(IdentityError::InvalidCertificateFingerprint);
+        }
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE agent_credentials SET active=0 WHERE fingerprint=?1 AND network=?2
+             AND identity=?3 AND active=1 AND EXISTS(
+                SELECT 1 FROM memberships m JOIN nodes n USING(identity)
+                WHERE m.network=?2 AND m.identity=?3 AND n.active=1)",
+            params![expected_fingerprint, network, identity],
+        )?;
+        if updated != 1 {
+            return Err(IdentityError::AgentCredentialMismatch);
+        }
+        tx.execute(
+            "INSERT INTO agent_credentials(fingerprint,network,identity,active)
+             VALUES(?1,?2,?3,1)",
+            params![new_fingerprint, network, identity],
+        )?;
+        tx.commit()?;
+        Ok(AgentCredential {
+            fingerprint: new_fingerprint.into(),
+            network: network.into(),
+            identity: identity.into(),
+        })
+    }
+
+    /// Revoke the active certificate for this exact membership.
+    pub fn revoke_agent_credential(
+        &self,
+        network: &str,
+        identity: &str,
+    ) -> Result<(), IdentityError> {
+        validate_value(network)?;
+        validate_value(identity)?;
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        if guard.execute(
+            "UPDATE agent_credentials SET active=0 WHERE network=?1 AND identity=?2 AND active=1",
+            params![network, identity],
+        )? == 0
+        {
+            return Err(IdentityError::AgentCredentialNotFound);
+        }
+        Ok(())
+    }
+
+    /// Resolve the presented leaf-certificate fingerprint on every request.
+    /// Inactive credentials, revoked nodes and removed memberships never resolve.
+    pub fn agent_credential(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<AgentCredential>, IdentityError> {
+        validate_certificate_fingerprint(fingerprint)?;
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        Ok(guard
+            .query_row(
+                "SELECT c.fingerprint,c.network,c.identity FROM agent_credentials c
+                 JOIN memberships m ON m.network=c.network AND m.identity=c.identity
+                 JOIN nodes n ON n.identity=c.identity
+                 WHERE c.fingerprint=?1 AND c.active=1 AND n.active=1",
+                [fingerprint],
+                |row| {
+                    Ok(AgentCredential {
+                        fingerprint: row.get(0)?,
+                        network: row.get(1)?,
+                        identity: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Sets the public or private underlay address used to reach a node's WireGuard listener.
     /// The endpoint is control-plane metadata and does not by itself authorize a peer.
     pub fn set_endpoint(&self, identity: &str, endpoint: SocketAddr) -> Result<(), IdentityError> {
+        self.set_membership_endpoint(None, identity, endpoint)
+    }
+
+    pub fn set_membership_endpoint(
+        &self,
+        network: Option<&str>,
+        identity: &str,
+        endpoint: SocketAddr,
+    ) -> Result<(), IdentityError> {
         validate_value(identity)?;
         let ip = endpoint.ip();
         if endpoint.port() == 0 || ip.is_unspecified() || ip.is_multicast() {
             return Err(IdentityError::InvalidEndpoint);
         }
-        let guard = self.0.lock().expect("identity database mutex poisoned");
-        if guard.execute(
-            "UPDATE nodes SET endpoint=?2 WHERE identity=?1",
-            params![identity, endpoint.to_string()],
-        )? == 0
-        {
-            return Err(IdentityError::NodeNotFound(identity.into()));
-        }
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let network = membership_network(&tx, identity, network)?;
+        tx.execute(
+            "UPDATE memberships SET endpoint=?1 WHERE network=?2 AND identity=?3",
+            params![endpoint.to_string(), network, identity],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -287,47 +481,65 @@ impl IdentityStore {
     pub fn authorized_peers(&self, network: &str) -> Result<Vec<AuthorizedPeer>, IdentityError> {
         validate_value(network)?;
         let guard = self.0.lock().expect("identity database mutex poisoned");
-        let mut stmt = guard.prepare("SELECT DISTINCT nodes.identity,nodes.tunnel_key,nodes.endpoint FROM nodes JOIN node_prefixes ON node_prefixes.identity=nodes.identity WHERE nodes.active=1 AND node_prefixes.network=?1 ORDER BY nodes.identity")?;
-        let nodes = stmt
-            .query_map([network], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, Option<String>>(2)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        drop(stmt);
-        nodes
-            .into_iter()
-            .map(|(identity, tunnel_public_key, endpoint)| {
-                let mut stmt = guard.prepare(
-                    "SELECT prefix FROM node_prefixes WHERE identity=?1 AND network=?2 ORDER BY prefix",
-                )?;
-                let allowed_prefixes = stmt
-                    .query_map(params![&identity, network], |row| row.get::<_, String>(0))?
-                    .map(|row| parse_prefix(&row?))
-                    .collect::<Result<Vec<_>, IdentityError>>()?;
-                Ok(AuthorizedPeer {
+        let mut stmt = guard.prepare(
+            "SELECT m.identity,m.tunnel_key,m.endpoint,p.prefix
+             FROM memberships m JOIN nodes n USING(identity)
+             JOIN key_bindings k ON k.tunnel_key=m.tunnel_key AND k.network=m.network AND k.identity=m.identity
+             JOIN node_prefixes p ON p.network=m.network AND p.identity=m.identity
+             WHERE m.network=?1 AND n.active=1 ORDER BY m.identity,p.prefix")?;
+        let mut rows = stmt.query([network])?;
+        let mut peers = Vec::<AuthorizedPeer>::new();
+        while let Some(row) = rows.next()? {
+            let identity: String = row.get(0)?;
+            if peers.last().is_none_or(|p| p.identity != identity) {
+                let endpoint: Option<String> = row.get(2)?;
+                peers.push(AuthorizedPeer {
                     identity,
-                    tunnel_public_key,
-                    endpoint: endpoint.map(|value| value.parse().map_err(|_| IdentityError::Stored("invalid stored node endpoint".into()))).transpose()?,
-                    allowed_prefixes,
-                })
-            })
-            .collect()
+                    tunnel_public_key: row.get(1)?,
+                    endpoint: endpoint
+                        .map(|s| {
+                            s.parse().map_err(|_| {
+                                IdentityError::Stored("invalid stored endpoint".into())
+                            })
+                        })
+                        .transpose()?,
+                    allowed_prefixes: Vec::new(),
+                });
+            }
+            peers
+                .last_mut()
+                .expect("current peer exists")
+                .allowed_prefixes
+                .push(parse_prefix(&row.get::<_, String>(3)?)?);
+        }
+        Ok(peers)
+    }
+
+    /// Verify the submitted credential before shutting down an inactive membership.
+    pub fn inactive_membership_key(
+        &self,
+        network: &str,
+        identity: &str,
+        key: &PublicKey,
+    ) -> Result<bool, IdentityError> {
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        Ok(guard.query_row("SELECT EXISTS(SELECT 1 FROM memberships m JOIN nodes n USING(identity)
+             LEFT JOIN key_bindings k ON k.tunnel_key=m.tunnel_key AND k.network=m.network AND k.identity=m.identity
+             WHERE m.network=?1 AND m.identity=?2 AND m.tunnel_key=?3 AND (n.active=0 OR k.network IS NULL))",
+             params![network,identity,key.as_str()],|row|row.get(0))?)
     }
 
     /// Builds desired overlay state from the active authorization view.
     ///
-    /// This is only a configuration bridge. It does not start an agent or an
-    /// authenticated control transport.
+    /// The caller assigns local tunnel addresses explicitly. Authorized prefixes
+    /// describe routing to remote peers.
     pub fn overlay_config(
         &self,
         network: &str,
         local_identity: &str,
         private_key: PrivateKey,
         context: OverlayContext,
+        local_addresses: BTreeSet<IpNet>,
         listen_port: Option<u16>,
     ) -> Result<OverlayConfig, OverlayBridgeError> {
         let authorized = self.authorized_peers(network)?;
@@ -338,7 +550,6 @@ impl IdentityStore {
         if local.tunnel_public_key != private_key.public_key().as_str() {
             return Err(OverlayBridgeError::LocalKeyMismatch);
         }
-        let local_addresses: BTreeSet<_> = local.allowed_prefixes.iter().copied().collect();
         let peers = authorized
             .into_iter()
             .filter(|peer| peer.identity != local_identity)
@@ -359,11 +570,12 @@ impl IdentityStore {
     }
 }
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 pub const LEGACY_NETWORK_SCOPE: &str = "__legacy__";
 
 fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
-    let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if version > SCHEMA_VERSION {
         return Err(IdentityError::Stored(format!(
             "identity database schema version {version} is newer than supported version {SCHEMA_VERSION}"
@@ -373,25 +585,28 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
         return Ok(());
     }
 
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    if version == 1 {
-        tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
+    if version == 3 {
+        create_agent_credential_schema(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         return Ok(());
     }
-    let has_legacy_schema: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes')",
-        [],
-        |row| row.get(0),
-    )?;
-    if has_legacy_schema {
-        tx.execute(
+
+    if version == 1 {
+        tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
+    } else if version == 0 {
+        let has_legacy_schema: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='nodes')",
+            [],
+            |row| row.get(0),
+        )?;
+        if has_legacy_schema {
+            tx.execute(
             "ALTER TABLE enrollment_tokens ADD COLUMN network TEXT NOT NULL DEFAULT '__legacy__'",
             [],
         )?;
-        tx.execute_batch(
-            "ALTER TABLE node_prefixes RENAME TO node_prefixes_legacy;
+            tx.execute_batch(
+                "ALTER TABLE node_prefixes RENAME TO node_prefixes_legacy;
              CREATE TABLE node_prefixes(
                 identity TEXT NOT NULL REFERENCES nodes(identity) ON DELETE CASCADE,
                 network TEXT NOT NULL,
@@ -402,10 +617,10 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
              INSERT INTO node_prefixes(identity,network,prefix)
                 SELECT identity,'__legacy__',prefix FROM node_prefixes_legacy;
              DROP TABLE node_prefixes_legacy;",
-        )?;
-    } else {
-        tx.execute_batch(
-            "CREATE TABLE enrollment_tokens(
+            )?;
+        } else {
+            tx.execute_batch(
+                "CREATE TABLE enrollment_tokens(
                 token_hash BLOB PRIMARY KEY,
                 network TEXT NOT NULL,
                 identity TEXT NOT NULL,
@@ -429,14 +644,51 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
                 PRIMARY KEY(identity,network,prefix),
                 UNIQUE(network,prefix)
              );",
-        )?;
+            )?;
+        }
+        if has_legacy_schema {
+            tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
+        }
     }
-    if has_legacy_schema {
-        tx.execute("ALTER TABLE nodes ADD COLUMN endpoint TEXT", [])?;
-    }
+    tx.execute_batch(
+        "ALTER TABLE node_prefixes RENAME TO prefixes_v2;
+         ALTER TABLE nodes RENAME TO nodes_v2;
+         CREATE TABLE nodes(identity TEXT PRIMARY KEY,active INTEGER NOT NULL CHECK(active IN(0,1)));
+         INSERT INTO nodes SELECT identity,active FROM nodes_v2;
+         CREATE TABLE memberships(network TEXT NOT NULL,identity TEXT NOT NULL REFERENCES nodes(identity),
+            tunnel_key TEXT NOT NULL,endpoint TEXT,PRIMARY KEY(network,identity));
+         CREATE TABLE key_bindings(tunnel_key TEXT PRIMARY KEY, network TEXT, identity TEXT NOT NULL);
+         INSERT INTO key_bindings
+            SELECT n.tunnel_key,CASE WHEN COUNT(DISTINCT p.network)=1 THEN MIN(p.network) END,n.identity
+            FROM nodes_v2 n LEFT JOIN prefixes_v2 p USING(identity) GROUP BY n.identity;
+         INSERT INTO memberships SELECT DISTINCT p.network,n.identity,n.tunnel_key,
+            CASE WHEN k.network=p.network THEN n.endpoint END
+            FROM nodes_v2 n JOIN prefixes_v2 p USING(identity) JOIN key_bindings k USING(tunnel_key);
+         CREATE TABLE node_prefixes(identity TEXT NOT NULL, network TEXT NOT NULL,prefix TEXT NOT NULL,
+            PRIMARY KEY(identity,network,prefix), UNIQUE(network,prefix),
+            FOREIGN KEY(network,identity) REFERENCES memberships(network,identity) ON DELETE CASCADE);
+         INSERT INTO node_prefixes SELECT identity,network,prefix FROM prefixes_v2;
+         DROP TABLE prefixes_v2;
+         DROP TABLE nodes_v2;"
+    )?;
+    create_agent_credential_schema(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
+}
+
+fn create_agent_credential_schema(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute_batch(
+        "CREATE TABLE agent_credentials(
+            fingerprint TEXT PRIMARY KEY,
+            network TEXT NOT NULL,
+            identity TEXT NOT NULL,
+            active INTEGER NOT NULL CHECK(active IN(0,1)),
+            FOREIGN KEY(network,identity) REFERENCES memberships(network,identity)
+         );
+         CREATE UNIQUE INDEX one_active_agent_credential_per_membership
+            ON agent_credentials(network,identity) WHERE active=1;",
+    )
 }
 
 fn token_prefixes(tx: &Transaction<'_>, hash: &[u8; 32]) -> Result<Vec<IpNet>, IdentityError> {
@@ -449,26 +701,43 @@ fn token_prefixes(tx: &Transaction<'_>, hash: &[u8; 32]) -> Result<Vec<IpNet>, I
     Ok(prefixes)
 }
 
-fn ensure_key_available(
+fn membership_network(
+    tx: &Transaction<'_>,
+    identity: &str,
+    network: Option<&str>,
+) -> Result<String, IdentityError> {
+    let mut stmt = tx.prepare(
+        "SELECT network FROM memberships WHERE identity=?1 AND (?2 IS NULL OR network=?2) LIMIT 2",
+    )?;
+    let mut rows = stmt.query(params![identity, network])?;
+    let first: String = rows
+        .next()?
+        .ok_or_else(|| IdentityError::NodeNotFound(identity.into()))?
+        .get(0)?;
+    if rows.next()?.is_some() {
+        return Err(IdentityError::NetworkRequired);
+    }
+    Ok(first)
+}
+
+// Keep bindings after rotation so a stale router cannot authenticate a retired
+// credential from a different membership. NULL scope quarantines shared v2 keys.
+fn bind_key(
     tx: &Transaction<'_>,
     key: &str,
-    except_identity: Option<&str>,
+    network: &str,
+    identity: &str,
 ) -> Result<(), IdentityError> {
-    let owner: Option<String> = tx
-        .query_row(
-            "SELECT identity FROM nodes WHERE tunnel_key=?1",
-            [key],
-            |row| row.get(0),
-        )
-        .optional()?;
-    if owner
-        .as_deref()
-        .is_some_and(|owner| Some(owner) != except_identity)
-    {
-        Err(IdentityError::DuplicateKey)
-    } else {
-        Ok(())
+    tx.execute(
+        "INSERT OR IGNORE INTO key_bindings(tunnel_key,network,identity) VALUES(?1,?2,?3)",
+        params![key, network, identity],
+    )?;
+    let matches:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM key_bindings WHERE tunnel_key=?1 AND network=?2 AND identity=?3)",
+        params![key,network,identity], |row|row.get(0))?;
+    if !matches {
+        return Err(IdentityError::DuplicateKey);
     }
+    Ok(())
 }
 
 fn ensure_prefixes_available(
@@ -530,6 +799,18 @@ fn validate_tunnel_key(value: &str) -> Result<(), IdentityError> {
         .map_err(|_| IdentityError::InvalidValue)
 }
 
+fn validate_certificate_fingerprint(value: &str) -> Result<(), IdentityError> {
+    if value.len() != 64
+        || !value
+            .as_bytes()
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    {
+        return Err(IdentityError::InvalidCertificateFingerprint);
+    }
+    Ok(())
+}
+
 fn parse_prefix(raw: &str) -> Result<IpNet, IdentityError> {
     IpNet::from_str(raw).map_err(|error| IdentityError::Stored(error.to_string()))
 }
@@ -578,14 +859,22 @@ fn secure_database_file(_: &Path) -> Result<(), std::io::Error> {
 #[cfg(unix)]
 fn secure_sidecars(path: &Path) -> Result<(), std::io::Error> {
     use std::fs::{self, Permissions};
-    use std::os::unix::fs::PermissionsExt;
-    for extension in ["sqlite-wal", "sqlite-shm"] {
-        let sidecar = path.with_extension(extension);
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar_name = path.as_os_str().to_os_string();
+        sidecar_name.push(suffix);
+        let sidecar = std::path::PathBuf::from(sidecar_name);
         match fs::symlink_metadata(&sidecar) {
             Ok(metadata) if metadata.file_type().is_symlink() => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "identity database sidecar must not be a symbolic link",
+                ));
+            }
+            Ok(metadata) if !metadata.file_type().is_file() || metadata.nlink() != 1 => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "identity database sidecar must be a single-link regular file",
                 ));
             }
             Ok(_) => fs::set_permissions(sidecar, Permissions::from_mode(0o600))?,
@@ -605,7 +894,7 @@ mod tests {
     use super::*;
     use rand::RngCore;
 
-    const KEY_A: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
     const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
     const KEY_C: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
     fn prefix(value: &str) -> IpNet {
@@ -648,6 +937,47 @@ mod tests {
     }
 
     #[test]
+    fn enrollment_network_lookup_is_non_consuming_and_membership_networks_are_active_only() {
+        let store = IdentityStore::in_memory().unwrap();
+        let blue = store
+            .issue_enrollment("blue", "node-a", &[prefix("10.0.0.0/24")], 200)
+            .unwrap();
+        assert_eq!(store.enrollment_network(&blue.secret).unwrap(), "blue");
+        assert_eq!(store.enrollment_network(&blue.secret).unwrap(), "blue");
+        store.enroll(&blue.secret, KEY_A, 100).unwrap();
+        assert!(matches!(
+            store.enrollment_network(&blue.secret),
+            Err(IdentityError::InvalidToken)
+        ));
+
+        let green = store
+            .issue_enrollment("green", "node-a", &[prefix("10.1.0.0/24")], 200)
+            .unwrap();
+        assert_eq!(store.enrollment_network(&green.secret).unwrap(), "green");
+        store.enroll(&green.secret, KEY_B, 100).unwrap();
+        assert_eq!(
+            store.membership_networks("node-a").unwrap(),
+            vec!["blue".to_owned(), "green".to_owned()]
+        );
+
+        let expired = store
+            .issue_enrollment("red", "node-b", &[prefix("10.2.0.0/24")], 100)
+            .unwrap();
+        assert_eq!(store.enrollment_network(&expired.secret).unwrap(), "red");
+        assert!(matches!(
+            store.enroll(&expired.secret, KEY_C, 100),
+            Err(IdentityError::ExpiredToken)
+        ));
+        assert!(matches!(
+            store.enrollment_network(&expired.secret),
+            Err(IdentityError::InvalidToken)
+        ));
+
+        store.revoke("node-a").unwrap();
+        assert!(store.membership_networks("node-a").unwrap().is_empty());
+    }
+
+    #[test]
     fn wrong_token_does_not_enroll_a_node() {
         let store = IdentityStore::in_memory().unwrap();
         store
@@ -661,11 +991,106 @@ mod tests {
     }
 
     #[test]
+    fn agent_certificate_is_scoped_and_rechecked_after_replacement_or_revocation() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        let old = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let new = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let credential = store
+            .provision_agent_credential("blue", "node-a", old)
+            .unwrap();
+        assert_eq!(credential.network, "blue");
+        assert_eq!(credential.identity, "node-a");
+        assert_eq!(store.agent_credential(old).unwrap(), Some(credential));
+
+        assert!(matches!(
+            store.provision_agent_credential("wrong-network", "node-a", new),
+            Err(IdentityError::NodeNotFound(_))
+        ));
+        assert!(matches!(
+            store.replace_agent_credential("wrong-network", "node-a", old, new),
+            Err(IdentityError::AgentCredentialMismatch)
+        ));
+
+        store
+            .replace_agent_credential("blue", "node-a", old, new)
+            .unwrap();
+        assert_eq!(store.agent_credential(old).unwrap(), None);
+        assert_eq!(
+            store.agent_credential(new).unwrap().unwrap().identity,
+            "node-a"
+        );
+        store.revoke("node-a").unwrap();
+        assert_eq!(store.agent_credential(new).unwrap(), None);
+        assert!(matches!(
+            store.provision_agent_credential(
+                "blue",
+                "node-a",
+                "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+            ),
+            Err(IdentityError::NodeNotFound(_))
+        ));
+    }
+
+    #[test]
+    fn agent_certificate_fingerprint_validation_and_explicit_revocation() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        assert!(matches!(
+            store.provision_agent_credential("blue", "node-a", "not-a-fingerprint"),
+            Err(IdentityError::InvalidCertificateFingerprint)
+        ));
+        let fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        store
+            .provision_agent_credential("blue", "node-a", fingerprint)
+            .unwrap();
+        store.revoke_agent_credential("blue", "node-a").unwrap();
+        assert_eq!(store.agent_credential(fingerprint).unwrap(), None);
+        assert!(matches!(
+            store.revoke_agent_credential("blue", "node-a"),
+            Err(IdentityError::AgentCredentialNotFound)
+        ));
+    }
+
+    #[test]
+    fn schema_v3_migrates_agent_credential_bindings() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        {
+            let mut connection = store.0.lock().unwrap();
+            connection
+                .execute_batch(
+                    "DROP INDEX one_active_agent_credential_per_membership;
+                     DROP TABLE agent_credentials;
+                     PRAGMA user_version=3;",
+                )
+                .unwrap();
+            migrate(&mut connection).unwrap();
+            let version: i64 = connection
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(version, 4);
+        }
+        let fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        store
+            .provision_agent_credential("blue", "node-a", fingerprint)
+            .unwrap();
+        assert_eq!(
+            store
+                .agent_credential(fingerprint)
+                .unwrap()
+                .unwrap()
+                .network,
+            "blue"
+        );
+    }
+
+    #[test]
     fn duplicate_keys_and_overlapping_prefix_ownership_are_rejected() {
         let store = IdentityStore::in_memory().unwrap();
         enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
         let duplicate_identity = store
-            .issue_enrollment("green", "node-a", &[prefix("10.2.0.0/24")], 200)
+            .issue_enrollment("blue", "node-a", &[prefix("10.2.0.0/24")], 200)
             .unwrap();
         assert!(matches!(
             store.enroll(&duplicate_identity.secret, KEY_C, 100),
@@ -775,7 +1200,7 @@ mod tests {
     }
 
     #[test]
-    fn active_authorization_builds_local_addresses_and_dynamic_remote_peers() {
+    fn active_authorization_builds_dynamic_remote_peers() {
         let store = IdentityStore::in_memory().unwrap();
         let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
         let remote_key = enroll_overlay_node(&store, "node-b", KEY_B, "10.21.0.0/24");
@@ -783,15 +1208,64 @@ mod tests {
         store.set_endpoint("node-b", endpoint).unwrap();
 
         let config = store
-            .overlay_config("blue", "node-a", local_key, overlay_context(), Some(51820))
+            .overlay_config(
+                "blue",
+                "node-a",
+                local_key,
+                overlay_context(),
+                BTreeSet::new(),
+                Some(51820),
+            )
             .unwrap();
 
-        let expected_addresses: BTreeSet<IpNet> = ["10.20.0.1/24".parse().unwrap()].into();
-        assert_eq!(config.local_addresses(), &expected_addresses);
         assert_eq!(config.peers().len(), 1);
         assert_eq!(config.peers()[0].identity().to_string(), "node-b");
         assert_eq!(config.peers()[0].public_key(), &remote_key.public_key());
         assert_eq!(config.peers()[0].endpoint(), Some(endpoint));
+    }
+
+    #[test]
+    fn stored_authorizations_are_normalized_and_explicit_addresses_retain_host_bits() {
+        let store = IdentityStore::in_memory().unwrap();
+        let local_key = enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
+        let remote_key = enroll_overlay_node(&store, "node-b", KEY_B, "10.21.0.0/24");
+
+        let local = store
+            .overlay_config(
+                "blue",
+                "node-a",
+                local_key.clone(),
+                overlay_context(),
+                [prefix("10.20.0.7/24"), prefix("fd42::7/64")].into(),
+                Some(51820),
+            )
+            .unwrap();
+        assert_eq!(
+            local.local_addresses(),
+            &[prefix("10.20.0.7/24"), prefix("fd42::7/64")].into()
+        );
+        assert_eq!(local.peers().len(), 1);
+        assert_eq!(
+            local.peers()[0].allowed_prefixes(),
+            &[prefix("10.21.0.0/24")].into()
+        );
+
+        let remote = store
+            .overlay_config(
+                "blue",
+                "node-b",
+                remote_key,
+                overlay_context(),
+                [prefix("10.21.0.8/32")].into(),
+                Some(51821),
+            )
+            .unwrap();
+        assert_eq!(remote.peers().len(), 1);
+        assert_eq!(remote.peers()[0].public_key(), &local_key.public_key());
+        assert_eq!(
+            remote.peers()[0].allowed_prefixes(),
+            &[prefix("10.20.0.0/24")].into()
+        );
     }
 
     #[test]
@@ -817,12 +1291,12 @@ mod tests {
         let store = IdentityStore::in_memory().unwrap();
         let key = PrivateKey::parse(KEY_A).unwrap();
         assert!(
-            matches!(store.overlay_config("blue", "missing", key.clone(), overlay_context(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "missing")
+            matches!(store.overlay_config("blue", "missing", key.clone(), overlay_context(), BTreeSet::new(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "missing")
         );
         enroll(&store, "node-a", key.public_key().as_str(), "10.20.0.1/24");
         store.revoke("node-a").unwrap();
         assert!(
-            matches!(store.overlay_config("blue", "node-a", key, overlay_context(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "node-a")
+            matches!(store.overlay_config("blue", "node-a", key, overlay_context(), BTreeSet::new(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "node-a")
         );
     }
 
@@ -832,7 +1306,14 @@ mod tests {
         enroll_overlay_node(&store, "node-a", KEY_A, "10.20.0.1/24");
         let wrong = PrivateKey::parse(KEY_B).unwrap();
         assert!(matches!(
-            store.overlay_config("blue", "node-a", wrong, overlay_context(), None),
+            store.overlay_config(
+                "blue",
+                "node-a",
+                wrong,
+                overlay_context(),
+                BTreeSet::new(),
+                None
+            ),
             Err(OverlayBridgeError::LocalKeyMismatch)
         ));
     }
@@ -854,7 +1335,14 @@ mod tests {
             .unwrap();
 
         assert!(matches!(
-            store.overlay_config("blue", "node-a", local_key, overlay_context(), None),
+            store.overlay_config(
+                "blue",
+                "node-a",
+                local_key,
+                overlay_context(),
+                BTreeSet::new(),
+                None
+            ),
             Err(OverlayBridgeError::Overlay(
                 vnet_overlay::ConfigError::PrefixConflict { .. }
             ))
@@ -884,26 +1372,40 @@ mod tests {
     }
 
     #[test]
-    fn identity_can_join_multiple_networks_only_with_its_existing_key() {
+    fn final_memberships_isolate_keys_for_overlapping_tenants() {
         let store = IdentityStore::in_memory().unwrap();
-        let blue = store
-            .issue_enrollment("blue", "node-a", &[prefix("10.0.0.0/24")], 200)
-            .unwrap();
-        store.enroll(&blue.secret, KEY_A, 100).unwrap();
-        let green = store
-            .issue_enrollment("green", "node-a", &[prefix("10.1.0.0/24")], 200)
-            .unwrap();
-        store.enroll(&green.secret, KEY_A, 100).unwrap();
-        assert_eq!(store.authorized_peers("blue").unwrap().len(), 1);
-        assert_eq!(store.authorized_peers("green").unwrap().len(), 1);
-
-        let red = store
-            .issue_enrollment("red", "node-a", &[prefix("10.2.0.0/24")], 200)
-            .unwrap();
-        assert!(matches!(
-            store.enroll(&red.secret, KEY_B, 100),
-            Err(IdentityError::IdentityKeyMismatch)
-        ));
+        for (node, address, blue, green) in [
+            ("left", "10.0.0.1/32", KEY_A, KEY_B),
+            (
+                "right",
+                "10.0.0.2/32",
+                KEY_C,
+                "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=",
+            ),
+        ] {
+            enroll(&store, node, blue, address);
+            let token = store
+                .issue_enrollment("green", node, &[prefix(address)], 200)
+                .unwrap();
+            assert!(matches!(
+                store.enroll(&token.secret, blue, 100),
+                Err(IdentityError::DuplicateKey)
+            ));
+            store.enroll(&token.secret, green, 100).unwrap();
+        }
+        let blue = store.authorized_peers("blue").unwrap();
+        let green = store.authorized_peers("green").unwrap();
+        assert_eq!(blue.len(), 2);
+        assert_eq!(green.len(), 2);
+        for (a, b) in blue.iter().zip(green) {
+            assert_eq!(a.allowed_prefixes, b.allowed_prefixes);
+            assert_ne!(a.tunnel_public_key, b.tunnel_public_key);
+        }
+        assert!(
+            store
+                .set_endpoint("left", "192.0.2.1:10".parse().unwrap())
+                .is_err()
+        );
     }
 
     #[test]
@@ -949,6 +1451,38 @@ mod tests {
         assert_eq!(version, SCHEMA_VERSION);
     }
 
+    #[test]
+    fn final_v2_migration_quarantines_shared_keys_and_preserves_unambiguous_members() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA user_version=2;
+          CREATE TABLE nodes(identity TEXT PRIMARY KEY,tunnel_key TEXT UNIQUE NOT NULL,active INTEGER,endpoint TEXT);
+          CREATE TABLE node_prefixes(identity TEXT REFERENCES nodes(identity),network TEXT,prefix TEXT);").unwrap();
+        for (id, key) in [("shared", KEY_A), ("single", KEY_B)] {
+            conn.execute(
+                "INSERT INTO nodes VALUES(?1,?2,1,'192.0.2.1:33')",
+                params![id, key],
+            )
+            .unwrap();
+        }
+        conn.execute_batch("INSERT INTO node_prefixes VALUES('shared','blue','10.0.0.1/32'),('shared','green','10.0.0.1/32'),('single','blue','10.0.0.2/32');").unwrap();
+        let store = IdentityStore::from_connection(conn).unwrap();
+        let blue = store.authorized_peers("blue").unwrap();
+        assert_eq!(blue.len(), 1);
+        assert_eq!(blue[0].identity, "single");
+        assert_eq!(blue[0].endpoint, Some("192.0.2.1:33".parse().unwrap()));
+        assert!(store.authorized_peers("green").unwrap().is_empty());
+        store
+            .rotate_membership_key(Some("blue"), "shared", KEY_A, KEY_C)
+            .unwrap();
+        assert_eq!(store.authorized_peers("blue").unwrap().len(), 2);
+        assert!(store.authorized_peers("green").unwrap().is_empty());
+        assert!(
+            store
+                .rotate_membership_key(Some("green"), "shared", KEY_A, KEY_C)
+                .is_err()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn database_and_sidecars_are_owner_only() {
@@ -963,8 +1497,10 @@ mod tests {
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-        for extension in ["sqlite-wal", "sqlite-shm"] {
-            let sidecar = path.with_extension(extension);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar_name = path.as_os_str().to_os_string();
+            sidecar_name.push(suffix);
+            let sidecar = std::path::PathBuf::from(sidecar_name);
             assert_eq!(
                 std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777,
                 0o600
@@ -972,7 +1508,40 @@ mod tests {
         }
         drop(store);
         let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar_name = path.as_os_str().to_os_string();
+            sidecar_name.push(suffix);
+            let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar_name));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hard_linked_sidecar_before_chmodding_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "vnet-identity-hardlink-{}-{}",
+            std::process::id(),
+            OsRng.next_u64()
+        ));
+        let database = base.with_extension("sqlite");
+        let victim = base.with_extension("victim");
+        std::fs::write(&victim, b"preserve permissions").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut sidecar_name = database.as_os_str().to_os_string();
+        sidecar_name.push("-wal");
+        let sidecar = std::path::PathBuf::from(sidecar_name);
+        std::fs::hard_link(&victim, &sidecar).unwrap();
+
+        assert!(IdentityStore::open(&database).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let _ = std::fs::remove_file(&database);
+        let _ = std::fs::remove_file(&sidecar);
+        let _ = std::fs::remove_file(&victim);
     }
 }

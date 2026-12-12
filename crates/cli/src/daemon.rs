@@ -1,10 +1,22 @@
 use anyhow::{Context, Result};
+use axum::{
+    body::Body,
+    extract::Request,
+    middleware::{self, Next},
+    response::Response,
+};
 use clap::Parser;
 use rustls::{
     RootCertStore, ServerConfig,
+    pki_types::pem::PemObject,
     pki_types::{CertificateDer, PrivateKeyDer},
     server::WebPkiClientVerifier,
 };
+#[cfg(unix)]
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::{
     fs::File,
     io::Read,
@@ -19,12 +31,19 @@ mod memguard_runtime;
 
 // A maximum-length token plus a Windows CRLF line ending.
 const MAX_TOKEN_FILE_BYTES: u64 = 4098;
+#[cfg(unix)]
+const MAX_ADMIN_CREDENTIALS_FILE_BYTES: u64 = 64 * 1024;
+#[cfg(unix)]
+const MAX_ADMIN_CREDENTIALS: usize = 64;
 
 #[derive(Parser)]
 #[command(name = "vnetd", version, about = "Run the vNET local control plane")]
 struct Args {
     #[arg(long, env = "VNET_DB", default_value = "vnet.db")]
     db: PathBuf,
+    /// Operator group GID shared by CLI, daemon, and local helper publication locks.
+    #[arg(long, env = "VNET_PUBLICATION_LOCK_GID")]
+    publication_lock_gid: Option<u32>,
     /// Separate node identity and enrollment database (defaults beside --db).
     #[arg(long, env = "VNET_IDENTITY_DB")]
     identity_db: Option<PathBuf>,
@@ -42,6 +61,19 @@ struct Args {
     /// File containing the management API bearer token.
     #[arg(long, env = "VNET_API_TOKEN_FILE")]
     api_token_file: PathBuf,
+    /// Optional owner-only TOML file containing additional scoped admin credentials.
+    #[arg(long, env = "VNET_ADMIN_CREDENTIALS_FILE")]
+    admin_credentials_file: Option<PathBuf>,
+    /// Stable controller ID. Enables remote agent routes when paired with --agent-lease-seconds.
+    #[arg(long, env = "VNET_CONTROLLER_ID", requires = "agent_lease_seconds")]
+    agent_controller_id: Option<String>,
+    /// Explicit remote-agent lease length in seconds (maximum 86400).
+    #[arg(
+        long,
+        env = "VNET_AGENT_LEASE_SECONDS",
+        requires = "agent_controller_id"
+    )]
+    agent_lease_seconds: Option<u32>,
 }
 
 #[tokio::main]
@@ -62,10 +94,25 @@ async fn main() -> Result<()> {
             args.api_token_file.display()
         )
     })?;
+    let additional_credentials = args
+        .admin_credentials_file
+        .as_deref()
+        .map(load_admin_credentials)
+        .transpose()
+        .with_context(|| {
+            format!(
+                "failed to load scoped admin credentials from `{}`",
+                args.admin_credentials_file
+                    .as_deref()
+                    .map_or_else(|| "<unset>".into(), |path| path.display().to_string())
+            )
+        })?
+        .unwrap_or_default();
     let identity_db = args
         .identity_db
         .unwrap_or_else(|| args.db.with_extension("identity.db"));
     let store = Store::open(&args.db)?;
+    let publication_lock = publication_lock(&args.db, args.publication_lock_gid)?;
     let identity = vnet_identity::IdentityStore::open(&identity_db).with_context(|| {
         format!(
             "failed to open identity database `{}`",
@@ -77,8 +124,48 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let agent_config = match (args.agent_controller_id, args.agent_lease_seconds) {
+        (Some(controller), Some(lease_seconds)) => {
+            anyhow::ensure!(
+                tls.is_some(),
+                "remote agent routes require the mutual-TLS listener"
+            );
+            let config = vnet_api::agent::AgentApiConfig {
+                controller: controller.clone(),
+                lease_seconds,
+            };
+            anyhow::ensure!(
+                config.validate().is_ok(),
+                "invalid remote agent configuration"
+            );
+            let _guard = publication_lock
+                .acquire()
+                .context("failed to lock authority recovery")?;
+            store.set_authority_controller(&controller)?;
+            vnet_api::authority::recover_all(&store, &identity)
+                .context("failed to recover remote-agent authority before serving")?;
+            Some(config)
+        }
+        (None, None) => None,
+        _ => anyhow::bail!(
+            "--agent-controller-id and --agent-lease-seconds must be configured together"
+        ),
+    };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
-    let app = vnet_api::router_with_identity(store, identity, token);
+    let agents_enabled = agent_config.is_some();
+    let app = vnet_api::router_with_publication_lock_and_credentials(
+        store,
+        identity,
+        token,
+        publication_lock,
+        agent_config,
+        additional_credentials,
+    )?;
+    let app = if agents_enabled {
+        app.layer(middleware::from_fn(attach_agent_certificate_fingerprint))
+    } else {
+        app
+    };
     if let Some(tls) = tls {
         eprintln!(
             "vnetd API listening on https://{} (mutual TLS)",
@@ -96,6 +183,41 @@ async fn main() -> Result<()> {
         axum::serve(listener, app).await?;
     }
     Ok(())
+}
+
+fn publication_lock_path(database: &Path) -> Result<PathBuf> {
+    vnet_api::PublicationLock::database_path(database)
+        .context("failed to resolve controller publication lock path")
+}
+
+fn publication_lock(database: &Path, group_gid: Option<u32>) -> Result<vnet_api::PublicationLock> {
+    if let Some(gid) = group_gid {
+        #[cfg(unix)]
+        {
+            return vnet_api::PublicationLock::for_database_in_group(database, gid)
+                .context("failed to resolve operator-group publication lock");
+        }
+        #[cfg(not(unix))]
+        anyhow::bail!("operator-group publication locks are available on Unix only (GID {gid})");
+    }
+    Ok(vnet_api::PublicationLock::new(publication_lock_path(
+        database,
+    )?))
+}
+
+async fn attach_agent_certificate_fingerprint(mut request: Request<Body>, next: Next) -> Response {
+    if let Some(tls) = request.extensions().get::<Arc<axum_server::tls::TlsInfo>>()
+        && let Some(leaf) = tls.peer_certificates.first()
+    {
+        let fingerprint = Sha256::digest(leaf)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        request
+            .extensions_mut()
+            .insert(vnet_api::agent::AgentCertificateFingerprint(fingerprint));
+    }
+    next.run(request).await
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,7 +258,7 @@ fn build_tls_config(paths: &TlsPaths) -> Result<axum_server::tls_rustls::RustlsC
             paths.certificate.display()
         )
     })?;
-    let certificates = rustls_pemfile::certs(&mut std::io::BufReader::new(certificate_file))
+    let certificates = CertificateDer::pem_reader_iter(std::io::BufReader::new(certificate_file))
         .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()?;
     anyhow::ensure!(
         !certificates.is_empty(),
@@ -164,7 +286,9 @@ fn build_tls_config(paths: &TlsPaths) -> Result<axum_server::tls_rustls::RustlsC
         );
     }
     let private_key: PrivateKeyDer<'static> =
-        rustls_pemfile::private_key(&mut std::io::BufReader::new(key_file))?
+        PrivateKeyDer::pem_reader_iter(std::io::BufReader::new(key_file))
+            .next()
+            .transpose()?
             .context("TLS private key file contains no supported private key")?;
 
     let ca_file = File::open(&paths.client_ca).with_context(|| {
@@ -173,7 +297,7 @@ fn build_tls_config(paths: &TlsPaths) -> Result<axum_server::tls_rustls::RustlsC
             paths.client_ca.display()
         )
     })?;
-    let ca_certificates = rustls_pemfile::certs(&mut std::io::BufReader::new(ca_file))
+    let ca_certificates = CertificateDer::pem_reader_iter(std::io::BufReader::new(ca_file))
         .collect::<std::result::Result<Vec<CertificateDer<'static>>, _>>()?;
     anyhow::ensure!(
         !ca_certificates.is_empty(),
@@ -250,6 +374,103 @@ fn load_api_token(path: &Path) -> Result<vnet_api::ApiToken> {
     Ok(vnet_api::ApiToken::new(token)?)
 }
 
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminCredentialsDocument {
+    credentials: Vec<AdminCredentialDocument>,
+}
+
+#[cfg(unix)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdminCredentialDocument {
+    token: String,
+    scopes: Vec<vnet_api::AdminScope>,
+    #[serde(default)]
+    network_write: Vec<String>,
+}
+
+fn load_admin_credentials(path: &Path) -> Result<Vec<vnet_api::AdminCredential>> {
+    #[cfg(not(unix))]
+    let _ = path;
+    #[cfg(not(unix))]
+    anyhow::bail!("scoped admin credentials require Unix file ownership and mode checks");
+
+    #[cfg(unix)]
+    {
+        let metadata = path.symlink_metadata()?;
+        anyhow::ensure!(
+            metadata.file_type().is_file(),
+            "admin credentials path must be a regular file, not a symlink"
+        );
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let effective_uid = unsafe { libc::geteuid() };
+        anyhow::ensure!(
+            metadata.uid() == effective_uid,
+            "admin credentials file must be owned by vnetd"
+        );
+        anyhow::ensure!(
+            owner_only_readable_mode(metadata.permissions().mode()),
+            "admin credentials file must be readable only by its owner and not executable"
+        );
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+
+        let opened_metadata = file.metadata()?;
+        anyhow::ensure!(
+            opened_metadata.is_file() && opened_metadata.uid() == unsafe { libc::geteuid() },
+            "admin credentials path is not a regular file"
+        );
+        anyhow::ensure!(
+            owner_only_readable_mode(opened_metadata.permissions().mode()),
+            "admin credentials file must be readable only by its owner and not executable"
+        );
+        anyhow::ensure!(
+            opened_metadata.len() <= MAX_ADMIN_CREDENTIALS_FILE_BYTES,
+            "admin credentials file is too large"
+        );
+        let mut bytes = Vec::with_capacity(opened_metadata.len() as usize);
+        file.take(MAX_ADMIN_CREDENTIALS_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= MAX_ADMIN_CREDENTIALS_FILE_BYTES,
+            "admin credentials file is too large"
+        );
+        let document: AdminCredentialsDocument = toml::from_str(
+            std::str::from_utf8(&bytes).context("admin credentials file is not valid UTF-8")?,
+        )
+        .context("admin credentials file is not valid TOML")?;
+        anyhow::ensure!(
+            !document.credentials.is_empty() && document.credentials.len() <= MAX_ADMIN_CREDENTIALS,
+            "admin credentials file must contain between 1 and {MAX_ADMIN_CREDENTIALS} credentials"
+        );
+        document
+            .credentials
+            .into_iter()
+            .map(|credential| {
+                if credential.network_write.is_empty() {
+                    vnet_api::AdminCredential::new(credential.token, credential.scopes)
+                } else {
+                    vnet_api::AdminCredential::new_network_scoped(
+                        credential.token,
+                        credential.scopes,
+                        credential.network_write,
+                    )
+                }
+                .context("invalid scoped admin credential")
+            })
+            .collect()
+    }
+}
+
+#[cfg(unix)]
+fn owner_only_readable_mode(mode: u32) -> bool {
+    mode & 0o7177 == 0 && mode & 0o400 != 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,6 +498,32 @@ mod tests {
     }
 
     #[test]
+    fn publication_lock_name_preserves_the_controller_database_filename() {
+        let temp = token_file(b"");
+        let path = temp.with_extension("db");
+        fs::rename(temp, &path).unwrap();
+        let mut expected = path.canonicalize().unwrap().into_os_string();
+        expected.push(".publication.lock");
+        assert_eq!(
+            publication_lock_path(&path).unwrap(),
+            PathBuf::from(expected)
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publication_lock_rejects_ambiguous_controller_database_hard_links() {
+        let path = token_file(b"");
+        let alias = path.with_extension("alias");
+        fs::hard_link(&path, &alias).unwrap();
+        assert!(publication_lock_path(&path).is_err());
+        assert!(publication_lock_path(&alias).is_err());
+        fs::remove_file(alias).unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn token_file_accepts_one_trailing_line_ending() {
         let path = token_file(format!("{TOKEN}\r\n").as_bytes());
         let result = load_api_token(&path);
@@ -292,6 +539,47 @@ mod tests {
         fs::remove_file(path).unwrap();
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn admin_credentials_file_loads_scoped_credentials() {
+        let contents = br#"[[credentials]]
+token = "read-token-0123456789abcdef0123456789"
+scopes = ["read"]
+
+[[credentials]]
+token = "identity-token-0123456789abcdef012345"
+scopes = ["identity_admin"]
+"#;
+        let path = token_file(contents);
+        let result = load_admin_credentials(&path);
+        fs::remove_file(&path).unwrap();
+
+        assert_eq!(result.unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn admin_credentials_file_rejects_symlinks_and_group_readable_files() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let target = token_file(
+            br#"[[credentials]]
+token = "read-token-0123456789abcdef0123456789"
+scopes = ["read"]
+"#,
+        );
+        let link = target.with_extension("link");
+        symlink(&target, &link).unwrap();
+        let symlink_result = load_admin_credentials(&link);
+        fs::remove_file(&link).unwrap();
+
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        let permission_result = load_admin_credentials(&target);
+        fs::remove_file(&target).unwrap();
+
+        assert!(symlink_result.is_err());
+        assert!(permission_result.is_err());
     }
 
     #[test]

@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vNET third-party license notices</title>
+  <style>
+    body { max-width: 70rem; margin: 2rem auto; padding: 0 1rem; font: 16px/1.5 sans-serif; }
+    pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 1rem; background: #f4f4f4; }
+    section { margin: 2rem 0; }
+  </style>
+</head>
+<body>
+  <h1>vNET third-party license notices</h1>
+  <p>This file lists third-party crates distributed in the vNET Linux binaries, their versions, and the license texts selected from their declared license expressions. vNET itself is licensed under Apache-2.0; see the accompanying LICENSE file. Each third-party component remains subject to its own license.</p>
+  <h2>License summary</h2>
+  <ul>
+    {{#each overview}}
+    <li><a href="#{{id}}">{{name}}</a> ({{count}} crates)</li>
+    {{/each}}
+  </ul>
+  <h2>Third-party license texts</h2>
+  {{#each licenses}}
+  <section id="{{id}}">
+    <h3>{{name}}</h3>
+    <h4>Crates</h4>
+    <ul>
+      {{#each used_by}}
+      <li>{{#if crate.repository}}<a href="{{crate.repository}}">{{crate.name}} {{crate.version}}</a>{{else}}{{crate.name}} {{crate.version}}{{/if}}</li>
+      {{/each}}
+    </ul>
+    <pre>{{text}}</pre>
+  </section>
+  {{/each}}
+</body>
+</html>
+

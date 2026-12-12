@@ -4,10 +4,88 @@ on:
   push:
   pull_request:
 
+concurrency:
+  group: vnet-ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
 jobs:
+  package-deb:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install third-party license report generator
+        run: cargo install --locked --features cli cargo-about --version 0.9.3
+      - name: Build experimental Debian package
+        run: bash packaging/deb/build.sh
+      - name: Verify package contents and scripts
+        run: |
+          package="$(find target/packages -maxdepth 1 -name '*.deb' -print -quit)"
+          test -n "$package"
+          bash packaging/deb/verify.sh "$package"
+      - name: Exercise Debian package install, upgrade, and removal
+        run: |
+          package="$(find target/packages -maxdepth 1 -name '*.deb' -print -quit)"
+          test -n "$package"
+          bash packaging/deb/lifecycle.sh "$package"
+      - name: Exercise systemd suspend guard lifecycle
+        run: sudo bash packaging/deb/systemd-lifecycle.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vnet-debian-amd64
+          path: target/packages/*.deb
+          if-no-files-found: error
+  package-deb-bookworm:
+    runs-on: ubuntu-latest
+    container: debian:bookworm
+    steps:
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential ca-certificates curl dpkg-dev pkg-config
+      - uses: actions/checkout@v4
+      - name: Install Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Install third-party license report generator
+        run: cargo install --locked --features cli cargo-about --version 0.9.3
+      - name: Build Debian 12 package with Debian 12 glibc
+        run: bash packaging/deb/build.sh
+      - name: Verify package contents and scripts
+        run: |
+          package="$(find target/packages -maxdepth 1 -name '*.deb' -print -quit)"
+          test -n "$package"
+          bash packaging/deb/verify.sh "$package"
+      - name: Check binaries do not require newer glibc
+        run: |
+          for binary in target/release/vnet target/release/vnetd target/release/vnet-agent target/release/vnet-helper; do
+            if readelf --version-info "$binary" | grep -Eq 'Name: GLIBC_2\.(3[7-9]|[4-9][0-9])'; then
+              echo "$binary requires glibc newer than Debian 12's glibc 2.36" >&2
+              exit 1
+            fi
+            stderr_file="$(mktemp)"
+            if ! "$binary" --help > /dev/null 2>"$stderr_file"; then
+              cat "$stderr_file" >&2
+              rm -f "$stderr_file"
+              exit 1
+            fi
+            if grep -qi 'weak version' "$stderr_file"; then
+              cat "$stderr_file" >&2
+              rm -f "$stderr_file"
+              echo "$binary emitted a weak glibc symbol-version warning on Bookworm" >&2
+              exit 1
+            fi
+            rm -f "$stderr_file"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vnet-debian-bookworm-amd64
+          path: target/packages/*.deb
+          if-no-files-found: error
   rust:
     runs-on: ubuntu-latest
     steps:
@@ -16,7 +94,13 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --version 0.23.0 --locked
+      - name: Audit dependencies
+        run: cargo audit --deny warnings
       - run: cargo fmt --all -- --check
+      - name: Check QEMU guest distribution mapping
+        run: bash tests/integration/qemu/test_guest_distribution.sh
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
   linux-network:
@@ -26,13 +110,280 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux networking tools
-        run: sudo apt-get update && sudo apt-get install -y iproute2 nftables curl python3 iputils-ping wireguard-tools
-      - run: cargo build -p vnet-cli
+        run: sudo apt-get update && sudo apt-get install -y iproute2 nftables conntrack curl python3 iputils-ping wireguard-tools tcpdump
+      - name: Record Linux host compatibility metadata
+        run: |
+          cat /etc/os-release
+          uname -a
+          ip -Version
+          nft --version
+          wg --version
+      - run: cargo build --locked -p vnet-cli -p vnet-helper
+      - name: Exercise privileged local helper with an unprivileged operator
+        run: sudo bash tests/integration/privileged_helper.sh target/debug/vnet target/debug/vnet-helper
       - name: Exercise local namespaces and firewall
         run: sudo bash tests/integration/local_network.sh target/debug/vnet
       - name: Exercise namespace-scoped private DNS
         run: sudo bash tests/integration/private_dns.sh target/debug/vnet
+      - name: Build controller and remote agent
+        run: cargo build --locked -p vnet-cli -p vnet-agent
+      - name: Exercise local same-revision drift repair
+        run: sudo bash tests/integration/local_drift.sh target/debug/vnet target/debug/vnet-agent
+      - name: Exercise two-agent remote authority and lease recovery
+        run: sudo bash tests/integration/remote_agents.sh
+      - name: Exercise bilateral peering routes and policy revocation
+        run: sudo bash tests/integration/remote_peering.sh
       - name: Exercise WireGuard overlay between namespaces
         run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test -p vnet-overlay --lib linux_backend_establishes_encrypted_connectivity_between_namespaces -- --ignored
-      - name: Exercise endpoint crash recovery
-        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test -p vnet-dataplane --lib linux_backend_repairs_a_partial_endpoint_link_after_restart -- --ignored
+      - name: Exercise IPv6 PMTU handling across a routed underlay
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-overlay --lib linux_backend_propagates_ipv6_packet_too_big_from_routed_underlay -- --ignored --test-threads=1
+      - name: Exercise remote lease dispatch timing and expiry
+        run: |
+          for test in lease_arm_reserves_command_dispatch_and_kernel_inspection_time command_dispatch_delay_is_subtracted_before_kernel_install lease_expiry_during_arm_dispatch_or_verification_closes_both_families; do
+            sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-dataplane --lib "authority::tests::$test" -- --ignored --test-threads=1
+          done
+      - name: Exercise privileged trampoline capability confinement
+        run: |
+          cargo test --locked -p vnet-helper --test privileged_trampoline --no-run
+          cargo test --locked -p vnet-dataplane --lib --no-run
+          sudo bash tests/integration/privileged_trampoline.sh \
+            "$(find target -type f -name 'privileged_trampoline-*' -executable -print -quit)" \
+            "$(find target -type f -name 'vnet_dataplane-*' -executable -print -quit)"
+      - name: Exercise IPv4 PMTU handling across a routed underlay
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-overlay --lib linux_backend_propagates_ipv4_packet_too_big_from_routed_underlay -- --ignored --test-threads=1
+      - name: Exercise manual overlay with workload policy and route recovery
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "VNET_HELPER_BIN=$PWD/target/debug/vnet-helper" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test overlay_connectivity -- --ignored --test-threads=1
+      - name: Exercise encrypted IPv6 overlay policy
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "VNET_HELPER_BIN=$PWD/target/debug/vnet-helper" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test ipv6_overlay_connectivity -- --ignored --test-threads=1
+      - name: Exercise dataplane staging, endpoint crash recovery, and ingress exposure
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-dataplane --lib -- --ignored --skip helper_utility_capabilities --test-threads=1
+      - name: Exercise agent deletion ordering under the Linux writer lock
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-agent --lib agent_waiting_for_linux_writer -- --ignored --test-threads=1
+      - name: Exercise persisted endpoint cleanup and CLI retry status
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --bin vnet guarded_cli_applies_api_endpoint_removals -- --ignored --test-threads=1
+      - name: Exercise workload incarnation and DNS owner recovery
+        run: sudo env "PATH=$PATH" "CARGO_HOME=$CARGO_HOME" "RUSTUP_HOME=$HOME/.rustup" "$CARGO_HOME/bin/cargo" test --locked -p vnet-cli --test workload_lifecycle -- --ignored --test-threads=1
+  qemu-dataplane-test-binary:
+    name: Build QEMU test harness with Ubuntu 22.04 glibc
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Confirm builder glibc baseline
+        run: |
+          getconf GNU_LIBC_VERSION
+          test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
+      - name: Build dataplane guest acceptance tests
+        run: |
+          cargo test --locked -p vnet-dataplane --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/dataplane-artifacts.jsonl"
+          python3 - "$RUNNER_TEMP/dataplane-artifacts.jsonl" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import sys
+
+          manifest = Path.cwd() / "crates/dataplane/Cargo.toml"
+          with open(sys.argv[1]) as stream:
+              executables = [msg["executable"] for msg in map(json.loads, stream)
+                             if msg["reason"] == "compiler-artifact" and msg["manifest_path"] == str(manifest)
+                             and msg["target"]["kind"] == ["lib"] and msg["profile"]["test"] and msg["executable"]]
+          if len(executables) != 1:
+              sys.exit(f"expected one dataplane library test executable, found {executables!r}")
+          binary = Path(executables[0])
+          if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+              sys.exit(f"invalid dataplane test executable: {binary}")
+          output = Path("target/qemu-test")
+          output.mkdir(parents=True, exist_ok=True)
+          staged = output / "dataplane-tests"
+          shutil.copyfile(binary, staged)
+          staged.chmod(0o755)
+          PY
+      - name: Enforce the guest glibc symbol ceiling
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          binary = "target/qemu-test/dataplane-tests"
+          result = subprocess.run(["readelf", "--version-info", binary], check=True, capture_output=True, text=True)
+          versions = [tuple(map(int, version.split("."))) for version in re.findall(r"Name: GLIBC_(\d+\.\d+)", result.stdout)]
+          newest = max(versions, default=(0, 0))
+          print(f"Highest referenced glibc symbol version: GLIBC_{newest[0]}.{newest[1]}")
+          if newest > (2, 35):
+              sys.exit(f"QEMU test harness requires GLIBC_{newest[0]}.{newest[1]}, above the Ubuntu 22.04 baseline")
+          PY
+      - name: Package the test binary and checksum with executable mode
+        run: |
+          cd target/qemu-test
+          sha256sum dataplane-tests > dataplane-tests.sha256
+          tar -czf "$RUNNER_TEMP/vnet-qemu-dataplane-tests.tar.gz" dataplane-tests dataplane-tests.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vnet-qemu-dataplane-tests
+          path: ${{ runner.temp }}/vnet-qemu-dataplane-tests.tar.gz
+          if-no-files-found: error
+
+  linux-network-qemu:
+    name: Linux QEMU ${{ matrix.guest_distribution }} peering and suspend (IPv${{ matrix.family }})
+    runs-on: ubuntu-24.04
+    needs: [package-deb, qemu-dataplane-test-binary]
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        family: [4, 6]
+        guest_distribution: [ubuntu-22.04, ubuntu-24.04, debian-12, debian-13]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vnet-debian-amd64
+          path: target/packages
+      - uses: actions/download-artifact@v4
+        with:
+          name: vnet-qemu-dataplane-tests
+          path: target/qemu-test-artifact
+      - name: Verify the shared guest test artifact
+        run: |
+          mkdir -p target/qemu-test
+          tar -xzf target/qemu-test-artifact/vnet-qemu-dataplane-tests.tar.gz -C target/qemu-test
+          (cd target/qemu-test && sha256sum --check dataplane-tests.sha256)
+          test -x target/qemu-test/dataplane-tests
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          binary = Path.cwd() / "target/qemu-test/dataplane-tests"
+          with open(os.environ["GITHUB_ENV"], "a") as output:
+              print(f"VNET_QEMU_DATAPLANE_TEST_BIN={binary}", file=output)
+          PY
+      - name: Validate kernel-independent crash recovery test filters
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          binary = os.environ["VNET_QEMU_DATAPLANE_TEST_BIN"]
+          result = subprocess.run([binary, "--list"], check=True, capture_output=True, text=True)
+          available = {line.split(": test", 1)[0] for line in result.stdout.splitlines() if ": test" in line}
+          required = {
+              "linux::tests::ensure_namespace_recovers_an_interrupted_empty_placeholder",
+              "linux::tests::remove_endpoint_recovers_an_interrupted_empty_placeholder",
+              "linux::tests::linux_backend_recovers_veth_ends_moved_before_rename_after_restart",
+              "linux::tests::linux_backend_repairs_a_partial_endpoint_link_after_restart",
+              "linux::tests::linux_backend_quarantines_on_staging_and_activation_failures",
+          }
+          missing = sorted(required - available)
+          if missing:
+              sys.exit(f"dataplane test binary is missing crash-recovery filters: {missing!r}")
+          print("validated crash-recovery filters:")
+          print(*sorted(required), sep="\n")
+          PY
+      - name: Validate SO_PEERPIDFD capability acceptance test filters
+        if: (matrix.guest_distribution == 'ubuntu-24.04' || matrix.guest_distribution == 'debian-13') && matrix.family == 4
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          binary = os.environ["VNET_QEMU_DATAPLANE_TEST_BIN"]
+          result = subprocess.run([binary, "--list"], check=True, capture_output=True, text=True)
+          available = {line.split(": test", 1)[0] for line in result.stdout.splitlines() if ": test" in line}
+          required = {"linux::tests::dns_process::cross_process_dns_owner_lifecycle"}
+          missing = sorted(required - available)
+          if missing:
+              sys.exit(f"dataplane test binary is missing required kernel acceptance filters: {missing!r}")
+          print("validated SO_PEERPIDFD-capable-kernel acceptance filter:")
+          print("\n".join(sorted(required)))
+          PY
+      - name: Install QEMU and Linux networking tools
+        run: |
+          sudo python3 scripts/disable-microsoft-apt-repositories.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 debootstrap e2fsprogs \
+            openssh-client iproute2 nftables wireguard-tools curl openssl python3
+      - name: Record Linux host compatibility metadata
+        run: |
+          cat /etc/os-release
+          uname -a
+          qemu-system-x86_64 --version
+          nft --version
+          wg --version
+      - name: Exercise peering and systemd suspend across two guest kernels
+        run: sudo --preserve-env=VNET_QEMU_DATAPLANE_TEST_BIN env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" VNET_QEMU_GUEST_DISTRIBUTION="${{ matrix.guest_distribution }}" bash tests/integration/qemu_remote_peering.sh
+  docker-plugin:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install networking tools and enable Docker live restore
+        run: |
+          test "$GITHUB_ACTIONS" = true
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          sudo python3 scripts/disable-microsoft-apt-repositories.py
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends iproute2 nftables conntrack curl python3
+          sudo systemctl start docker
+          sudo python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          path = Path('/etc/docker/daemon.json')
+          config = json.loads(path.read_text()) if path.exists() else {}
+          config['live-restore'] = True
+          path.write_text(json.dumps(config, indent=2) + '\n')
+          PY
+          sudo systemctl reload docker
+          for _ in $(seq 1 20); do
+            if [[ $(sudo docker info --format '{{.LiveRestoreEnabled}}') == true ]]; then break; fi
+            sleep 0.5
+          done
+          test "$(sudo docker info --format '{{.LiveRestoreEnabled}}')" = true
+          sudo docker info
+      - name: Record Linux host compatibility metadata
+        run: |
+          cat /etc/os-release
+          uname -a
+          docker version
+          nft --version
+      - run: cargo build --locked -p vnet-cli -p vnet-helper -p vnet-agent
+      - name: Exercise Docker Engine lifecycle, restart, IPAM, DNS, and policy
+        run: |
+          sudo --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT env VNET_DOCKER_RESTART_ACCEPTANCE=1 \
+            bash tests/integration/docker_plugin.sh target/debug/vnet target/debug/vnet-helper target/debug/vnet-agent
+  libvirt-vm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install system libvirt and guest fixture tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvirt-daemon-system libvirt-clients qemu-system-x86 \
+            linux-image-virtual busybox-static cpio kmod gzip xz-utils zstd jq iproute2 nftables procps conntrack curl python3
+          sudo systemctl start libvirtd.socket
+      - name: Record Linux host compatibility metadata
+        run: |
+          cat /etc/os-release
+          uname -a
+          virsh --version
+          qemu-system-x86_64 --version
+          nft --version
+      - run: cargo build --locked -p vnet-cli -p vnet-helper
+      - name: Exercise local IPv4 and IPv6 VM endpoints
+        run: |
+          kernel=$(find /boot -maxdepth 1 -name 'vmlinuz-*-generic' -printf '%f\n' | sort -V | tail -n 1)
+          test -n "$kernel"
+          sudo env VNET_GUEST_KERNEL_RELEASE="${kernel#vmlinuz-}" \
+            bash tests/integration/libvirt_vm.sh target/debug/vnet target/debug/vnet-helper

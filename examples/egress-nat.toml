@@ -1,0 +1,27 @@
+schema_version = 1
+
+[network]
+name = "production-egress"
+cidr = "10.110.0.0/16"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "frontend"
+cidr = "10.110.1.0/24"
+
+[[subnets]]
+name = "backend"
+cidr = "10.110.2.0/24"
+
+[gateway]
+enabled = true
+nat = true
+uplink_interface = "eth0"
+
+[[gateway.egress]]
+name = "frontend-https"
+source = "frontend"
+destination = "0.0.0.0/0"
+protocol = "tcp"
+ports = [443]

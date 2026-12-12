@@ -11,11 +11,15 @@ axum.workspace = true
 ipnet.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 subtle = "2"
 tokio.workspace = true
 vnet-core = { path = "../core" }
 vnet-controller = { path = "../controller" }
 vnet-identity = { path = "../identity" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

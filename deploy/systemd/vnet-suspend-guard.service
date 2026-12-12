@@ -1,0 +1,21 @@
+[Unit]
+Description=vNET remote lease fencing for system sleep
+Before=sleep.target
+# Keep the inactive agent loaded long enough to read its exit status. This
+# unit has no reload command, and stop and start need an unordered reference.
+PropagatesReloadTo=vnet-agent.service
+StopWhenUnneeded=yes
+RefuseManualStart=yes
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+User=root
+Group=root
+ExecStart=/usr/lib/vnet/vnet-suspend-guard prepare
+# Run cleanup even if the prepare process was terminated before it could trap.
+ExecStopPost=/usr/lib/vnet/vnet-suspend-guard resume
+NoNewPrivileges=yes
+
+[Install]
+RequiredBy=sleep.target

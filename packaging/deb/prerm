@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+
+if [ "${1:-}" = remove ]; then
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+        deb-systemd-invoke stop vnet-suspend-guard.service || true
+        deb-systemd-invoke stop vnet-agent.service vnetd.service || true
+    fi
+    if command -v deb-systemd-helper >/dev/null 2>&1; then
+        deb-systemd-helper disable vnet-suspend-guard.service >/dev/null || true
+    fi
+fi
+exit 0

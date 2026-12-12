@@ -1,0 +1,654 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ "$(id -u)" != 0 ]]; then
+  echo "run this integration test as root (it creates Linux network namespaces and temporary users)" >&2
+  exit 2
+fi
+
+cli_bin="${1:-target/debug/vnet}"
+helper_bin="${2:-target/debug/vnet-helper}"
+if [[ "$cli_bin" != /* ]]; then
+  cli_bin="$PWD/$cli_bin"
+fi
+if [[ "$helper_bin" != /* ]]; then
+  helper_bin="$PWD/$helper_bin"
+fi
+chmod 755 "$cli_bin"
+for binary in "$cli_bin" "$helper_bin"; do
+  [[ -x "$binary" ]] || { echo "binary is missing or not executable: $binary" >&2; exit 2; }
+done
+
+tag="$$"
+operator_group="vnetit${tag}g"
+operator_user="vnetit${tag}u"
+denied_user="vnetit${tag}x"
+network="vnetit${tag}"
+remote_network="vntrm${tag}"
+tmp="$(mktemp -d /var/tmp/vnet-helper-integration.XXXXXX)"
+db_dir="$tmp/state"
+db="$db_dir/vnet.db"
+identity_db="$db_dir/vnet.identity.db"
+overlay_key="$tmp/overlay.key"
+overlay_config="$tmp/overlays.toml"
+socket_dir="/run/vnet-helper-it-$tag"
+socket="$socket_dir/helper.sock"
+socket_dir_created=false
+helper_pid=""
+sentinel_pid=""
+recovery_ns=""
+race_pid=""
+race_release=""
+group_created=false
+operator_created=false
+denied_created=false
+marker_path=""
+remote_marker_dir_created=false
+vnet_dir_created=false
+router_cleanup_allowed=false
+remote_router_cleanup_allowed=false
+phase="initializing"
+router_ns=""
+remote_router=""
+
+router_namespace() {
+  python3 - "$1" <<'PY'
+import hashlib, sys
+name = sys.argv[1].encode()
+digest = hashlib.sha256(len(name).to_bytes(8, "big") + name).digest()
+print("vnet-r-%016x" % int.from_bytes(digest[:8], "big"))
+PY
+}
+
+netns_reference_exists() {
+  local reference="/run/netns/$1"
+  [[ -e "$reference" || -L "$reference" ]]
+}
+
+cleanup() {
+  local status=$?
+  trap - EXIT INT TERM
+  if [[ "$status" != 0 ]]; then
+    echo "helper integration failed during phase: $phase" >&2
+    if [[ -f "$tmp/apply-output.txt" ]]; then
+      echo "allowlisted apply output:" >&2
+      cat "$tmp/apply-output.txt" >&2
+    fi
+    if [[ -f "$tmp/helper.log" ]]; then
+      echo "helper log:" >&2
+      cat "$tmp/helper.log" >&2
+    fi
+  fi
+  if [[ -n "$marker_path" ]]; then rm -f -- "$marker_path"; fi
+  if [[ -n "$sentinel_pid" ]]; then kill "$sentinel_pid" 2>/dev/null || true; wait "$sentinel_pid" 2>/dev/null || true; fi
+  if [[ -n "$race_pid" ]]; then
+    [[ -z "$race_release" ]] || touch "$race_release" 2>/dev/null || true
+    for _ in $(seq 1 50); do kill -0 "$race_pid" 2>/dev/null || break; sleep 0.1; done
+    kill "$race_pid" 2>/dev/null || true
+    wait "$race_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$recovery_ns" ]] && netns_reference_exists "$recovery_ns"; then ip netns del "$recovery_ns" || true; fi
+  if [[ -n "$helper_pid" ]]; then
+    runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+      "$cli_bin" --db "$db" network delete "$remote_network" >/dev/null 2>&1 || true
+    runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+      "$cli_bin" --db "$db" network delete "$network" >/dev/null 2>&1 || true
+    kill "$helper_pid" 2>/dev/null || true
+    wait "$helper_pid" 2>/dev/null || true
+  fi
+  if [[ "$router_cleanup_allowed" == true ]] && netns_reference_exists "$router_ns"; then
+    ip netns del "$router_ns" 2>/dev/null || true
+  fi
+  if [[ "$remote_router_cleanup_allowed" == true ]] && netns_reference_exists "$remote_router"; then
+    ip netns del "$remote_router" 2>/dev/null || true
+  fi
+  if [[ "$denied_created" == true ]]; then userdel "$denied_user" >/dev/null 2>&1 || true; fi
+  if [[ "$operator_created" == true ]]; then userdel "$operator_user" >/dev/null 2>&1 || true; fi
+  if [[ "$group_created" == true ]]; then groupdel "$operator_group" >/dev/null 2>&1 || true; fi
+  if [[ -f "$tmp/host-ipv4-forwarding" ]]; then
+    local after_ipv4 after_ipv6
+    after_ipv4="$(sysctl -n net.ipv4.ip_forward)"
+    after_ipv6="$(sysctl -n net.ipv6.conf.all.forwarding)"
+    if [[ "$after_ipv4" != "$(cat "$tmp/host-ipv4-forwarding")" || "$after_ipv6" != "$(cat "$tmp/host-ipv6-forwarding")" ]]; then
+      echo "host forwarding sysctls changed during helper integration" >&2
+      status=1
+    fi
+    if ! nft -j list ruleset >"$tmp/host-firewall-after.json" 2>/dev/null; then
+      echo "could not read host nftables ruleset after helper integration" >&2
+      status=1
+    else
+      python3 - "$tmp/host-firewall-before.json" "$tmp/host-firewall-after.json" \
+        "$tmp/host-firewall-before-normalized.json" "$tmp/host-firewall-after-normalized.json" <<'PY'
+import json, sys
+
+def normalize(value):
+    if isinstance(value, dict):
+        return {key: normalize(item) for key, item in value.items() if key != "counter"}
+    if isinstance(value, list):
+        return [normalize(item) for item in value]
+    return value
+
+for source, destination in zip(sys.argv[1:3], sys.argv[3:5]):
+    with open(source) as stream:
+        normalized = normalize(json.load(stream))
+    with open(destination, "w") as stream:
+        json.dump(normalized, stream, sort_keys=True)
+PY
+      if ! cmp -s "$tmp/host-firewall-before-normalized.json" "$tmp/host-firewall-after-normalized.json"; then
+        echo "host nftables ruleset changed during helper integration (packet counters ignored)" >&2
+        diff -u "$tmp/host-firewall-before-normalized.json" "$tmp/host-firewall-after-normalized.json" >&2 || true
+        status=1
+      fi
+    fi
+  fi
+  if [[ "$socket_dir_created" == true ]]; then rm -rf -- "$socket_dir"; fi
+  if [[ "${VNET_KEEP_INTEGRATION_TMP:-0}" == 1 ]]; then
+    echo "preserved helper integration diagnostics at $tmp" >&2
+  else
+    rm -rf -- "$tmp"
+  fi
+  if [[ "$remote_marker_dir_created" == true ]]; then rmdir /var/lib/vnet/remote-routers 2>/dev/null || true; fi
+  if [[ "$vnet_dir_created" == true ]]; then rmdir /var/lib/vnet 2>/dev/null || true; fi
+  if [[ "$status" == 0 ]]; then
+    echo "privileged helper integration passed (workload relay, exec locking, disconnect, recovery, reconciliation, unchanged host forwarding/firewall)"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+chmod 755 "$tmp"
+install -o root -g root -m 755 "$cli_bin" "$tmp/vnet"
+cli_bin="$tmp/vnet"
+install -o root -g root -m 644 "$(dirname "${BASH_SOURCE[0]}")/helper_workload.py" "$tmp/helper_workload.py"
+router_ns="$(router_namespace "$network")"
+remote_router="$(router_namespace "$remote_network")"
+
+sysctl -n net.ipv4.ip_forward >"$tmp/host-ipv4-forwarding"
+sysctl -n net.ipv6.conf.all.forwarding >"$tmp/host-ipv6-forwarding"
+nft -j list ruleset >"$tmp/host-firewall-before.json"
+
+phase="create temporary operator accounts and provision database"
+groupadd "$operator_group"
+group_created=true
+operator_gid="$(getent group "$operator_group" | cut -d: -f3)"
+useradd --system --no-create-home --gid "$operator_gid" "$operator_user"
+operator_created=true
+useradd --system --no-create-home --gid "$operator_gid" "$denied_user"
+denied_created=true
+
+install -d -o root -g "$operator_gid" -m 2770 "$db_dir"
+install -o "$operator_user" -g "$operator_gid" -m 600 /dev/null "$db"
+install -o "$operator_user" -g "$operator_gid" -m 600 /dev/null "$identity_db"
+printf '%s\n' 'AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=' >"$overlay_key"
+chown root:root "$overlay_key"
+chmod 600 "$overlay_key"
+cat >"$overlay_config" <<EOF
+[[overlays]]
+network = "$network"
+identity = "not-enrolled"
+private_key_file = "$overlay_key"
+addresses = ["10.249.0.1/32"]
+listen_port = 51999
+EOF
+chown root:root "$overlay_config"
+chmod 644 "$overlay_config"
+[[ ! -e "$socket_dir" && ! -L "$socket_dir" ]] || { echo "refusing to replace preexisting helper runtime directory: $socket_dir" >&2; exit 1; }
+install -d -o root -g "$operator_gid" -m 750 "$socket_dir"
+socket_dir_created=true
+if [[ -L /var/lib/vnet ]]; then
+  echo "refusing to use symlinked /var/lib/vnet" >&2
+  exit 1
+fi
+if [[ ! -e /var/lib/vnet ]]; then
+  install -d -o root -g root -m 755 /var/lib/vnet
+  vnet_dir_created=true
+elif [[ ! -d /var/lib/vnet || "$(stat -c %u /var/lib/vnet)" != 0 ]] || (( (8#$(stat -c %a /var/lib/vnet) & 0022) != 0 )); then
+  echo "refusing to use untrusted /var/lib/vnet" >&2
+  exit 1
+fi
+if [[ -L /var/lib/vnet/remote-routers ]]; then
+  echo "refusing to use symlinked remote router ownership directory" >&2
+  exit 1
+fi
+if [[ ! -e /var/lib/vnet/remote-routers ]]; then
+  install -d -o root -g root -m 700 /var/lib/vnet/remote-routers
+  remote_marker_dir_created=true
+elif [[ ! -d /var/lib/vnet/remote-routers || "$(stat -c %u /var/lib/vnet/remote-routers)" != 0 || "$(stat -c %a /var/lib/vnet/remote-routers)" != 700 ]]; then
+  echo "refusing to use untrusted remote router ownership directory" >&2
+  exit 1
+fi
+
+operator_uid="$(id -u "$operator_user")"
+phase="start privileged helper"
+# The trampoline verifies the owner and mode of the running helper image.
+install -o root -g root -m 755 "$helper_bin" "$tmp/vnet-helper"
+helper_bin="$tmp/vnet-helper"
+install -d -m 755 "$tmp/bin"
+install -o root -g root -m 755 "$(command -v sysctl)" "$tmp/bin/sysctl"
+start_helper() {
+( umask 0002; export PATH="$tmp/bin:$PATH"; exec setsid "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >>"$tmp/helper.log" 2>&1 &
+helper_pid=$!
+for _ in $(seq 1 100); do
+  if [[ -S "$socket" && -e "$db.publication.lock" ]] && ss -xlH | grep -F -- "$socket" >/dev/null; then break; fi
+  if ! kill -0 "$helper_pid" 2>/dev/null; then
+    cat "$tmp/helper.log" >&2
+    echo "vnet-helper exited before becoming ready" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+ss -xlH | grep -F -- "$socket" >/dev/null || { cat "$tmp/helper.log" >&2; echo "vnet-helper did not become ready" >&2; exit 1; }
+}
+start_helper
+
+cat >"$tmp/allowed.toml" <<EOF
+[network]
+name = "$network"
+cidr = "10.249.0.0/16"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "workloads"
+cidr = "10.249.1.0/24"
+EOF
+chmod 644 "$tmp/allowed.toml"
+operator_uid="$(id -u "$operator_user")"
+run_operator() {
+  runuser -u "$operator_user" -- env \
+    VNET_PUBLICATION_LOCK_GID="$operator_gid" \
+    VNET_HELPER_SOCKET="$socket" \
+    "$cli_bin" --db "$db" "$@"
+}
+
+phase="reopen helper-initialized identity database as the operator"
+run_operator --identity-db "$identity_db" nodes list --network "$network" >/dev/null
+
+if netns_reference_exists "$router_ns"; then
+  echo "refusing to use preexisting router namespace: $router_ns" >&2
+  exit 1
+fi
+router_cleanup_allowed=true
+
+# A client in the helper socket group but outside the UID allowlist must be
+# rejected by SO_PEERCRED authorization before the request can reach SQLite.
+phase="reject UID outside the allowlist"
+cat >"$tmp/deny-probe.py" <<'PY'
+import json, socket, struct, sys
+sock = socket.socket(socket.AF_UNIX)
+sock.connect(sys.argv[1])
+body = json.dumps({"version": 1, "request_id": "unauthorized-probe", "operation": {"kind": "ReconcileNetwork", "network": "missing"}}).encode()
+sock.sendall(struct.pack("!I", len(body)) + body)
+def receive(count):
+    result = bytearray()
+    while len(result) < count:
+        chunk = sock.recv(count - len(result))
+        if not chunk:
+            raise SystemExit("helper closed before replying to unauthorized UID")
+        result.extend(chunk)
+    return bytes(result)
+size = struct.unpack("!I", receive(4))[0]
+reply = json.loads(receive(size))
+if "unauthorized" not in json.dumps(reply).lower():
+    raise SystemExit(f"unexpected unauthorized UID response: {reply!r}")
+PY
+chmod 644 "$tmp/deny-probe.py"
+runuser -u "$denied_user" -- python3 "$tmp/deny-probe.py" "$socket"
+runuser -u "$denied_user" -- python3 "$tmp/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" unauthorized
+
+# This authorized, unprivileged mutation proves that the helper UID allowlist,
+# shared DB permissions, bootstrap lock, host-netns check and dataplane path work.
+phase="apply network as allowlisted unprivileged operator"
+if ! run_operator apply "$tmp/allowed.toml" >"$tmp/apply-output.txt" 2>&1; then
+  cat "$tmp/apply-output.txt" >&2
+  exit 1
+fi
+ip netns exec "$router_ns" nft list table inet vnet >/dev/null
+
+# An otherwise authorized UID must still be rejected when its socket peer is
+# in a non-host network namespace.
+phase="reject allowlisted peer outside the host network namespace"
+ip netns exec "$router_ns" runuser -u "$operator_user" -- env \
+  VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+  python3 "$tmp/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" unauthorized
+
+# Exercise the public CLI path (not only the helper protocol probe) as the
+# allowlisted non-root operator. The CLI must preserve both output streams,
+# workload environment/cwd, and a nonzero exit status while the helper owns
+# endpoint creation, namespace entry, and teardown.
+phase="run a local workload through the public CLI as the allowlisted operator"
+install -d -o "$operator_user" -g "$operator_gid" -m 700 "$tmp/cli-run-cwd"
+(
+  cd "$tmp/cli-run-cwd"
+  export VNET_RUN_MARKER=ok
+  set +e
+  run_operator run --network "$network" --subnet workloads --name cli-run \
+    -- /bin/sh -c 'printf "stdout:%s:%s\\n" "$VNET_RUN_MARKER" "$PWD"; printf "stderr\\n" >&2; exit 23' \
+    >"$tmp/cli-run.stdout" 2>"$tmp/cli-run.stderr"
+  printf '%s\n' "$?" >"$tmp/cli-run.status"
+)
+cli_run_status="$(cat "$tmp/cli-run.status")"
+if [[ "$cli_run_status" != 23 ]]; then
+  echo "vnet run returned $cli_run_status instead of 23" >&2
+  echo "CLI stdout:" >&2
+  cat "$tmp/cli-run.stdout" >&2
+  echo "CLI stderr:" >&2
+  cat "$tmp/cli-run.stderr" >&2
+  exit 1
+fi
+grep -Fx "stdout:ok:$tmp/cli-run-cwd" "$tmp/cli-run.stdout" >/dev/null
+grep -Fx "stderr" "$tmp/cli-run.stderr" >/dev/null
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM endpoints WHERE name='cli-run'").fetchone()
+    assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
+PY
+
+# A running workload may outlive deletion of its endpoint. Once that removal
+# is reconciled, a same-name endpoint can receive a new ID and namespace. The
+# old run's eventual cleanup must not tear down the replacement.
+phase="preserve a same-name endpoint replacement when an older run exits"
+race_name="cli-race"
+race_dir="$tmp/cli-race"
+race_pid_file="$race_dir/workload.pid"
+race_release="$race_dir/release"
+install -d -o "$operator_user" -g "$operator_gid" -m 700 "$race_dir"
+(
+  cd "$race_dir"
+  run_operator run --network "$network" --subnet workloads --name "$race_name" \
+    -- /bin/sh -c 'printf "%s\n" "$$" >"$1"; while [ ! -e "$2" ]; do sleep 0.05; done' \
+    sh "$race_pid_file" "$race_release" >"$tmp/cli-race.stdout" 2>"$tmp/cli-race.stderr"
+) &
+race_pid=$!
+for _ in $(seq 1 150); do
+  [[ ! -s "$race_pid_file" ]] || break
+  if ! kill -0 "$race_pid" 2>/dev/null; then
+    cat "$tmp/cli-race.stderr" >&2
+    echo "vnet run exited before its workload reached the barrier" >&2
+    exit 1
+  fi
+  sleep 0.05
+done
+[[ -s "$race_pid_file" ]] || { echo "vnet run workload did not reach the barrier" >&2; exit 1; }
+race_old_id=""
+for _ in $(seq 1 100); do
+  if race_old_id="$(python3 - "$db" "$race_name" <<'PY'
+import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    rows = db.execute("SELECT endpoint FROM run_sessions").fetchall()
+endpoints = [json.loads(row[0]) for row in rows]
+matches = [endpoint for endpoint in endpoints if endpoint["name"] == sys.argv[2]]
+if len(matches) == 1:
+    print(matches[0]["id"])
+else:
+    raise SystemExit(1)
+PY
+)"; then
+    break
+  fi
+  sleep 0.05
+done
+[[ -n "$race_old_id" ]] || { echo "run endpoint intent was not persisted" >&2; exit 1; }
+run_operator endpoint delete "$network" "$race_name" >/dev/null
+python3 - "$db" "$race_old_id" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM endpoints WHERE id=?", (sys.argv[2],)).fetchone()
+    assert db.execute("SELECT 1 FROM run_sessions WHERE endpoint_id=?", (sys.argv[2],)).fetchone()
+PY
+run_operator endpoint create "$network" workloads "$race_name" >"$tmp/cli-race-replacement.json"
+race_new_id="$(python3 - "$tmp/cli-race-replacement.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    print(json.load(source)["id"])
+PY
+)"
+[[ "$race_new_id" != "$race_old_id" ]]
+race_namespace="$(run_operator endpoint namespace "$network" "$race_name")"
+netns_reference_exists "$race_namespace"
+race_address="$(python3 - "$tmp/cli-race-replacement.json" <<'PY'
+import json, sys
+with open(sys.argv[1]) as source:
+    print(json.load(source)["address"])
+PY
+)"
+ip netns exec "$race_namespace" ip -o address show | grep -F -- "$race_address" >/dev/null
+touch "$race_release"
+wait "$race_pid"
+race_pid=""
+race_release=""
+python3 - "$db" "$race_name" "$race_new_id" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    row = db.execute("SELECT id FROM endpoints WHERE name=?", (sys.argv[2],)).fetchone()
+    assert row == (sys.argv[3],), row
+    assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
+PY
+netns_reference_exists "$race_namespace"
+ip netns exec "$race_namespace" ip -o address show | grep -F -- "$race_address" >/dev/null
+run_operator endpoint delete "$network" "$race_name" >/dev/null
+python3 - "$db" "$race_name" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM endpoints WHERE name=?", (sys.argv[2],)).fetchone()
+    assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
+PY
+
+# Overlay reconciliation is routed through the helper using its root-owned
+# profile, and fails closed when the configured local identity is not enrolled.
+phase="supervise local workload streams and exact endpoint incarnations"
+write_lock_identities() {
+  python3 - "$db" "$network" "$tmp/lock-identities" <<'PY'
+import hashlib, os, sys
+database, network, output = sys.argv[1:]
+digest = hashlib.sha256(len(network.encode()).to_bytes(8, "big") + network.encode()).hexdigest()
+paths = [database + ".publication.lock", "/run/vnet-writers/vnet-r-" + digest[:16]]
+with open(output, "w") as stream:
+    for path in paths:
+        stat = os.stat(path)
+        stream.write(f"{os.major(stat.st_dev):02x}:{os.minor(stat.st_dev):02x}:{stat.st_ino}\n")
+PY
+  chmod 644 "$tmp/lock-identities"
+}
+run_probe() {
+  if [[ "$1" == relay ]]; then
+    write_lock_identities
+  fi
+  runuser -u "$operator_user" -- env VNET_PUBLICATION_LOCK_GID="$operator_gid" VNET_HELPER_SOCKET="$socket" \
+    VNET_TEST_LOCK_IDENTITIES="$tmp/lock-identities" \
+    python3 "$tmp/helper_workload.py" "$socket" "$db" "$network" "$cli_bin" "$@"
+}
+run_probe blocked-control
+run_probe atomic-intent
+run_probe relay
+run_probe invalid-state
+run_probe remote-authority
+
+phase="recover after helper death during first reconcile, before trampoline creation"
+# Gate reconciliation's first namespace-local forwarding change at open_exec.
+# The allocation and childless cleanup intent are already visible in one commit.
+python3 - "$tmp/bin/sysctl" "$tmp/lease-ready" "$helper_pid" "$db" <<'PY' &
+import fcntl, os, pathlib, signal, sqlite3, sys
+image, ready, helper, database = sys.argv[1:]
+helper = int(helper)
+assert os.getpgid(helper) == helper
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
+with open(image, "rb") as fd:
+    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+    pathlib.Path(ready).touch()
+    assert signal.sigtimedwait({signal.SIGIO}, 20)
+    with sqlite3.connect(database) as db:
+        assert db.execute("SELECT r.child_pid,r.child_start_time,r.boot_id,e.name "
+                          "FROM run_sessions r JOIN endpoints e ON e.id=r.endpoint_id").fetchall() == [
+                              (None,None,None,"supervised-worker")]
+    os.killpg(helper, signal.SIGKILL)
+PY
+lease_pid=$!
+for _ in $(seq 1 100); do [[ ! -e "$tmp/lease-ready" ]] || break; sleep 0.05; done
+[[ -e "$tmp/lease-ready" ]]
+run_probe prelaunch-crash
+wait "$lease_pid"
+wait "$helper_pid" 2>/dev/null || true
+start_helper
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    for table in ("run_sessions", "removed_endpoints", "endpoints"):
+        assert not db.execute("SELECT 1 FROM " + table).fetchone(), table
+PY
+
+phase="preserve workload status and retry failed endpoint acknowledgment on restart"
+run_probe cleanup-failure
+kill "$helper_pid"
+wait "$helper_pid" || true
+start_helper
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    for table in ("run_sessions", "removed_endpoints", "endpoints"):
+        assert not db.execute("SELECT 1 FROM " + table).fetchone(), table
+PY
+
+phase="recover the saved incarnation after parent death and tombstone acknowledgment"
+run_probe crash >"$tmp/crash-pid" &
+probe_pid=$!
+for _ in $(seq 1 150); do [[ ! -s "$tmp/crash-pid" ]] || break; sleep 0.1; done
+[[ -s "$tmp/crash-pid" ]]
+child_pid=$(cat "$tmp/crash-pid")
+recovery_ns=$(run_operator endpoint namespace "$network" supervised-worker)
+run_operator endpoint delete "$network" supervised-worker >/dev/null
+[[ ! -e "/run/netns/$recovery_ns" ]]
+kill -KILL "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+wait "$probe_pid"
+python3 - "$child_pid" <<'PY'
+import pathlib, sys, time
+for _ in range(100):
+    try:
+        state = pathlib.Path(f"/proc/{int(sys.argv[1])}/stat").read_bytes().rsplit(b")", 1)[1].split()[0]
+    except FileNotFoundError:
+        break
+    if state in (b"Z", b"X"):
+        break
+    time.sleep(.02)
+else:
+    sys.exit("parent-death signal did not terminate the workload")
+PY
+# Model leftover kernel state after its normal tombstone was acknowledged.
+ip netns add "$recovery_ns"
+setsid python3 -c 'import ctypes,threading,time; threading.Thread(target=time.sleep,args=(120,)).start(); ctypes.CDLL(None).pthread_exit(None)' &
+sentinel_pid=$!
+python3 - "$db" "$sentinel_pid" <<'PY'
+import pathlib, sqlite3, sys, time
+pid = int(sys.argv[2])
+proc = pathlib.Path(f"/proc/{pid}")
+for _ in range(200):
+    stat = (proc/"stat").read_bytes().rsplit(b")", 1)[1].split()
+    if stat[0] == b"Z" and len(list((proc/"task").iterdir())) > 1:
+        break
+    time.sleep(.01)
+else:
+    sys.exit("fixture leader did not exit with a live thread")
+start = int(stat[19])
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM removed_endpoints").fetchone()
+    assert db.execute("UPDATE run_sessions SET child_pid=?, child_start_time=?", (pid, start.to_bytes(8, "big"))).rowcount == 1
+PY
+if timeout 10 "$helper_bin" --database "$db" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" >"$tmp/recovery-denial" 2>&1; then
+  echo "accepted a still-live recorded child" >&2; exit 1
+fi
+grep -q 'is still alive' "$tmp/recovery-denial"
+kill -0 "$sentinel_pid"
+[[ -e "/run/netns/$recovery_ns" ]]
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert db.execute("UPDATE run_sessions SET child_start_time=zeroblob(8)").rowcount == 1
+PY
+start_helper
+kill -0 "$sentinel_pid"
+[[ ! -e "/run/netns/$recovery_ns" ]]
+recovery_ns=""
+kill "$sentinel_pid"
+wait "$sentinel_pid" || true
+sentinel_pid=""
+python3 - "$db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    assert not db.execute("SELECT 1 FROM run_sessions").fetchone()
+PY
+
+phase="reject un-enrolled local overlay identity"
+if run_operator overlay reconcile --network "$network" >"$tmp/overlay-output.txt" 2>&1; then
+  echo "overlay reconciliation unexpectedly succeeded for an un-enrolled identity" >&2
+  exit 1
+fi
+grep -q 'InvalidDesiredState' "$tmp/overlay-output.txt" || {
+  cat "$tmp/overlay-output.txt" >&2
+  echo "overlay reconciliation did not return the expected membership error" >&2
+  exit 1
+}
+
+# Remove the router policy to simulate drift. A same-network apply must restore it.
+phase="repair intentional router firewall drift"
+ip netns exec "$router_ns" nft delete table inet vnet
+run_operator apply "$tmp/allowed.toml" >/dev/null
+ip netns exec "$router_ns" nft list table inet vnet >/dev/null
+
+phase="create endpoint through helper as allowlisted unprivileged operator"
+run_operator endpoint create "$network" workloads helper-endpoint >/dev/null
+endpoint_namespace="$(run_operator endpoint namespace "$network" helper-endpoint)"
+[[ -e "/run/netns/$endpoint_namespace" ]] || { echo "helper did not create endpoint namespace $endpoint_namespace" >&2; exit 1; }
+run_operator endpoint list --network "$network" | python3 -c '
+import json, sys
+assert any(endpoint["name"] == "helper-endpoint" for endpoint in json.load(sys.stdin))
+'
+phase="delete endpoint through helper as allowlisted unprivileged operator"
+run_operator endpoint delete "$network" helper-endpoint >/dev/null
+[[ ! -e "/run/netns/$endpoint_namespace" ]] || { echo "helper did not remove endpoint namespace $endpoint_namespace" >&2; exit 1; }
+run_operator endpoint list --network "$network" | python3 -c '
+import json, sys
+assert all(endpoint["name"] != "helper-endpoint" for endpoint in json.load(sys.stdin))
+'
+
+# Simulate a durable remote ownership claim. Local helper reconciliation must
+# reject it without making local dataplane changes; clear the marker before cleanup.
+phase="reject remote-owned network"
+if netns_reference_exists "$remote_router"; then
+  echo "refusing to use preexisting remote router namespace: $remote_router" >&2
+  exit 1
+fi
+remote_marker_candidate="/var/lib/vnet/remote-routers/${remote_router}.json"
+[[ ! -e "$remote_marker_candidate" && ! -L "$remote_marker_candidate" ]] || { echo "unexpected remote ownership marker already exists: $remote_marker_candidate" >&2; exit 1; }
+marker_path="$remote_marker_candidate"
+remote_router_cleanup_allowed=true
+printf '{"network":"%s","controller":"integration-controller","node":"integration-node"}\n' "$remote_network" >"$marker_path"
+chown root:root "$marker_path"
+chmod 600 "$marker_path"
+sed "s/name = \"$network\"/name = \"$remote_network\"/; s/10\.249\./10.248./g" "$tmp/allowed.toml" >"$tmp/remote.toml"
+chmod 644 "$tmp/remote.toml"
+if run_operator apply "$tmp/remote.toml" >"$tmp/remote-output.txt" 2>&1; then
+  echo "local helper unexpectedly reconciled a remotely owned network" >&2
+  exit 1
+fi
+grep -qi 'RemoteOwned\|remote-owned' "$tmp/remote-output.txt" || {
+  cat "$tmp/remote-output.txt" >&2
+  echo "remote-owned reconciliation failed for an unexpected reason" >&2
+  exit 1
+}
+( network="$remote_network"; run_probe remote-marker )
+rm -f -- "$marker_path"
+marker_path=""
+
+phase="delete networks through helper"
+run_operator network delete "$remote_network" >/dev/null
+run_operator network delete "$network" >/dev/null
+kill "$helper_pid" 2>/dev/null || true
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+
+# The EXIT trap performs final host-state assertions after cleanup as well.

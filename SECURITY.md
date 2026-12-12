@@ -4,7 +4,7 @@ This repository follows the [K18Labs organization security policy](https://githu
 
 ## Current limits
 
-This project is under active development and has not been independently audited. The current API is loopback-only, but it does not authenticate callers on the local machine; do not expose or tunnel it. The local CLI backend writes directly to Linux networking through validated `ip` and `nft` arguments. It is not yet a narrow privileged helper, and a compromised host administrator can change every local network namespace. Do not rely on vNET for production security yet.
+The management API requires a bearer token, and the remote agent routes require mutual TLS. A root-owned helper handles local apply, network and endpoint lifecycle, and exposure changes for allowlisted operators. Workload launch and overlay reconciliation still require root or equivalent Linux capabilities and can write directly to Linux networking through validated `ip` and `nft` arguments. Raw SQLite writers that bypass coordinated API/CLI paths are outside the publication lock. Authenticated authorized API mutations are recorded in a bounded SQLite audit trail; CLI changes, unauthorized requests, and packet-level policy decisions are not included. A compromised host administrator can change every local network namespace. vNET is under active development and has not been independently audited; do not rely on it for production security yet.
 
 The controller database may contain network configuration and endpoint addresses. Protect its directory with normal host permissions. Do not put private keys or credentials in TOML configuration.
 

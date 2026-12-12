@@ -1,0 +1,37 @@
+[Unit]
+Description=vNET local privileged reconciliation helper
+After=local-fs.target
+Before=docker.service
+RequiresMountsFor=/var/lib/vnet
+
+[Service]
+Type=simple
+User=root
+Group=vnet-operators
+UMask=0007
+Environment=VNET_HELPER_DATABASE=/var/lib/vnet/vnet.db
+Environment=VNET_HELPER_SOCKET=/run/vnet-helper/helper.sock
+Environment=VNET_HELPER_DOCKER_SOCKET=/run/docker/plugins/vnet.sock
+Environment=VNET_HELPER_IDENTITY_DATABASE=/var/lib/vnet/vnet.identity.db
+Environment=VNET_HELPER_OVERLAY_CONFIG=/etc/vnet/overlays.toml
+Environment=VNET_OPERATOR_GID=2001
+Environment=VNET_OPERATOR_UID=1001
+EnvironmentFile=-/etc/default/vnet-helper
+ExecStart=/usr/sbin/vnet-helper --database ${VNET_HELPER_DATABASE} --identity-database ${VNET_HELPER_IDENTITY_DATABASE} --overlay-config ${VNET_HELPER_OVERLAY_CONFIG} --socket ${VNET_HELPER_SOCKET} --docker-socket ${VNET_HELPER_DOCKER_SOCKET} --socket-gid ${VNET_OPERATOR_GID} --allow-uid ${VNET_OPERATOR_UID}
+RuntimeDirectory=vnet-helper docker/plugins
+RuntimeDirectoryMode=0750
+Restart=on-failure
+RestartSec=2s
+NoNewPrivileges=yes
+KillMode=control-group
+# ProtectControlGroups creates a mount namespace and prevents new /run/netns
+# bind mounts from propagating to the host. Keep the unit cgroup root-owned.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6
+# SYS_PTRACE grants cross-UID process inspection for verifying the peer and
+# trampoline netns. KILL permits signaling the workload after its UID drop.
+# The helper verifies all five workload capability sets before acknowledging exec.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE CAP_KILL
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_SYS_ADMIN CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_NET_BIND_SERVICE CAP_SETUID CAP_SETGID CAP_SETPCAP CAP_SYS_PTRACE CAP_KILL
+
+[Install]
+WantedBy=multi-user.target

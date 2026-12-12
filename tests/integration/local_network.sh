@@ -11,6 +11,8 @@ tmp="$(mktemp -d)"
 db="$tmp/vnet.db"
 network="vnetci$$"
 server_pid=""
+other_server_pid=""
+probe_server_pid=""
 overlap_server_pid=""
 overlap_network=""
 
@@ -22,6 +24,14 @@ cleanup() {
   if [[ -n "$server_pid" ]]; then
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$other_server_pid" ]]; then
+    kill "$other_server_pid" 2>/dev/null || true
+    wait "$other_server_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$probe_server_pid" ]]; then
+    kill "$probe_server_pid" 2>/dev/null || true
+    wait "$probe_server_pid" 2>/dev/null || true
   fi
   "$bin" --db "$db" network delete "$network" >/dev/null 2>&1 || true
   if [[ -n "$overlap_network" ]]; then
@@ -57,8 +67,26 @@ EOF
 
 "$bin" --db "$db" apply "$tmp/allow.toml" >/dev/null
 "$bin" --db "$db" endpoint create "$network" front client >/dev/null
+"$bin" --db "$db" endpoint create "$network" front other-client >/dev/null
 "$bin" --db "$db" endpoint create "$network" back server >/dev/null
+"$bin" --db "$db" endpoint create "$network" back other-server >/dev/null
+client_id="$("$bin" --db "$db" endpoint list --network "$network" | python3 -c 'import json,sys; print(next(e["id"] for e in json.load(sys.stdin) if e["name"] == "client"))')"
+server_id="$("$bin" --db "$db" endpoint list --network "$network" | python3 -c 'import json,sys; print(next(e["id"] for e in json.load(sys.stdin) if e["name"] == "server"))')"
+python3 - "$tmp/allow.toml" "$client_id" "$server_id" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+text = text.replace(
+    'source = "front"\ndestination = "back"',
+    f'source = "front"\nsource_endpoint_id = "{sys.argv[2]}"\ndestination = "back"\ndestination_endpoint_id = "{sys.argv[3]}"',
+    1,
+)
+text += f'''\n[[policies]]\nname = "selected-incarnation-probe"\nsource = "front"\nsource_endpoint_id = "{sys.argv[2]}"\ndestination = "back"\ndestination_endpoint_id = "{sys.argv[3]}"\nprotocol = "tcp"\nports = [18082]\naction = "allow"\n'''
+path.write_text(text)
+PY
+"$bin" --db "$db" apply "$tmp/allow.toml" >/dev/null
 client_ns="$("$bin" --db "$db" endpoint namespace "$network" client)"
+other_client_ns="$("$bin" --db "$db" endpoint namespace "$network" other-client)"
 server_ns="$("$bin" --db "$db" endpoint namespace "$network" server)"
 
 if [[ -n "$(ip -n "$client_ns" route show default)" ]]; then
@@ -71,6 +99,11 @@ printf 'original network\n' >"$tmp/original/index.html"
 printf 'overlapping network\n' >"$tmp/overlap/index.html"
 ip netns exec "$server_ns" python3 -u -m http.server 18080 --bind 10.250.2.2 --directory "$tmp/original" >/dev/null 2>&1 &
 server_pid=$!
+ip netns exec "$server_ns" python3 -u -m http.server 18082 --bind 10.250.2.2 --directory "$tmp/original" >/dev/null 2>&1 &
+probe_server_pid=$!
+other_server_ns="$("$bin" --db "$db" endpoint namespace "$network" other-server)"
+ip netns exec "$other_server_ns" python3 -u -m http.server 18080 --bind 10.250.2.3 --directory "$tmp/original" >/dev/null 2>&1 &
+other_server_pid=$!
 ready=false
 for _ in $(seq 1 30); do
   if ip netns exec "$client_ns" curl -fsS --max-time 1 http://10.250.2.2:18080/ >/dev/null 2>&1; then
@@ -83,6 +116,51 @@ if [[ "$ready" != true ]]; then
   echo "explicitly allowed flow did not connect" >&2
   exit 1
 fi
+if ! ip netns exec "$client_ns" curl -fsS --max-time 2 http://10.250.2.2:18082/ >/dev/null 2>&1; then
+  echo "endpoint identity probe was not allowed before endpoint replacement" >&2
+  exit 1
+fi
+if ip netns exec "$other_client_ns" curl -fsS --max-time 2 http://10.250.2.2:18080/ >/dev/null 2>&1; then
+  echo "source endpoint policy admitted a different endpoint in the same subnet" >&2
+  exit 1
+fi
+if ip netns exec "$client_ns" curl -fsS --max-time 2 http://10.250.2.3:18080/ >/dev/null 2>&1; then
+  echo "destination endpoint policy admitted a different endpoint in the same subnet" >&2
+  exit 1
+fi
+
+assert_policy_counter() {
+  local policy="$1"
+  local output
+  output="$("$bin" --db "$db" stats --live)"
+  if ! grep -F "$network/$policy: packets=" <<<"$output" | grep -Eq 'packets=[1-9][0-9]* bytes=[1-9][0-9]*'; then
+    echo "live policy counters did not report traffic for $policy" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+}
+
+# Check both an allowed flow and an explicitly denied flow against the live
+# kernel counters, not just the parser's synthetic nftables fixture.
+assert_policy_counter "front-to-back-http"
+
+assert_prometheus_policy_counter() {
+  local policy="$1"
+  local output
+  output="$("$bin" --db "$db" stats --live --format prometheus)"
+  if ! grep -F "vnet_policy_packets{network=\"$network\",policy=\"$policy\"}" <<<"$output" | grep -Eq ' [1-9][0-9]*$'; then
+    echo "Prometheus output did not report packets for $policy" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+  if ! grep -F "vnet_policy_bytes{network=\"$network\",policy=\"$policy\"}" <<<"$output" | grep -Eq ' [1-9][0-9]*$'; then
+    echo "Prometheus output did not report bytes for $policy" >&2
+    echo "$output" >&2
+    exit 1
+  fi
+}
+
+assert_prometheus_policy_counter "front-to-back-http"
 
 # Two independent routing namespaces can own identical prefixes and addresses.
 # Each client must reach its own endpoint and never the same-address peer in the
@@ -212,9 +290,27 @@ if ip netns exec "$client_ns" curl -fsS --max-time 2 http://10.250.2.2:18080/ >/
   echo "explicit deny did not override allow" >&2
   exit 1
 fi
+assert_policy_counter "deny-front-to-back-http"
+assert_prometheus_policy_counter "deny-front-to-back-http"
 kill "$server_pid" 2>/dev/null || true
 wait "$server_pid" 2>/dev/null || true
 server_pid=""
+kill "$other_server_pid" 2>/dev/null || true
+wait "$other_server_pid" 2>/dev/null || true
+other_server_pid=""
+
+# Recreating the same endpoint name yields a different persistent ID and must
+# not inherit the prior endpoint's explicit permission.
+"$bin" --db "$db" endpoint delete "$network" client >/dev/null
+"$bin" --db "$db" endpoint create "$network" front client >/dev/null
+client_ns="$("$bin" --db "$db" endpoint namespace "$network" client)"
+if ip netns exec "$client_ns" curl -fsS --max-time 2 http://10.250.2.2:18082/ >/dev/null 2>&1; then
+  echo "replacement endpoint inherited the removed endpoint's policy" >&2
+  exit 1
+fi
+kill "$probe_server_pid" 2>/dev/null || true
+wait "$probe_server_pid" 2>/dev/null || true
+probe_server_pid=""
 
 network6="${network}v6"
 cat >"$tmp/ipv6.toml" <<EOF
@@ -242,12 +338,33 @@ action = "allow"
 EOF
 "$bin" --db "$db" apply "$tmp/ipv6.toml" >/dev/null
 "$bin" --db "$db" endpoint create "$network6" front client >/dev/null
+"$bin" --db "$db" endpoint create "$network6" front other-client >/dev/null
 "$bin" --db "$db" endpoint create "$network6" back server >/dev/null
+"$bin" --db "$db" endpoint create "$network6" back other-server >/dev/null
+client6_id="$("$bin" --db "$db" endpoint list --network "$network6" | python3 -c 'import json,sys; print(next(e["id"] for e in json.load(sys.stdin) if e["name"] == "client"))')"
+server6_id="$("$bin" --db "$db" endpoint list --network "$network6" | python3 -c 'import json,sys; print(next(e["id"] for e in json.load(sys.stdin) if e["name"] == "server"))')"
+python3 - "$tmp/ipv6.toml" "$client6_id" "$server6_id" <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+text = path.read_text()
+text = text.replace(
+    'source = "front"\ndestination = "back"',
+    f'source = "front"\nsource_endpoint_id = "{sys.argv[2]}"\ndestination = "back"\ndestination_endpoint_id = "{sys.argv[3]}"',
+    1,
+)
+path.write_text(text)
+PY
+"$bin" --db "$db" apply "$tmp/ipv6.toml" >/dev/null
 client6_ns="$("$bin" --db "$db" endpoint namespace "$network6" client)"
+other_client6_ns="$("$bin" --db "$db" endpoint namespace "$network6" other-client)"
 server6_ns="$("$bin" --db "$db" endpoint namespace "$network6" server)"
+other_server6_ns="$("$bin" --db "$db" endpoint namespace "$network6" other-server)"
 ip netns exec "$server6_ns" python3 -u -m http.server 18081 --bind fd00:250:2::1 >/dev/null 2>&1 &
 server6_pid=$!
 server_pid="$server6_pid"
+ip netns exec "$other_server6_ns" python3 -u -m http.server 18081 --bind fd00:250:2::2 >/dev/null 2>&1 &
+other_server6_pid=$!
+other_server_pid="$other_server6_pid"
 ready6=false
 for _ in $(seq 1 30); do
   if ip netns exec "$client6_ns" curl -gfsS --max-time 1 'http://[fd00:250:2::1]:18081/' >/dev/null 2>&1; then
@@ -258,6 +375,14 @@ for _ in $(seq 1 30); do
 done
 if [[ "$ready6" != true ]]; then
   echo "explicitly allowed IPv6 flow did not connect" >&2
+  exit 1
+fi
+if ip netns exec "$other_client6_ns" curl -gfsS --max-time 2 'http://[fd00:250:2::1]:18081/' >/dev/null 2>&1; then
+  echo "IPv6 source endpoint policy admitted a different endpoint in the same subnet" >&2
+  exit 1
+fi
+if ip netns exec "$client6_ns" curl -gfsS --max-time 2 'http://[fd00:250:2::2]:18081/' >/dev/null 2>&1; then
+  echo "IPv6 destination endpoint policy admitted a different endpoint in the same subnet" >&2
   exit 1
 fi
 cat >>"$tmp/ipv6.toml" <<EOF

@@ -45,7 +45,7 @@ pub enum ServerError {
 #[derive(Debug)]
 pub struct AuthoritativeServer {
     local_addr: SocketAddr,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl AuthoritativeServer {
@@ -72,22 +72,44 @@ impl AuthoritativeServer {
             .await
             .map_err(ServerError::TcpBind)?;
         let task = tokio::spawn(run(socket, tcp, registry, network));
-        Ok(Self { local_addr, task })
+        Ok(Self {
+            local_addr,
+            task: Some(task),
+        })
     }
 
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
     }
 
+    /// True while the serving task owns the UDP/TCP listeners.
+    pub fn is_running(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
+    /// Wait for listener termination. Cancel-safe in a supervisor select.
+    pub async fn wait_for_exit(&mut self) {
+        if let Some(task) = &mut self.task {
+            let _ = task.await;
+            self.task = None;
+        }
+    }
+
+    pub fn request_shutdown(&self) {
+        if let Some(task) = &self.task {
+            task.abort();
+        }
+    }
+
     pub async fn shutdown(mut self) {
-        self.task.abort();
-        let _ = (&mut self.task).await;
+        self.request_shutdown();
+        self.wait_for_exit().await;
     }
 }
 
 impl Drop for AuthoritativeServer {
     fn drop(&mut self) {
-        self.task.abort();
+        self.request_shutdown();
     }
 }
 

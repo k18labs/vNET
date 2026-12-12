@@ -106,4 +106,13 @@ if "$bin" --db "$db" run --network "$red" --subnet workloads --name stale-check 
   exit 1
 fi
 
+# Direct CLI deletion must release its exact tombstone for immediate recreation
+# with the same name, even with no agent running.
+"$bin" --db "$db" network delete "$red" >/dev/null
+write_config "$red"
+"$bin" --db "$db" status | awk -F '\t' -v name="$red" '
+  $1 == name { found = ($2 == "desired=1" && $3 == "observed=1" && $4 == "applied=Some(1)" && $5 == "status=applied") }
+  END { exit !found }
+'
+
 echo "private DNS integration passed (UDP/TCP, IPv4/IPv6 namespace resolvers, lifecycle, overlapping-network scope)"

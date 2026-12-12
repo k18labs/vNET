@@ -1,9 +1,9 @@
 # vNET — Technical Design Specification
 
 **Organization:** K18Labs  
-**Repository:** `k18labs/vnet` (proposed)  
+**Repository:** [`k18labs/vNET`](https://github.com/k18labs/vNET)
 **Specification:** 0.1.0-draft  
-**Status:** Proposed architecture; not implemented or security-audited
+**Status:** Target architecture; partially implemented and not security-audited
 
 ## 1. Vision
 
@@ -28,7 +28,7 @@ Unlike a conventional VPN, vNET manages entire virtual networks, their endpoints
 | Category | Software-defined networking |
 | Deployment | Self-hosted, single or multiple hosts |
 
-These are design proposals, not established project requirements. No repository, software or benchmark is created by this specification.
+This document describes the target architecture and acceptance criteria. The linked repository contains a partial implementation; the status document tracks verified coverage and remaining work. Nothing here should be read as evidence of production readiness or a completed security review.
 
 ## 3. Goals and non-goals
 
@@ -134,9 +134,11 @@ Allocate addresses transactionally within the network and subnet scope. Reject d
 
 No public listener or outbound internet access is enabled implicitly. NAT translates addresses but does not replace authorization. Peering requires explicit approval on both sides and route conflict checks. Overlapping prefixes require a separately designed translation strategy or must be rejected. Avoid implicit transitive peering.
 
+Each side must also declare the same directional `[[peering_policies]]` rule in its network configuration before a flow is allowed. A rule names `source_network`, `source_subnet`, `destination_network`, `destination_subnet`, `protocol`, `ports`, and `action`. The source network's router enforces the source side's rule; the destination network's router enforces its own rule for that same flow. Both must allow it, and a deny on either side takes precedence. Revocation removes direct WireGuard peers and routes, rebuilds both network firewalls, and clears existing connection-tracking state before the bounded agent lease is renewed. Only directly approved networks are included in a snapshot; peering never creates a transit path.
+
 ### 6.5 Packet handling
 
-Validate endpoint membership and source address, evaluate applicable policy, select the authorized route, and forward through the local or encrypted remote path. Enforce destination-side authorization as well. Return traffic is permitted only for authorized established flows. Define MTU handling, path MTU discovery and fragmentation behavior; test IPv6 and ICMP rather than silently dropping essential control traffic.
+Validate endpoint membership and source address, evaluate applicable policy, select the authorized route, and forward through the local or encrypted remote path. Enforce destination-side authorization as well. Return traffic is permitted only for authorized established flows. WireGuard interfaces use a configurable inner MTU (default 1420 bytes, minimum 1280 for IPv6). On Linux, each reconciliation checks the UDP socket namespace's route to every peer endpoint and lowers the tunnel MTU when the kernel reports a smaller route MTU, accounting for outer IP, UDP, WireGuard, and packet padding. This uses the kernel's current route and PMTU cache; reconcile again after the underlay path changes. IPv6 routers do not fragment forwarded packets, so ICMPv6 Packet Too Big delivery is required. Test both IP families and ICMP errors on constrained paths before production use.
 
 ## 7. Technology stack
 
@@ -163,7 +165,7 @@ vnet create production --cidr 10.100.0.0/16
 vnet subnet create production/frontend --cidr 10.100.1.0/24
 vnet subnet create production/backend --cidr 10.100.2.0/24
 vnet run --network production --subnet frontend --name webserver -- node server.js
-vnet expose production/webserver --port 443 --target-port 3000
+vnet expose add production webserver --external-address 198.51.100.10 --port 443 --target-port 3000 --protocol tcp
 vnet policy apply production.toml
 vnet apply production.toml
 vnet status
@@ -175,11 +177,13 @@ vnet stats
 vnet doctor
 ```
 
-These commands are interface proposals. `expose` must require explicit gateway selection or an unambiguous configured gateway and authorization; port 443 does not automatically imply TLS termination. `apply` should support validation, dry-run, revision conflict detection and structured output. Destructive commands should require explicit intent. `run` should preserve process exit status and clean up endpoint resources.
+`expose add`, `expose list`, and `expose remove` manage revisioned TCP/UDP ingress rules on the network's explicitly configured gateway. Each rule names the external unicast address and port, protocol, endpoint, and target port. `GatewaySpec.node_identity` identifies the uplink-owning node; the target endpoint must also be assigned to that node. The dataplane performs tuple-scoped DNAT and forwarding, preserves client source addresses, and does not terminate TLS. Removing the final ingress rule disables an ingress-only gateway while preserving any configured egress rules. `apply` supports validation, dry-run, revision conflict detection and structured output. Destructive commands require explicit intent. `run` preserves process exit status and cleans up endpoint resources.
 
 ## 9. Declarative configuration
 
 ```toml
+schema_version = 1
+
 [network]
 name = "production"
 cidr = "10.100.0.0/16"
@@ -218,12 +222,9 @@ action = "allow"
 enabled = true
 domain = "production.vnet.internal"
 
-[gateway]
-enabled = true
-nat = true
 ```
 
-Gateway enablement and NAT configuration do not grant traffic permission. This example allows only the listed application flows plus necessary explicitly defined infrastructure traffic. Public exposure requires additional policy. Configuration must reject unknown security-sensitive fields, invalid CIDRs, missing references and ambiguous policies. Secrets must not be stored in ordinary TOML files. Add a schema version before stabilizing the format.
+Gateway enablement and NAT configuration do not grant traffic permission. This example allows only the listed application flows plus necessary explicitly defined infrastructure traffic. Public exposure requires additional policy. Configuration must reject unknown security-sensitive fields, invalid CIDRs, missing references and ambiguous policies. Secrets must not be stored in ordinary TOML files. TOML files carry schema version 1; unversioned files remain compatible as version 1.
 
 ## 10. Management API and state
 
@@ -261,7 +262,7 @@ Default deny; explicit deny takes precedence over allow. Match network identity,
 | IPAM conflict | Reject allocation; never silently reuse an active address |
 | Partial deployment | Report per-node status; isolate incomplete endpoints |
 
-A disconnected node cannot receive immediate revocation; bounded leases trade availability for revocation latency. Exact lease defaults require testing and operator input.
+A disconnected node cannot receive immediate revocation; bounded leases trade availability for revocation latency. The operator configures the controller lease duration from 1 to 86,400 seconds, and each agent enforces its configured maximum.
 
 ## 12. Repository layout
 
@@ -320,7 +321,7 @@ Unit-test CIDR arithmetic, IPAM, policy precedence, configuration parsing and st
 | Native routing throughput | ≥ 95% of equivalent Linux baseline |
 | Local endpoint creation | ≤ 250 ms |
 
-These are unmeasured targets. Benchmark local routing, encrypted overlays, NAT and filtering separately. Record hardware, kernel, MTU, packet sizes, flow count, throughput, packet rate, latency percentiles and CPU usage. Measure endpoint creation from request acceptance to enforced readiness. Do not compare encrypted traffic to an unencrypted baseline without labeling the difference.
+These targets remain unverified on dedicated native hosts. The [benchmark suite](benchmarks/README.md) measures local routing, encrypted overlays, NAT, and filtering separately. It records hardware, kernel, MTU, packet sizes, flow count, throughput, packet rate, latency percentiles, and CPU where applicable. Compare local routing to the equivalent same-host Linux baseline. Use the accepted-to-reconciled duration for the endpoint target and retain CLI end-to-end latency as a separate diagnostic. See [implementation status](docs/IMPLEMENTATION_STATUS.md) for measured virtualized results. Physical two-host overlay performance remains unmeasured.
 
 ## 15. Roadmap
 
@@ -337,7 +338,9 @@ Baseline isolation is a v0.1 requirement, not a feature to postpone until v0.2. 
 
 ## 16. Competitive positioning
 
-| Capability | vNET (planned) | Tailscale | Docker networking | Azure VNet |
+This table describes the intended vNET target architecture, not verified current capabilities. See [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) for implementation and acceptance status.
+
+| Capability | vNET target | Tailscale | Docker networking | Azure VNet |
 |---|---|---|---|---|
 | Self-hosted control plane | Yes | Via alternatives | Local management | No |
 | Virtual subnets | Yes | Subnet routing | Yes | Yes |
@@ -363,7 +366,11 @@ vNET should remain independently deployable. Future integration with k18, relay 
 
 ## 18. Open architectural decisions
 
-Confirm license, branding and naming availability; minimum kernel version; supported distributions; IPv6 release scope; controller HA strategy; gateway TLS ownership; endpoint identity model; enrollment mechanism; policy lease duration; API authentication; DNS suffix; and performance test hardware. Decide whether TOML remains the only configuration format. Validate that overlapping network isolation works before promising it in a stable release.
+**Resolved kernel compatibility policy:** Linux 5.15 is the tested baseline for core Linux networking, IPv4/IPv6 peering, policy enforcement, namespace/veth/firewall recovery, and systemd suspend/reboot fencing. The CI-tested distribution matrix is Ubuntu 22.04/Linux 5.15, Debian 12/Linux 6.1, Ubuntu 24.04/Linux 6.8, and Debian 13/Linux 6.12. This is a tested matrix, not a claim that every kernel newer than 5.15 or every derivative distribution is compatible. Cross-process DNS ownership updates and the privileged local helper additionally require runtime `SO_PEERPIDFD` (upstream Linux 6.5 or a compatible backport); those paths fail closed when the capability is absent. The capability-dependent acceptance currently passes on Ubuntu 24.04/Linux 6.8 and Debian 13/Linux 6.12. See [implementation evidence](docs/IMPLEMENTATION_STATUS.md#linux-kernel-and-distribution-evidence).
+
+Resolved decisions: IPv6 is implemented for the tested Linux local dataplane, peering, gateway and libvirt paths; Docker Engine networking remains IPv4-only and explicitly rejects dual-stack. Gateway TLS termination remains outside vNET; the gateway handles L4 TCP/UDP DNAT. Endpoint identity uses persistent opaque endpoint IDs, with same-name replacement creating a new ID. Enrollment uses expiring, one-time, network-scoped tokens. Remote policy leases are operator-configured, bounded to 1–86,400 seconds, and capped by the agent's configured maximum. API authorization uses scoped admin bearer credentials, with mTLS for remote administration and certificate-fingerprint-bound agent identities. Each network requires its own DNS suffix. TOML is the only declarative configuration format; schema version 1 is explicit and unversioned files remain compatible as version 1.
+
+Controller HA remains deferred to v1.0; no multi-controller consensus strategy has been selected. Performance reference hardware and dedicated native-host measurements remain open, and physical two-host operation remains unverified. Debian 12-native package CI checks glibc symbol requirements and warning-free startup for all four production binaries. Ubuntu-built QEMU test executables still emit a glibc weak-version warning for optional pidfd symbols on Debian 12 and Jammy; test-binary portability to distributions with older glibc remains unverified. Linux compatibility is limited to the tested matrix in [implementation status](docs/IMPLEMENTATION_STATUS.md#linux-kernel-and-distribution-evidence); it is not a blanket promise for every derivative or intermediate kernel. Baseline overlapping-network isolation has local acceptance; direct cross-network peering deliberately rejects overlapping subnet prefixes.
 
 ## 19. Project description
 

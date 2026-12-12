@@ -9,6 +9,8 @@ rust-version.workspace = true
 [dependencies]
 ipnet.workspace = true
 rusqlite.workspace = true
+sha2 = "0.10"
 serde_json.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 vnet-core = { path = "../core" }
