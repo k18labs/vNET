@@ -74,4 +74,4 @@
 
 - [x] Review both commits against all Review Focus cases and `DESIGN.md` constraints; an independent read-only audit confirmed the route ambiguity and retry ownership fixes and identified the missing namespace-mismatch test added above.
 - [x] Update the SDD ledger and implementation status.
-- [ ] Push the feature branch and confirm hosted CI passes before proceeding to the next vNET milestone.
+- [x] Push the feature branch and confirm hosted CI passes before proceeding to the next vNET milestone. PR head `4e25ace5`; hosted CI run [48979623017](https://github.com/k18labs/vNET/actions/runs/48979623017) passed all Rust, package, Docker, Linux networking, libvirt, and eight QEMU distro/IP-family jobs.
