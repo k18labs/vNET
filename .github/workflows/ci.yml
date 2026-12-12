@@ -225,14 +225,7 @@ jobs:
           PY
       - name: Install QEMU and Linux networking tools
         run: |
-          # The hosted image may include an unrelated Microsoft feed that
-          # intermittently returns 403 and makes apt-get update fail globally.
-          for source in /etc/apt/sources.list.d/*; do
-            [ -f "$source" ] || continue
-            if sudo grep -q 'packages.microsoft.com' "$source"; then
-              sudo mv "$source" "$source.disabled"
-            fi
-          done
+          sudo python3 scripts/disable-microsoft-apt-repositories.py
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86 debootstrap e2fsprogs \
             openssh-client iproute2 nftables wireguard-tools curl openssl python3
@@ -254,14 +247,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Install networking tools and start Docker Engine
         run: |
-          # The hosted image may include an unrelated Microsoft feed that
-          # intermittently returns 403 and makes apt-get update fail globally.
-          for source in /etc/apt/sources.list.d/*; do
-            [ -f "$source" ] || continue
-            if sudo grep -q 'packages.microsoft.com' "$source"; then
-              sudo mv "$source" "$source.disabled"
-            fi
-          done
+          sudo python3 scripts/disable-microsoft-apt-repositories.py
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends iproute2 nftables conntrack curl python3
           sudo systemctl start docker

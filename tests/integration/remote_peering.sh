@@ -51,6 +51,7 @@ agent_b=""
 http_pid=""
 http_pid_a=""
 http_pid_b_unselected=""
+http_pid_holder=""
 echo_pid=""
 traffic_pid=""
 cleanup() {
@@ -61,7 +62,7 @@ cleanup() {
       mkdir -p "$VNET_REMOTE_ARTIFACT_DIR"
       cp -a "$tmp" "$VNET_REMOTE_ARTIFACT_DIR/peering-$(date +%s)"
     fi
-    for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log "$tmp"/http-a.log "$tmp"/http-b-unselected.log "$tmp"/echo-server.log "$tmp"/traffic-client.csv; do
+    for log in "$tmp"/vnetd.log "$tmp"/agent-a.log "$tmp"/agent-b.log "$tmp"/http.log "$tmp"/http-a.log "$tmp"/http-b-unselected.log "$tmp"/http-holder.log "$tmp"/echo-server.log "$tmp"/traffic-client.csv "$tmp"/selector-removal.csv "$tmp"/selector-removal-client.log; do
       if [[ -f "$log" ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
     done
     for worker in "$worker_a" "$worker_b"; do
@@ -90,10 +91,10 @@ cleanup() {
     done
     echo "Preserving failed run data in $tmp" >&2
   fi
-  for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$http_pid_holder" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && kill "$p" 2>/dev/null
   done
-  for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$http_pid" "$http_pid_a" "$http_pid_b_unselected" "$http_pid_holder" "$echo_pid" "$traffic_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && wait "$p" 2>/dev/null
   done
   ip netns del "$host_a" 2>/dev/null
@@ -494,6 +495,187 @@ if nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$add
   echo "one-way peering policy unexpectedly allowed reverse initiation" >&2; exit 1
 fi
 
+# Keep a selected TCP flow active while both matching policies move the
+# source selector to a different endpoint. The direct peering route remains
+# installed; only the old endpoint authorization is withdrawn.
+nsrun "$worker_a" ip netns exec "$epns_a" python3 -u "$tmp/traffic_client.py" "$addr_b" 18083 "$tmp/selector-removal.csv" 24 \
+  >"$tmp/selector-removal-client.log" 2>&1 & traffic_pid=$!
+for _ in $(seq 1 120); do
+  if python3 - "$tmp/selector-removal.csv" <<'PY'
+import csv,sys
+try:
+    with open(sys.argv[1]) as f: count=sum(1 for row in csv.reader(f) if len(row)==3 and row[2]=='1')
+except FileNotFoundError: count=0
+sys.exit(0 if count >= 5 else 1)
+PY
+  then break; fi
+  sleep .1
+done
+python3 - "$tmp/selector-removal.csv" <<'PY'
+import csv,sys
+try:
+    with open(sys.argv[1]) as f: count=sum(1 for row in csv.reader(f) if len(row)==3 and row[2]=='1')
+except FileNotFoundError: count=0
+if count < 5:
+    print(f"selector-removal TCP flow did not establish ({count} successful packets)",file=sys.stderr)
+    raise SystemExit(1)
+PY
+rows_a=""; rows_b=""
+for _ in $(seq 1 40); do
+  rows_a="$(conntrack_rows "$worker_a" "$router_ns_a")"
+  rows_b="$(conntrack_rows "$worker_b" "$router_ns_b")"
+  [[ -n "$rows_a" && -n "$rows_b" ]] && break
+  sleep .05
+done
+[[ -n "$rows_a" && -n "$rows_b" ]] || {
+  echo "selector-removal TCP flow was absent from a router conntrack table" >&2
+  echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
+}
+kill -0 "$traffic_pid" 2>/dev/null || { echo "selector-removal TCP client exited before policy withdrawal" >&2; exit 1; }
+python3 - "$tmp/selector-removal.csv" <<'PY'
+import csv,sys
+with open(sys.argv[1]) as f: rows=list(csv.reader(f))
+if not rows or any(len(r)!=3 or r[2]!='1' for r in rows):
+    print("selector-removal flow had already failed before policy withdrawal",file=sys.stderr)
+    raise SystemExit(1)
+PY
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$id_a_unselected" <<'PY'
+import json,sys
+for path in sys.argv[1:3]:
+    data=json.load(open(path)); data['peering_policies'][0]['source_endpoint_id']=sys.argv[3]
+    json.dump(data,open(path,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/source-selector-a.h" -o /dev/null -H "If-Match: $rev_a" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-a.json" https://198.18.78.254:18788/v1/networks
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/source-selector-a.h" | tail -1)"
+"${admin[@]}" -fsS -X POST -D "$tmp/source-selector-b.h" -o /dev/null -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/source-selector-b.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+selector_withdrawal_ack="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
+sleep .75
+if ! python3 - "$tmp/selector-removal.csv" "$tmp/echo-server.log" "$selector_withdrawal_ack" <<'PY'
+import csv,sys
+client_path,server_path,ack=sys.argv[1],sys.argv[2],float(sys.argv[3]); cutoff=ack+.5
+with open(client_path) as f: client=[r for r in csv.reader(f) if len(r)==3 and r[2]=='1' and float(r[0])>cutoff]
+with open(server_path) as f: server=[r for r in csv.reader(f) if len(r)==2 and float(r[0])>cutoff]
+if client or server:
+    print(f"post-selector-ack successes={len(client)}, server receives={len(server)}",file=sys.stderr)
+    raise SystemExit(1)
+PY
+then
+  echo "selector removal left established TCP traffic alive after both agent acknowledgments" >&2; exit 1
+fi
+rows_a="$(conntrack_rows "$worker_a" "$router_ns_a")"
+rows_b="$(conntrack_rows "$worker_b" "$router_ns_b")"
+if [[ -n "$rows_a" || -n "$rows_b" ]]; then
+  echo "selector removal left matching conntrack state" >&2
+  echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
+fi
+kill "$traffic_pid" 2>/dev/null || true
+wait "$traffic_pid" 2>/dev/null || true
+traffic_pid=""
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$id_a" <<'PY'
+import json,sys
+for path in sys.argv[1:3]:
+    data=json.load(open(path)); data['peering_policies'][0]['source_endpoint_id']=sys.argv[3]
+    json.dump(data,open(path,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/source-selector-restore-a.h" -o /dev/null -H "If-Match: $rev_a" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-a.json" https://198.18.78.254:18788/v1/networks
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/source-selector-restore-a.h" | tail -1)"
+"${admin[@]}" -fsS -X POST -D "$tmp/source-selector-restore-b.h" -o /dev/null -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/source-selector-restore-b.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+wait_for_http "$worker_a" "$epns_a" "$addr_b" 18081
+
+# Endpoint addresses are immutable. Recreate the destination after an
+# acknowledged deletion while a temporary endpoint holds the old address.
+# The old address remains reachable at the network layer but must lose the
+# endpoint-scoped allow as snapshots switch to the replacement ID/address.
+kill "$http_pid" "$echo_pid" 2>/dev/null || true
+wait "$http_pid" "$echo_pid" 2>/dev/null || true
+http_pid=""; echo_pid=""
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$id_b_unselected" <<'PY'
+import json,sys
+for path in sys.argv[1:3]:
+    data=json.load(open(path)); data['peering_policies'][0]['destination_endpoint_id']=sys.argv[3]
+    json.dump(data,open(path,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/address-unselect-a.h" -o /dev/null -H "If-Match: $rev_a" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-a.json" https://198.18.78.254:18788/v1/networks
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/address-unselect-a.h" | tail -1)"
+"${admin[@]}" -fsS -X POST -D "$tmp/address-unselect-b.h" -o /dev/null -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/address-unselect-b.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+rev_b="$(delete_and_ack_endpoint "$net_b" database peer-a peer-b "$tmp/endpoint-b-address-delete.json" "$tmp/endpoint-b-address-delete.h" "$rev_b")"
+"${admin[@]}" -fsS -D "$tmp/endpoint-b-holder.h" -H "If-Match: $rev_b" -H 'Content-Type: application/json' \
+  -d '{"subnet":"database","name":"database-old-address-holder"}' "https://198.18.78.254:18788/v1/networks/$net_b/endpoints" >"$tmp/endpoint-b-holder.json"
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b-holder.h" | tail -1)"
+addr_b_holder="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b-holder.json")"
+id_b_holder="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b-holder.json")"
+"${admin[@]}" -fsS -D "$tmp/endpoint-b-address-recreate.h" -H "If-Match: $rev_b" -H 'Content-Type: application/json' \
+  -d '{"subnet":"database","name":"database"}' "https://198.18.78.254:18788/v1/networks/$net_b/endpoints" >"$tmp/endpoint-b-address-recreate.json"
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/endpoint-b-address-recreate.h" | tail -1)"
+old_addr_b_id="$id_b"; old_addr_b="$addr_b"
+addr_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["address"])' "$tmp/endpoint-b-address-recreate.json")"
+id_b="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["id"])' "$tmp/endpoint-b-address-recreate.json")"
+[[ "$addr_b_holder" == "$old_addr_b" && "$addr_b" != "$old_addr_b" && "$id_b" != "$old_addr_b_id" ]] || {
+  echo "destination replacement did not move to a new address/ID: old=$old_addr_b/$old_addr_b_id holder=$addr_b_holder new=$addr_b/$id_b" >&2; exit 1;
+}
+echo "destination address replacement: old=$old_addr_b held_by=$id_b_holder new=$addr_b id=$id_b"
+"${admin[@]}" -fsS -X PUT -H 'Content-Type: application/json' \
+  -d "{\"endpointIds\":[\"$id_b\",\"$id_b_unselected\",\"$id_b_holder\"]}" \
+  "https://198.18.78.254:18788/v1/identity/networks/$net_b/nodes/peer-b/endpoints" >/dev/null
+wait_peer_applied peer-b "$net_b"
+epns_b="$(find_epns "$worker_b" "$addr_b")"
+epns_b_holder="$(find_epns "$worker_b" "$addr_b_holder")"
+[[ -n "$epns_b" && -n "$epns_b_holder" ]] || { echo "destination replacement or old-address holder namespace is absent" >&2; exit 1; }
+nsrun "$worker_b" ip netns exec "$epns_b" python3 -u -m http.server 18081 --bind "$addr_b" >"$tmp/http.log" 2>&1 & http_pid=$!
+nsrun "$worker_b" ip netns exec "$epns_b_holder" python3 -u -m http.server 18081 --bind "$addr_b_holder" >"$tmp/http-holder.log" 2>&1 & http_pid_holder=$!
+for _ in $(seq 1 60); do
+  nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 1 "http://$addr_b:18081/" >/dev/null 2>&1 && \
+    nsrun "$worker_b" ip netns exec "$epns_b_holder" curl -fsS --max-time 1 "http://$addr_b_holder:18081/" >/dev/null 2>&1 && break
+  sleep .1
+done
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$id_b_holder" <<'PY'
+import json,sys
+for path in sys.argv[1:3]:
+    data=json.load(open(path)); data['peering_policies'][0]['destination_endpoint_id']=sys.argv[3]
+    json.dump(data,open(path,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/address-holder-select-a.h" -o /dev/null -H "If-Match: $rev_a" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-a.json" https://198.18.78.254:18788/v1/networks
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/address-holder-select-a.h" | tail -1)"
+"${admin[@]}" -fsS -X POST -D "$tmp/address-holder-select-b.h" -o /dev/null -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/address-holder-select-b.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+echo "checking old address $old_addr_b with holder endpoint selected"
+wait_for_http "$worker_a" "$epns_a" "$old_addr_b" 18081
+python3 - "$tmp/network-a.json" "$tmp/network-b.json" "$id_b" <<'PY'
+import json,sys
+for path in sys.argv[1:3]:
+    data=json.load(open(path)); data['peering_policies'][0]['destination_endpoint_id']=sys.argv[3]
+    json.dump(data,open(path,'w'))
+PY
+"${admin[@]}" -fsS -X POST -D "$tmp/address-reselect-a.h" -o /dev/null -H "If-Match: $rev_a" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-a.json" https://198.18.78.254:18788/v1/networks
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/address-reselect-a.h" | tail -1)"
+"${admin[@]}" -fsS -X POST -D "$tmp/address-reselect-b.h" -o /dev/null -H "If-Match: $rev_b" \
+  -H 'Content-Type: application/json' -d @"$tmp/network-b.json" https://198.18.78.254:18788/v1/networks
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/address-reselect-b.h" | tail -1)"
+wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
+echo "checking old address $old_addr_b is denied and new address $addr_b is allowed"
+assert_endpoint_namespace "$worker_b" "$epns_b" "$addr_b" "destination address changed and reselected"
+if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$old_addr_b:18081/" >/dev/null 2>&1; then
+  echo "old destination address retained the endpoint-scoped peering allow" >&2; exit 1
+fi
+wait_for_http "$worker_a" "$epns_a" "$addr_b" 18081
+nsrun "$worker_b" ip netns exec "$epns_b" python3 -u "$tmp/echo_server.py" "$addr_b" 18083 "$tmp/echo-server.log" >"$tmp/echo-server.log.stdout" 2>&1 & echo_pid=$!
+
 # A destination-side deny must take effect on both routers after publication.
 python3 - "$tmp/network-b.json" <<'PY'
 import json,sys
@@ -597,4 +779,4 @@ kill "$traffic_pid" "$echo_pid" 2>/dev/null || true
 wait "$traffic_pid" "$echo_pid" 2>/dev/null || true
 traffic_pid=""; echo_pid=""
 
-echo "direct peering emulation passed (pending approval, endpoint-scoped policy with same-subnet unselected hosts denied, same-name replacement denied until reselected, destination deny, and active-flow route/conntrack withdrawal after both-agent acknowledgment); physical multi-host acceptance remains pending"
+echo "direct peering emulation passed (pending approval, endpoint-scoped policy with same-subnet unselected hosts denied, same-name replacement and changed-address replacement denied until reselected, active selector and peering withdrawal after both-agent acknowledgment); physical multi-host acceptance remains pending"

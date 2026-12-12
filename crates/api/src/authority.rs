@@ -1,9 +1,11 @@
 //! Build and publish node-scoped immutable authority snapshots.
 
+use ipnet::IpNet;
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
     fmt,
+    net::IpAddr,
 };
 use vnet_controller::{Store, StoreError};
 use vnet_core::{Endpoint, NetworkConfig};
@@ -238,40 +240,56 @@ fn direct_peers_for_network(
         let Some(peer_config) = configs.get(&peering.peer) else {
             continue;
         };
-        let nodes = identity
-            .authorized_peers(&peering.peer)?
-            .into_iter()
-            .filter_map(|peer| {
-                let prefixes = peer
-                    .allowed_prefixes
-                    .iter()
-                    .flat_map(|allowed| {
-                        peer_config.subnets.iter().filter_map(move |subnet| {
-                            if allowed.contains(&subnet.cidr.network())
-                                && allowed.contains(&subnet.cidr.broadcast())
-                            {
-                                Some(subnet.cidr)
-                            } else if subnet.cidr.contains(&allowed.network())
-                                && subnet.cidr.contains(&allowed.broadcast())
-                            {
-                                Some(*allowed)
-                            } else {
-                                None
-                            }
-                        })
+        let mut nodes = Vec::new();
+        for peer in identity.authorized_peers(&peering.peer)? {
+            let mut prefixes = peer
+                .allowed_prefixes
+                .iter()
+                .flat_map(|allowed| {
+                    peer_config.subnets.iter().filter_map(move |subnet| {
+                        if allowed.contains(&subnet.cidr.network())
+                            && allowed.contains(&subnet.cidr.broadcast())
+                        {
+                            Some(subnet.cidr)
+                        } else if subnet.cidr.contains(&allowed.network())
+                            && subnet.cidr.contains(&allowed.broadcast())
+                        {
+                            Some(*allowed)
+                        } else {
+                            None
+                        }
                     })
-                    .collect::<BTreeSet<_>>();
-                if prefixes.is_empty() {
-                    return None;
+                })
+                .collect::<BTreeSet<_>>();
+            for endpoint in store.assigned_endpoints(&peer.identity, &peering.peer)? {
+                let Some(subnet) = peer_config
+                    .subnets
+                    .iter()
+                    .find(|subnet| subnet.name == endpoint.subnet)
+                else {
+                    continue;
+                };
+                if !subnet.cidr.contains(&endpoint.address) {
+                    continue;
                 }
-                Some(serde_json::json!({
-                    "identity": peer.identity,
-                    "tunnelPublicKey": peer.tunnel_public_key,
-                    "endpoint": peer.endpoint,
-                    "allowedPrefixes": prefixes,
-                }))
-            })
-            .collect::<Vec<_>>();
+                let prefix_len = match endpoint.address {
+                    IpAddr::V4(_) => 32,
+                    IpAddr::V6(_) => 128,
+                };
+                if let Ok(prefix) = IpNet::new(endpoint.address, prefix_len) {
+                    prefixes.insert(prefix);
+                }
+            }
+            if prefixes.is_empty() {
+                continue;
+            }
+            nodes.push(serde_json::json!({
+                "identity": peer.identity,
+                "tunnelPublicKey": peer.tunnel_public_key,
+                "endpoint": peer.endpoint,
+                "allowedPrefixes": prefixes,
+            }));
+        }
         let policies = peer_config
             .peering_policies
             .iter()
@@ -332,6 +350,7 @@ mod tests {
     const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
     const KEY_C: &str = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
     const KEY_D: &str = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=";
+    const KEY_E: &str = "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=";
 
     fn config() -> NetworkConfig {
         NetworkConfig {
@@ -441,10 +460,16 @@ mod tests {
                 default_policy: "deny".into(),
                 encryption: "wireguard".into(),
             },
-            subnets: vec![vnet_core::SubnetSpec {
-                name: "database".into(),
-                cidr: "10.2.1.0/24".parse().unwrap(),
-            }],
+            subnets: vec![
+                vnet_core::SubnetSpec {
+                    name: "database".into(),
+                    cidr: "10.2.1.0/24".parse().unwrap(),
+                },
+                vnet_core::SubnetSpec {
+                    name: "analytics".into(),
+                    cidr: "10.2.2.0/24".parse().unwrap(),
+                },
+            ],
             policies: vec![],
             peering_policies: vec![],
             dns: None,
@@ -453,6 +478,9 @@ mod tests {
         store.apply(&green).unwrap();
         let green_endpoint = store
             .create_endpoint("green", "database", "db-private-name")
+            .unwrap();
+        let green_other_endpoint = store
+            .create_endpoint("green", "analytics", "metrics-private-name")
             .unwrap();
         let red = NetworkConfig {
             network: vnet_core::NetworkSpec {
@@ -471,8 +499,23 @@ mod tests {
             gateway: None,
         };
         store.apply(&red).unwrap();
-        add_member_in(&identity, "green", "green-node", KEY_C, "10.2.1.0/24");
+        add_member_in(&identity, "green", "green-node", KEY_C, "10.2.1.200/32");
+        add_member_in(&identity, "green", "green-other", KEY_E, "10.2.2.200/32");
         add_member_in(&identity, "red", "red-node", KEY_D, "10.3.1.0/24");
+        store
+            .set_agent_endpoints(
+                "green-node",
+                "green",
+                std::slice::from_ref(&green_endpoint.id),
+            )
+            .unwrap();
+        store
+            .set_agent_endpoints(
+                "green-other",
+                "green",
+                std::slice::from_ref(&green_other_endpoint.id),
+            )
+            .unwrap();
         store.approve_network_peering("green", "red").unwrap();
         store.approve_network_peering("red", "green").unwrap();
         store.approve_network_peering("blue", "green").unwrap();
@@ -528,14 +571,30 @@ mod tests {
             active["directPeers"][0]["nodes"][0]["identity"],
             "green-node"
         );
-        assert_eq!(
-            active["directPeers"][0]["nodes"][0]["allowedPrefixes"][0],
-            "10.2.1.0/24"
+        let green_node_prefixes = active["directPeers"][0]["nodes"][0]["allowedPrefixes"]
+            .as_array()
+            .unwrap();
+        assert!(green_node_prefixes.contains(&serde_json::json!("10.2.1.200/32")));
+        assert!(
+            green_node_prefixes
+                .contains(&serde_json::json!(format!("{}/32", green_endpoint.address)))
+        );
+        let green_other_prefixes = active["directPeers"][0]["nodes"][1]["allowedPrefixes"]
+            .as_array()
+            .unwrap();
+        assert!(green_other_prefixes.contains(&serde_json::json!("10.2.2.200/32")));
+        assert!(green_other_prefixes.contains(&serde_json::json!(format!(
+            "{}/32",
+            green_other_endpoint.address
+        ))));
+        assert!(
+            !green_other_prefixes
+                .contains(&serde_json::json!(format!("{}/32", green_endpoint.address)))
         );
         assert_eq!(active["directPeers"].as_array().unwrap().len(), 1);
         assert_eq!(
             active["directPeers"][0]["nodes"].as_array().unwrap().len(),
-            1
+            2
         );
         assert_eq!(
             crate::peered_networks(&store, &["blue".into()]).unwrap(),

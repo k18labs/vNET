@@ -87,9 +87,9 @@
 **Files:** `crates/dataplane/tests/remote_peering.rs`, `tests/integration/remote_peering.sh`, CI job if it needs new invocation parameters.
 
 - [x] Add test policy fixtures selecting one endpoint on each network; assert selected IPv4 traffic passes and same-subnet unselected source and destination hosts are denied.
-- [ ] Change a selected endpoint address and verify old address denied and new address allowed after acknowledged reconciliation.
+- [x] Delete a selected endpoint, let another endpoint hold its freed address, and recreate the same name at a new address; verify the old address is denied and the new address is allowed after both agents acknowledge. Direct-peer snapshots add assigned endpoint `/32` or `/128` prefixes to that node's WireGuard allowed-prefix set.
 - [x] Delete and recreate selected endpoints with the same names and preserved addresses; verify each receives a new ID and remains denied until both policies select the new IDs.
-- [ ] Maintain an established TCP flow during selector removal and verify both agents acknowledge removal; current acceptance covers whole-peering revocation with active-flow conntrack cleanup.
+- [x] Maintain an established TCP flow during source-selector removal and verify both agents acknowledge removal, post-ack traffic stops, and conntrack state clears on both routers.
 - [x] Run focused WSL Linux acceptance; retain existing subnet-wide peering cases.
 - [x] Fix endpoint mutation publication across both directly peered networks and compact endpoint tombstones only after every assigned agent acknowledges the removal snapshot.
 - [x] Treat a handshaken WireGuard endpoint learned through roaming as applied while still requiring exact peer keys, allowed prefixes, keepalive, and routes.
