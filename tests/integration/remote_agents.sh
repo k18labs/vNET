@@ -416,8 +416,8 @@ start_restart_observer() {
 }
 
 check_restart_observer() {
-  # Each generation is an atomic commit. Track policy rule order and the IPv4
-  # lease element so a staged allow behind a closed gate is not an exposure.
+  # Each generation is an atomic commit. The controller's deny policy must
+  # hold throughout restart. Check the IPv4 lease gate at both boundaries.
   python3 - "$tmp/restart-monitor.log" "$addr_a" "$addr_b" <<'PY'
 import re
 import sys
@@ -475,8 +475,8 @@ with open(path) as events:
                 if not calibrated_allow or not gate_open or verdict != "drop":
                     sys.exit("node-b monitor did not observe the preceding allow and current deny with an open gate")
                 phase = "during"
-            if phase == "during" and gate_open and verdict == "accept":
-                sys.exit(f"node-b reopened the previous HTTP allow during restart ({event})")
+            if phase == "during" and verdict == "accept":
+                sys.exit(f"node-b committed an HTTP allow during restart ({event})")
             if boundary == "end":
                 if phase != "during" or not gate_open or verdict != "drop":
                     sys.exit("node-b monitor did not observe deny with an open gate after restart")
@@ -533,7 +533,7 @@ for round in 1 2 3; do
         expect_http_denied A-to-B "$worker_a" "$epns_a" "$addr_b"
         expect_http_denied B-to-A "$worker_b" "$epns_b" "$addr_a"
         stop_restart_observer
-        echo "Agent B enforced deny with an open IPv4 gate before and after restart, with no intervening effective allow"
+        echo "Agent B enforced deny with an open IPv4 gate before and after restart, with no intervening committed allow"
         echo "Agent B restarted and both agents acknowledged deny revisions (A, B): $expected_revisions"
       fi
     else
