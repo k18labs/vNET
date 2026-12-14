@@ -33,7 +33,7 @@ pub enum StoreError {
     TransitSlotsExhausted(String),
     #[error("network `{network}` has reached the endpoint limit of {limit}")]
     EndpointLimitExceeded { network: String, limit: usize },
-    #[error("controller has reached the active network limit of {limit}")]
+    #[error("controller has reached the active or pending-removal network limit of {limit}")]
     NetworkLimitExceeded { limit: usize },
     #[error("subnet `{0}` has no free addresses")]
     Exhausted(String),
@@ -137,7 +137,7 @@ struct VmEndpointIdentity {
 
 /// Maximum active or pending-cleanup endpoint records in one network.
 pub const MAX_ENDPOINTS_PER_NETWORK: usize = 1024;
-/// Maximum active networks stored by one controller.
+/// Maximum active or pending-removal network records stored by one controller.
 pub const MAX_NETWORKS: usize = 1024;
 
 /// Exact workload and endpoint incarnations needed for helper restart recovery.
@@ -887,7 +887,13 @@ impl Store {
             });
         }
         if old.is_none() {
-            let count: i64 = tx.query_row("SELECT COUNT(*) FROM networks", [], |row| row.get(0))?;
+            // Pending network removals retain endpoint and authority cleanup
+            // state, so they consume capacity until the dataplane acknowledges.
+            let count: i64 = tx.query_row(
+                "SELECT (SELECT COUNT(*) FROM networks) + (SELECT COUNT(*) FROM removed_networks)",
+                [],
+                |row| row.get(0),
+            )?;
             if count >= MAX_NETWORKS as i64 {
                 return Err(StoreError::NetworkLimitExceeded {
                     limit: MAX_NETWORKS,
@@ -1114,6 +1120,7 @@ impl Store {
                     node: node.into(), network: network.into(), expected: expected_generation, current: generation,
                 });
             }
+            prune_unreferenced_authority_snapshots(&tx, node, network)?;
             let snapshot = AuthoritySnapshot { controller, node: node.into(), network: network.into(), revision, payload: encoded, digest };
             tx.commit()?;
             return Ok(snapshot);
@@ -1139,6 +1146,7 @@ impl Store {
                 current: generation,
             });
         }
+        prune_unreferenced_authority_snapshots(&tx, node, network)?;
         tx.commit()?;
         Ok(AuthoritySnapshot {
             controller,
@@ -1742,6 +1750,7 @@ impl Store {
              )",
             params![node, network, AUTHORITY_GRANTS_PER_ASSIGNMENT],
         )?;
+        prune_unreferenced_authority_snapshots(&tx, node, network)?;
         tx.commit()?;
         Ok(LeaseGrantRecord {
             grant_id,
@@ -3205,6 +3214,37 @@ fn authority_snapshot(
         })
     })
     .transpose()
+}
+
+/// Keep the current snapshot and every snapshot still needed to validate an
+/// outstanding grant or the latest agent status. All other revisions are
+/// historical and can be removed after publication or grant pruning.
+fn prune_unreferenced_authority_snapshots(
+    tx: &rusqlite::Transaction<'_>,
+    node: &str,
+    network: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM authority_snapshots
+         WHERE node=?1 AND network=?2
+           AND revision != COALESCE((
+               SELECT revision FROM authority_assignments WHERE node=?1 AND network=?2
+           ), -1)
+           AND NOT EXISTS (
+               SELECT 1 FROM authority_grants g
+               WHERE g.node=authority_snapshots.node
+                 AND g.network=authority_snapshots.network
+                 AND g.revision=authority_snapshots.revision
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM authority_status s
+               WHERE s.node=authority_snapshots.node
+                 AND s.network=authority_snapshots.network
+                 AND s.observed_revision=authority_snapshots.revision
+           )",
+        params![node, network],
+    )?;
+    Ok(())
 }
 
 fn migrate_authority_status(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
@@ -5195,6 +5235,22 @@ mod tests {
 
         let replacement = second_config("network-0", "10.0.0.0/24", "10.0.0.0/28");
         assert_eq!(store.apply(&replacement).unwrap().revision, 2);
+
+        let removed = store.request_network_removal("network-1").unwrap();
+        assert!(matches!(
+            store.apply(&second_config("network-over", "10.4.0.0/24", "10.4.0.0/28")),
+            Err(StoreError::NetworkLimitExceeded {
+                limit: MAX_NETWORKS
+            })
+        ));
+        store
+            .acknowledge_removed("network-1", removed.revision)
+            .unwrap();
+        assert!(
+            store
+                .apply(&second_config("network-over", "10.4.0.0/24", "10.4.0.0/28"))
+                .is_ok()
+        );
     }
 
     #[test]
@@ -6105,6 +6161,93 @@ mod tests {
             ..report
         };
         assert!(store.record_agent_status(&replay, 1).is_err());
+    }
+
+    #[test]
+    fn authority_snapshots_retain_only_current_grant_and_status_revisions() {
+        let store = Store::in_memory().unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        store
+            .begin_authority_publication("node-a", "production")
+            .unwrap();
+        let first = publish_current(
+            &store,
+            "node-a",
+            "production",
+            &serde_json::json!({"revision": 0}),
+        )
+        .unwrap();
+        let retained_grant = store
+            .issue_lease("node-a", "production", "retained", 30, 0)
+            .unwrap();
+        let status = AgentStatusReport {
+            controller: "controller-a".into(),
+            node: "node-a".into(),
+            network: "production".into(),
+            grant_id: retained_grant.grant_id,
+            report_sequence: 1,
+            observed_revision: first.revision,
+            applied_revision: Some(first.revision),
+            status: "applied".into(),
+            received_at: 1,
+        };
+        store.record_agent_status(&status, 1).unwrap();
+
+        let mut prior = first;
+        for index in 1..=300 {
+            store
+                .begin_authority_publication("node-a", "production")
+                .unwrap();
+            prior = publish_current(
+                &store,
+                "node-a",
+                "production",
+                &serde_json::json!({"revision": index}),
+            )
+            .unwrap();
+        }
+        let snapshots = store.0.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM authority_snapshots WHERE node='node-a' AND network='production'",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(
+            snapshots, 2,
+            "current and grant/status referenced revisions remain"
+        );
+        assert!(
+            store
+                .current_authority("node-a", "production")
+                .unwrap()
+                .is_some()
+        );
+        let latest = store
+            .issue_lease("node-a", "production", "latest", 30, 31)
+            .unwrap();
+        store
+            .record_agent_status(
+                &AgentStatusReport {
+                    grant_id: latest.grant_id,
+                    report_sequence: 2,
+                    observed_revision: prior.revision,
+                    applied_revision: Some(prior.revision),
+                    received_at: 32,
+                    ..status
+                },
+                32,
+            )
+            .unwrap();
+        store
+            .issue_lease("node-a", "production", "prune-status-history", 30, 32)
+            .unwrap();
+        let snapshots = store.0.lock().unwrap().query_row(
+            "SELECT COUNT(*) FROM authority_snapshots WHERE node='node-a' AND network='production'",
+            [], |row| row.get::<_, i64>(0),
+        ).unwrap();
+        assert_eq!(
+            snapshots, 1,
+            "expired grants and superseded statuses release old snapshots"
+        );
+        assert_eq!(prior.revision, 301);
     }
 
     #[test]

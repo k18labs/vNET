@@ -17,7 +17,7 @@ Bound controller work and persisted desired state so one operator or malformed c
 
 - Add runtime-editable quota configuration, migrations, or quota administration APIs.
 - Change the existing 1,024 endpoint-per-network cap.
-- Purge audit, snapshot, or tombstone history; those require separate retention designs.
+- Add time-based cleanup for endpoint/network tombstones that still require acknowledgment.
 - Claim that quotas replace request-size limits or host resource controls.
 
 ## Approaches
@@ -28,7 +28,7 @@ Bound controller work and persisted desired state so one operator or malformed c
 
 ## Limits
 
-- Active networks per controller: 1,024.
+- Active or pending-removal network records per controller: 1,024.
 - Subnets per network: 256, keeping pairwise overlap validation bounded.
 - Same-network policy rules per network: 1,024.
 - Peering policy rules per network: 1,024.
@@ -36,7 +36,9 @@ Bound controller work and persisted desired state so one operator or malformed c
 - Port selectors on any one policy or egress rule: 1,024.
 - Existing endpoints per network: 1,024.
 
-Each limit is inclusive: exactly the limit is accepted; the next item is rejected. Replacing an active network does not consume another network slot. A new network is counted and written under the existing immediate SQLite transaction.
+Each limit is inclusive: exactly the limit is accepted; the next item is rejected. Replacing an active network does not consume another network slot. A new network is counted and written under the existing immediate SQLite transaction. Pending network removals retain cleanup state and consume one slot until acknowledged.
+
+Audit history is separately capped at 10,000 events and authority grants at 256 per assignment. Authority snapshots are pruned after publication or grant pruning when no longer current and not referenced by a retained grant or latest status. Acknowledgment-dependent endpoint and network tombstones remain until safe cleanup. Total SQLite file size and serialized config byte size are not bounded by these collection limits.
 
 ## Error behavior
 
@@ -47,4 +49,4 @@ Shared config validation returns a typed resource-limit error with a stable reso
 - Keep Apache-2.0 licensing and existing Rust workspace compatibility.
 - Do not add dependencies.
 - Keep `design.md` as the target architecture and update `docs/IMPLEMENTATION_STATUS.md` with verified limits and remaining caps.
-- Limits cover active networks and each network's declared config arrays; audit/history retention remains explicitly outside this change.
+- Limits cover active and pending-removal network records and each network's declared config arrays. Existing bounded audit/grant retention and snapshot pruning are documented separately; total database size remains out of scope.

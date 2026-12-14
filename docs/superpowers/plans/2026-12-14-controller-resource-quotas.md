@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- Active networks per controller: 1,024.
+- Active or pending-removal network records per controller: 1,024.
 - Subnets per network: 256.
 - Same-network policies per network: 1,024.
 - Peering policies per network: 1,024.
@@ -54,7 +54,7 @@
 
 **Interfaces:**
 - Produce `MAX_NETWORKS: usize = 1024` and `StoreError::NetworkLimitExceeded { limit: usize }`.
-- `Store::apply_config` counts active `networks` rows only for a new network, inside its existing immediate transaction.
+- `Store::apply_config` counts active `networks` plus pending `removed_networks` rows only for a new network, inside its existing immediate transaction.
 
 - [x] Add `network_limit_rejects_new_network_atomically_but_allows_replacement_at_limit`, filling the store to the limit, asserting the next insert fails, asserting the rejected name is absent and its revision was not created, and asserting an existing network can still be replaced.
 - [x] Run `cargo test --locked -p vnet-controller network_limit_rejects_new_network_atomically_but_allows_replacement_at_limit` and confirm it fails because the cap is not enforced.
@@ -74,7 +74,7 @@
 
 - [x] Add `resource_limits_use_stable_conflict_and_unprocessable_errors`, asserting status, error code, and message for both network-count and config-validation errors.
 - [x] Run `cargo test --locked -p vnet-api resource_limits_use_stable_conflict_and_unprocessable_errors` and confirm it fails because these errors are not mapped yet.
-- [x] Map the two error variants to the specified statuses and stable code, then document exact limits, atomic rejection, existing endpoint cap, and explicitly unbounded history retention in `docs/IMPLEMENTATION_STATUS.md`.
+- [x] Map the two error variants to the specified statuses and stable code, then document exact limits, atomic rejection, existing endpoint cap, and bounded history/tombstone behavior in `docs/IMPLEMENTATION_STATUS.md`.
 - [x] Re-run the focused API test and require it to pass.
 - [x] Run `cargo test --locked -p vnet-core -p vnet-controller -p vnet-api`.
 - [x] Run `cargo fmt --all -- --check` and `cargo clippy --locked --workspace --all-targets -- -D warnings`.
@@ -82,3 +82,12 @@
 ## Completion Review
 
 Confirm the implementation has no dependency changes, checks occur before database commit, exact-boundary and first-excess behavior is tested for every list, existing-network replacement works at capacity, and the documented limits match exported constants. Run `git diff --check` and review the staged paths before committing.
+
+
+### Follow-up: Bound authority snapshot retention safely
+
+- [x] Count pending network tombstones against controller network capacity until acknowledgment.
+- [x] Prune authority snapshots after publication and grant pruning, preserving the current revision, retained-grant revisions, and latest-status revisions.
+- [x] Test pending-removal capacity recovery and authority snapshot retention.
+- [x] Run final controller and workspace tests, formatting, Clippy, and diff checks.
+- [ ] Push and verify CI.
