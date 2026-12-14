@@ -222,7 +222,13 @@ action = "allow"
 enabled = true
 domain = "production.vnet.internal"
 
+[[dns.forwarding]]
+zone = "example.net"
+upstreams = ["192.0.2.53:53", "[2001:db8::53]:53"]
+
 ```
+
+DNS forwarding is disabled when no `[[dns.forwarding]]` rules are configured. Rules scope literal upstream socket addresses to explicit suffixes. Private records in `production.vnet.internal` remain authoritative and are never forwarded, even when an upstream suffix also matches.
 
 Gateway enablement and NAT configuration do not grant traffic permission. This example allows only the listed application flows plus necessary explicitly defined infrastructure traffic. Public exposure requires additional policy. Configuration must reject unknown security-sensitive fields, invalid CIDRs, missing references and ambiguous policies. Secrets must not be stored in ordinary TOML files. TOML files carry schema version 1; unversioned files remain compatible as version 1.
 

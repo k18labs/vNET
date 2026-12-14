@@ -4,7 +4,7 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     str::FromStr,
 };
 use thiserror::Error;
@@ -44,6 +44,8 @@ pub const MAX_PEERING_POLICIES_PER_NETWORK: usize = 1_024;
 pub const MAX_GATEWAY_RULES_PER_NETWORK: usize = 1_024;
 /// Maximum port selectors in a single policy or egress rule.
 pub const MAX_PORTS_PER_RULE: usize = 1_024;
+pub const MAX_DNS_FORWARDING_RULES: usize = 32;
+pub const MAX_DNS_FORWARDING_UPSTREAMS: usize = 4;
 /// Stable router-local DNS targets for clients without per-endpoint DNS data
 /// in their attachment protocol (currently Docker's remote network driver).
 pub const DOCKER_DNS_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
@@ -90,6 +92,8 @@ pub enum ValidationError {
     InvalidGateway(String),
     #[error("invalid DNS domain `{0}`: use lowercase DNS labels separated by dots")]
     InvalidDnsDomain(String),
+    #[error("invalid DNS forwarding rule: {0}")]
+    InvalidDnsForwarding(String),
     #[error("policy `{0}` references an unknown subnet")]
     UnknownSubnet(String),
     #[error("policy `{policy}` has an invalid {side} endpoint ID")]
@@ -266,6 +270,15 @@ pub struct PeeringNetworkSpec {
 pub struct DnsSpec {
     pub enabled: bool,
     pub domain: String,
+    #[serde(default)]
+    pub forwarding: Vec<DnsForwardingRuleSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsForwardingRuleSpec {
+    pub zone: String,
+    pub upstreams: Vec<SocketAddr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +407,7 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
     }
     if let Some(dns) = &config.dns {
         validate_dns_domain(&dns.domain)?;
+        validate_dns_forwarding(&dns.forwarding)?;
         if dns.enabled {
             for subnet in &config.subnets {
                 for address in [IpAddr::V4(DOCKER_DNS_IPV4), IpAddr::V6(DOCKER_DNS_IPV6)] {
@@ -529,6 +543,15 @@ fn validate_config_resource_limits(config: &NetworkConfig) -> Result<(), Validat
     ] {
         if count > limit {
             return Err(ValidationError::ResourceLimitExceeded { resource, limit });
+        }
+    }
+
+    if let Some(dns) = &config.dns {
+        if dns.forwarding.len() > MAX_DNS_FORWARDING_RULES {
+            return Err(ValidationError::ResourceLimitExceeded {
+                resource: "DNS forwarding rules",
+                limit: MAX_DNS_FORWARDING_RULES,
+            });
         }
     }
 
@@ -728,6 +751,45 @@ fn validate_dns_domain(domain: &str) -> Result<(), ValidationError> {
         })
     {
         return Err(ValidationError::InvalidDnsDomain(domain.into()));
+    }
+    Ok(())
+}
+
+fn validate_dns_forwarding(rules: &[DnsForwardingRuleSpec]) -> Result<(), ValidationError> {
+    let mut zones = HashSet::new();
+    for rule in rules {
+        validate_dns_domain(&rule.zone).map_err(|_| {
+            ValidationError::InvalidDnsForwarding(format!(
+                "zone `{}` is not a valid DNS suffix",
+                rule.zone
+            ))
+        })?;
+        let zone = rule.zone.strip_suffix('.').unwrap_or(&rule.zone);
+        if !zones.insert(zone) {
+            return Err(ValidationError::InvalidDnsForwarding(format!(
+                "duplicate zone `{}`",
+                rule.zone
+            )));
+        }
+        if rule.upstreams.is_empty() || rule.upstreams.len() > MAX_DNS_FORWARDING_UPSTREAMS {
+            return Err(ValidationError::InvalidDnsForwarding(format!(
+                "zone `{}` must have 1 to {} upstreams",
+                rule.zone, MAX_DNS_FORWARDING_UPSTREAMS
+            )));
+        }
+        for upstream in &rule.upstreams {
+            let address = upstream.ip();
+            let non_unicast = address.is_unspecified()
+                || address.is_loopback()
+                || address.is_multicast()
+                || matches!(address, IpAddr::V4(ip) if ip.is_broadcast())
+                || matches!(address, IpAddr::V6(ip) if ip.to_ipv4_mapped().is_some());
+            if upstream.port() == 0 || non_unicast {
+                return Err(ValidationError::InvalidDnsForwarding(format!(
+                    "upstream `{upstream}` must use a nonzero port and a unicast address"
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -990,6 +1052,7 @@ mod tests {
         ipv4.dns = Some(DnsSpec {
             enabled: true,
             domain: "test.vnet.internal".into(),
+            forwarding: Vec::new(),
         });
         assert!(validate_config(&ipv4).is_ok());
         ipv4.subnets = vec![SubnetSpec {
@@ -1009,6 +1072,7 @@ mod tests {
         ipv6.dns = Some(DnsSpec {
             enabled: true,
             domain: "test.vnet.internal".into(),
+            forwarding: Vec::new(),
         });
         ipv6.subnets = vec![SubnetSpec {
             name: "frontend".into(),
@@ -1154,6 +1218,7 @@ mod tests {
         c.dns = Some(DnsSpec {
             enabled: true,
             domain: "production.vnet.internal".into(),
+            forwarding: Vec::new(),
         });
         assert!(validate_config(&c).is_ok());
         c.dns.as_mut().unwrap().domain.push('.');
@@ -1175,6 +1240,165 @@ mod tests {
                 Err(ValidationError::InvalidDnsDomain(_))
             ));
         }
+    }
+
+    fn forwarding_config(rules: &str) -> String {
+        format!(
+            r#"
+            [network]
+            name = "production"
+            cidr = "10.100.0.0/16"
+            [dns]
+            enabled = true
+            domain = "production.vnet.internal"
+            {rules}
+            "#
+        )
+    }
+
+    #[test]
+    fn legacy_dns_config_defaults_to_no_forwarding_rules() {
+        let source = forwarding_config("");
+        let parsed: NetworkConfig = toml::from_str(&source).unwrap();
+        assert!(validate_config(&parsed).is_ok());
+        assert_eq!(
+            serde_json::to_value(parsed).unwrap()["dns"]["forwarding"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn dns_forwarding_accepts_valid_dual_stack_upstreams() {
+        let source = forwarding_config(
+            r#"
+            [[dns.forwarding]]
+            zone = "example.net"
+            upstreams = [
+                "192.0.2.53:53", "192.0.2.54:53",
+                "[2001:db8::53]:53", "[2001:db8::54]:53"
+            ]
+            "#,
+        );
+        let parsed: NetworkConfig = toml::from_str(&source).unwrap();
+        assert!(validate_config(&parsed).is_ok());
+    }
+
+    #[test]
+    fn dns_forwarding_rejects_duplicate_or_invalid_zones() {
+        for rules in [
+            r#"
+            [[dns.forwarding]]
+            zone = "example.net"
+            upstreams = ["192.0.2.53:53"]
+            [[dns.forwarding]]
+            zone = "example.net"
+            upstreams = ["192.0.2.54:53"]
+            "#,
+            r#"
+            [[dns.forwarding]]
+            zone = "Example.net"
+            upstreams = ["192.0.2.53:53"]
+            "#,
+            r#"
+            [[dns.forwarding]]
+            zone = "bad..net"
+            upstreams = ["192.0.2.53:53"]
+            "#,
+            r#"
+            [[dns.forwarding]]
+            zone = "example.net"
+            upstreams = ["192.0.2.53:53"]
+            [[dns.forwarding]]
+            zone = "example.net."
+            upstreams = ["192.0.2.54:53"]
+            "#,
+        ] {
+            let source = forwarding_config(rules);
+            let parsed: NetworkConfig = toml::from_str(&source).unwrap();
+            assert!(validate_config(&parsed).is_err());
+        }
+    }
+
+    #[test]
+    fn dns_forwarding_requires_one_to_four_upstreams() {
+        let empty = forwarding_config(
+            r#"
+            [[dns.forwarding]]
+            zone = "example.net"
+            upstreams = []
+            "#,
+        );
+        let parsed: NetworkConfig = toml::from_str(&empty).unwrap();
+        assert!(validate_config(&parsed).is_err());
+
+        let too_many = forwarding_config(
+            r#"
+            [[dns.forwarding]]
+            zone = "example.net"
+            upstreams = [
+                "192.0.2.1:53", "192.0.2.2:53", "192.0.2.3:53",
+                "192.0.2.4:53", "192.0.2.5:53"
+            ]
+            "#,
+        );
+        let parsed: NetworkConfig = toml::from_str(&too_many).unwrap();
+        assert!(validate_config(&parsed).is_err());
+    }
+
+    #[test]
+    fn dns_forwarding_rejects_non_unicast_or_zero_port_upstreams() {
+        for upstream in [
+            "0.0.0.0:53",
+            "127.0.0.1:53",
+            "224.0.0.1:53",
+            "255.255.255.255:53",
+            "[::]:53",
+            "[::1]:53",
+            "[ff02::1]:53",
+            "192.0.2.53:0",
+        ] {
+            let rules =
+                format!("[[dns.forwarding]]\nzone = \"example.net\"\nupstreams = [\"{upstream}\"]");
+            let source = forwarding_config(&rules);
+            let parsed: NetworkConfig = toml::from_str(&source).unwrap();
+            assert!(
+                validate_config(&parsed).is_err(),
+                "accepted invalid upstream {upstream}"
+            );
+        }
+    }
+
+    #[test]
+    fn dns_forwarding_limits_rules_to_32() {
+        let within_limit = (0..32)
+            .map(|index| {
+                format!(
+                    "[[dns.forwarding]]\nzone = \"zone{index}.example\"\nupstreams = [\"192.0.2.53:53\"]"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = forwarding_config(&within_limit);
+        let parsed: NetworkConfig = toml::from_str(&source).unwrap();
+        assert!(validate_config(&parsed).is_ok());
+
+        let rules = (0..=32)
+            .map(|index| {
+                format!(
+                    "[[dns.forwarding]]\nzone = \"zone{index}.example\"\nupstreams = [\"192.0.2.53:53\"]"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let source = forwarding_config(&rules);
+        let parsed: NetworkConfig = toml::from_str(&source).unwrap();
+        assert!(matches!(
+            validate_config(&parsed),
+            Err(ValidationError::ResourceLimitExceeded {
+                resource: "DNS forwarding rules",
+                limit: 32
+            })
+        ));
     }
 
     #[test]
