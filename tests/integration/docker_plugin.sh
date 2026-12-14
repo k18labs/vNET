@@ -345,6 +345,14 @@ PY
     sleep 0.1
   done
   cat "$tmp/agent.log" >&2
+  "$cli_bin" --db "$db" status >&2 || true
+  python3 - "$db" <<'PY' >&2 || true
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print("local reconciliation status:", db.execute(
+        "SELECT network,desired_revision,applied_revision,status,error FROM reconciliation_status"
+    ).fetchall())
+PY
   echo "agent did not restore decision-capture rules for helper-applied generation $generation" >&2
   printf '%s\n' "$rules" >&2
   return 1
