@@ -321,7 +321,7 @@ Unit-test CIDR arithmetic, IPAM, policy precedence, configuration parsing and st
 | Native routing throughput | ≥ 95% of equivalent Linux baseline |
 | Local endpoint creation | ≤ 250 ms |
 
-These targets remain unverified on dedicated native hosts. The [benchmark suite](benchmarks/README.md) measures local routing, encrypted overlays, NAT, and filtering separately. It records hardware, kernel, MTU, packet sizes, flow count, throughput, packet rate, latency percentiles, and CPU where applicable. Compare local routing against a same-host three-namespace Linux router using two veth links; a direct-veth path is retained as a separate reference. Use the accepted-to-reconciled duration for the endpoint target and retain CLI end-to-end latency as a separate diagnostic. See [implementation status](docs/IMPLEMENTATION_STATUS.md) for measured virtualized results. Physical two-host overlay performance remains unmeasured.
+These targets remain unverified on dedicated native hosts. The [benchmark suite](benchmarks/README.md) measures local routing, encrypted overlays, NAT, and filtering separately. It records hardware, kernel, MTU, packet sizes, flow count, throughput, packet rate, latency percentiles, and CPU where applicable. Compare local routing against a same-host routed Linux reference with equivalent stateful flow rules; a routing-only three-namespace control and direct-veth reference help attribute the added costs. Use the accepted-to-reconciled duration for the endpoint target and retain CLI end-to-end latency as a separate diagnostic. See [implementation status](docs/IMPLEMENTATION_STATUS.md) for measured virtualized results. Physical two-host overlay performance remains unmeasured.
 
 ## 15. Roadmap
 

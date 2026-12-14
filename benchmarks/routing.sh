@@ -65,7 +65,7 @@ route_cleanup() {
     wait "$measure_pid" 2>/dev/null || true
     measure_pid=""
   fi
-  for ns in "$client_ns" "$server_ns" "$routed_client" "$routed_router" "$routed_server"; do
+  for ns in "$client_ns" "$server_ns" "$routed_client" "$routed_router" "$routed_server" "$filtered_client" "$filtered_router" "$filtered_server"; do
     if [[ -n "$ns" ]]; then
       for pid in $(ip netns pids "$ns"); do
         kill -KILL "$pid" 2>/dev/null || true
@@ -125,6 +125,9 @@ run_family() {
   routed_client="$tag-routed-client"
   routed_router="$tag-routed-router"
   routed_server="$tag-routed-server"
+  filtered_client="$tag-filtered-client"
+  filtered_router="$tag-filtered-router"
+  filtered_server="$tag-filtered-server"
   client_ns=""
   server_ns=""
   vnet_dirty=0
@@ -239,8 +242,55 @@ EOF
     bench_forwarding "$routed_router" ipv6
   fi
 
+  # A second routed topology carries a stateful allow rule, keeping the
+  # routing-only reference firewall-free for cost attribution.
+  bench_namespace "$filtered_client"
+  bench_namespace "$filtered_router"
+  bench_namespace "$filtered_server"
+  bench_veth "$filtered_client" eth0 "$filtered_router" client0 "$mtu"
+  bench_veth "$filtered_router" server0 "$filtered_server" eth0 "$mtu"
+  if [[ "$fam" == "ipv4" ]]; then
+    ip -n "$filtered_client" addr add 198.18.11.2/30 dev eth0
+    ip -n "$filtered_router" addr add 198.18.11.1/30 dev client0
+    ip -n "$filtered_router" addr add 198.18.12.1/30 dev server0
+    ip -n "$filtered_server" addr add 198.18.12.2/30 dev eth0
+    ip -n "$filtered_client" route add 198.18.12.0/30 via 198.18.11.1
+    ip -n "$filtered_server" route add 198.18.11.0/30 via 198.18.12.1
+    bench_forwarding "$filtered_router" ipv4
+    ip netns exec "$filtered_router" nft -f - <<'EOF'
+table inet vnetbench {
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state established,related accept
+        ip saddr 198.18.11.0/30 ip daddr 198.18.12.0/30 udp dport 5201 ct state new,established counter accept
+        ip saddr 198.18.11.0/30 ip daddr 198.18.12.0/30 tcp dport 5201 ct state new,established accept
+        ip protocol icmp icmp type echo-request accept
+    }
+}
+EOF
+  else
+    ip -n "$filtered_client" -6 addr add fd80:11::2/64 dev eth0 nodad
+    ip -n "$filtered_router" -6 addr add fd80:11::1/64 dev client0 nodad
+    ip -n "$filtered_router" -6 addr add fd80:12::1/64 dev server0 nodad
+    ip -n "$filtered_server" -6 addr add fd80:12::2/64 dev eth0 nodad
+    ip -n "$filtered_client" -6 route add fd80:12::/64 via fd80:11::1
+    ip -n "$filtered_server" -6 route add fd80:11::/64 via fd80:12::1
+    bench_forwarding "$filtered_router" ipv6
+    ip netns exec "$filtered_router" nft -f - <<'EOF'
+table inet vnetbench {
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+        ct state established,related accept
+        ip6 saddr fd80:11::/64 ip6 daddr fd80:12::/64 udp dport 5201 ct state new,established counter accept
+        ip6 saddr fd80:11::/64 ip6 daddr fd80:12::/64 tcp dport 5201 ct state new,established accept
+        meta l4proto ipv6-icmp icmpv6 type echo-request accept
+    }
+}
+EOF
+  fi
+
   creating_resource=1
-  python3 - "$output" "$fam" "$network" "$client_ns" "$server_ns" "$native_client" "$native_server" "$routed_client" "$routed_server" "$src_addr" "$dst_addr" "$native_src" "$native_dst" "$duration" "$flows" "$warmup" "$probes" "$iterations" "$mtu" "$packet_bytes" "$udp_rate" <<'PY' &
+  python3 - "$output" "$fam" "$network" "$client_ns" "$server_ns" "$native_client" "$native_server" "$routed_client" "$routed_server" "$filtered_client" "$filtered_server" "$src_addr" "$dst_addr" "$native_src" "$native_dst" "$duration" "$flows" "$warmup" "$probes" "$iterations" "$mtu" "$packet_bytes" "$udp_rate" <<'PY' &
 import json
 import signal
 import subprocess
@@ -261,6 +311,7 @@ for signum in CANCEL_SIGNALS:
 
 (output, family, network, vnet_client, vnet_server, native_client, native_server,
  routed_client, routed_server,
+ filtered_client, filtered_server,
  vnet_source, vnet_destination, native_source, native_destination, duration,
  flows, warmup, probes, iterations, mtu, packet_bytes, udp_rate) = sys.argv[1:]
 duration, flows, warmup, probes, iterations, mtu, packet_bytes = map(
@@ -268,6 +319,8 @@ duration, flows, warmup, probes, iterations, mtu, packet_bytes = map(
 paths = [("linux_direct", native_client, native_server, native_destination),
          ("linux_routed", routed_client, routed_server,
           "fd80:2::2" if family == "ipv6" else "198.18.2.2"),
+         ("linux_filtered", filtered_client, filtered_server,
+          "fd80:12::2" if family == "ipv6" else "198.18.12.2"),
          ("vnet", vnet_client, vnet_server, vnet_destination)]
 samples = []
 
@@ -275,9 +328,11 @@ def run(ns, args, stdout=None):
     return subprocess.run(["ip", "netns", "exec", ns, *args], check=True,
                           text=True, capture_output=stdout is None, stdout=stdout)
 
-for datapath, client, server, destination in paths:
-    run(client, ["ping", f"-{4 if family == 'ipv4' else 6}", "-c", "1", "-W", "2", destination])
-    for iteration in range(iterations):
+for iteration in range(iterations):
+    start = iteration % len(paths)
+    ordered_paths = paths[start:] + paths[:start]
+    for datapath, client, server, destination in ordered_paths:
+        run(client, ["ping", f"-{4 if family == 'ipv4' else 6}", "-c", "1", "-W", "2", destination])
         for interval, measured in ((warmup, False), (duration, True)):
             with subprocess.Popen(["ip", "netns", "exec", server, "iperf3", "-s", "-1"],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server_proc:
@@ -295,6 +350,7 @@ for datapath, client, server, destination in paths:
             if measured:
                 metrics = parse_iperf3(completed.stdout)
                 samples.append({"datapath": datapath, "iteration": iteration + 1, **metrics})
+for datapath, client, server, destination in paths:
     ping = run(client, ["ping", f"-{4 if family == 'ipv4' else 6}", "-n", "-i", "0.01",
                         "-c", str(probes), destination])
     rtt = parse_ping(ping.stdout + ping.stderr)
@@ -305,16 +361,19 @@ for datapath, client, server, destination in paths:
             sample["rtt_probe_count"] = rtt["probe_count"]
 
 rates = {path: [sample["throughput_mbps"] for sample in samples if sample["datapath"] == path]
-         for path in ("linux_direct", "linux_routed", "vnet")}
+         for path in ("linux_direct", "linux_routed", "linux_filtered", "vnet")}
 baseline_mean = sum(rates["linux_routed"]) / len(rates["linux_routed"])
 direct_mean = sum(rates["linux_direct"]) / len(rates["linux_direct"])
+filtered_mean = sum(rates["linux_filtered"]) / len(rates["linux_filtered"])
 vnet_mean = sum(rates["vnet"]) / len(rates["vnet"])
 summary = {
     "throughput_mbps": {path: summarize(values) for path, values in rates.items()},
     "vnet_to_linux_routed_baseline_throughput_ratio": vnet_mean / baseline_mean if baseline_mean else None,
+    "vnet_to_linux_filtered_baseline_throughput_ratio": vnet_mean / filtered_mean if filtered_mean else None,
     "linux_routed_to_direct_throughput_ratio": baseline_mean / direct_mean if direct_mean else None,
+    "linux_filtered_to_routed_throughput_ratio": filtered_mean / baseline_mean if baseline_mean else None,
     "proposed_target_ratio": 0.95,
-    "target_met_on_this_host": bool(baseline_mean and vnet_mean / baseline_mean >= 0.95),
+    "target_met_on_this_host": bool(filtered_mean and vnet_mean / filtered_mean >= 0.95),
 }
 scenario = {
     "name": "native_routing_comparison",
@@ -330,8 +389,8 @@ scenario = {
     "iperf_protocol": "UDP",
     "iperf_bandwidth_mode": "bounded_offered_rate",
     "offered_udp_rate": udp_rate,
-    "paths": ["linux_direct", "linux_routed", "vnet"],
-    "note": "linux_direct is a single-veth reference; linux_routed matches the two-veth, three-namespace routing topology without firewall policy; vnet includes its nftables policy. Virtualized hosts are labeled in metadata.",
+    "paths": ["linux_direct", "linux_routed", "linux_filtered", "vnet"],
+    "note": "linux_direct is a single-veth reference; linux_routed matches the two-veth, three-namespace topology without firewall policy; linux_filtered adds a stateful UDP/5201 allow rule; vnet includes its full anti-spoofing and nftables policy. Path order rotates each iteration. Virtualized hosts are labeled in metadata.",
 }
 write_result(output, scenario, samples, summary)
 print(json.dumps({"output": output, "summary": summary}, indent=2))
