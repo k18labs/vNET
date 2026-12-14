@@ -2163,6 +2163,20 @@ mod linux {
                         "add rule inet vnet forward {selector} counter drop comment {}",
                         nft_quote(&name)
                     ));
+                    if let Some(protocol) = protocol_ct {
+                        let mut reply = format!(
+                            "ct state established ct direction reply ct original {family} saddr {} ct original {family} daddr {} ct original protocol {protocol}",
+                            source_match, destination_match
+                        );
+                        if let Some(proto) = protocol_match {
+                            reply.push_str(&format!(" {proto}"));
+                        }
+                        append_policy_ports(&mut reply, "sport", &policy.ports);
+                        rules.push(format!(
+                            "add rule inet vnet forward {reply} counter drop comment {}",
+                            nft_quote(&format!("{name}:reply-deny"))
+                        ));
+                    }
                     continue;
                 }
                 rules.push(format!(
@@ -3959,6 +3973,7 @@ exec "$@""#,
             assert!(script.contains(
                 "tcp dport { 5432 } counter drop comment \"peering:green:frontend-to-database\""
             ));
+            assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.0.1.0/24 ct original ip daddr 10.2.1.0/24 ct original protocol tcp tcp sport { 5432 } counter drop comment \"peering:green:frontend-to-database:reply-deny\""));
             assert!(!script.contains(
                 "tcp dport { 5432 } counter accept comment \"peering:green:frontend-to-database\""
             ));
