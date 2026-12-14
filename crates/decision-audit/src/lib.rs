@@ -3,6 +3,10 @@
 //! Decision records deliberately contain no packet tuple, address, port, DNS
 //! name, or payload fields. This store is independent from controller and
 //! lifecycle audit databases.
+#[cfg(target_os = "linux")]
+pub mod collector;
+#[cfg(target_os = "linux")]
+pub use collector::DecisionCollector;
 pub mod nflog;
 
 use rusqlite::{Connection, params, types::Type};
@@ -21,6 +25,37 @@ pub const DEFAULT_MAX_EVENTS: u64 = 100_000;
 pub const DEFAULT_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
 pub const MAX_PAGE_SIZE: usize = 1_000;
 const MAX_TEXT: usize = 256;
+
+#[derive(Clone, Debug)]
+pub struct CollectorConfig {
+    pub group: u16,
+    pub host_id: String,
+    pub network_id: String,
+    /// Exact policy generation installed in the router when collection starts.
+    pub applied_revision: u64,
+    /// Fingerprint read back from that installed policy generation.
+    pub enforcement_fingerprint: String,
+    pub queue_capacity: usize,
+    /// Maximum persisted events per second. Excess records are suppressed.
+    pub rate_per_second: u32,
+    /// Initial token bucket allowance and maximum accumulated allowance.
+    pub burst: u32,
+}
+
+impl Default for CollectorConfig {
+    fn default() -> Self {
+        Self {
+            group: 16,
+            host_id: "local".into(),
+            network_id: String::new(),
+            applied_revision: 1,
+            enforcement_fingerprint: "0".repeat(64),
+            queue_capacity: 4096,
+            rate_per_second: 100,
+            burst: 200,
+        }
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum DecisionStoreError {
@@ -191,9 +226,9 @@ impl PolicyDecisionEvent {
         if self.timestamp_micros < 0 {
             return Err(DecisionStoreError::InvalidEvent("negative timestamp"));
         }
-        for text in [&self.host_id, &self.network_id]
+        for text in [self.host_id.as_str(), self.network_id.as_str()]
             .into_iter()
-            .chain(self.endpoint_id.iter().map(String::as_str))
+            .chain(self.endpoint_id.as_deref())
         {
             if text.is_empty() || text.len() > MAX_TEXT || text.chars().any(char::is_control) {
                 return Err(DecisionStoreError::InvalidEvent("invalid identity field"));
@@ -207,6 +242,14 @@ impl PolicyDecisionEvent {
         if self.applied_revision.is_some_and(|revision| revision == 0) {
             return Err(DecisionStoreError::InvalidEvent(
                 "revision must be positive",
+            ));
+        }
+        if self
+            .applied_revision
+            .is_some_and(|revision| revision > i64::MAX as u64)
+        {
+            return Err(DecisionStoreError::InvalidEvent(
+                "revision exceeds SQLite integer range",
             ));
         }
         if let Some(fingerprint) = &self.enforcement_fingerprint {
@@ -257,7 +300,10 @@ pub struct DecisionStore {
 }
 impl DecisionStore {
     pub fn open(path: impl AsRef<Path>, retention: Retention) -> Result<Self, DecisionStoreError> {
-        if retention.max_events == 0 || retention.max_age_seconds <= 0 {
+        if retention.max_events == 0
+            || retention.max_events > i64::MAX as u64
+            || retention.max_age_seconds <= 0
+        {
             return Err(DecisionStoreError::InvalidLimits);
         }
         let path = path.as_ref();
@@ -266,7 +312,10 @@ impl DecisionStore {
         Self::initialize(conn, retention)
     }
     pub fn open_in_memory(retention: Retention) -> Result<Self, DecisionStoreError> {
-        if retention.max_events == 0 || retention.max_age_seconds <= 0 {
+        if retention.max_events == 0
+            || retention.max_events > i64::MAX as u64
+            || retention.max_age_seconds <= 0
+        {
             return Err(DecisionStoreError::InvalidLimits);
         }
         Self::initialize(Connection::open_in_memory()?, retention)
@@ -292,7 +341,7 @@ impl DecisionStore {
         event.validate()?;
         let conn = self.conn.lock().expect("decision store mutex poisoned");
         let tx = conn.unchecked_transaction()?;
-        tx.execute("INSERT INTO decision_events(schema_version,timestamp_micros,host_id,network_id,endpoint_id,direction,protocol,verdict,reason,policy_id,applied_revision,enforcement_fingerprint,attribution) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![event.schema_version,event.timestamp_micros,event.host_id,event.network_id,event.endpoint_id,event.direction.as_str(),event.protocol.as_str(),event.verdict.as_str(),event.reason.as_str(),event.policy_id.as_str(),event.applied_revision,event.enforcement_fingerprint,event.attribution.as_str()])?;
+        tx.execute("INSERT INTO decision_events(schema_version,timestamp_micros,host_id,network_id,endpoint_id,direction,protocol,verdict,reason,policy_id,applied_revision,enforcement_fingerprint,attribution) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![event.schema_version,event.timestamp_micros,event.host_id,event.network_id,event.endpoint_id,event.direction.as_str(),event.protocol.as_str(),event.verdict.as_str(),event.reason.as_str(),event.policy_id.as_str(),event.applied_revision.map(|v| v as i64),event.enforcement_fingerprint,event.attribution.as_str()])?;
         let id = tx.last_insert_rowid();
         tx.execute(
             "UPDATE collector_health SET received=received+1 WHERE singleton=1",
@@ -312,7 +361,7 @@ impl DecisionStore {
         }
         let conn = self.conn.lock().expect("decision store mutex poisoned");
         let mut statement = conn.prepare("SELECT id,schema_version,timestamp_micros,host_id,network_id,endpoint_id,direction,protocol,verdict,reason,policy_id,applied_revision,enforcement_fingerprint,attribution FROM decision_events WHERE (?1 IS NULL OR id<?1) ORDER BY id DESC LIMIT ?2")?;
-        let rows = statement.query_map(params![before_id, limit], |row| {
+        let rows = statement.query_map(params![before_id, limit as i64], |row| {
             Ok(StoredDecision {
                 id: row.get(0)?,
                 schema_version: row.get(1)?,
@@ -325,7 +374,7 @@ impl DecisionStore {
                 verdict: parse_verdict(row.get(8)?, 8)?,
                 reason: parse_reason(row.get(9)?, 9)?,
                 policy_id: PolicyId(row.get(10)?),
-                applied_revision: row.get(11)?,
+                applied_revision: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
                 enforcement_fingerprint: row.get(12)?,
                 attribution: parse_attribution(row.get(13)?, 13)?,
             })
@@ -348,23 +397,23 @@ impl DecisionStore {
         self.conn
             .lock()
             .expect("decision store mutex poisoned")
-            .execute(sql, [count])?;
+            .execute(sql, [i64::try_from(count).unwrap_or(i64::MAX)])?;
         Ok(())
     }
     pub fn health(&self) -> Result<CollectorHealth, DecisionStoreError> {
         let conn = self.conn.lock().expect("decision store mutex poisoned");
-        let (received, suppressed, dropped): (u64, u64, u64) = conn.query_row(
+        let (received, suppressed, dropped): (i64, i64, i64) = conn.query_row(
             "SELECT received,suppressed,dropped FROM collector_health WHERE singleton=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let retained: u64 =
+        let retained: i64 =
             conn.query_row("SELECT COUNT(*) FROM decision_events", [], |r| r.get(0))?;
         Ok(CollectorHealth {
-            received,
-            retained,
-            suppressed,
-            dropped,
+            received: received as u64,
+            retained: retained as u64,
+            suppressed: suppressed as u64,
+            dropped: dropped as u64,
         })
     }
 }
@@ -450,7 +499,7 @@ fn trim(conn: &Connection, retention: Retention, now: i64) -> Result<(), rusqlit
         "DELETE FROM decision_events WHERE timestamp_micros<?1",
         [cutoff],
     )?;
-    conn.execute("DELETE FROM decision_events WHERE id NOT IN (SELECT id FROM decision_events ORDER BY id DESC LIMIT ?1)", [retention.max_events])?;
+    conn.execute("DELETE FROM decision_events WHERE id NOT IN (SELECT id FROM decision_events ORDER BY id DESC LIMIT ?1)", [retention.max_events as i64])?;
     Ok(())
 }
 

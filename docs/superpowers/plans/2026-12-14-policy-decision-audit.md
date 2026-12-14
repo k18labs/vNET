@@ -1,5 +1,9 @@
 # Policy Decision Audit Implementation Plan
 
+## Current implementation status
+
+The bounded local store, local paginated CLI reads, NFLOG parser and collector, and opt-in local Linux agent lifecycle are implemented. NFLOG setup completes before capture rules are enabled; orderly shutdown removes capture rules before stopping collectors. Current events use `forward` direction and unknown endpoint attribution. Remote-agent/helper integration, precise direction and endpoint attribution, reply-deny and anti-spoof event coverage, remote export, and privileged live-NFLOG acceptance remain open.
+
 ## Task 1: Event identity and local decision store
 
 - Define stable opaque policy IDs and a versioned `PolicyDecisionEvent` without packet tuple fields.

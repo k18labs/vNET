@@ -596,6 +596,7 @@ if sys.argv[1]:
             publication: Default::default(),
             identity_store: None,
             overlays: vec![],
+            retired_overlay_memberships: Default::default(),
             workload_slots: Default::default(),
             skip_dataplane_reconcile: false,
         };
@@ -712,6 +713,7 @@ if sys.argv[1]:
             publication: Default::default(),
             identity_store: None,
             overlays: vec![],
+            retired_overlay_memberships: Default::default(),
             workload_slots: Default::default(),
             skip_dataplane_reconcile: false,
         };

@@ -350,6 +350,25 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
         removed: &[vnet_core::Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<(), DataplaneError> {
+        self.reconcile_with_decision_capture(
+            config,
+            endpoints,
+            policy_endpoints,
+            removed,
+            peers,
+            None,
+        )
+    }
+
+    pub fn reconcile_with_decision_capture(
+        &self,
+        config: &vnet_core::NetworkConfig,
+        endpoints: &[vnet_core::Endpoint],
+        policy_endpoints: &[vnet_core::Endpoint],
+        removed: &[vnet_core::Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<super::DecisionCaptureConfig>,
+    ) -> Result<(), DataplaneError> {
         self.inner.check_scope(&config.network.name)?;
         let router = super::linux::router_namespace_name(self.inner.network);
         if !namespace_present(&router)? {
@@ -370,13 +389,21 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             });
         }
-        self.inner.reconcile_with_policy_endpoints(
+        self.inner.reconcile_with_decision_capture(
             config,
             endpoints,
             policy_endpoints,
             removed,
             peers,
+            capture,
         )
+    }
+
+    pub fn enforcement_fingerprint(
+        &self,
+        config: &vnet_core::NetworkConfig,
+    ) -> Result<String, DataplaneError> {
+        self.inner.enforcement_fingerprint(config)
     }
 
     pub fn dns_ready(&self, config: &vnet_core::NetworkConfig) -> Result<bool, DataplaneError> {
@@ -567,7 +594,7 @@ fn nft_table_missing(error: &DataplaneError) -> bool {
     )
 }
 
-fn namespace_present(router: &str) -> Result<bool, DataplaneError> {
+pub(super) fn namespace_present(router: &str) -> Result<bool, DataplaneError> {
     Ok(Path::new("/run/netns").join(router).try_exists()?)
 }
 
@@ -816,7 +843,7 @@ fn ensure_guard_exists(router: &str) -> Result<(), DataplaneError> {
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_guard_closed(router: &str) -> Result<(), DataplaneError> {
+pub(super) fn ensure_guard_closed(router: &str) -> Result<(), DataplaneError> {
     ensure_guard_exists(router)?;
     nft_batch(router, "flush map inet vnet_lease active_family\n")
 }
@@ -965,7 +992,7 @@ fn nft_batch(router: &str, script: &str) -> Result<(), DataplaneError> {
 }
 
 #[cfg(target_os = "linux")]
-fn fail_closed(router: &str) {
+pub(super) fn fail_closed(router: &str) {
     let _ = nft_batch(router, "flush map inet vnet_lease active_family\n");
     let _ = super::linux::checked(
         "ip",

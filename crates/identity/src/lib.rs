@@ -690,6 +690,19 @@ impl IdentityStore {
              params![network,identity,key.as_str()],|row|row.get(0))?)
     }
 
+    /// Whether an identity still has a row for this network, including an
+    /// inactive or revoked membership retained for key cleanup.
+    pub fn membership_exists(&self, network: &str, identity: &str) -> Result<bool, IdentityError> {
+        validate_value(network)?;
+        validate_value(identity)?;
+        let guard = self.0.lock().expect("identity database mutex poisoned");
+        Ok(guard.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memberships WHERE network=?1 AND identity=?2)",
+            params![network, identity],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Builds desired overlay state from the active authorization view.
     ///
     /// The caller assigns local tunnel addresses explicitly. Authorized prefixes
@@ -1955,14 +1968,36 @@ mod tests {
     fn missing_or_revoked_local_membership_is_rejected() {
         let store = IdentityStore::in_memory().unwrap();
         let key = PrivateKey::parse(KEY_A).unwrap();
+        assert!(!store.membership_exists("blue", "missing").unwrap());
         assert!(
             matches!(store.overlay_config("blue", "missing", key.clone(), overlay_context(), BTreeSet::new(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "missing")
         );
         enroll(&store, "node-a", key.public_key().as_str(), "10.20.0.1/24");
+        assert!(store.membership_exists("blue", "node-a").unwrap());
+        assert!(!store.membership_exists("green", "node-a").unwrap());
         store.revoke("node-a").unwrap();
+        // Revocation preserves the membership tombstone for key-verified cleanup.
+        assert!(store.membership_exists("blue", "node-a").unwrap());
         assert!(
             matches!(store.overlay_config("blue", "node-a", key, overlay_context(), BTreeSet::new(), None), Err(OverlayBridgeError::LocalIdentityNotActive(name)) if name == "node-a")
         );
+    }
+
+    #[test]
+    fn deleted_membership_is_distinguishable_from_inactive_tombstone() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.20.0.0/24");
+        assert!(store.membership_exists("blue", "node-a").unwrap());
+        store
+            .0
+            .lock()
+            .unwrap()
+            .execute(
+                "DELETE FROM memberships WHERE network='blue' AND identity='node-a'",
+                [],
+            )
+            .unwrap();
+        assert!(!store.membership_exists("blue", "node-a").unwrap());
     }
 
     #[test]

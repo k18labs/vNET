@@ -263,6 +263,25 @@ run_operator() {
     VNET_HELPER_SOCKET="$socket" \
     "$cli_bin" --db "$db" "$@"
 }
+delete_network_with_publication_lock_retry() {
+  local network="$1" output status attempt
+  for attempt in $(seq 1 300); do
+    if output="$(run_operator network delete "$network" 2>&1)"; then
+      [[ -z "$output" ]] || printf '%s\n' "$output"
+      return 0
+    else
+      status=$?
+    fi
+    if [[ "$output" != *"failed to acquire controller publication lock (Resource temporarily unavailable)"* ]]; then
+      printf '%s\n' "$output" >&2
+      return "$status"
+    fi
+    sleep 0.1
+  done
+  printf '%s\n' "$output" >&2
+  echo "network deletion kept colliding with the watcher publication lock after bounded retries" >&2
+  return 1
+}
 
 phase="reopen helper-initialized identity database as the operator"
 run_operator --identity-db "$identity_db" nodes list --network "$network" >/dev/null
@@ -632,10 +651,12 @@ kill "$helper_pid"
 wait "$helper_pid" 2>/dev/null || true
 helper_pid=""
 overlay_public_key="$(wg pubkey <"$overlay_key")"
-python3 - "$identity_db" "$network" "$overlay_public_key" <<'PY'
+overlay_peer_public_key="$(wg genkey | wg pubkey)"
+python3 - "$identity_db" "$network" "$overlay_public_key" "$overlay_peer_public_key" <<'PY'
 import sqlite3, sys
-path, network, public_key = sys.argv[1:]
+path, network, public_key, peer_public_key = sys.argv[1:]
 identity = "watcher-node"
+peer_identity = "watcher-peer"
 with sqlite3.connect(path) as db:
     db.execute("PRAGMA foreign_keys=ON")
     db.execute("INSERT INTO nodes(identity,active) VALUES(?,1)", (identity,))
@@ -650,6 +671,19 @@ with sqlite3.connect(path) as db:
     db.execute(
         "INSERT INTO node_prefixes(identity,network,prefix) VALUES(?,?,?)",
         (identity, network, "10.249.0.1/32"),
+    )
+    db.execute("INSERT INTO nodes(identity,active) VALUES(?,1)", (peer_identity,))
+    db.execute(
+        "INSERT INTO memberships(network,identity,tunnel_key) VALUES(?,?,?)",
+        (network, peer_identity, peer_public_key),
+    )
+    db.execute(
+        "INSERT INTO key_bindings(tunnel_key,network,identity) VALUES(?,?,?)",
+        (peer_public_key, network, peer_identity),
+    )
+    db.execute(
+        "INSERT INTO node_prefixes(identity,network,prefix) VALUES(?,?,?)",
+        (peer_identity, network, "10.250.0.0/24"),
     )
 PY
 for suffix in -wal -shm; do
@@ -759,6 +793,63 @@ while time.monotonic() < deadline:
 else:
     raise SystemExit(f"expected startup and drift-repair audit rows, found {count}")
 PY
+
+phase="preserve an ambiguous overlay route until its conflicting row is removed"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+# Append a same-prefix route with the same device, protocol and metric but a
+# different preferred source. The receipt selector omits preferred source, so
+# the watcher must refuse to guess which matching route entry it owns.
+ip netns exec "$router_ns" ip -4 route append 10.250.0.0/24 \
+  dev vnet-wg0 proto 242 metric 4242 src 10.249.0.1
+ambiguous_failures_before="$(python3 - "$db" "$network" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print(db.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+        "AND operation='overlay.automatic_reconcile' AND outcome='failed' AND target=?",
+        (sys.argv[2],),
+    ).fetchone()[0])
+PY
+)"
+start_helper
+python3 - "$db" "$network" "$ambiguous_failures_before" <<'PY'
+import sqlite3, sys, time
+path, network, baseline = sys.argv[1:]
+baseline = int(baseline)
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='failed' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count > baseline:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit("watcher did not report the ambiguous overlay route")
+PY
+ip netns exec "$router_ns" ip -j -4 route show table all 10.250.0.0/24 | python3 -c '
+import json, sys
+routes = json.load(sys.stdin)
+matches = [r for r in routes if r.get("dev") == "vnet-wg0" and str(r.get("protocol")) == "242" and int(r.get("metric", -1)) == 4242]
+assert len(matches) >= 2, routes
+'
+ip netns exec "$router_ns" wg show vnet-wg0 public-key | grep -Fx "$overlay_public_key" >/dev/null
+ip netns exec "$router_ns" ip -4 route del 10.250.0.0/24 \
+  dev vnet-wg0 proto 242 metric 4242 src 10.249.0.1
+for _ in $(seq 1 100); do
+  route_count="$(ip netns exec "$router_ns" ip -j -4 route show table all 10.250.0.0/24 | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+  if [[ "$route_count" == 1 ]]; then break; fi
+  sleep 0.1
+done
+[[ "$route_count" == 1 ]] || {
+  echo "removing the conflicting route did not leave one owned peer route" >&2
+  exit 1
+}
 
 phase="rotate the active local overlay key and retire the stale owned link"
 kill "$helper_pid"
@@ -912,6 +1003,115 @@ else:
     raise SystemExit(f"expected rotated-key installation audit, found {count} applied rows")
 PY
 
+phase="remove local overlay membership and retire its owned interface and routes"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+python3 - "$identity_db" "$network" <<'PY'
+import sqlite3, sys
+path, network = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    db.execute("PRAGMA foreign_keys=ON")
+    changed = db.execute(
+        "DELETE FROM memberships WHERE network=? AND identity='watcher-node'",
+        (network,),
+    ).rowcount
+assert changed == 1, f"expected one local membership removal, changed {changed}"
+PY
+start_helper
+for _ in $(seq 1 100); do
+  if ! ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+if ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
+  echo "automatic watcher did not retire the membership-revoked owned interface" >&2
+  exit 1
+fi
+python3 - "$router_ns" <<'PY'
+import json, subprocess, sys
+router = sys.argv[1]
+raw = subprocess.check_output(
+    ["ip", "netns", "exec", router, "ip", "-j", "-4", "route", "show", "table", "all", "10.250.0.0/24"],
+    text=True,
+)
+routes = json.loads(raw)
+if routes:
+    raise SystemExit(f"membership removal left overlay route rows behind: {json.dumps(routes, sort_keys=True)}")
+PY
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys, time
+path, network = sys.argv[1:]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count >= 5:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit(f"expected audited membership retirement, found {count} applied rows")
+PY
+
+phase="restore local overlay membership after the retirement check"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+python3 - "$identity_db" "$network" "$rotated_overlay_public_key" <<'PY'
+import sqlite3, sys
+path, network, public_key = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    db.execute("UPDATE nodes SET active=1 WHERE identity='watcher-node'")
+    db.execute(
+        "INSERT INTO memberships(network,identity,tunnel_key) VALUES(?,?,?)",
+        (network, "watcher-node", public_key),
+    )
+    db.execute(
+        "INSERT INTO node_prefixes(identity,network,prefix) VALUES(?,?,?)",
+        ("watcher-node", network, "10.249.0.1/32"),
+    )
+PY
+for suffix in -wal -shm; do
+  sidecar="$identity_db$suffix"
+  if [[ -e "$sidecar" ]]; then
+    chown "$operator_user:$operator_group" "$sidecar"
+    chmod 600 "$sidecar"
+  fi
+done
+start_helper
+for _ in $(seq 1 100); do
+  if ip netns exec "$router_ns" wg show vnet-wg0 public-key 2>/dev/null | grep -Fxq "$rotated_overlay_public_key"; then
+    break
+  fi
+  sleep 0.1
+done
+ip netns exec "$router_ns" wg show vnet-wg0 public-key | grep -Fx "$rotated_overlay_public_key" >/dev/null || {
+  echo "automatic watcher did not reinstall the authorized membership" >&2
+  exit 1
+}
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys, time
+path, network = sys.argv[1:]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count >= 6:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit(f"expected authorized membership installation audit, found {count} applied rows")
+PY
+
 phase="revoke the local overlay identity and retire its owned link"
 kill "$helper_pid"
 wait "$helper_pid" 2>/dev/null || true
@@ -953,7 +1153,7 @@ while time.monotonic() < deadline:
             "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
             (network,),
         ).fetchone()[0]
-    if count >= 5:
+    if count >= 7:
         break
     time.sleep(0.05)
 else:
@@ -979,7 +1179,7 @@ with sqlite3.connect(path) as db:
         "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
         (network,),
     ).fetchone()[0]
-assert count == 5, f"revoked no-op restart should not add an audit, found {count} rows"
+assert count == 7, f"revoked no-op restart should not add an audit, found {count} rows"
 PY
 
 # Remove the router policy to simulate drift. A same-network apply must restore it.
@@ -1035,7 +1235,66 @@ marker_path=""
 
 phase="delete networks through helper"
 run_operator network delete "$remote_network" >/dev/null
-run_operator network delete "$network" >/dev/null
+phase="restore authorized overlay before network deletion"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+python3 - "$identity_db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    changed = db.execute(
+        "UPDATE nodes SET active=1 WHERE identity='watcher-node'"
+    ).rowcount
+assert changed == 1, f"expected one identity reactivation, changed {changed}"
+PY
+for suffix in -wal -shm; do
+  sidecar="$identity_db$suffix"
+  if [[ -e "$sidecar" ]]; then
+    chown "$operator_user:$operator_group" "$sidecar"
+    chmod 600 "$sidecar"
+  fi
+done
+start_helper
+for _ in $(seq 1 100); do
+  if ip netns exec "$router_ns" wg show vnet-wg0 public-key 2>/dev/null | grep -Fxq "$rotated_overlay_public_key"; then
+    break
+  fi
+  sleep 0.1
+done
+ip netns exec "$router_ns" wg show vnet-wg0 public-key | grep -Fx "$rotated_overlay_public_key" >/dev/null || {
+  echo "watcher did not reinstall the overlay after identity reactivation" >&2
+  exit 1
+}
+# Stop the watcher before changing this profile to manual mode. Wait for the
+# process to exit before the next helper binds its socket.
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+# Start the helper with this profile explicitly manual so its watcher cannot
+# contend with the network-deletion request. The already-installed receipt and
+# interface remain live across helper restart, exercising teardown ownership.
+cat >"$overlay_config" <<EOF
+[[overlays]]
+network = "$network"
+identity = "watcher-node"
+private_key_file = "$rotated_overlay_key"
+addresses = ["10.249.0.1/32"]
+listen_port = 51999
+automatic_reconcile = false
+EOF
+chown root:root "$overlay_config"
+chmod 644 "$overlay_config"
+start_helper
+ip netns exec "$router_ns" wg show vnet-wg0 public-key | grep -Fx "$rotated_overlay_public_key" >/dev/null || {
+  echo "helper restart did not preserve the live owned overlay before network deletion" >&2
+  exit 1
+}
+phase="delete network and retire its receipt-owned overlay before router teardown"
+delete_network_with_publication_lock_retry "$network" >/dev/null
+if netns_reference_exists "$router_ns"; then
+  echo "network deletion left the router namespace and overlay interface behind" >&2
+  exit 1
+fi
 kill "$helper_pid" 2>/dev/null || true
 wait "$helper_pid" 2>/dev/null || true
 helper_pid=""

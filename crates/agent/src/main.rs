@@ -3,7 +3,7 @@ use anyhow::Context;
 use anyhow::{Result, bail};
 use clap::Parser;
 use std::{path::PathBuf, time::Duration};
-use vnet_agent::Agent;
+use vnet_agent::{Agent, DecisionAuditConfig};
 #[cfg(target_os = "linux")]
 use vnet_agent::{RemoteAgent, RemoteAgentConfig};
 use vnet_controller::Store;
@@ -26,6 +26,13 @@ struct Args {
     /// Reconcile all current state once and exit.
     #[arg(long)]
     once: bool,
+    /// Store privacy-limited first-flow decisions in this separate database.
+    /// Providing a path opts in to NFLOG capture for local routers.
+    #[arg(long, env = "VNET_DECISION_AUDIT_DB")]
+    decision_audit_db: Option<PathBuf>,
+    /// NFLOG group used by the local decision audit reader (1-32).
+    #[arg(long, env = "VNET_DECISION_AUDIT_GROUP", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
+    decision_audit_group: u16,
     /// Verify that no vNET remote lease gate is open before system sleep.
     #[arg(long, hide = true)]
     verify_suspend_fence: bool,
@@ -82,6 +89,7 @@ async fn main() -> Result<()> {
         #[cfg(not(target_os = "linux"))]
         bail!("system sleep fence inspection requires Linux networking support");
     }
+    ensure_decision_audit_supported(args.decision_audit_db.is_some())?;
     let remote_values = [
         args.remote_controller_url.is_some(),
         args.remote_controller_id.is_some(),
@@ -98,6 +106,9 @@ async fn main() -> Result<()> {
     ];
     #[cfg(target_os = "linux")]
     if remote_values.iter().any(|value| *value) {
+        if args.decision_audit_db.is_some() {
+            bail!("decision audit capture is supported only by the local agent mode");
+        }
         if remote_values.iter().any(|value| !*value) {
             bail!(
                 "remote mode requires controller URL/ID, node, network, CA, client certificate/key, WireGuard key, tunnel addresses, listen port, accepted state file and maximum lease"
@@ -134,7 +145,29 @@ async fn main() -> Result<()> {
         bail!("remote agent mode requires Linux networking support");
     }
     let store = Store::open(args.db)?;
-    let agent = Agent::new(store, Duration::from_millis(args.interval_ms))?;
+    let interval = Duration::from_millis(args.interval_ms);
+    let agent = if let Some(path) = args.decision_audit_db {
+        if args.once {
+            bail!(
+                "decision audit capture requires a running local agent and cannot be used with --once"
+            );
+        }
+        let decisions = vnet_decision_audit::DecisionStore::open(
+            path,
+            vnet_decision_audit::Retention::default(),
+        )?;
+        Agent::with_decision_audit(
+            store,
+            interval,
+            DecisionAuditConfig {
+                store: decisions,
+                group: args.decision_audit_group,
+                host_id: "local".into(),
+            },
+        )?
+    } else {
+        Agent::new(store, interval)?
+    };
     if args.once {
         agent.reconcile_once()?;
         return Ok(());
@@ -144,6 +177,16 @@ async fn main() -> Result<()> {
         args.interval_ms
     );
     agent.run_until(shutdown_signal()).await?;
+    Ok(())
+}
+
+fn ensure_decision_audit_supported(enabled: bool) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    let _ = enabled;
+    #[cfg(not(target_os = "linux"))]
+    if enabled {
+        bail!("decision audit capture requires Linux networking support");
+    }
     Ok(())
 }
 
@@ -168,4 +211,28 @@ async fn shutdown_signal() {
 #[cfg(not(unix))]
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decision_audit_is_disabled_by_default() {
+        let args = Args::try_parse_from(["vnet-agent"]).unwrap();
+        assert!(args.decision_audit_db.is_none());
+        assert_eq!(args.decision_audit_group, 1);
+        ensure_decision_audit_supported(args.decision_audit_db.is_some()).unwrap();
+    }
+
+    #[test]
+    fn providing_a_decision_database_is_the_opt_in() {
+        let args = Args::try_parse_from(["vnet-agent", "--decision-audit-db", "decisions.sqlite"])
+            .unwrap();
+        assert_eq!(
+            args.decision_audit_db,
+            Some(PathBuf::from("decisions.sqlite"))
+        );
+        ensure_decision_audit_supported(args.decision_audit_db.is_some()).unwrap();
+    }
 }

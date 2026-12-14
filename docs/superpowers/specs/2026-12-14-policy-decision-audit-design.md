@@ -1,6 +1,6 @@
 # Policy Decision Audit Design
 
-**Status:** Active build goal; implementation in progress
+**Status:** Active build goal; local Linux collection path implemented, broader requirements remain
 **Date:** 2026-12-14
 
 ## Intent

@@ -10,6 +10,20 @@ use std::{collections::HashMap, fmt, future::Future, sync::Mutex, time::Duration
 use thiserror::Error;
 use vnet_controller::{DesiredState, Store, StoreError};
 use vnet_core::{Endpoint, NetworkConfig};
+use vnet_decision_audit::{CollectorConfig, DecisionStore};
+
+pub trait DecisionCollectorHandle: Send {
+    fn is_running(&self) -> bool;
+    fn update_context(&self, generation: u64, fingerprint: String) -> Result<(), String>;
+    fn stop(&mut self);
+}
+
+#[derive(Clone)]
+pub struct DecisionAuditConfig {
+    pub store: DecisionStore,
+    pub group: u16,
+    pub host_id: String,
+}
 
 pub trait Dataplane: Send + Sync {
     /// Serialize the snapshot read and all operations in one network pass.
@@ -58,6 +72,32 @@ pub trait Dataplane: Send + Sync {
             self.remove_endpoint(endpoint)?;
         }
         self.reconcile(config, endpoints)
+    }
+    /// Install the firewall generation and optional first-flow decision tags
+    /// as part of the same locked dataplane transaction. Implementations that
+    /// do not support capture preserve ordinary reconciliation behavior.
+    fn reconcile_with_decision_capture(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        removed: &[Endpoint],
+        _group: u16,
+        _generation: u64,
+    ) -> Result<(), String> {
+        self.reconcile_with_removals(config, endpoints, removed)
+    }
+    fn ensure_decision_capture_namespace(&self) -> Result<(), String> {
+        Err("decision capture requires Linux networking support".into())
+    }
+    fn decision_capture_namespace_identity(&self) -> Result<(u64, u64), String> {
+        Err("decision capture requires Linux networking support".into())
+    }
+    fn start_decision_collector(
+        &self,
+        _store: DecisionStore,
+        _config: CollectorConfig,
+    ) -> Result<Box<dyn DecisionCollectorHandle>, String> {
+        Err("decision capture requires Linux networking support".into())
     }
     fn remove_endpoint(&self, endpoint: &Endpoint) -> Result<(), String>;
     fn remove_network(&self, network: &str, endpoints: &[Endpoint]) -> Result<(), String>;
@@ -137,6 +177,71 @@ impl Dataplane for vnet_dataplane::NetworkWriter<'_> {
         self.reconcile_with_removals(config, endpoints, removed)
             .map_err(|e| e.to_string())
     }
+    fn reconcile_with_decision_capture(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        removed: &[Endpoint],
+        group: u16,
+        generation: u64,
+    ) -> Result<(), String> {
+        self.reconcile_with_decision_capture(
+            config,
+            endpoints,
+            endpoints,
+            removed,
+            &[],
+            Some(vnet_dataplane::DecisionCaptureConfig { group, generation }),
+        )
+        .map_err(|error| error.to_string())
+    }
+    fn ensure_decision_capture_namespace(&self) -> Result<(), String> {
+        self.ensure_decision_capture_namespace()
+            .map_err(|error| error.to_string())
+    }
+    fn decision_capture_namespace_identity(&self) -> Result<(u64, u64), String> {
+        self.decision_capture_namespace_identity()
+            .map_err(|error| error.to_string())
+    }
+    fn start_decision_collector(
+        &self,
+        store: DecisionStore,
+        config: CollectorConfig,
+    ) -> Result<Box<dyn DecisionCollectorHandle>, String> {
+        #[cfg(target_os = "linux")]
+        {
+            struct Handle(vnet_decision_audit::collector::DecisionCollector);
+            impl DecisionCollectorHandle for Handle {
+                fn is_running(&self) -> bool {
+                    self.0.is_running()
+                }
+                fn update_context(
+                    &self,
+                    generation: u64,
+                    fingerprint: String,
+                ) -> Result<(), String> {
+                    self.0
+                        .update_context(generation, fingerprint)
+                        .map_err(|error| error.to_string())
+                }
+                fn stop(&mut self) {
+                    self.0.stop();
+                }
+            }
+            let namespace = vnet_dataplane::router_namespace_name(&config.network_id);
+            let collector =
+                vnet_decision_audit::collector::DecisionCollector::start_in_network_namespace(
+                    &namespace, store, config,
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(Box::new(Handle(collector)))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (store, config);
+            Err("decision capture requires Linux networking support".into())
+        }
+    }
     fn remove_endpoint(&self, endpoint: &Endpoint) -> Result<(), String> {
         self.remove_endpoint(endpoint).map_err(|e| e.to_string())
     }
@@ -153,6 +258,19 @@ pub enum AgentError {
     Store(#[from] StoreError),
     #[error("reconciliation interval must be greater than zero")]
     ZeroInterval,
+    #[error("NFLOG group must be in the range 1..=32")]
+    InvalidDecisionAuditGroup,
+    #[error("decision audit generation must be a positive desired-state revision")]
+    InvalidDecisionAuditGeneration,
+    #[error("decision audit is available on Linux only")]
+    DecisionAuditUnsupported,
+}
+
+struct ActiveDecisionCollector {
+    identity: (u64, u64),
+    generation: u64,
+    fingerprint: String,
+    collector: Box<dyn DecisionCollectorHandle>,
 }
 
 pub struct Agent<D = SystemDataplane> {
@@ -161,6 +279,8 @@ pub struct Agent<D = SystemDataplane> {
     interval: Duration,
     applied: Mutex<HashMap<String, i64>>,
     enforcement_fingerprints: Mutex<HashMap<String, String>>,
+    decision_audit: Option<DecisionAuditConfig>,
+    decision_collectors: Mutex<HashMap<String, ActiveDecisionCollector>>,
 }
 
 impl<D> fmt::Debug for Agent<D> {
@@ -176,6 +296,16 @@ impl Agent<SystemDataplane> {
     pub fn new(store: Store, interval: Duration) -> Result<Self, AgentError> {
         Self::with_dataplane(store, SystemDataplane, interval)
     }
+
+    /// Enable first-flow decision tags on local router firewalls. Capture is
+    /// disabled by default; the group is host-local and must match its reader.
+    pub fn with_decision_audit(
+        store: Store,
+        interval: Duration,
+        config: DecisionAuditConfig,
+    ) -> Result<Self, AgentError> {
+        Self::with_dataplane_and_decision_audit(store, SystemDataplane, interval, Some(config))
+    }
 }
 
 impl<D: Dataplane> Agent<D> {
@@ -184,8 +314,27 @@ impl<D: Dataplane> Agent<D> {
         dataplane: D,
         interval: Duration,
     ) -> Result<Self, AgentError> {
+        Self::with_dataplane_and_decision_audit(store, dataplane, interval, None)
+    }
+
+    pub fn with_dataplane_and_decision_audit(
+        store: Store,
+        dataplane: D,
+        interval: Duration,
+        decision_audit: Option<DecisionAuditConfig>,
+    ) -> Result<Self, AgentError> {
         if interval.is_zero() {
             return Err(AgentError::ZeroInterval);
+        }
+        if decision_audit
+            .as_ref()
+            .is_some_and(|config| !(1..=32).contains(&config.group))
+        {
+            return Err(AgentError::InvalidDecisionAuditGroup);
+        }
+        #[cfg(not(target_os = "linux"))]
+        if decision_audit.is_some() {
+            return Err(AgentError::DecisionAuditUnsupported);
         }
         Ok(Self {
             store,
@@ -193,6 +342,8 @@ impl<D: Dataplane> Agent<D> {
             interval,
             applied: Mutex::new(HashMap::new()),
             enforcement_fingerprints: Mutex::new(HashMap::new()),
+            decision_audit,
+            decision_collectors: Mutex::new(HashMap::new()),
         })
     }
 
@@ -279,17 +430,33 @@ impl<D: Dataplane> Agent<D> {
                 if self.enforcement_fingerprints.lock().expect("agent enforcement mutex poisoned").get(&network)
                     .zip(writer.enforcement_fingerprint(&state.config).ok().as_ref())
                     .is_some_and(|(previous, current)| previous == current))
+            && self.decision_capture_collector_ready(writer, &network)
         {
             return self.acknowledge(&desired);
         }
 
         let result = match &desired {
-            DesiredState::Present(state) => writer.reconcile_with_removals(
-                &state.config,
-                &state.endpoints,
-                &state.removed_endpoints,
-            ),
-            DesiredState::Removed(state) => writer.remove_network(&state.name, &state.endpoints),
+            DesiredState::Present(state) => match &self.decision_audit {
+                Some(audit) => {
+                    let generation = u64::try_from(revision)
+                        .ok()
+                        .filter(|generation| *generation > 0)
+                        .ok_or(AgentError::InvalidDecisionAuditGeneration)?;
+                    self.reconcile_with_decision_audit(writer, state, audit, generation)
+                }
+                None => writer.reconcile_with_removals(
+                    &state.config,
+                    &state.endpoints,
+                    &state.removed_endpoints,
+                ),
+            },
+            DesiredState::Removed(state) => {
+                let result = writer.remove_network(&state.name, &state.endpoints);
+                if result.is_ok() {
+                    self.stop_decision_collector(&state.name);
+                }
+                result
+            }
         };
 
         match result {
@@ -356,6 +523,163 @@ impl<D: Dataplane> Agent<D> {
         }
     }
 
+    fn reconcile_with_decision_audit(
+        &self,
+        writer: &dyn Dataplane,
+        state: &vnet_controller::PresentState,
+        audit: &DecisionAuditConfig,
+        generation: u64,
+    ) -> Result<(), String> {
+        writer.ensure_decision_capture_namespace()?;
+        // First install the desired policy without logging. This gives the
+        // collector a live, verified enforcement fingerprint before tagged
+        // rules can generate events.
+        writer.reconcile_with_removals(
+            &state.config,
+            &state.endpoints,
+            &state.removed_endpoints,
+        )?;
+        let fingerprint = writer.enforcement_fingerprint(&state.config)?;
+        let identity = writer.decision_capture_namespace_identity()?;
+        let mut collectors = self
+            .decision_collectors
+            .lock()
+            .expect("decision collector map mutex poisoned");
+        let mut prior_context = None;
+        let mut newly_started = false;
+
+        let replace = collectors
+            .get(&state.name)
+            .is_some_and(|active| active.identity != identity || !active.collector.is_running());
+        if replace {
+            if let Some(mut old) = collectors.remove(&state.name) {
+                old.collector.stop();
+            }
+        }
+
+        if let Some(active) = collectors.get_mut(&state.name) {
+            prior_context = Some((active.generation, active.fingerprint.clone()));
+            active
+                .collector
+                .update_context(generation, fingerprint.clone())?;
+            active.generation = generation;
+            active.fingerprint = fingerprint.clone();
+        } else {
+            let config = CollectorConfig {
+                group: audit.group,
+                host_id: audit.host_id.clone(),
+                network_id: state.name.clone(),
+                applied_revision: generation,
+                enforcement_fingerprint: fingerprint.clone(),
+                ..CollectorConfig::default()
+            };
+            let collector = writer.start_decision_collector(audit.store.clone(), config)?;
+            if !collector.is_running() {
+                return Err("NFLOG listener exited before policy capture could be enabled".into());
+            }
+            collectors.insert(
+                state.name.clone(),
+                ActiveDecisionCollector {
+                    identity,
+                    generation,
+                    fingerprint: fingerprint.clone(),
+                    collector,
+                },
+            );
+            newly_started = true;
+        }
+
+        let result = writer.reconcile_with_decision_capture(
+            &state.config,
+            &state.endpoints,
+            &state.removed_endpoints,
+            audit.group,
+            generation,
+        );
+        if let Err(error) = result {
+            if newly_started {
+                if let Some(mut active) = collectors.remove(&state.name) {
+                    active.collector.stop();
+                }
+            } else if let (Some((old_generation, old_fingerprint)), Some(active)) =
+                (prior_context, collectors.get_mut(&state.name))
+            {
+                let _ = active
+                    .collector
+                    .update_context(old_generation, old_fingerprint.clone());
+                active.generation = old_generation;
+                active.fingerprint = old_fingerprint;
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn decision_capture_collector_ready(&self, writer: &dyn Dataplane, network: &str) -> bool {
+        if self.decision_audit.is_none() {
+            return true;
+        }
+        let Ok(identity) = writer.decision_capture_namespace_identity() else {
+            return false;
+        };
+        self.decision_collectors
+            .lock()
+            .expect("decision collector map mutex poisoned")
+            .get(network)
+            .is_some_and(|active| active.identity == identity && active.collector.is_running())
+    }
+
+    fn stop_decision_collector(&self, network: &str) {
+        if let Some(mut active) = self
+            .decision_collectors
+            .lock()
+            .expect("decision collector map mutex poisoned")
+            .remove(network)
+        {
+            active.collector.stop();
+        }
+    }
+
+    fn shutdown_decision_audit(&self) -> Result<(), String> {
+        let networks = self
+            .decision_collectors
+            .lock()
+            .expect("decision collector map mutex poisoned")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        for network in networks {
+            let result = self.dataplane.with_writer(&network, |writer| {
+                match self
+                    .store
+                    .desired_state(&network)
+                    .map_err(AgentError::from)?
+                {
+                    Some(DesiredState::Present(state)) => writer
+                        .reconcile_with_removals(
+                            &state.config,
+                            &state.endpoints,
+                            &state.removed_endpoints,
+                        )
+                        .map_err(|error| {
+                            AgentError::Writer(vnet_dataplane::DataplaneError::Authority(error))
+                        }),
+                    Some(DesiredState::Removed(state)) => writer
+                        .remove_network(&state.name, &state.endpoints)
+                        .map_err(|error| {
+                            AgentError::Writer(vnet_dataplane::DataplaneError::Authority(error))
+                        }),
+                    None => writer.remove_network(&network, &[]).map_err(|error| {
+                        AgentError::Writer(vnet_dataplane::DataplaneError::Authority(error))
+                    }),
+                }
+            });
+            result.map_err(|error| error.to_string())?;
+            self.stop_decision_collector(&network);
+        }
+        Ok(())
+    }
+
     fn record_failure(
         &self,
         network: &str,
@@ -393,15 +717,27 @@ impl<D: Dataplane> Agent<D> {
         tokio::pin!(shutdown);
         tokio::select! {
             biased;
-            _ = &mut shutdown => return Ok(()),
+            _ = &mut shutdown => {
+                self.shutdown_until_safe().await;
+                return Ok(())
+            },
             result = async { self.reconcile_once() } => result?,
         }
         loop {
             tokio::select! {
                 biased;
-                _ = &mut shutdown => return Ok(()),
+                _ = &mut shutdown => {
+                    self.shutdown_until_safe().await;
+                    return Ok(())
+                },
                 _ = tokio::time::sleep(self.interval) => self.reconcile_once()?,
             }
+        }
+    }
+
+    async fn shutdown_until_safe(&self) {
+        while self.shutdown_decision_audit().is_err() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     }
 }
@@ -426,8 +762,33 @@ mod tests {
         enforcement_health: Mutex<VecDeque<Option<String>>>,
         calls: Mutex<Vec<String>>,
         seen_endpoints: Mutex<Vec<Vec<String>>>,
+        decision_captures: Mutex<Vec<(u16, u64)>>,
+        decision_contexts: std::sync::Arc<Mutex<Vec<(u64, String)>>>,
+        namespace_identity: Mutex<(u64, u64)>,
         before_lock: Option<std::sync::Arc<std::sync::Barrier>>,
         writer: Mutex<()>,
+    }
+
+    struct FakeCollector {
+        running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        contexts: std::sync::Arc<Mutex<Vec<(u64, String)>>>,
+    }
+
+    impl DecisionCollectorHandle for FakeCollector {
+        fn is_running(&self) -> bool {
+            self.running.load(std::sync::atomic::Ordering::Acquire)
+        }
+        fn update_context(&self, generation: u64, fingerprint: String) -> Result<(), String> {
+            self.contexts
+                .lock()
+                .unwrap()
+                .push((generation, fingerprint));
+            Ok(())
+        }
+        fn stop(&mut self) {
+            self.running
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 
     impl FakeDataplane {
@@ -463,6 +824,44 @@ mod tests {
                 .unwrap()
                 .push(endpoints.iter().map(|ep| ep.name.clone()).collect());
             self.result(format!("reconcile:{}", config.network.name))
+        }
+
+        fn reconcile_with_decision_capture(
+            &self,
+            config: &NetworkConfig,
+            endpoints: &[Endpoint],
+            removed: &[Endpoint],
+            group: u16,
+            generation: u64,
+        ) -> Result<(), String> {
+            self.decision_captures
+                .lock()
+                .unwrap()
+                .push((group, generation));
+            self.reconcile_with_removals(config, endpoints, removed)
+        }
+
+        fn ensure_decision_capture_namespace(&self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn decision_capture_namespace_identity(&self) -> Result<(u64, u64), String> {
+            Ok(*self.namespace_identity.lock().unwrap())
+        }
+
+        fn start_decision_collector(
+            &self,
+            _store: DecisionStore,
+            config: CollectorConfig,
+        ) -> Result<Box<dyn DecisionCollectorHandle>, String> {
+            self.decision_contexts
+                .lock()
+                .unwrap()
+                .push((config.applied_revision, config.enforcement_fingerprint));
+            Ok(Box::new(FakeCollector {
+                running: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                contexts: self.decision_contexts.clone(),
+            }))
         }
 
         fn endpoints_ready(&self, _endpoints: &[Endpoint]) -> bool {
@@ -579,6 +978,153 @@ mod tests {
             peering_policies: vec![],
             dns: None,
             gateway: None,
+        }
+    }
+
+    #[test]
+    fn decision_audit_is_disabled_by_default() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let agent =
+            Agent::with_dataplane(store, FakeDataplane::default(), Duration::from_secs(1)).unwrap();
+
+        agent.reconcile_once().unwrap();
+
+        assert!(
+            agent
+                .dataplane()
+                .decision_captures
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn decision_audit_uses_positive_desired_revision_as_generation() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let revision = store
+            .desired_state("production")
+            .unwrap()
+            .unwrap()
+            .revision();
+        let dataplane = FakeDataplane::default();
+        let agent = Agent::with_dataplane_and_decision_audit(
+            store,
+            dataplane,
+            Duration::from_secs(1),
+            Some(DecisionAuditConfig {
+                store: DecisionStore::open_in_memory(Default::default()).unwrap(),
+                group: 7,
+                host_id: "test-host".into(),
+            }),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(
+            agent
+                .dataplane()
+                .decision_captures
+                .lock()
+                .unwrap()
+                .as_slice(),
+            &[(7, u64::try_from(revision).unwrap())]
+        );
+    }
+
+    #[test]
+    fn decision_audit_updates_generation_and_restarts_after_namespace_recreation() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let dataplane = FakeDataplane {
+            namespace_identity: Mutex::new((1, 1)),
+            ..Default::default()
+        };
+        let agent = Agent::with_dataplane_and_decision_audit(
+            store.clone(),
+            dataplane,
+            Duration::from_secs(1),
+            Some(DecisionAuditConfig {
+                store: DecisionStore::open_in_memory(Default::default()).unwrap(),
+                group: 7,
+                host_id: "test-host".into(),
+            }),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+        let mut changed = config();
+        changed.subnets[0].cidr = IpNet::from_str("10.100.2.0/24").unwrap();
+        store.apply(&changed).unwrap();
+        let second_generation = u64::try_from(
+            store
+                .desired_state("production")
+                .unwrap()
+                .unwrap()
+                .revision(),
+        )
+        .unwrap();
+        agent.reconcile_once().unwrap();
+
+        *agent.dataplane().namespace_identity.lock().unwrap() = (2, 2);
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(agent.dataplane().decision_captures.lock().unwrap().len(), 3);
+        let contexts = agent.dataplane().decision_contexts.lock().unwrap();
+        assert_eq!(contexts[1].0, second_generation);
+        // A recreated router namespace gets a fresh ready listener even when
+        // the desired policy generation has not changed.
+        assert_eq!(contexts.len(), 3);
+        assert!(
+            agent
+                .decision_collectors
+                .lock()
+                .unwrap()
+                .get("production")
+                .is_some_and(|collector| collector.identity == (2, 2))
+        );
+    }
+
+    #[test]
+    fn orderly_audit_shutdown_removes_capture_rules_before_stopping_listener() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let agent = Agent::with_dataplane_and_decision_audit(
+            store,
+            FakeDataplane::default(),
+            Duration::from_secs(1),
+            Some(DecisionAuditConfig {
+                store: DecisionStore::open_in_memory(Default::default()).unwrap(),
+                group: 7,
+                host_id: "test-host".into(),
+            }),
+        )
+        .unwrap();
+        agent.reconcile_once().unwrap();
+
+        agent.shutdown_decision_audit().unwrap();
+
+        assert!(agent.decision_collectors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn decision_audit_rejects_invalid_nflog_group() {
+        for group in [0, 33] {
+            let error = Agent::with_dataplane_and_decision_audit(
+                Store::in_memory().unwrap(),
+                FakeDataplane::default(),
+                Duration::from_secs(1),
+                Some(DecisionAuditConfig {
+                    store: DecisionStore::open_in_memory(Default::default()).unwrap(),
+                    group,
+                    host_id: "test-host".into(),
+                }),
+            )
+            .unwrap_err();
+            assert!(matches!(error, AgentError::InvalidDecisionAuditGroup));
         }
     }
 

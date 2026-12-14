@@ -2017,6 +2017,7 @@ dependencies = [
  "vnet-controller",
  "vnet-core",
  "vnet-dataplane",
+ "vnet-decision-audit",
  "vnet-overlay",
 ]
 
@@ -2110,6 +2111,18 @@ dependencies = [
  "tokio",
  "vnet-core",
  "vnet-dns",
+]
+
+[[package]]
+name = "vnet-decision-audit"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
 ]
 
 [[package]]
@@ -2577,18 +2590,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
-]
-
-[[package]]
-name = "vnet-decision-audit"
-version = "0.1.0"
-dependencies = [
- "libc",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
 ]
 
 [[package]]

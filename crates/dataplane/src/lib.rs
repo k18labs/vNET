@@ -76,6 +76,25 @@ pub struct PolicyCounter {
     pub bytes: u64,
 }
 
+/// Enables privacy-limited first-flow NFLOG decisions for one router namespace.
+/// The caller supplies the applied desired-state revision as the generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DecisionCaptureConfig {
+    pub group: u16,
+    pub generation: u64,
+}
+
+impl DecisionCaptureConfig {
+    fn validate(self) -> Result<Self, DataplaneError> {
+        if !(1..=32).contains(&self.group) || self.generation == 0 {
+            return Err(DataplaneError::Authority(
+                "invalid policy decision capture group or generation".into(),
+            ));
+        }
+        Ok(self)
+    }
+}
+
 /// Interface and router address Docker needs when it joins an endpoint sandbox.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DockerJoinInfo {
@@ -130,6 +149,44 @@ impl<'a> NetworkWriter<'a> {
             return Err(DataplaneError::InvalidEndpoint(network.to_owned()));
         }
         Ok(())
+    }
+
+    /// Ensure this writer's local router namespace exists before a listener is
+    /// attached to it. The emergency guard keeps forwarding closed until the
+    /// next complete policy transaction.
+    pub fn ensure_decision_capture_namespace(&self) -> Result<(), DataplaneError> {
+        #[cfg(target_os = "linux")]
+        {
+            let router = linux::router_namespace_name(self.network);
+            if !authority::namespace_present(&router)? {
+                linux::ensure_namespace(&router)?;
+                authority::ensure_guard_closed(&router)
+                    .inspect_err(|_| authority::fail_closed(&router))?;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    /// Return the namespace mount identity so the agent can detect deletion
+    /// and recreation while a collector thread still pins the old namespace.
+    pub fn decision_capture_namespace_identity(&self) -> Result<(u64, u64), DataplaneError> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            self.ensure_decision_capture_namespace()?;
+            let path =
+                std::path::Path::new("/run/netns").join(linux::router_namespace_name(self.network));
+            let metadata = std::fs::metadata(path)?;
+            Ok((metadata.dev(), metadata.ino()))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
     }
 
     pub fn reconcile(
@@ -200,6 +257,40 @@ impl<'a> NetworkWriter<'a> {
             let _ = endpoints;
             let _ = policy_endpoints;
             let _ = peers;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    /// Reconcile with optional decision capture. Enabling capture is part of
+    /// the same firewall transaction as the associated policy generation.
+    pub fn reconcile_with_decision_capture(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
+        removed: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<DecisionCaptureConfig>,
+    ) -> Result<(), DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        for endpoint in removed.iter().chain(policy_endpoints) {
+            self.check_scope(&endpoint.network)?;
+        }
+        let capture = capture.map(DecisionCaptureConfig::validate).transpose()?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::reconcile_held_with_capture(
+                config,
+                endpoints,
+                policy_endpoints,
+                removed,
+                peers,
+                capture,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (endpoints, policy_endpoints, removed, peers, capture);
             Err(DataplaneError::Unsupported)
         }
     }
@@ -1301,9 +1392,26 @@ mod linux {
                 "netns", "exec", &router, "nft", "-s", "list", "table", "inet", "vnet",
             ],
         )?;
-        let fingerprint = policy_fingerprint(&forwarding.stdout, &policy.stdout)
+        // NFLOG statements observe decisions but do not change enforcement.
+        // Exclude those dedicated rules so the collector records the same
+        // fingerprint before and after capture is enabled.
+        let enforcement_policy = without_decision_capture_rules(&policy.stdout);
+        let fingerprint = policy_fingerprint(&forwarding.stdout, &enforcement_policy)
             .ok_or_else(|| DataplaneError::Authority("router enforcement is incomplete".into()))?;
         Ok(fingerprint)
+    }
+
+    fn without_decision_capture_rules(policy: &[u8]) -> Vec<u8> {
+        let mut enforcement = Vec::with_capacity(policy.len());
+        for line in policy.split_inclusive(|byte| *byte == b'\n') {
+            if !line
+                .windows(b" log group ".len())
+                .any(|window| window == b" log group ")
+            {
+                enforcement.extend_from_slice(line);
+            }
+        }
+        enforcement
     }
 
     fn policy_fingerprint(forwarding: &[u8], policy: &[u8]) -> Option<String> {
@@ -2318,13 +2426,15 @@ mod linux {
         router: &str,
         gateway: Option<&gateway::GatewayPlan>,
         peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<DecisionCaptureConfig>,
     ) -> Result<(), DataplaneError> {
-        let script = firewall_script_with_policy_endpoints(
+        let script = firewall_script_with_decision_capture(
             config,
             endpoints,
             policy_endpoints,
             gateway,
             peers,
+            capture,
         )?;
         checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], &script)?;
         Ok(())
@@ -2356,11 +2466,7 @@ mod linux {
         )
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct PolicyDecisionCapture {
-        group: u16,
-        generation: u64,
-    }
+    type PolicyDecisionCapture = DecisionCaptureConfig;
 
     impl PolicyDecisionCapture {
         fn log_rule(&self, selector: &str, policy_id: &str, allow: bool) -> String {
@@ -2647,7 +2753,7 @@ mod linux {
         let registry = prepare(config, endpoints)?;
         let _lock = network_writer_lock(&config.network.name)?;
         authority::ensure_local_allowed(&config.network.name)?;
-        reconcile_locked(config, endpoints, endpoints, &[], &[], registry)
+        reconcile_locked(config, endpoints, endpoints, &[], &[], None, registry)
     }
 
     pub(super) fn reconcile_held(
@@ -2657,6 +2763,17 @@ mod linux {
         removed: &[Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<(), DataplaneError> {
+        reconcile_held_with_capture(config, endpoints, policy_endpoints, removed, peers, None)
+    }
+
+    pub(super) fn reconcile_held_with_capture(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
+        removed: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<DecisionCaptureConfig>,
+    ) -> Result<(), DataplaneError> {
         validate_policy_endpoints(config, policy_endpoints)?;
         reconcile_locked(
             config,
@@ -2664,6 +2781,7 @@ mod linux {
             policy_endpoints,
             removed,
             peers,
+            capture,
             prepare(config, endpoints)?,
         )
     }
@@ -2698,6 +2816,7 @@ mod linux {
         policy_endpoints: &[Endpoint],
         removed: &[Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<DecisionCaptureConfig>,
         registry: Option<dns_owner::Replacement>,
     ) -> Result<(), DataplaneError> {
         // Namespace and router-link names are stable for a network/endpoint
@@ -2738,6 +2857,7 @@ mod linux {
             &router,
             gateway.as_ref(),
             peers,
+            capture,
         )?;
         for endpoint in endpoints {
             match endpoint.attachment {
@@ -3851,6 +3971,19 @@ exec "$@""#,
             assert_ne!(first, changed);
             assert!(policy_fingerprint(b"1\n0\n", b"table inet vnet { rule accept }\n").is_none());
             assert!(policy_fingerprint(b"1\n1\n", b"").is_none());
+        }
+
+        #[test]
+        fn endpoint_policy_fingerprint_ignores_decision_capture_rules() {
+            let policy_without_capture = b"table inet vnet {\n rule accept\n}\n";
+            let policy_with_capture = b"table inet vnet {\n rule log group 7 prefix \"v1:3:0123456789abcdef0123456789abcdef:allow\" snaplen 0 queue-threshold 1\n rule accept\n}\n";
+            assert_eq!(
+                policy_fingerprint(
+                    b"1\n1\n",
+                    &without_decision_capture_rules(policy_with_capture)
+                ),
+                policy_fingerprint(b"1\n1\n", policy_without_capture)
+            );
         }
 
         #[test]

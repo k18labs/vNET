@@ -21,6 +21,7 @@ mod linux {
     use ipnet::IpNet;
     use serde::Deserialize;
     use std::{
+        collections::HashSet,
         fs, io,
         os::unix::{
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -103,9 +104,33 @@ mod linux {
         publication: PublicationLock,
         identity_store: Option<IdentityStore>,
         overlays: Vec<OverlayProfile>,
+        retired_overlay_memberships: std::sync::Mutex<HashSet<(String, String)>>,
         workload_slots: [std::sync::Mutex<()>; CONNECTION_WORKERS - 1],
         #[cfg(test)]
         skip_dataplane_reconcile: bool,
+    }
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum MissingMembershipCleanup {
+        RetireOwnedMember,
+        AlreadyRetired,
+        RejectUnownedProfile,
+    }
+
+    fn missing_membership_cleanup(
+        watcher: bool,
+        receipt_owned_member: bool,
+        already_retired: bool,
+    ) -> MissingMembershipCleanup {
+        if !watcher {
+            MissingMembershipCleanup::RejectUnownedProfile
+        } else if receipt_owned_member {
+            MissingMembershipCleanup::RetireOwnedMember
+        } else if already_retired {
+            MissingMembershipCleanup::AlreadyRetired
+        } else {
+            MissingMembershipCleanup::RejectUnownedProfile
+        }
     }
 
     fn root_only() -> io::Result<()> {
@@ -901,12 +926,23 @@ mod linux {
                 profile.addresses.iter().copied().collect(),
                 Some(profile.listen_port),
             );
-            let local_identity_inactive = matches!(
+            let local_identity_not_active = matches!(
                 &desired,
                 Err(vnet_identity::OverlayBridgeError::LocalIdentityNotActive(_))
-            ) && identity_store
-                .inactive_membership_key(network, &profile.identity, &public_key)
+            );
+            let local_identity_inactive = local_identity_not_active
+                && Self::local_membership_requires_retirement(
+                    identity_store,
+                    network,
+                    &profile.identity,
+                    &public_key,
+                    retire_stale_key,
+                )
                 .map_err(|_| ProtocolError::Internal)?;
+            let missing_membership = local_identity_not_active
+                && !identity_store
+                    .membership_exists(network, &profile.identity)
+                    .map_err(|_| ProtocolError::Internal)?;
             let local_key_rotated = retire_stale_key
                 && matches!(
                     &desired,
@@ -917,6 +953,30 @@ mod linux {
                 let changed = backend
                     .member_present(&context)
                     .map_err(|_| ProtocolError::ReconcileFailed)?;
+                if missing_membership && retire_stale_key {
+                    let profile_key = (network.to_owned(), profile.identity.clone());
+                    let already_retired = self
+                        .retired_overlay_memberships
+                        .lock()
+                        .expect("retired overlay membership mutex poisoned")
+                        .contains(&profile_key);
+                    match missing_membership_cleanup(retire_stale_key, changed, already_retired) {
+                        MissingMembershipCleanup::RejectUnownedProfile => {
+                            return Err(ProtocolError::InvalidDesiredState);
+                        }
+                        MissingMembershipCleanup::AlreadyRetired => {
+                            return Ok((
+                                Receipt {
+                                    revision: state.revision(),
+                                    status: ReconcileStatus::Applied,
+                                    vm_endpoint: None,
+                                },
+                                false,
+                            ));
+                        }
+                        MissingMembershipCleanup::RetireOwnedMember => {}
+                    }
+                }
                 if local_key_rotated && !changed {
                     // With no receipt-owned tunnel left to retire, a key
                     // mismatch remains an invalid profile and must be visible
@@ -929,6 +989,12 @@ mod linux {
                 backend
                     .retire_member(&context)
                     .map_err(|_| ProtocolError::ReconcileFailed)?;
+                if missing_membership && retire_stale_key {
+                    self.retired_overlay_memberships
+                        .lock()
+                        .expect("retired overlay membership mutex poisoned")
+                        .insert((network.to_owned(), profile.identity.clone()));
+                }
                 return Ok((
                     Receipt {
                         revision: state.revision(),
@@ -961,6 +1027,23 @@ mod linux {
                 },
                 changed,
             ))
+        }
+
+        fn local_membership_requires_retirement(
+            identity_store: &IdentityStore,
+            network: &str,
+            identity: &str,
+            public_key: &vnet_overlay::PublicKey,
+            allow_missing_membership: bool,
+        ) -> Result<bool, vnet_identity::IdentityError> {
+            if !identity_store.membership_exists(network, identity)? {
+                // Only the automatic watcher retires a deleted membership.
+                // Manual reconciliation treats an un-enrolled profile as a
+                // configuration error. The backend still verifies the exact
+                // receipt owner and namespace before removing anything.
+                return Ok(allow_missing_membership);
+            }
+            identity_store.inactive_membership_key(network, identity, public_key)
         }
 
         fn handle(&self, stream: &mut UnixStream, allowed: &[u32]) -> io::Result<()> {
@@ -1320,6 +1403,7 @@ mod linux {
             publication,
             identity_store,
             overlays,
+            retired_overlay_memberships: Default::default(),
             workload_slots: Default::default(),
             #[cfg(test)]
             skip_dataplane_reconcile: false,
@@ -1440,6 +1524,137 @@ automatic_reconcile = true
         }
 
         #[test]
+        fn deleted_local_membership_selects_only_watcher_receipt_cleanup() {
+            const KEY: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+            let identity_store = IdentityStore::in_memory().unwrap();
+            let key = vnet_overlay::PrivateKey::parse(KEY).unwrap();
+            let public_key = key.public_key();
+            let token = identity_store
+                .issue_enrollment(
+                    "blue",
+                    "router-west",
+                    &["10.90.0.0/24".parse().unwrap()],
+                    100,
+                )
+                .unwrap();
+            identity_store
+                .enroll(&token.secret, public_key.as_str(), 1)
+                .unwrap();
+
+            assert!(
+                !Service::local_membership_requires_retirement(
+                    &identity_store,
+                    "blue",
+                    "router-west",
+                    &public_key,
+                    false,
+                )
+                .unwrap()
+            );
+            assert!(
+                Service::local_membership_requires_retirement(
+                    &identity_store,
+                    "green",
+                    "router-west",
+                    &public_key,
+                    true,
+                )
+                .unwrap()
+            );
+            assert!(
+                !Service::local_membership_requires_retirement(
+                    &identity_store,
+                    "green",
+                    "router-west",
+                    &public_key,
+                    false,
+                )
+                .unwrap()
+            );
+
+            identity_store.revoke("router-west").unwrap();
+            assert!(
+                Service::local_membership_requires_retirement(
+                    &identity_store,
+                    "blue",
+                    "router-west",
+                    &public_key,
+                    false,
+                )
+                .unwrap()
+            );
+            let wrong_key =
+                vnet_overlay::PrivateKey::parse("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=")
+                    .unwrap()
+                    .public_key();
+            assert!(
+                !Service::local_membership_requires_retirement(
+                    &identity_store,
+                    "blue",
+                    "router-west",
+                    &wrong_key,
+                    true,
+                )
+                .unwrap()
+            );
+        }
+
+        #[test]
+        fn missing_membership_requires_owned_member_and_remembers_cleanup() {
+            assert_eq!(
+                missing_membership_cleanup(true, false, false),
+                MissingMembershipCleanup::RejectUnownedProfile
+            );
+            assert_eq!(
+                missing_membership_cleanup(true, true, false),
+                MissingMembershipCleanup::RetireOwnedMember
+            );
+            assert_eq!(
+                missing_membership_cleanup(true, false, true),
+                MissingMembershipCleanup::AlreadyRetired
+            );
+            assert_eq!(
+                missing_membership_cleanup(false, true, false),
+                MissingMembershipCleanup::RejectUnownedProfile
+            );
+        }
+
+        #[test]
+        fn manual_overlay_reconcile_rejects_an_un_enrolled_local_identity() {
+            let network = format!("manual-unenrolled-{}", std::process::id());
+            let store = Store::in_memory().unwrap();
+            store.apply(&network_config(&network)).unwrap();
+            let identity_store = IdentityStore::in_memory().unwrap();
+            let key_path = std::env::temp_dir()
+                .join(format!("vnet-helper-unenrolled-key-{}", std::process::id()));
+            fs::write(&key_path, "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\n").unwrap();
+            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let service = Service {
+                store,
+                publication: PublicationLock::default(),
+                identity_store: Some(identity_store),
+                overlays: vec![OverlayProfile {
+                    network: network.clone(),
+                    identity: "not-enrolled".into(),
+                    private_key_file: key_path.clone(),
+                    addresses: vec![],
+                    listen_port: 51820,
+                    mtu: 1420,
+                    interface: "vnet-wg0".into(),
+                    automatic_reconcile: false,
+                }],
+                retired_overlay_memberships: Default::default(),
+                workload_slots: Default::default(),
+                skip_dataplane_reconcile: true,
+            };
+            let error = service
+                .reconcile_overlay_with_change(&network, &mut || Ok(()), false)
+                .unwrap_err();
+            let _ = fs::remove_file(key_path);
+            assert_eq!(error, ProtocolError::InvalidDesiredState);
+        }
+
+        #[test]
         fn helper_reconciliation_audit_uses_authenticated_uid_and_request_id() {
             let store = Store::in_memory().unwrap();
             store.apply(&network_config("blue")).unwrap();
@@ -1448,6 +1663,7 @@ automatic_reconcile = true
                 publication: PublicationLock::default(),
                 identity_store: None,
                 overlays: Vec::new(),
+                retired_overlay_memberships: Default::default(),
                 workload_slots: Default::default(),
                 skip_dataplane_reconcile: true,
             };
@@ -1489,6 +1705,7 @@ automatic_reconcile = true
                 publication: PublicationLock::default(),
                 identity_store: None,
                 overlays: Vec::new(),
+                retired_overlay_memberships: Default::default(),
                 workload_slots: Default::default(),
                 #[cfg(test)]
                 skip_dataplane_reconcile: false,
