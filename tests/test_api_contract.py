@@ -45,13 +45,35 @@ class ExtractRoutesTests(unittest.TestCase):
 
 class ValidateContractTests(unittest.TestCase):
     def contract(self):
+        storage_schema = {
+            "type": "object",
+            "required": ["error"],
+            "properties": {
+                "error": {
+                    "type": "object",
+                    "required": ["code", "message"],
+                    "properties": {"code": {"const": "storage_exhausted"}, "message": {"type": "string"}},
+                }
+            },
+        }
+        content = {"application/json": {"schema": {"$ref": "#/components/schemas/StorageExhausted"}}}
+        admin_507 = {"$ref": "#/components/responses/AdminStorageExhausted"}
+        agent_507 = {"$ref": "#/components/responses/AgentStorageExhausted"}
         return {
             "openapi": "3.1.0",
             "components": {
                 "securitySchemes": {
                     "bearerAuth": {"type": "http", "scheme": "bearer"},
                     "agentMtls": {"type": "mutualTLS"},
-                }
+                },
+                "schemas": {"StorageExhausted": storage_schema},
+                "responses": {
+                    "AdminStorageExhausted": {
+                        "description": "storage exhausted", "content": content,
+                        "headers": {"X-Request-ID": {"schema": {"type": "string"}}},
+                    },
+                    "AgentStorageExhausted": {"description": "storage exhausted", "content": content},
+                },
             },
             "paths": {
                 "/healthz": {
@@ -82,7 +104,8 @@ class ValidateContractTests(unittest.TestCase):
                             "200": {
                                 "description": "ok",
                                 "headers": {"X-Request-ID": {"schema": {"type": "string"}}},
-                            }
+                            },
+                            "507": admin_507,
                         },
                     },
                     "post": {
@@ -98,7 +121,8 @@ class ValidateContractTests(unittest.TestCase):
                             "202": {
                                 "description": "accepted",
                                 "headers": {"X-Request-ID": {"schema": {"type": "string"}}},
-                            }
+                            },
+                            "507": admin_507,
                         },
                     },
                 },
@@ -106,7 +130,7 @@ class ValidateContractTests(unittest.TestCase):
                     "post": {
                         "operationId": "pullAgentAuthority",
                         "security": [{"agentMtls": []}],
-                        "responses": {"200": {"description": "ok"}},
+                        "responses": {"200": {"description": "ok"}, "507": agent_507},
                     }
                 },
             },
@@ -126,6 +150,21 @@ class ValidateContractTests(unittest.TestCase):
 
     def test_accepts_matching_routes_and_security_classes(self):
         self.assertEqual(validate_contract(self.contract(), self.sources()), [])
+
+    def test_requires_507_on_database_routes(self):
+        for path, method in [("/v1/networks/{name}", "post"), ("/v1/agent/pull", "post")]:
+            with self.subTest(path=path):
+                contract = self.contract()
+                del contract["paths"][path][method]["responses"]["507"]
+                errors = validate_contract(contract, self.sources())
+                self.assertTrue(any(path in error and "507" in error for error in errors))
+
+    def test_requires_stable_storage_exhausted_code(self):
+        contract = self.contract()
+        error = contract["components"]["schemas"]["StorageExhausted"]["properties"]["error"]
+        error["properties"]["code"] = {"type": "string"}
+        errors = validate_contract(contract, self.sources())
+        self.assertTrue(any("storage_exhausted" in error for error in errors))
 
     def test_reports_missing_routes_and_methods(self):
         contract = self.contract()

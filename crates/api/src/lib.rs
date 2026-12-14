@@ -833,6 +833,9 @@ async fn authorize_scoped_request(
         request.uri().path(),
     ) {
         Ok(id) => id,
+        Err(error @ StoreError::StorageExhausted { .. }) => {
+            return ApiError::from(error).into_response();
+        }
         Err(_) => {
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -2071,8 +2074,18 @@ impl axum::response::IntoResponse for ApiError {
             ApiError::Store(error) => error,
             ApiError::Protocol(error) => return error.into_response(),
             ApiError::Identity(error) => return identity_error(error),
-            ApiError::Authority(error) => {
-                let _ = error;
+            ApiError::Authority(
+                error @ (authority::AuthorityError::Store(StoreError::StorageExhausted { .. })
+                | authority::AuthorityError::Identity(IdentityError::StorageExhausted {
+                    ..
+                })),
+            ) => {
+                return (
+                    StatusCode::INSUFFICIENT_STORAGE,
+                    Json(serde_json::json!({"error":{"code":"storage_exhausted","message":format!("{error}. Authority publication is pending and agents remain blocked.")}})),
+                ).into_response();
+            }
+            ApiError::Authority(_) => {
                 return (
                     StatusCode::SERVICE_UNAVAILABLE,
                     Json(serde_json::json!({"error":{"code":"authority_publication_unavailable","message":"authority publication is pending; agents remain blocked"}})),
@@ -2091,6 +2104,7 @@ impl axum::response::IntoResponse for ApiError {
             ).into_response();
         }
         let status = match &error {
+            StoreError::StorageExhausted { .. } => StatusCode::INSUFFICIENT_STORAGE,
             StoreError::NotFound(_)
             | StoreError::EndpointNotFound { .. }
             | StoreError::PeeringNotFound { .. }
@@ -2117,7 +2131,9 @@ impl axum::response::IntoResponse for ApiError {
             StoreError::RevisionMismatch { .. } => unreachable!(),
             _ => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        let code = if matches!(error, StoreError::EndpointLimitExceeded { .. }) {
+        let code = if status == StatusCode::INSUFFICIENT_STORAGE {
+            "storage_exhausted"
+        } else if matches!(error, StoreError::EndpointLimitExceeded { .. }) {
             "endpoint_limit_exceeded"
         } else if matches!(
             error,
@@ -2164,7 +2180,11 @@ fn identity_error(error: IdentityError) -> Response {
         IdentityError::RotationMismatch | IdentityError::IdentityKeyMismatch => {
             (PRECONDITION_FAILED, "key_mismatch")
         }
-        IdentityError::Io(_)
+        IdentityError::StorageExhausted { .. } => {
+            (StatusCode::INSUFFICIENT_STORAGE, "storage_exhausted")
+        }
+        IdentityError::DatabaseLimitExceeded { .. }
+        | IdentityError::Io(_)
         | IdentityError::Sql(_)
         | IdentityError::Random(_)
         | IdentityError::Stored(_) => (StatusCode::INTERNAL_SERVER_ERROR, "identity_store_error"),
@@ -2278,6 +2298,94 @@ mod tests {
 
     fn network_body() -> &'static str {
         r#"{"network":{"name":"production","cidr":"10.100.0.0/16"},"subnets":[{"name":"frontend","cidr":"10.100.1.0/24"}]}"#
+    }
+
+    pub(super) fn storage_test_path(table: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("vnet-{table}-{}.sqlite", std::process::id()));
+        std::fs::File::create_new(&path).unwrap();
+        path
+    }
+
+    // Exhaust SQLite's AUTOINCREMENT rowids in a trigger. This makes the next
+    // insert on the selected table return a real SQLITE_FULL without a large file.
+    pub(super) fn exhaust_inserts(path: &std::path::Path, table: &str) {
+        let sql = format!(
+            "CREATE TABLE full_rows(id INTEGER PRIMARY KEY AUTOINCREMENT);
+             INSERT INTO full_rows VALUES (9223372036854775807);
+             CREATE TRIGGER full_insert BEFORE INSERT ON {table} BEGIN
+                 INSERT INTO full_rows VALUES (NULL);
+             END;"
+        );
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let status = std::process::Command::new(python)
+            .args([
+                "-c",
+                "import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(sys.argv[2])",
+            ])
+            .arg(path)
+            .arg(sql)
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    async fn storage_exhausted_message(response: Response) -> String {
+        assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+        let body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 1024).await.unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], "storage_exhausted");
+        body["error"]["message"].as_str().unwrap().to_owned()
+    }
+
+    #[tokio::test]
+    async fn storage_exhausted_preserves_direct_and_wrapped_causes() {
+        let controller = || StoreError::StorageExhausted {
+            limit_bytes: vnet_controller::MAX_CONTROLLER_DATABASE_BYTES,
+        };
+        let identity = || IdentityError::StorageExhausted {
+            limit_bytes: vnet_identity::MAX_IDENTITY_DATABASE_BYTES,
+        };
+        for error in [
+            ApiError::Store(controller()),
+            ApiError::Identity(identity()),
+        ] {
+            let message = storage_exhausted_message(error.into_response()).await;
+            assert!(message.contains("limit"));
+            assert!(message.contains("filesystem"));
+        }
+        for error in [
+            authority::AuthorityError::Store(controller()),
+            authority::AuthorityError::Identity(identity()),
+        ] {
+            let message = storage_exhausted_message(ApiError::from(error).into_response()).await;
+            assert!(message.contains("publication is pending"));
+            assert!(message.contains("agents remain blocked"));
+            assert!(!message.contains("rolled back"));
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_exhausted_at_audit_start_blocks_the_mutation() {
+        let path = storage_test_path("audit_events");
+        let store = Store::open(&path).unwrap();
+        exhaust_inserts(&path, "audit_events");
+        let app = router(store.clone(), ApiToken::new(TOKEN).unwrap());
+        let response = app
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let absent = matches!(
+            store.get_network("production"),
+            Err(StoreError::NotFound(_))
+        );
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+        assert!(absent);
+        storage_exhausted_message(response).await;
     }
 
     fn authorized(builder: axum::http::request::Builder) -> axum::http::request::Builder {

@@ -20,7 +20,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use vnet_controller::{AgentStatusReport, MAX_AUTHORITY_LEASE_SECONDS, Store, StoreError};
-use vnet_identity::{AgentCredential, IdentityStore};
+use vnet_identity::{AgentCredential, IdentityError, IdentityStore};
 
 const MAX_AGENT_REQUEST_BYTES: usize = 8 * 1024;
 const REQUEST_LIMIT_PER_MINUTE: u32 = 120;
@@ -185,11 +185,8 @@ async fn authenticate_and_limit(
     else {
         return agent_error(StatusCode::UNAUTHORIZED, "agent_certificate_required");
     };
-    match state.identity.agent_credential(&fingerprint.0) {
-        Ok(Some(_)) => {}
-        Ok(None) | Err(_) => {
-            return agent_error(StatusCode::UNAUTHORIZED, "agent_certificate_unrecognized");
-        }
+    if let Err(response) = credential_from_lookup(state.identity.agent_credential(&fingerprint.0)) {
+        return response;
     }
     if !state.limiter.check(&fingerprint.0) {
         return agent_error(StatusCode::TOO_MANY_REQUESTS, "agent_rate_limited");
@@ -288,6 +285,9 @@ async fn report_status(
         .store
         .record_agent_status(&report, received_at)
         .map_err(|error| {
+            if matches!(error, StoreError::StorageExhausted { .. }) {
+                return agent_storage_exhausted();
+            }
             eprintln!(
                 "agent status rejected for {}/{}: {error}",
                 report.node, report.network
@@ -307,8 +307,15 @@ fn resolve_principal(
             "agent_certificate_required",
         ));
     };
-    match state.identity.agent_credential(&fingerprint.0) {
+    credential_from_lookup(state.identity.agent_credential(&fingerprint.0))
+}
+
+fn credential_from_lookup(
+    credential: Result<Option<AgentCredential>, IdentityError>,
+) -> Result<AgentCredential, Response> {
+    match credential {
         Ok(Some(principal)) => Ok(principal),
+        Err(IdentityError::StorageExhausted { .. }) => Err(agent_storage_exhausted()),
         Ok(None) | Err(_) => Err(agent_error(
             StatusCode::UNAUTHORIZED,
             "agent_certificate_unrecognized",
@@ -318,6 +325,7 @@ fn resolve_principal(
 
 fn map_pull_store_error(error: StoreError) -> Response {
     match error {
+        StoreError::StorageExhausted { .. } => agent_storage_exhausted(),
         StoreError::NotFound(_) => agent_error(StatusCode::NOT_FOUND, "agent_assignment_not_found"),
         StoreError::Stored(message) if message.contains("dirty") => {
             agent_error(StatusCode::CONFLICT, "agent_authority_pending")
@@ -360,6 +368,10 @@ fn agent_error(status: StatusCode, code: &'static str) -> Response {
         .into_response()
 }
 
+fn agent_storage_exhausted() -> Response {
+    agent_error(StatusCode::INSUFFICIENT_STORAGE, "storage_exhausted")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,7 +385,10 @@ mod tests {
     const CONTROLLER: &str = "controller-a";
 
     fn configured_router() -> (Router, Store, IdentityStore) {
-        let store = Store::in_memory().unwrap();
+        configured_router_with_store(Store::in_memory().unwrap())
+    }
+
+    fn configured_router_with_store(store: Store) -> (Router, Store, IdentityStore) {
         store.set_authority_controller(CONTROLLER).unwrap();
         let generation = store.begin_authority_publication("node-a", "blue").unwrap();
         store
@@ -429,6 +444,63 @@ mod tests {
     async fn body(response: Response) -> Value {
         let bytes = to_bytes(response.into_body(), 16 * 1024).await.unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn assert_storage_exhausted(response: Response) {
+        assert_eq!(response.status(), StatusCode::INSUFFICIENT_STORAGE);
+        assert_eq!(
+            body(response).await,
+            serde_json::json!({
+                "error": {"code": "storage_exhausted", "message": "agent request was rejected"}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn storage_exhausted_on_agent_writes_uses_agent_envelope() {
+        for (table, route) in [
+            ("authority_grants", "/v1/agent/pull"),
+            ("authority_status", "/v1/agent/status"),
+        ] {
+            let path = crate::tests::storage_test_path(table);
+            let (app, store, _) = configured_router_with_store(Store::open(&path).unwrap());
+            let grant = store
+                .issue_lease("node-a", "blue", CERT, 60, unix_time_seconds().unwrap())
+                .unwrap();
+            let request_body = if table == "authority_grants" {
+                serde_json::json!({"network":"blue", "challenge": OTHER_CERT})
+            } else {
+                serde_json::json!({
+                    "network": "blue",
+                    "grantId": grant.grant_id,
+                    "reportSequence": 1,
+                    "observedRevision": grant.snapshot.revision,
+                    "appliedRevision": grant.snapshot.revision,
+                    "status": "applied"
+                })
+            };
+            crate::tests::exhaust_inserts(&path, table);
+            let response = app
+                .oneshot(request(
+                    "POST",
+                    route,
+                    &request_body.to_string(),
+                    Some(CERT),
+                ))
+                .await
+                .unwrap();
+            drop(store);
+            std::fs::remove_file(path).unwrap();
+            assert_storage_exhausted(response).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn storage_exhausted_on_certificate_lookup_uses_agent_envelope() {
+        let error = vnet_identity::IdentityError::StorageExhausted {
+            limit_bytes: vnet_identity::MAX_IDENTITY_DATABASE_BYTES,
+        };
+        assert_storage_exhausted(credential_from_lookup(Err(error)).unwrap_err()).await;
     }
 
     #[tokio::test]

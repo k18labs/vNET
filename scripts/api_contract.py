@@ -228,16 +228,16 @@ def _expected_scope(path: str, method: str) -> str:
     return "network_write"
 
 
-def _local_schema_references(value: Any) -> list[str]:
+def _local_references(value: Any) -> list[str]:
     if isinstance(value, dict):
         current = [value["$ref"]] if isinstance(value.get("$ref"), str) else []
         return current + [
             reference
             for child in value.values()
-            for reference in _local_schema_references(child)
+            for reference in _local_references(child)
         ]
     if isinstance(value, list):
-        return [reference for child in value for reference in _local_schema_references(child)]
+        return [reference for child in value for reference in _local_references(child)]
     return []
 
 
@@ -254,11 +254,25 @@ def validate_contract(contract: dict[str, Any], sources: dict[str, str]) -> list
         errors.append("security scheme bearerAuth must use HTTP bearer authentication")
     if schemes.get("agentMtls", {}).get("type") != "mutualTLS":
         errors.append("security scheme agentMtls must use mutualTLS")
-    schemas = contract.get("components", {}).get("schemas", {})
-    for reference in _local_schema_references(contract):
-        prefix = "#/components/schemas/"
-        if not reference.startswith(prefix) or reference[len(prefix) :] not in schemas:
+    components = contract.get("components", {})
+    for reference in _local_references(contract):
+        parts = reference.split("/")
+        if (
+            len(parts) != 4
+            or parts[:2] != ["#", "components"]
+            or parts[2] not in {"schemas", "responses"}
+            or parts[3] not in components.get(parts[2], {})
+        ):
             errors.append(f"unresolved or unsupported local reference: {reference}")
+
+    schema = components.get("schemas", {}).get("StorageExhausted", {})
+    detail = schema.get("properties", {}).get("error", {})
+    if (
+        "error" not in schema.get("required", [])
+        or not {"code", "message"}.issubset(detail.get("required", []))
+        or detail.get("properties", {}).get("code", {}).get("const") != "storage_exhausted"
+    ):
+        errors.append("HTTP 507 must require error.code=storage_exhausted and error.message")
 
     actual: dict[str, set[str]] = {}
     actual_router: dict[str, str] = {}
@@ -318,6 +332,17 @@ def validate_contract(contract: dict[str, Any], sources: dict[str, str]) -> list
                 errors.append(f"{method.upper()} {path} is missing responses")
 
             router_name = actual_router[path]
+            responses = {}
+            for status, response in operation.get("responses", {}).items():
+                if "$ref" in response:
+                    component = response["$ref"].removeprefix("#/components/responses/")
+                    response = components.get("responses", {}).get(component, {})
+                responses[status] = response
+            if path != "/healthz":
+                media = responses.get("507", {}).get("content", {}).get("application/json", {})
+                if media.get("schema", {}).get("$ref") != "#/components/schemas/StorageExhausted":
+                    errors.append(f"{method.upper()} {path} must document HTTP 507 storage_exhausted")
+
             if router_name == "agent":
                 expected_security: list[dict[str, list[str]]] = [{"agentMtls": []}]
                 expected_scope = None
@@ -343,7 +368,7 @@ def validate_contract(contract: dict[str, Any], sources: dict[str, str]) -> list
                         header_name.lower() == "x-request-id"
                         for header_name in response.get("headers", {})
                     )
-                    for response in operation.get("responses", {}).values()
+                    for response in responses.values()
                 ):
                     errors.append(
                         f"{method.upper()} {path} must not claim X-Request-ID; "
@@ -356,11 +381,11 @@ def validate_contract(contract: dict[str, Any], sources: dict[str, str]) -> list
                     )
                 if any(
                     "X-Request-ID" not in response.get("headers", {})
-                    for status, response in operation.get("responses", {}).items()
+                    for status, response in responses.items()
                     if status != "default"
                 ):
                     errors.append(
-                        f"{method.upper()} {path} must document X-Request-ID on every success response"
+                        f"{method.upper()} {path} must document X-Request-ID on every explicit response"
                     )
             if (
                 expected_scope

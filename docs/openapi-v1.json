@@ -124,6 +124,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -191,6 +194,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -281,6 +287,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -353,6 +362,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -460,6 +472,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -534,6 +549,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -633,6 +651,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -709,6 +730,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -787,6 +811,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -863,6 +890,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -959,6 +989,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -1046,6 +1079,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -1144,6 +1180,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -1225,6 +1264,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -1341,6 +1383,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -1454,6 +1499,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -1542,6 +1590,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -1632,6 +1683,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -1709,6 +1763,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -1778,6 +1835,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -1870,6 +1930,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -1961,6 +2024,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -2049,6 +2115,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -2136,6 +2205,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -2217,6 +2289,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -2315,6 +2390,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -2398,6 +2476,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
           },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
@@ -2506,6 +2587,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
           "default": {
             "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
             "content": {
@@ -2584,6 +2668,9 @@
               }
             }
           },
+          "507": {
+            "$ref": "#/components/responses/AgentStorageExhausted"
+          },
           "default": {
             "description": "Certificate-scoped agent error; the response does not include the administrator request-ID header.",
             "content": {
@@ -2632,6 +2719,9 @@
                 }
               }
             }
+          },
+          "507": {
+            "$ref": "#/components/responses/AgentStorageExhausted"
           },
           "default": {
             "description": "Certificate-scoped agent error; the response does not include the administrator request-ID header.",
@@ -4025,6 +4115,59 @@
           },
           "identity": {
             "type": "string"
+          }
+        }
+      },
+      "StorageExhausted": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "const": "storage_exhausted"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "responses": {
+      "AdminStorageExhausted": {
+        "description": "SQLite reported exhausted storage. Possible causes include the configured database size limit and exhausted filesystem capacity. If authority publication is pending, agents remain blocked and the desired-state change may already have committed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StorageExhausted"
+            }
+          }
+        },
+        "headers": {
+          "X-Request-ID": {
+            "description": "Request correlation identifier.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AgentStorageExhausted": {
+        "description": "SQLite reported exhausted storage during certificate lookup, grant issuance or status persistence.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StorageExhausted"
+            }
           }
         }
       }
