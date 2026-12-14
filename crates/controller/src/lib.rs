@@ -22,7 +22,7 @@ pub enum StoreError {
     #[error(transparent)]
     Sql(rusqlite::Error),
     #[error(
-        "controller database storage exhausted (configured main database limit is {limit_bytes} bytes)"
+        "controller database storage exhausted (possible causes include the configured main database limit of {limit_bytes} bytes or exhausted filesystem capacity)"
     )]
     StorageExhausted { limit_bytes: u64 },
     #[error(
@@ -4052,6 +4052,17 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    #[test]
+    fn storage_ceiling_error_names_the_database_limit_and_filesystem_capacity() {
+        let message = StoreError::StorageExhausted { limit_bytes: 1024 }.to_string();
+        assert!(
+            message.contains("configured main database limit"),
+            "{message}"
+        );
+        assert!(message.contains("1024 bytes"), "{message}");
+        assert!(message.contains("filesystem capacity"), "{message}");
     }
 
     #[test]
