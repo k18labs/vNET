@@ -905,7 +905,9 @@ mod linux {
                 return Ok((
                     Receipt {
                         revision: state.revision(),
-                        status: ReconcileStatus::Removed,
+                        // Revocation closes the overlay while the network is
+                        // still present, so the desired network revision applied.
+                        status: ReconcileStatus::Applied,
                         vm_endpoint: None,
                     },
                     true,
