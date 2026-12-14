@@ -824,10 +824,54 @@ else:
     raise SystemExit(f"expected audited old-key retirement, found {count} applied rows")
 PY
 
-phase="restart with the rotated local overlay private key"
+phase="preserve a foreign same-name tunnel interface after key rotation"
 kill "$helper_pid"
 wait "$helper_pid" 2>/dev/null || true
 helper_pid=""
+key_rotation_failures_before="$(python3 - "$db" "$network" <<'PY'
+import sqlite3, sys
+path, network = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    print(db.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+        "AND operation='overlay.automatic_reconcile' AND outcome='failed' AND target=?",
+        (network,),
+    ).fetchone()[0])
+PY
+)"
+ip netns exec "$router_ns" ip link add dev vnet-wg0 type dummy
+ip netns exec "$router_ns" ip link set dev vnet-wg0 up
+start_helper
+python3 - "$db" "$network" "$key_rotation_failures_before" <<'PY'
+import sqlite3, sys, time
+path, network, baseline = sys.argv[1:]
+baseline = int(baseline)
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='failed' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count > baseline:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit("watcher did not report the foreign same-name link")
+PY
+ip netns exec "$router_ns" ip -j -d link show dev vnet-wg0 | python3 -c '
+import json, sys
+links = json.load(sys.stdin)
+assert len(links) == 1 and links[0].get("linkinfo", {}).get("info_kind") == "dummy", links
+'
+
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+ip netns exec "$router_ns" ip link del dev vnet-wg0
+
+phase="restart with the rotated local overlay private key"
 cat >"$overlay_config" <<EOF
 [[overlays]]
 network = "$network"

@@ -350,14 +350,14 @@ This table describes the intended vNET target architecture, not verified current
 |---|---|---|---|---|
 | Self-hosted control plane | Yes | Via alternatives | Local management | No |
 | Virtual subnets | Yes | Subnet routing | Yes | Yes |
-| Native application attachment | Planned | Host-level | Primarily containers | VM/service-level |
-| Encrypted overlay | Planned | Yes | Optional | Configuration-dependent |
-| Network isolation | Planned | Policy-based | Yes | Yes |
-| Independent routing domains | Planned | Limited | Network-dependent | Yes |
+| Native application attachment | Linux host process launch (`vnet run`) | Host-level | Primarily containers | VM/service-level |
+| Encrypted overlay | Configured WireGuard on Linux | Yes | Optional | Configuration-dependent |
+| Network isolation | Linux namespaces and nftables policy | Policy-based | Yes | Yes |
+| Independent routing domains | Per-network Linux router namespaces | Limited | Network-dependent | Yes |
 | Cloud independence | Yes | Yes | Yes | No |
 | Declarative infrastructure | Planned | Partial | Yes | Yes |
 
-This is a conceptual comparison, not a verified current feature audit. Other relevant systems include Cilium, Calico, OpenStack Neutron, VMware NSX and AWS VPC. vNET differentiates through self-hosted VPC-like primitives, native workload attachment and a minimal Linux-first deployment model.
+This is a conceptual comparison, not a verified current feature audit. The vNET entries describe implemented Linux paths whose physical multi-host and dedicated-host acceptance is tracked separately. Native process attachment provides network isolation only; it does not sandbox a workload's filesystem or process view. Other relevant systems include Cilium, Calico, OpenStack Neutron, VMware NSX and AWS VPC. vNET differentiates through self-hosted VPC-like primitives, native workload attachment and a minimal Linux-first deployment model.
 
 ## 17. K18Labs ecosystem
 
