@@ -323,7 +323,17 @@ jobs:
           nft --version
           wg --version
       - name: Exercise peering and systemd suspend across two guest kernels
-        run: sudo --preserve-env=VNET_QEMU_DATAPLANE_TEST_BIN env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" VNET_QEMU_GUEST_DISTRIBUTION="${{ matrix.guest_distribution }}" bash tests/integration/qemu_remote_peering.sh
+        env:
+          VNET_QEMU_DIAGNOSTICS_DIR: ${{ runner.temp }}/vnet-qemu-diagnostics
+        run: sudo --preserve-env=VNET_QEMU_DATAPLANE_TEST_BIN,VNET_QEMU_DIAGNOSTICS_DIR env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" VNET_QEMU_GUEST_DISTRIBUTION="${{ matrix.guest_distribution }}" bash tests/integration/qemu_remote_peering.sh
+      - name: Upload suspend failure QMP diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-suspend-diagnostics-${{ matrix.guest_distribution }}-ipv${{ matrix.family }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/vnet-qemu-diagnostics/
+          if-no-files-found: ignore
+          retention-days: 3
   docker-plugin:
     runs-on: ubuntu-24.04
     timeout-minutes: 20

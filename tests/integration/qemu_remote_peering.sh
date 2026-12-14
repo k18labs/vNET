@@ -447,7 +447,8 @@ start_guest() {
     -device "e1000,netdev=management,mac=$mgmt_mac" \
     -netdev "tap,id=underlay,ifname=$tap,script=no,downscript=no" \
     -device "e1000,netdev=underlay,mac=$underlay_mac" \
-    -display none -serial "file:$tmp/guest-$name.serial" -monitor none "${reboot_options[@]}" \
+    -display none -serial "file:$tmp/guest-$name.serial" -monitor none \
+    -qmp "unix:$tmp/guest-$name.qmp,server=on,wait=off" "${reboot_options[@]}" \
     >"$tmp/guest-$name.qemu.log" 2>&1 &
   qemu_pids+=("$!")
   for _ in $(seq 1 100); do
@@ -457,6 +458,36 @@ start_guest() {
   done
   echo "QEMU child PID for guest $name was not recorded" >&2
   return 1
+}
+capture_qmp_status() {
+  local socket_path="$tmp/guest-$1.qmp" output_path="$2"
+  python3 - "$socket_path" >"$output_path" <<'PY'
+import json
+import socket
+import sys
+
+socket_path = sys.argv[1]
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.settimeout(3)
+try:
+    sock.connect(socket_path)
+    stream = sock.makefile("rwb", buffering=0)
+    greeting = json.loads(stream.readline())
+
+    def command(name):
+        stream.write(json.dumps({"execute": name}).encode() + b"\r\n")
+        while True:
+            response = json.loads(stream.readline())
+            if "return" in response or "error" in response:
+                return response
+
+    capabilities = command("qmp_capabilities")
+    status = command("query-status")
+    json.dump({"greeting": greeting, "capabilities": capabilities, "status": status}, sys.stdout, indent=2)
+    sys.stdout.write("\n")
+finally:
+    sock.close()
+PY
 }
 start_guest a "$ssh_port_a" "$disk_a" 52:54:00:00:00:0a 52:54:00:00:01:0a "$tap_a"
 start_guest b "$ssh_port_b" "$disk_b" 52:54:00:00:00:0b 52:54:00:00:01:0b "$tap_b"
@@ -974,6 +1005,9 @@ for _ in $(seq 1 30); do
   sleep .5
 done
 $wake_complete || {
+  if ! capture_qmp_status a "$tmp/guest-a.suspend.qmp.json"; then
+    echo '{"error":"QMP status query failed"}' >"$tmp/guest-a.suspend.qmp.json"
+  fi
   for _ in $(seq 1 20); do
     if ssh_guest "$ssh_port_a" 'systemctl show --property=ActiveState,Result,ExecMainCode,ExecMainStatus vnet-agent.service' \
       >"$tmp/guest-a.suspend.ssh.log" 2>&1; then
@@ -983,6 +1017,10 @@ $wake_complete || {
     fi
     sleep .5
   done
+  if [[ -n ${VNET_QEMU_DIAGNOSTICS_DIR:-} ]]; then
+    install -d -m 755 "$VNET_QEMU_DIAGNOSTICS_DIR"
+    install -m 644 "$tmp/guest-a.suspend.qmp.json" "$VNET_QEMU_DIAGNOSTICS_DIR/guest-a-suspend-qmp.json"
+  fi
   cat "$tmp/guest-a.suspend.ssh.log" >&2
   echo "peer A did not complete deep suspend and restart the agent through the sleep guard" >&2; exit 1
 }
