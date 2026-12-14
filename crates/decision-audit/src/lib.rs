@@ -1,0 +1,639 @@
+//! Bounded, host-local storage for opt-in policy decision events.
+//!
+//! Decision records deliberately contain no packet tuple, address, port, DNS
+//! name, or payload fields. This store is independent from controller and
+//! lifecycle audit databases.
+use rusqlite::{Connection, params, types::Type};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use thiserror::Error;
+
+pub const DEFAULT_MAX_EVENTS: u64 = 100_000;
+pub const DEFAULT_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
+pub const MAX_PAGE_SIZE: usize = 1_000;
+const MAX_TEXT: usize = 256;
+
+#[derive(Debug, Error)]
+pub enum DecisionStoreError {
+    #[error(transparent)]
+    Sql(#[from] rusqlite::Error),
+    #[error("invalid policy decision event: {0}")]
+    InvalidEvent(&'static str),
+    #[error("invalid decision store limits")]
+    InvalidLimits,
+    #[error("decision database path is unsafe: {0}")]
+    UnsafePath(String),
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Direction {
+    Ingress,
+    Egress,
+    Forward,
+}
+impl Direction {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ingress => "ingress",
+            Self::Egress => "egress",
+            Self::Forward => "forward",
+        }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+    Icmpv6,
+    Other,
+}
+impl Protocol {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Tcp => "tcp",
+            Self::Udp => "udp",
+            Self::Icmp => "icmp",
+            Self::Icmpv6 => "icmpv6",
+            Self::Other => "other",
+        }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Verdict {
+    Allow,
+    Deny,
+}
+impl Verdict {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum DecisionReason {
+    Policy,
+    DefaultDeny,
+    AntiSpoof,
+    ReplyDenied,
+}
+impl DecisionReason {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Policy => "policy",
+            Self::DefaultDeny => "default_deny",
+            Self::AntiSpoof => "anti_spoof",
+            Self::ReplyDenied => "reply_denied",
+        }
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Attribution {
+    Known,
+    Unknown,
+}
+impl Attribution {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Known => "known",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// A versioned opaque policy identifier. IDs are 128-bit lowercase hex strings.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PolicyId(String);
+impl PolicyId {
+    pub fn new(value: impl Into<String>) -> Result<Self, DecisionStoreError> {
+        let value = value.into();
+        if value.len() != 32
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        {
+            return Err(DecisionStoreError::InvalidEvent(
+                "policy id must be 32 lowercase hexadecimal characters",
+            ));
+        }
+        Ok(Self(value))
+    }
+    /// Derive a stable opaque identifier from a network-scoped policy key.
+    /// Neither input is retained in the ID or event record.
+    pub fn derive(network_id: &str, policy_key: &str) -> Result<Self, DecisionStoreError> {
+        if network_id.is_empty()
+            || policy_key.is_empty()
+            || network_id.len() > MAX_TEXT
+            || policy_key.len() > MAX_TEXT
+        {
+            return Err(DecisionStoreError::InvalidEvent(
+                "invalid policy identity input",
+            ));
+        }
+        let mut hash = Sha256::new();
+        hash.update(b"vnet-policy-id-v1\0");
+        hash.update((network_id.len() as u32).to_be_bytes());
+        hash.update(network_id.as_bytes());
+        hash.update((policy_key.len() as u32).to_be_bytes());
+        hash.update(policy_key.as_bytes());
+        let digest = hash.finalize();
+        let mut id = String::with_capacity(32);
+        for byte in &digest[..16] {
+            use std::fmt::Write;
+            let _ = write!(&mut id, "{byte:02x}");
+        }
+        Self::new(id)
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Privacy-limited metadata for a single first-flow decision.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct PolicyDecisionEvent {
+    pub schema_version: u8,
+    /// Unix epoch microseconds.
+    pub timestamp_micros: i64,
+    pub host_id: String,
+    pub network_id: String,
+    /// Present only when address-to-endpoint attribution is current and unambiguous.
+    pub endpoint_id: Option<String>,
+    pub direction: Direction,
+    pub protocol: Protocol,
+    pub verdict: Verdict,
+    pub reason: DecisionReason,
+    pub policy_id: PolicyId,
+    pub applied_revision: Option<u64>,
+    /// SHA-256 hex fingerprint of the locally installed enforcement generation.
+    pub enforcement_fingerprint: Option<String>,
+    pub attribution: Attribution,
+}
+impl PolicyDecisionEvent {
+    fn validate(&self) -> Result<(), DecisionStoreError> {
+        if self.schema_version != 1 {
+            return Err(DecisionStoreError::InvalidEvent(
+                "unsupported schema version",
+            ));
+        }
+        if self.timestamp_micros < 0 {
+            return Err(DecisionStoreError::InvalidEvent("negative timestamp"));
+        }
+        for text in [&self.host_id, &self.network_id]
+            .into_iter()
+            .chain(self.endpoint_id.iter().map(String::as_str))
+        {
+            if text.is_empty() || text.len() > MAX_TEXT || text.chars().any(char::is_control) {
+                return Err(DecisionStoreError::InvalidEvent("invalid identity field"));
+            }
+        }
+        if (self.attribution == Attribution::Unknown) != self.endpoint_id.is_none() {
+            return Err(DecisionStoreError::InvalidEvent(
+                "endpoint id must be present exactly when attribution is known",
+            ));
+        }
+        if self.applied_revision.is_some_and(|revision| revision == 0) {
+            return Err(DecisionStoreError::InvalidEvent(
+                "revision must be positive",
+            ));
+        }
+        if let Some(fingerprint) = &self.enforcement_fingerprint {
+            if fingerprint.len() != 64
+                || !fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                return Err(DecisionStoreError::InvalidEvent(
+                    "invalid enforcement fingerprint",
+                ));
+            }
+        }
+        if self.applied_revision.is_some() != self.enforcement_fingerprint.is_some() {
+            return Err(DecisionStoreError::InvalidEvent(
+                "applied revision and fingerprint must be present together",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Retention {
+    pub max_events: u64,
+    pub max_age_seconds: i64,
+}
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            max_events: DEFAULT_MAX_EVENTS,
+            max_age_seconds: DEFAULT_RETENTION_SECONDS,
+        }
+    }
+}
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CollectorHealth {
+    pub received: u64,
+    pub retained: u64,
+    pub suppressed: u64,
+    pub dropped: u64,
+}
+
+#[derive(Clone)]
+pub struct DecisionStore {
+    conn: Arc<Mutex<Connection>>,
+    retention: Retention,
+}
+impl DecisionStore {
+    pub fn open(path: impl AsRef<Path>, retention: Retention) -> Result<Self, DecisionStoreError> {
+        if retention.max_events == 0 || retention.max_age_seconds <= 0 {
+            return Err(DecisionStoreError::InvalidLimits);
+        }
+        let path = path.as_ref();
+        secure_database_path(path)?;
+        let conn = Connection::open(path)?;
+        Self::initialize(conn, retention)
+    }
+    pub fn open_in_memory(retention: Retention) -> Result<Self, DecisionStoreError> {
+        if retention.max_events == 0 || retention.max_age_seconds <= 0 {
+            return Err(DecisionStoreError::InvalidLimits);
+        }
+        Self::initialize(Connection::open_in_memory()?, retention)
+    }
+    fn initialize(conn: Connection, retention: Retention) -> Result<Self, DecisionStoreError> {
+        conn.busy_timeout(std::time::Duration::from_secs(2))?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS decision_events(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, schema_version INTEGER NOT NULL CHECK(schema_version=1), timestamp_micros INTEGER NOT NULL,
+              host_id TEXT NOT NULL, network_id TEXT NOT NULL, endpoint_id TEXT,
+              direction TEXT NOT NULL, protocol TEXT NOT NULL, verdict TEXT NOT NULL, reason TEXT NOT NULL,
+              policy_id TEXT NOT NULL, applied_revision INTEGER, enforcement_fingerprint TEXT, attribution TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS decision_events_time ON decision_events(timestamp_micros DESC,id DESC);
+            CREATE TABLE IF NOT EXISTS collector_health(singleton INTEGER PRIMARY KEY CHECK(singleton=1), received INTEGER NOT NULL, suppressed INTEGER NOT NULL, dropped INTEGER NOT NULL);
+            INSERT OR IGNORE INTO collector_health VALUES(1,0,0,0);")?;
+        trim(&conn, retention, now_micros())?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            retention,
+        })
+    }
+    pub fn record(&self, event: &PolicyDecisionEvent) -> Result<i64, DecisionStoreError> {
+        event.validate()?;
+        let conn = self.conn.lock().expect("decision store mutex poisoned");
+        let tx = conn.unchecked_transaction()?;
+        tx.execute("INSERT INTO decision_events(schema_version,timestamp_micros,host_id,network_id,endpoint_id,direction,protocol,verdict,reason,policy_id,applied_revision,enforcement_fingerprint,attribution) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![event.schema_version,event.timestamp_micros,event.host_id,event.network_id,event.endpoint_id,event.direction.as_str(),event.protocol.as_str(),event.verdict.as_str(),event.reason.as_str(),event.policy_id.as_str(),event.applied_revision,event.enforcement_fingerprint,event.attribution.as_str()])?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE collector_health SET received=received+1 WHERE singleton=1",
+            [],
+        )?;
+        trim(&tx, self.retention, now_micros())?;
+        tx.commit()?;
+        Ok(id)
+    }
+    pub fn page(
+        &self,
+        before_id: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<StoredDecision>, DecisionStoreError> {
+        if limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(DecisionStoreError::InvalidLimits);
+        }
+        let conn = self.conn.lock().expect("decision store mutex poisoned");
+        let mut statement = conn.prepare("SELECT id,schema_version,timestamp_micros,host_id,network_id,endpoint_id,direction,protocol,verdict,reason,policy_id,applied_revision,enforcement_fingerprint,attribution FROM decision_events WHERE (?1 IS NULL OR id<?1) ORDER BY id DESC LIMIT ?2")?;
+        let rows = statement.query_map(params![before_id, limit], |row| {
+            Ok(StoredDecision {
+                id: row.get(0)?,
+                schema_version: row.get(1)?,
+                timestamp_micros: row.get(2)?,
+                host_id: row.get(3)?,
+                network_id: row.get(4)?,
+                endpoint_id: row.get(5)?,
+                direction: parse_direction(row.get(6)?, 6)?,
+                protocol: parse_protocol(row.get(7)?, 7)?,
+                verdict: parse_verdict(row.get(8)?, 8)?,
+                reason: parse_reason(row.get(9)?, 9)?,
+                policy_id: PolicyId(row.get(10)?),
+                applied_revision: row.get(11)?,
+                enforcement_fingerprint: row.get(12)?,
+                attribution: parse_attribution(row.get(13)?, 13)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+    pub fn note_suppressed(&self, count: u64) -> Result<(), DecisionStoreError> {
+        self.add_health("suppressed", count)
+    }
+    pub fn note_dropped(&self, count: u64) -> Result<(), DecisionStoreError> {
+        self.add_health("dropped", count)
+    }
+    fn add_health(&self, column: &str, count: u64) -> Result<(), DecisionStoreError> {
+        let sql = match column {
+            "suppressed" => {
+                "UPDATE collector_health SET suppressed=suppressed+?1 WHERE singleton=1"
+            }
+            _ => "UPDATE collector_health SET dropped=dropped+?1 WHERE singleton=1",
+        };
+        self.conn
+            .lock()
+            .expect("decision store mutex poisoned")
+            .execute(sql, [count])?;
+        Ok(())
+    }
+    pub fn health(&self) -> Result<CollectorHealth, DecisionStoreError> {
+        let conn = self.conn.lock().expect("decision store mutex poisoned");
+        let (received, suppressed, dropped): (u64, u64, u64) = conn.query_row(
+            "SELECT received,suppressed,dropped FROM collector_health WHERE singleton=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )?;
+        let retained: u64 =
+            conn.query_row("SELECT COUNT(*) FROM decision_events", [], |r| r.get(0))?;
+        Ok(CollectorHealth {
+            received,
+            retained,
+            suppressed,
+            dropped,
+        })
+    }
+}
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct StoredDecision {
+    pub id: i64,
+    pub schema_version: u8,
+    pub timestamp_micros: i64,
+    pub host_id: String,
+    pub network_id: String,
+    pub endpoint_id: Option<String>,
+    pub direction: Direction,
+    pub protocol: Protocol,
+    pub verdict: Verdict,
+    pub reason: DecisionReason,
+    pub policy_id: PolicyId,
+    pub applied_revision: Option<u64>,
+    pub enforcement_fingerprint: Option<String>,
+    pub attribution: Attribution,
+}
+fn bad_enum(index: usize, value: String) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        index,
+        Type::Text,
+        Box::new(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unknown enum value {value:?}"),
+        )),
+    )
+}
+fn parse_direction(s: String, i: usize) -> rusqlite::Result<Direction> {
+    match s.as_str() {
+        "ingress" => Ok(Direction::Ingress),
+        "egress" => Ok(Direction::Egress),
+        "forward" => Ok(Direction::Forward),
+        _ => Err(bad_enum(i, s)),
+    }
+}
+fn parse_protocol(s: String, i: usize) -> rusqlite::Result<Protocol> {
+    match s.as_str() {
+        "tcp" => Ok(Protocol::Tcp),
+        "udp" => Ok(Protocol::Udp),
+        "icmp" => Ok(Protocol::Icmp),
+        "icmpv6" => Ok(Protocol::Icmpv6),
+        "other" => Ok(Protocol::Other),
+        _ => Err(bad_enum(i, s)),
+    }
+}
+fn parse_verdict(s: String, i: usize) -> rusqlite::Result<Verdict> {
+    match s.as_str() {
+        "allow" => Ok(Verdict::Allow),
+        "deny" => Ok(Verdict::Deny),
+        _ => Err(bad_enum(i, s)),
+    }
+}
+fn parse_reason(s: String, i: usize) -> rusqlite::Result<DecisionReason> {
+    match s.as_str() {
+        "policy" => Ok(DecisionReason::Policy),
+        "default_deny" => Ok(DecisionReason::DefaultDeny),
+        "anti_spoof" => Ok(DecisionReason::AntiSpoof),
+        "reply_denied" => Ok(DecisionReason::ReplyDenied),
+        _ => Err(bad_enum(i, s)),
+    }
+}
+fn parse_attribution(s: String, i: usize) -> rusqlite::Result<Attribution> {
+    match s.as_str() {
+        "known" => Ok(Attribution::Known),
+        "unknown" => Ok(Attribution::Unknown),
+        _ => Err(bad_enum(i, s)),
+    }
+}
+
+fn now_micros() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros()
+        .min(i64::MAX as u128) as i64
+}
+fn trim(conn: &Connection, retention: Retention, now: i64) -> Result<(), rusqlite::Error> {
+    let cutoff = now.saturating_sub(retention.max_age_seconds.saturating_mul(1_000_000));
+    conn.execute(
+        "DELETE FROM decision_events WHERE timestamp_micros<?1",
+        [cutoff],
+    )?;
+    conn.execute("DELETE FROM decision_events WHERE id NOT IN (SELECT id FROM decision_events ORDER BY id DESC LIMIT ?1)", [retention.max_events])?;
+    Ok(())
+}
+
+fn secure_database_path(path: &Path) -> Result<(), DecisionStoreError> {
+    if path.as_os_str().is_empty() {
+        return Err(DecisionStoreError::UnsafePath("empty path".into()));
+    }
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let sidecar = PathBuf::from(format!("{}{}", path.to_string_lossy(), suffix));
+        match fs::symlink_metadata(&sidecar) {
+            Ok(_) => {
+                return Err(DecisionStoreError::UnsafePath(format!(
+                    "unexpected sidecar {}",
+                    sidecar.display()
+                )));
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(DecisionStoreError::UnsafePath(error.to_string())),
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(DecisionStoreError::UnsafePath(
+                    "database must be a regular non-symlink file".into(),
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let euid = unsafe { libc::geteuid() };
+                if meta.uid() != euid || meta.mode() & 0o777 != 0o600 {
+                    return Err(DecisionStoreError::UnsafePath(
+                        "database must be owned by the service user with mode 0600".into(),
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            let mut options = OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options
+                .open(path)
+                .map_err(|e| DecisionStoreError::UnsafePath(e.to_string()))?;
+        }
+        Err(error) => return Err(DecisionStoreError::UnsafePath(error.to_string())),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn event(ts: i64) -> PolicyDecisionEvent {
+        PolicyDecisionEvent {
+            schema_version: 1,
+            timestamp_micros: ts,
+            host_id: "host-a".into(),
+            network_id: "net-a".into(),
+            endpoint_id: Some("ep-1".into()),
+            direction: Direction::Forward,
+            protocol: Protocol::Tcp,
+            verdict: Verdict::Allow,
+            reason: DecisionReason::Policy,
+            policy_id: PolicyId::new("0123456789abcdef0123456789abcdef").unwrap(),
+            applied_revision: Some(4),
+            enforcement_fingerprint: Some("a".repeat(64)),
+            attribution: Attribution::Known,
+        }
+    }
+    #[test]
+    fn persists_pages_and_tracks_collector_health() {
+        let dir = std::env::temp_dir().join(format!("vnet-decision-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let s = DecisionStore::open(
+            &dir,
+            Retention {
+                max_events: 10,
+                max_age_seconds: 3600,
+            },
+        )
+        .unwrap();
+        let id = s.record(&event(now_micros())).unwrap();
+        s.note_suppressed(3).unwrap();
+        s.note_dropped(2).unwrap();
+        drop(s);
+        let s = DecisionStore::open(&dir, Retention::default()).unwrap();
+        let page = s.page(None, 10).unwrap();
+        assert_eq!(page[0].id, id);
+        assert_eq!(
+            page[0].policy_id.as_str(),
+            "0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            s.health().unwrap(),
+            CollectorHealth {
+                received: 1,
+                retained: 1,
+                suppressed: 3,
+                dropped: 2
+            }
+        );
+        let _ = std::fs::remove_file(dir);
+    }
+    #[test]
+    fn trims_by_count_and_age() {
+        let s = DecisionStore::open_in_memory(Retention {
+            max_events: 2,
+            max_age_seconds: 10,
+        })
+        .unwrap();
+        let base = now_micros();
+        for offset in [-20_000_000, -5_000_000, -1_000_000, 0] {
+            s.record(&event(base + offset)).unwrap();
+        }
+        let p = s.page(None, 10).unwrap();
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0].timestamp_micros, base);
+        assert_eq!(p[1].timestamp_micros, base - 1_000_000);
+        assert_eq!(s.health().unwrap().received, 4);
+    }
+    #[test]
+    fn rejects_ambiguous_and_nonopaque_identity() {
+        let s = DecisionStore::open_in_memory(Retention::default()).unwrap();
+        let mut e = event(1);
+        e.attribution = Attribution::Unknown;
+        assert!(s.record(&e).is_err());
+        assert!(PolicyId::new("policy:web").is_err());
+        assert!(s.page(None, MAX_PAGE_SIZE + 1).is_err());
+    }
+    #[test]
+    fn serialized_event_has_no_packet_tuple_fields() {
+        let value = serde_json::to_value(event(1)).unwrap();
+        for forbidden in [
+            "source_ip",
+            "destination_ip",
+            "source_port",
+            "destination_port",
+            "dns_name",
+            "payload",
+            "tuple",
+        ] {
+            assert!(value.get(forbidden).is_none());
+        }
+    }
+    #[test]
+    fn policy_ids_are_stable_and_network_scoped() {
+        let a = PolicyId::derive("network-a", "https").unwrap();
+        assert_eq!(a, PolicyId::derive("network-a", "https").unwrap());
+        assert_ne!(a, PolicyId::derive("network-b", "https").unwrap());
+        assert_eq!(a.as_str().len(), 32);
+    }
+    #[test]
+    fn unknown_stored_enums_fail_closed() {
+        let s = DecisionStore::open_in_memory(Retention::default()).unwrap();
+        s.record(&event(now_micros())).unwrap();
+        s.conn
+            .lock()
+            .unwrap()
+            .execute("UPDATE decision_events SET verdict='maybe'", [])
+            .unwrap();
+        assert!(s.page(None, 10).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn disk_store_uses_private_mode_and_rejects_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = std::env::temp_dir().join(format!("vnet-decision-secure-{}", std::process::id()));
+        let _ = std::fs::remove_file(&dir);
+        let store = DecisionStore::open(&dir, Retention::default()).unwrap();
+        drop(store);
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let alias = dir.with_extension("alias");
+        let _ = std::fs::remove_file(&alias);
+        symlink(&dir, &alias).unwrap();
+        assert!(DecisionStore::open(&alias, Retention::default()).is_err());
+        let _ = std::fs::remove_file(alias);
+        let _ = std::fs::remove_file(dir);
+    }
+}

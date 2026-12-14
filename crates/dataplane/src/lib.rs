@@ -1808,6 +1808,7 @@ mod linux {
         endpoints: &[Endpoint],
         action: &PolicyAction,
         state: &str,
+        capture: Option<&PolicyDecisionCapture>,
     ) -> Result<(), DataplaneError> {
         for policy in config
             .policies
@@ -1897,6 +1898,45 @@ mod linux {
             }
             if state == "new" {
                 selector = format!("ct state new {selector}");
+            }
+            if let Some(capture) = capture {
+                let decision_selector = if matches!(action, PolicyAction::Deny) {
+                    format!("ct state new {selector}")
+                } else {
+                    selector.clone()
+                };
+                let protocol = match policy.protocol {
+                    Protocol::Any => "any",
+                    Protocol::Tcp => "tcp",
+                    Protocol::Udp => "udp",
+                    Protocol::Icmp => "icmp",
+                };
+                let decision = if matches!(action, PolicyAction::Allow) {
+                    "allow"
+                } else {
+                    "deny"
+                };
+                let ports = policy
+                    .ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                rules.push(capture.log_rule(
+                    &decision_selector,
+                    &stable_policy_id(&format!(
+                        "local|{}|{}|{}|{}|{}|{}|{}|{}",
+                        config.network.name,
+                        policy.source,
+                        policy.destination,
+                        policy.source_endpoint_id.as_deref().unwrap_or("*"),
+                        policy.destination_endpoint_id.as_deref().unwrap_or("*"),
+                        protocol,
+                        ports,
+                        decision
+                    )),
+                    matches!(action, PolicyAction::Allow),
+                ));
             }
             rules.push(format!(
                 "add rule inet vnet forward {selector} counter {} comment {}",
@@ -1998,6 +2038,7 @@ mod linux {
         policy_endpoints: &[Endpoint],
         peers: &[vnet_core::PeeringNetworkSpec],
         action: &PolicyAction,
+        capture: Option<&PolicyDecisionCapture>,
     ) {
         for peer in peers {
             let belongs_to_pair = |policy: &vnet_core::PeeringPolicySpec| {
@@ -2168,6 +2209,43 @@ mod linux {
                     ));
                 }
                 let name = format!("peering:{}:{}", peer.network, policy.name);
+                let decision_selector = format!("ct state new {selector}");
+                if let Some(capture) = capture {
+                    let protocol = match policy.protocol {
+                        Protocol::Any => "any",
+                        Protocol::Tcp => "tcp",
+                        Protocol::Udp => "udp",
+                        Protocol::Icmp => "icmp",
+                    };
+                    let decision = if matches!(action, PolicyAction::Allow) {
+                        "allow"
+                    } else {
+                        "deny"
+                    };
+                    let ports = policy
+                        .ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let identity = format!(
+                        "peering|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+                        policy.source_network,
+                        policy.source_subnet,
+                        policy.destination_network,
+                        policy.destination_subnet,
+                        policy.source_endpoint_id.as_deref().unwrap_or("*"),
+                        policy.destination_endpoint_id.as_deref().unwrap_or("*"),
+                        protocol,
+                        ports,
+                        decision
+                    );
+                    rules.push(capture.log_rule(
+                        &decision_selector,
+                        &stable_policy_id(&identity),
+                        matches!(action, PolicyAction::Allow),
+                    ));
+                }
                 if matches!(action, PolicyAction::Deny) {
                     rules.push(format!(
                         "add rule inet vnet forward {selector} counter drop comment {}",
@@ -2268,6 +2346,54 @@ mod linux {
         gateway: Option<&gateway::GatewayPlan>,
         peers: &[vnet_core::PeeringNetworkSpec],
     ) -> Result<String, DataplaneError> {
+        firewall_script_with_decision_capture(
+            config,
+            endpoints,
+            policy_endpoints,
+            gateway,
+            peers,
+            None,
+        )
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct PolicyDecisionCapture {
+        group: u16,
+        generation: u64,
+    }
+
+    impl PolicyDecisionCapture {
+        fn log_rule(&self, selector: &str, policy_id: &str, allow: bool) -> String {
+            format!(
+                "add rule inet vnet forward {selector} log group {} prefix {} snaplen 0 queue-threshold 1",
+                self.group,
+                nft_quote(&format!(
+                    "v1:{}:{policy_id}:{}",
+                    self.generation,
+                    if allow { "allow" } else { "deny" }
+                ))
+            )
+        }
+    }
+
+    fn stable_policy_id(selector: &str) -> String {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(selector.as_bytes());
+        digest[..16]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join("")
+    }
+
+    fn firewall_script_with_decision_capture(
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
+        gateway: Option<&gateway::GatewayPlan>,
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<PolicyDecisionCapture>,
+    ) -> Result<String, DataplaneError> {
         // Rebuild the dedicated table in one nft transaction. Merely flushing
         // rules would preserve incorrect hooks and default policies after drift.
         // Clear any emergency guard in the same transaction that installs the
@@ -2319,12 +2445,35 @@ mod linux {
                 gateway::append_nft(&mut script, plan, endpoints, router_if);
             }
             let mut rules = Vec::new();
-            append_policy_rules(&mut rules, config, policy_endpoints, &action, state)?;
-            append_peering_policy_rules(&mut rules, config, policy_endpoints, peers, &action);
+            append_policy_rules(
+                &mut rules,
+                config,
+                policy_endpoints,
+                &action,
+                state,
+                capture.as_ref(),
+            )?;
+            append_peering_policy_rules(
+                &mut rules,
+                config,
+                policy_endpoints,
+                peers,
+                &action,
+                capture.as_ref(),
+            );
             for rule in rules {
                 script.push_str(&rule);
                 script.push('\n');
             }
+        }
+        if let Some(capture) = capture {
+            script.push_str(&capture.log_rule(
+                "ct state new",
+                "00000000000000000000000000000000",
+                false,
+            ));
+            script.push('\n');
+            script.push_str("add rule inet vnet forward ct state new counter drop comment \"vnet default deny\"\n");
         }
         Ok(script)
     }
@@ -3838,6 +3987,65 @@ exec "$@""#,
             let moved = firewall_script(&config, &[source, destination], None, &[]).unwrap();
             assert!(moved.contains("ip saddr 10.211.1.2 ip daddr 10.211.1.4 tcp dport { 443 }"));
             assert!(!moved.contains("ip saddr 10.211.1.2 ip daddr 10.211.1.3 tcp"));
+        }
+
+        #[test]
+        fn decision_capture_is_opt_in_and_uses_stable_opaque_tags() {
+            let (mut config, _) = fixture("decision-audit".into());
+            config.policies = vec![PolicySpec {
+                name: "human-readable-policy-name".into(),
+                source: "workload".into(),
+                destination: "workload".into(),
+                source_endpoint_id: None,
+                destination_endpoint_id: None,
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+                action: PolicyAction::Allow,
+            }];
+
+            let disabled = firewall_script(&config, &[], None, &[]).unwrap();
+            assert!(!disabled.contains(" log group "));
+            assert!(!disabled.contains("vnet default deny"));
+
+            let enabled = firewall_script_with_decision_capture(
+                &config,
+                &[],
+                &[],
+                None,
+                &[],
+                Some(PolicyDecisionCapture {
+                    group: 42,
+                    generation: 19,
+                }),
+            )
+            .unwrap();
+            assert!(enabled.contains("ct state new ip saddr 10.211.1.0/24 ip daddr 10.211.1.0/24 tcp dport { 443 } log group 42 prefix \"v1:19:"));
+            assert!(enabled.contains(" snaplen 0 queue-threshold 1"));
+            assert!(enabled.contains("ct state new log group 42 prefix \"v1:19:00000000000000000000000000000000:deny\" snaplen 0 queue-threshold 1"));
+            assert!(enabled.contains("ct state new counter drop comment \"vnet default deny\""));
+            assert!(!enabled.contains("human-readable-policy-name"));
+
+            config.policies[0].name = "renamed-policy".into();
+            let renamed = firewall_script_with_decision_capture(
+                &config,
+                &[],
+                &[],
+                None,
+                &[],
+                Some(PolicyDecisionCapture {
+                    group: 42,
+                    generation: 19,
+                }),
+            )
+            .unwrap();
+            let tag = |script: &str| {
+                script
+                    .lines()
+                    .find(|line| line.contains("log group 42") && line.contains(":allow\""))
+                    .unwrap()
+                    .to_owned()
+            };
+            assert_eq!(tag(&enabled), tag(&renamed));
         }
 
         #[test]
