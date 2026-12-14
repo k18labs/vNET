@@ -49,7 +49,11 @@ enum Command {
         dry_run: bool,
     },
     Doctor,
-    Status,
+    Status {
+        /// Include controller-side freshness and last reports for authorized remote agents.
+        #[arg(long)]
+        remote: bool,
+    },
     /// Show a read-only snapshot of stored network and reconciliation counts.
     Stats {
         /// Include live nftables policy counters for locally managed networks.
@@ -1637,7 +1641,7 @@ fn main() -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Command::Status => {
+        Command::Status { remote } => {
             let store = Store::open(&cli.db)?;
             for (name, revision, cfg) in store.networks()? {
                 let observed = store.reconciliation_status(&name)?;
@@ -1653,6 +1657,58 @@ fn main() -> Result<ExitCode> {
                         "{name}\tdesired={revision}\tobserved=0\tapplied=none\tstatus=pending\tcidr={}",
                         cfg.network.cidr
                     ),
+                }
+            }
+            if remote {
+                anyhow::ensure!(
+                    identity_db.is_file(),
+                    "remote status requires the controller identity database; pass its path with --identity-db"
+                );
+                let identities = IdentityStore::open(&identity_db)?;
+                let now = i64::try_from(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .context("system clock is before the Unix epoch")?
+                        .as_secs(),
+                )?;
+                println!("Remote agents:");
+                for (network, _, _) in store.networks()? {
+                    for peer in identities.authorized_peers(&network)? {
+                        let Some(status) = store.node_authority_status(&peer.identity, &network)?
+                        else {
+                            println!(
+                                "{network}/{}\tdesired=none\tpending=false\tfreshness=not_assigned\tstatus=none",
+                                peer.identity
+                            );
+                            continue;
+                        };
+                        let (freshness, report) = match status.last_report {
+                            Some((report, expires_at)) => (
+                                if (report.received_at..expires_at).contains(&now) {
+                                    "recent"
+                                } else {
+                                    "stale"
+                                },
+                                Some(report),
+                            ),
+                            None => ("never_reported", None),
+                        };
+                        match report {
+                            Some(report) => println!(
+                                "{network}/{}\tdesired={:?}\tpending={}\tfreshness={freshness}\tstatus={}\tapplied={:?}\tobserved={}",
+                                peer.identity,
+                                status.desired_revision,
+                                status.publication_pending,
+                                report.status,
+                                report.applied_revision,
+                                report.observed_revision
+                            ),
+                            None => println!(
+                                "{network}/{}\tdesired={:?}\tpending={}\tfreshness={freshness}\tstatus=none",
+                                peer.identity, status.desired_revision, status.publication_pending
+                            ),
+                        }
+                    }
                 }
             }
         }

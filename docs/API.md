@@ -229,6 +229,14 @@ Underlay endpoints are optional administrator-managed socket addresses stored wi
 
 ## Remote Linux agent
 
+`vnet status` shows local reconciliation state. Add `--remote` to include controller-side assignment publication state and the last report for each authorized agent:
+
+```sh
+vnet --db /var/lib/vnet/vnet.db --identity-db /var/lib/vnet/vnet.identity.db status --remote
+```
+
+Remote status is read from the controller's local databases, so it does not require an API token or contact agents directly. `freshness=recent` means the last report is still within its controller grant; `stale` means the grant expired, and `never_reported` means the node has no accepted status report. A node with no authority assignment is labeled `not_assigned`.
+
 Enable the agent routes on `vnetd` by pairing `--agent-controller-id` with `--agent-lease-seconds`; the listener must use the mutual-TLS options above. Use a stable controller ID and choose a lease duration from 1 to 86400 seconds. Enroll the node, issue its client certificate, then provision the SHA-256 fingerprint of the client certificate's DER leaf. For example:
 
 Agent routes allow 120 requests per certificate fingerprint per minute and retain at most 4,096 active rate-limit buckets. A fingerprint over its request limit receives `429 agent_rate_limited`; if the bucket table is full, another authenticated fingerprint receives `503 agent_rate_limiter_capacity` until an expired bucket is pruned.
