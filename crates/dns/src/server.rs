@@ -2,7 +2,7 @@
 
 use crate::{DnsError, Fqdn, Registry};
 use hickory_proto::{
-    op::{Message, MessageType, OpCode, ResponseCode},
+    op::{Edns, Message, MessageType, OpCode, ResponseCode},
     rr::{
         RData, Record, RecordType,
         rdata::{A, AAAA},
@@ -23,6 +23,8 @@ use tokio::{
 };
 
 const MAX_DATAGRAM: usize = 4096;
+// Keep IPv6 UDP DNS replies below the common 1280-byte minimum MTU after IP/UDP headers.
+const MAX_UDP_RESPONSE: usize = 1232;
 const MAX_TCP_MESSAGE: usize = 4096;
 const MAX_TCP_CONNECTIONS: usize = 64;
 const MAX_TCP_QUERIES_PER_CONNECTION: usize = 100;
@@ -128,7 +130,9 @@ async fn run(
                 // Hickory owns packet decoding. Invalid input is ignored and cannot unwind the task.
                 let Ok(request) = Message::from_vec(&buffer[..length]) else { continue };
                 let response = build_response(&request, &registry, &network);
-                let Some(bytes) = encode_bounded_response(response) else { continue };
+                let Some(bytes) = encode_udp_response(response, udp_response_limit(&request)) else {
+                    continue;
+                };
                 let _ = socket.send_to(&bytes, peer).await;
             }
             accepted = tcp.accept(), if tcp_connections.len() < MAX_TCP_CONNECTIONS => {
@@ -202,11 +206,48 @@ fn encode_bounded_response(response: Message) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_TCP_MESSAGE).then_some(bytes)
 }
 
+fn udp_response_limit(request: &Message) -> usize {
+    request
+        .edns
+        .as_ref()
+        .map(|edns| usize::from(edns.max_payload()).clamp(512, MAX_UDP_RESPONSE))
+        .unwrap_or(512)
+}
+
+fn encode_udp_response(mut response: Message, limit: usize) -> Option<Vec<u8>> {
+    let limit = limit.clamp(512, MAX_UDP_RESPONSE);
+    let mut bytes = response.to_vec().ok()?;
+    if bytes.len() <= limit {
+        return Some(bytes);
+    }
+
+    // Remove trailing answers until the complete DNS message, including OPT, fits.
+    // Keep the question and response OPT so clients can retry over TCP when TC is set.
+    while !response.answers.is_empty() {
+        response.answers.pop();
+        response.metadata.truncation = true;
+        bytes = response.to_vec().ok()?;
+        if bytes.len() <= limit {
+            return Some(bytes);
+        }
+    }
+
+    response.metadata.truncation = true;
+    bytes = response.to_vec().ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
 fn build_response(request: &Message, registry: &RwLock<Registry>, network: &str) -> Message {
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata.authoritative = true;
     response.metadata.recursion_desired = request.metadata.recursion_desired;
     response.metadata.recursion_available = false;
+    if request.edns.is_some() {
+        // Echo EDNS support, but advertise only the payload size this server will send.
+        let mut edns = Edns::new();
+        edns.set_max_payload(MAX_UDP_RESPONSE as u16);
+        response.set_edns(edns);
+    }
 
     if request.metadata.message_type != MessageType::Query
         || request.metadata.op_code != OpCode::Query
