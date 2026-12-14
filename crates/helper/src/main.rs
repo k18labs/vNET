@@ -870,7 +870,10 @@ mod linux {
                 return Ok((
                     Receipt {
                         revision: state.revision(),
-                        status: ReconcileStatus::Removed,
+                        // The network remains present; a revoked local overlay
+                        // membership is an applied reconciliation of that state.
+                        // Preserve the manual CLI receipt contract.
+                        status: ReconcileStatus::Applied,
                         vm_endpoint: None,
                     },
                     true,
