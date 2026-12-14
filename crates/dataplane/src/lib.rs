@@ -1897,7 +1897,7 @@ mod linux {
                 },
                 nft_quote(&format!("policy:{}", policy.name))
             ));
-            if matches!(action, PolicyAction::Deny) && proto_ct.is_some() {
+            if matches!(action, PolicyAction::Deny) {
                 // An explicit deny must also revoke server-to-client packets
                 // from an already established flow. Those packets use the
                 // connection's original tuple and would otherwise match a
@@ -2163,20 +2163,21 @@ mod linux {
                         "add rule inet vnet forward {selector} counter drop comment {}",
                         nft_quote(&name)
                     ));
+                    let mut reply = format!(
+                        "ct state established ct direction reply ct original {family} saddr {} ct original {family} daddr {}",
+                        source_match, destination_match
+                    );
                     if let Some(protocol) = protocol_ct {
-                        let mut reply = format!(
-                            "ct state established ct direction reply ct original {family} saddr {} ct original {family} daddr {} ct original protocol {protocol}",
-                            source_match, destination_match
-                        );
-                        if let Some(proto) = protocol_match {
-                            reply.push_str(&format!(" {proto}"));
-                        }
-                        append_policy_ports(&mut reply, "sport", &policy.ports);
-                        rules.push(format!(
-                            "add rule inet vnet forward {reply} counter drop comment {}",
-                            nft_quote(&format!("{name}:reply-deny"))
-                        ));
+                        reply.push_str(&format!(" ct original protocol {protocol}"));
                     }
+                    if let Some(proto) = protocol_match {
+                        reply.push_str(&format!(" {proto}"));
+                    }
+                    append_policy_ports(&mut reply, "sport", &policy.ports);
+                    rules.push(format!(
+                        "add rule inet vnet forward {reply} counter drop comment {}",
+                        nft_quote(&format!("{name}:reply-deny"))
+                    ));
                     continue;
                 }
                 rules.push(format!(
@@ -3781,6 +3782,7 @@ exec "$@""#,
             assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 ct original protocol tcp tcp sport { 443 }"));
             assert!(!script.contains("ct original proto-dst"));
             assert!(script.contains("counter drop comment \"policy:blocked\""));
+            assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 counter drop comment \"policy:blocked:reply-deny\""));
             assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 ct original protocol tcp tcp sport { 443 } counter drop comment \"policy:blocked-web:reply-deny\""), "{script}");
         }
 
@@ -3977,6 +3979,15 @@ exec "$@""#,
             assert!(!script.contains(
                 "tcp dport { 5432 } counter accept comment \"peering:green:frontend-to-database\""
             ));
+            let mut any_deny = peer.clone();
+            let mut deny_any = peer.policies[0].clone();
+            deny_any.name = "deny-any-reply".into();
+            deny_any.protocol = Protocol::Any;
+            deny_any.ports.clear();
+            deny_any.action = PolicyAction::Deny;
+            any_deny.policies.push(deny_any);
+            let script = firewall_script(&local, &[], None, &[any_deny]).unwrap();
+            assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.0.1.0/24 ct original ip daddr 10.2.1.0/24 counter drop comment \"peering:green:deny-any-reply:reply-deny\""));
 
             let mut selected_policy = peer.policies[0].clone();
             selected_policy.source_endpoint_id = Some("0123456789abcdef0123456789abcdef".into());
