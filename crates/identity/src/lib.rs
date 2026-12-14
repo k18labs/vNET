@@ -1337,6 +1337,43 @@ mod tests {
             "the active credential and the newest inactive history are retained"
         );
         assert!(store.agent_credential(&fingerprint(1)).unwrap().is_none());
+
+        store.revoke_agent_credential("blue", "node-a").unwrap();
+        let rows_after_credential_revocation: i64 = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_credentials WHERE network='blue' AND identity='node-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows_after_credential_revocation,
+            MAX_INACTIVE_CREDENTIALS_PER_MEMBERSHIP as i64
+        );
+        assert!(store.agent_credential(&current).unwrap().is_none());
+
+        let replacement = fingerprint(101);
+        store
+            .provision_agent_credential("blue", "node-a", &replacement)
+            .unwrap();
+        store.revoke("node-a").unwrap();
+        let rows_after_identity_revocation: i64 = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_credentials WHERE network='blue' AND identity='node-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows_after_identity_revocation,
+            MAX_INACTIVE_CREDENTIALS_PER_MEMBERSHIP as i64
+        );
     }
 
     #[test]
