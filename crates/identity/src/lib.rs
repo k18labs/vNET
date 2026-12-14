@@ -19,12 +19,26 @@ use std::{
 use thiserror::Error;
 use vnet_overlay::{OverlayConfig, OverlayContext, PeerConfig, PrivateKey, PublicKey};
 
+/// Maximum size in bytes of the main identity SQLite database.
+pub const MAX_IDENTITY_DATABASE_BYTES: u64 = 536_870_912;
+
 #[derive(Debug, Error)]
 pub enum IdentityError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Sql(#[from] rusqlite::Error),
+    Sql(rusqlite::Error),
+    #[error(
+        "identity database storage exhausted (possible causes include the configured main database limit of {limit_bytes} bytes or exhausted filesystem capacity)"
+    )]
+    StorageExhausted { limit_bytes: u64 },
+    #[error(
+        "identity database size of {current_bytes} bytes exceeds the configured limit of {limit_bytes} bytes"
+    )]
+    DatabaseLimitExceeded {
+        current_bytes: u64,
+        limit_bytes: u64,
+    },
     #[error("cryptographic randomness is unavailable")]
     Random(#[from] rand::Error),
     #[error("identity, key, and token values must be non-empty safe ASCII")]
@@ -64,6 +78,18 @@ pub enum IdentityError {
     AgentCredentialMismatch,
     #[error("invalid stored identity data: {0}")]
     Stored(String),
+}
+
+impl From<rusqlite::Error> for IdentityError {
+    fn from(error: rusqlite::Error) -> Self {
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+            Self::StorageExhausted {
+                limit_bytes: MAX_IDENTITY_DATABASE_BYTES,
+            }
+        } else {
+            Self::Sql(error)
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -141,7 +167,15 @@ impl IdentityStore {
         Self::from_connection(Connection::open_in_memory()?)
     }
 
-    fn from_connection(mut conn: Connection) -> Result<Self, IdentityError> {
+    fn from_connection(conn: Connection) -> Result<Self, IdentityError> {
+        Self::from_connection_with_limit(conn, MAX_IDENTITY_DATABASE_BYTES)
+    }
+
+    fn from_connection_with_limit(
+        mut conn: Connection,
+        limit_bytes: u64,
+    ) -> Result<Self, IdentityError> {
+        enforce_database_limit(&conn, limit_bytes)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         migrate(&mut conn)?;
@@ -700,6 +734,51 @@ impl IdentityStore {
 const SCHEMA_VERSION: i64 = 4;
 pub const LEGACY_NETWORK_SCOPE: &str = "__legacy__";
 
+fn enforce_database_limit(conn: &Connection, limit_bytes: u64) -> Result<(), IdentityError> {
+    let main = Some("main");
+    let page_size: i64 = conn.pragma_query_value(main, "page_size", |row| row.get(0))?;
+    let page_size = u64::try_from(page_size)
+        .map_err(|_| IdentityError::Stored("invalid SQLite page size".into()))?;
+    let max_pages = limit_bytes
+        .checked_div(page_size)
+        .and_then(|pages| i64::try_from(pages).ok())
+        .ok_or_else(|| IdentityError::Stored("invalid SQLite page limit".into()))?;
+    let check_page_count = || -> Result<(), IdentityError> {
+        let page_count: i64 = conn.pragma_query_value(main, "page_count", |row| row.get(0))?;
+        if page_count > max_pages {
+            let current_bytes = u64::try_from(page_count)
+                .ok()
+                .and_then(|pages| pages.checked_mul(page_size))
+                .ok_or_else(|| IdentityError::Stored("invalid SQLite database size".into()))?;
+            return Err(IdentityError::DatabaseLimitExceeded {
+                current_bytes,
+                limit_bytes,
+            });
+        }
+        Ok(())
+    };
+
+    check_page_count()?;
+    if max_pages == 0 {
+        return Err(IdentityError::Stored(
+            "identity database limit must allow at least one SQLite page".into(),
+        ));
+    }
+
+    conn.pragma_update(main, "max_page_count", max_pages)?;
+    let effective_max_pages: i64 =
+        conn.pragma_query_value(main, "max_page_count", |row| row.get(0))?;
+    // SQLite can clamp the limit to the current size if another connection
+    // grew the database after the first check.
+    check_page_count()?;
+    if effective_max_pages != max_pages {
+        return Err(IdentityError::Stored(
+            "SQLite did not apply the configured identity database page limit".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -1066,6 +1145,152 @@ fn secure_sidecars(_: &Path) -> Result<(), std::io::Error> {
 mod tests {
     use super::*;
     use rand::RngCore;
+
+    struct StorageTestDatabase(std::path::PathBuf);
+
+    impl StorageTestDatabase {
+        fn new(label: &str) -> Self {
+            Self(std::env::temp_dir().join(format!(
+                "vnet-identity-{label}-{}-{}.sqlite",
+                std::process::id(),
+                OsRng.next_u64()
+            )))
+        }
+    }
+
+    impl Drop for StorageTestDatabase {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn sqlite_page_pragma(conn: &Connection, name: &str) -> u64 {
+        let value: i64 = conn
+            .pragma_query_value(Some("main"), name, |row| row.get(0))
+            .unwrap();
+        u64::try_from(value).unwrap()
+    }
+
+    #[test]
+    fn storage_ceiling_rounds_down_using_the_database_page_size() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "page_size", 1024).unwrap();
+        let store = IdentityStore::from_connection_with_limit(conn, 65_535).unwrap();
+        let conn = store.0.lock().unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "page_size"), 1024);
+        assert_eq!(sqlite_page_pragma(&conn, "max_page_count"), 63);
+    }
+
+    #[test]
+    fn storage_ceiling_is_applied_to_public_in_memory_stores() {
+        let store = IdentityStore::in_memory().unwrap();
+        let conn = store.0.lock().unwrap();
+        assert_eq!(
+            sqlite_page_pragma(&conn, "max_page_count"),
+            536_870_912 / sqlite_page_pragma(&conn, "page_size")
+        );
+    }
+
+    #[test]
+    fn storage_ceiling_rolls_back_a_failed_enrollment_issue() {
+        let store = IdentityStore::in_memory().unwrap();
+        let prefixes = [prefix("10.0.0.0/24")];
+        let committed = store
+            .issue_enrollment("blue", "node-a", &prefixes, 100)
+            .unwrap();
+        let conn = Arc::try_unwrap(store.0).unwrap().into_inner().unwrap();
+        // Fail after the enrollment has pruned an old token and inserted a new one.
+        conn.execute_batch(
+            "CREATE TABLE storage_fill(payload BLOB);
+             CREATE TRIGGER fill_on_enrollment AFTER INSERT ON enrollment_prefixes BEGIN
+                 INSERT INTO storage_fill VALUES (zeroblob(65536));
+             END;",
+        )
+        .unwrap();
+        let limit_bytes =
+            sqlite_page_pragma(&conn, "page_count") * sqlite_page_pragma(&conn, "page_size");
+        let store = IdentityStore::from_connection_with_limit(conn, limit_bytes).unwrap();
+        let Err(error) = store.issue_enrollment_at("blue", "node-b", &prefixes, 100, 200) else {
+            panic!("enrollment grew past the configured storage ceiling");
+        };
+        assert!(matches!(error, IdentityError::StorageExhausted { .. }));
+        let message = error.to_string();
+        assert!(message.contains("possible causes include the configured main database limit"));
+        assert!(message.contains("or exhausted filesystem capacity"));
+        assert_eq!(store.enrollment_network(&committed.secret).unwrap(), "blue");
+        let conn = store.0.lock().unwrap();
+        let pending: i64 = conn
+            .query_row("SELECT COUNT(*) FROM enrollment_tokens", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(pending, 1);
+    }
+
+    #[test]
+    fn storage_ceiling_is_reapplied_when_reopening_an_identity_database() {
+        let path = StorageTestDatabase::new("reopen");
+        let conn = Connection::open(&path.0).unwrap();
+        conn.pragma_update(None, "page_size", 1024).unwrap();
+        drop(IdentityStore::from_connection_with_limit(conn, 65_535).unwrap());
+
+        let store = IdentityStore::open(&path.0).unwrap();
+        let conn = store.0.lock().unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "page_size"), 1024);
+        assert_eq!(sqlite_page_pragma(&conn, "max_page_count"), 524_288);
+    }
+
+    #[test]
+    fn storage_ceiling_rejects_an_oversized_identity_database_before_wal_or_migrations() {
+        let path = StorageTestDatabase::new("oversized");
+        let conn = Connection::open(&path.0).unwrap();
+        conn.pragma_update(None, "page_size", 1024).unwrap();
+        conn.execute_batch("CREATE TABLE storage_fill(payload TEXT); INSERT INTO storage_fill VALUES ('committed');")
+            .unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "page_count"), 2);
+        drop(conn);
+        let original = std::fs::read(&path.0).unwrap();
+
+        let result =
+            IdentityStore::from_connection_with_limit(Connection::open(&path.0).unwrap(), 2047);
+        assert!(matches!(
+            result,
+            Err(IdentityError::DatabaseLimitExceeded {
+                current_bytes: 2048,
+                limit_bytes: 2047,
+            })
+        ));
+        assert_eq!(std::fs::read(&path.0).unwrap(), original);
+    }
+
+    #[test]
+    fn storage_ceiling_is_applied_when_opening_a_restored_identity_database() {
+        let backup_path = StorageTestDatabase::new("backup");
+        let restored_path = StorageTestDatabase::new("restored");
+        let source = Connection::open_in_memory().unwrap();
+        source.pragma_update(None, "page_size", 1024).unwrap();
+        let store = IdentityStore::from_connection(source).unwrap();
+        let committed = store
+            .issue_enrollment("blue", "node-a", &[prefix("10.0.0.0/24")], 100)
+            .unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .backup("main", &backup_path.0, rusqlite::backup::NO_PROGRESS)
+            .unwrap();
+        let mut restored = Connection::open(&restored_path.0).unwrap();
+        restored
+            .restore("main", &backup_path.0, rusqlite::backup::NO_PROGRESS)
+            .unwrap();
+        drop(restored);
+
+        let store = IdentityStore::open(&restored_path.0).unwrap();
+        assert_eq!(store.enrollment_network(&committed.secret).unwrap(), "blue");
+        let conn = store.0.lock().unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "page_size"), 1024);
+        assert_eq!(sqlite_page_pragma(&conn, "max_page_count"), 524_288);
+    }
 
     const KEY_A: &str = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
     const KEY_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
