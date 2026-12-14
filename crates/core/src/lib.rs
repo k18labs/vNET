@@ -34,6 +34,16 @@ pub fn dataplane_hash(parts: &[&str]) -> u64 {
 
 /// Number of distinct /31 point-to-point links in the router's 169.254.0.0/16.
 pub const IPV4_TRANSIT_SLOTS: u16 = 32_768;
+/// Maximum configured subnets in one network. Pairwise overlap validation is quadratic.
+pub const MAX_SUBNETS_PER_NETWORK: usize = 256;
+/// Maximum same-network policy rules in one network configuration.
+pub const MAX_POLICIES_PER_NETWORK: usize = 1_024;
+/// Maximum directly peered policy rules in one network configuration.
+pub const MAX_PEERING_POLICIES_PER_NETWORK: usize = 1_024;
+/// Maximum combined ingress and egress rules in one network configuration.
+pub const MAX_GATEWAY_RULES_PER_NETWORK: usize = 1_024;
+/// Maximum port selectors in a single policy or egress rule.
+pub const MAX_PORTS_PER_RULE: usize = 1_024;
 /// Stable router-local DNS targets for clients without per-endpoint DNS data
 /// in their attachment protocol (currently Docker's remote network driver).
 pub const DOCKER_DNS_IPV4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 53);
@@ -45,6 +55,11 @@ pub fn ipv4_transit_slot(endpoint_id: &str) -> u16 {
 
 #[derive(Debug, Error)]
 pub enum ValidationError {
+    #[error("resource `{resource}` exceeds the configured limit of {limit}")]
+    ResourceLimitExceeded {
+        resource: &'static str,
+        limit: usize,
+    },
     #[error(
         "invalid name `{0}`: use 1-63 lowercase letters, digits, or hyphens; start and end with a letter or digit"
     )]
@@ -317,6 +332,7 @@ pub fn validate_name(name: &str) -> Result<(), ValidationError> {
 }
 
 pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
+    validate_config_resource_limits(config)?;
     validate_name(&config.network.name)?;
     if config.network.default_policy != "deny" {
         return Err(ValidationError::InvalidName(
@@ -490,6 +506,65 @@ pub fn validate_config(config: &NetworkConfig) -> Result<(), ValidationError> {
             return Err(ValidationError::InvalidPort(policy.name.clone()));
         }
     }
+    Ok(())
+}
+
+fn validate_config_resource_limits(config: &NetworkConfig) -> Result<(), ValidationError> {
+    for (resource, count, limit) in [
+        (
+            "subnets_per_network",
+            config.subnets.len(),
+            MAX_SUBNETS_PER_NETWORK,
+        ),
+        (
+            "policies_per_network",
+            config.policies.len(),
+            MAX_POLICIES_PER_NETWORK,
+        ),
+        (
+            "peering_policies_per_network",
+            config.peering_policies.len(),
+            MAX_PEERING_POLICIES_PER_NETWORK,
+        ),
+    ] {
+        if count > limit {
+            return Err(ValidationError::ResourceLimitExceeded { resource, limit });
+        }
+    }
+
+    if let Some(gateway) = &config.gateway {
+        let count = gateway.ingress.len().saturating_add(gateway.egress.len());
+        if count > MAX_GATEWAY_RULES_PER_NETWORK {
+            return Err(ValidationError::ResourceLimitExceeded {
+                resource: "gateway_rules_per_network",
+                limit: MAX_GATEWAY_RULES_PER_NETWORK,
+            });
+        }
+        for rule in &gateway.egress {
+            if rule.ports.len() > MAX_PORTS_PER_RULE {
+                return Err(ValidationError::ResourceLimitExceeded {
+                    resource: "ports_per_rule",
+                    limit: MAX_PORTS_PER_RULE,
+                });
+            }
+        }
+    }
+
+    if config
+        .policies
+        .iter()
+        .any(|policy| policy.ports.len() > MAX_PORTS_PER_RULE)
+        || config
+            .peering_policies
+            .iter()
+            .any(|policy| policy.ports.len() > MAX_PORTS_PER_RULE)
+    {
+        return Err(ValidationError::ResourceLimitExceeded {
+            resource: "ports_per_rule",
+            limit: MAX_PORTS_PER_RULE,
+        });
+    }
+
     Ok(())
 }
 
@@ -740,6 +815,173 @@ mod tests {
             },
         ];
         config
+    }
+
+    #[test]
+    fn network_configuration_limits_accept_the_boundary_and_reject_the_first_excess() {
+        fn assert_limit_error(config: &NetworkConfig, resource: &str, limit: usize) {
+            match validate_config(config) {
+                Err(ValidationError::ResourceLimitExceeded {
+                    resource: actual_resource,
+                    limit: actual_limit,
+                }) => {
+                    assert_eq!(actual_resource, resource);
+                    assert_eq!(actual_limit, limit);
+                }
+                result => panic!("expected resource limit error, got {result:?}"),
+            }
+        }
+
+        fn subnets(count: usize) -> Vec<SubnetSpec> {
+            (0..count)
+                .map(|index| SubnetSpec {
+                    name: if index == 0 {
+                        "frontend".into()
+                    } else {
+                        format!("subnet-{index}")
+                    },
+                    cidr: format!("10.{}.{}.0/24", 1 + index / 256, index % 256)
+                        .parse()
+                        .unwrap(),
+                })
+                .collect()
+        }
+
+        fn policy(name: String) -> PolicySpec {
+            PolicySpec {
+                name,
+                source: "frontend".into(),
+                destination: "frontend".into(),
+                source_endpoint_id: None,
+                destination_endpoint_id: None,
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+                action: PolicyAction::Allow,
+            }
+        }
+
+        fn peering_policy(name: String) -> PeeringPolicySpec {
+            PeeringPolicySpec {
+                name,
+                source_network: "production".into(),
+                source_subnet: "frontend".into(),
+                source_endpoint_id: None,
+                destination_network: "analytics".into(),
+                destination_subnet: "other".into(),
+                destination_endpoint_id: None,
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+                action: PolicyAction::Allow,
+            }
+        }
+
+        fn ingress(port: usize) -> IngressRuleSpec {
+            IngressRuleSpec {
+                endpoint: "frontend".into(),
+                external_address: "192.0.2.42".parse().unwrap(),
+                protocol: Protocol::Tcp,
+                external_port: port as u16,
+                target_port: 8080,
+            }
+        }
+
+        fn configured() -> NetworkConfig {
+            let mut config = config();
+            config.network.cidr = "10.0.0.0/8".parse().unwrap();
+            config.subnets = subnets(MAX_SUBNETS_PER_NETWORK);
+            config
+        }
+
+        let mut config = configured();
+        assert!(validate_config(&config).is_ok());
+        config.subnets = subnets(MAX_SUBNETS_PER_NETWORK + 1);
+        assert_limit_error(&config, "subnets_per_network", MAX_SUBNETS_PER_NETWORK);
+
+        let mut config = configured();
+        config.policies = (0..MAX_POLICIES_PER_NETWORK)
+            .map(|index| policy(format!("policy-{index}")))
+            .collect();
+        assert!(validate_config(&config).is_ok());
+        config
+            .policies
+            .push(policy(format!("policy-{}", MAX_POLICIES_PER_NETWORK)));
+        assert_limit_error(&config, "policies_per_network", MAX_POLICIES_PER_NETWORK);
+
+        let mut config = configured();
+        config.peering_policies = (0..MAX_PEERING_POLICIES_PER_NETWORK)
+            .map(|index| peering_policy(format!("peer-{index}")))
+            .collect();
+        assert!(validate_config(&config).is_ok());
+        config.peering_policies.push(peering_policy(format!(
+            "peer-{}",
+            MAX_PEERING_POLICIES_PER_NETWORK
+        )));
+        assert_limit_error(
+            &config,
+            "peering_policies_per_network",
+            MAX_PEERING_POLICIES_PER_NETWORK,
+        );
+
+        let mut config = configured();
+        config.gateway = Some(GatewaySpec {
+            enabled: true,
+            node_identity: Some("node-a".into()),
+            nat: true,
+            uplink_interface: Some("eth0".into()),
+            egress: vec![],
+            ingress: (1..=MAX_GATEWAY_RULES_PER_NETWORK).map(ingress).collect(),
+        });
+        assert!(validate_config(&config).is_ok());
+        config
+            .gateway
+            .as_mut()
+            .unwrap()
+            .egress
+            .push(EgressRuleSpec {
+                name: "egress-one".into(),
+                source: "frontend".into(),
+                destination: "0.0.0.0/0".parse().unwrap(),
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+            });
+        assert_limit_error(
+            &config,
+            "gateway_rules_per_network",
+            MAX_GATEWAY_RULES_PER_NETWORK,
+        );
+
+        let mut config = configured();
+        let mut ports: Vec<u16> = (1..=MAX_PORTS_PER_RULE as u16).collect();
+        config.policies = vec![policy("ports".into())];
+        config.policies[0].ports.clone_from(&ports);
+        assert!(validate_config(&config).is_ok());
+        ports.push(MAX_PORTS_PER_RULE as u16 + 1);
+        config.policies[0].ports = ports;
+        assert_limit_error(&config, "ports_per_rule", MAX_PORTS_PER_RULE);
+
+        let excessive_ports: Vec<u16> = (1..=MAX_PORTS_PER_RULE as u16 + 1).collect();
+        let mut config = configured();
+        let mut peer = peering_policy("peer-ports".into());
+        peer.ports.clone_from(&excessive_ports);
+        config.peering_policies = vec![peer];
+        assert_limit_error(&config, "ports_per_rule", MAX_PORTS_PER_RULE);
+
+        let mut config = configured();
+        config.gateway = Some(GatewaySpec {
+            enabled: true,
+            node_identity: None,
+            nat: true,
+            uplink_interface: Some("eth0".into()),
+            ingress: vec![],
+            egress: vec![EgressRuleSpec {
+                name: "egress-ports".into(),
+                source: "frontend".into(),
+                destination: "0.0.0.0/0".parse().unwrap(),
+                protocol: Protocol::Tcp,
+                ports: excessive_ports,
+            }],
+        });
+        assert_limit_error(&config, "ports_per_rule", MAX_PORTS_PER_RULE);
     }
 
     #[test]

@@ -2095,10 +2095,14 @@ impl axum::response::IntoResponse for ApiError {
             | StoreError::Exhausted(_)
             | StoreError::TransitSlotsExhausted(_)
             | StoreError::EndpointLimitExceeded { .. }
+            | StoreError::NetworkLimitExceeded { .. }
             | StoreError::DeletionPending(_)
             | StoreError::NetworkInUse(_)
             | StoreError::PeerPrefixOverlap
             | StoreError::SelfPeering => StatusCode::CONFLICT,
+            StoreError::Validation(vnet_core::ValidationError::ResourceLimitExceeded {
+                ..
+            }) => StatusCode::UNPROCESSABLE_ENTITY,
             StoreError::Validation(_) => StatusCode::BAD_REQUEST,
             StoreError::InvalidEndpointAssignment => StatusCode::BAD_REQUEST,
             StoreError::PreconditionRequired(_) => PRECONDITION_REQUIRED,
@@ -2107,6 +2111,12 @@ impl axum::response::IntoResponse for ApiError {
         };
         let code = if matches!(error, StoreError::EndpointLimitExceeded { .. }) {
             "endpoint_limit_exceeded"
+        } else if matches!(
+            error,
+            StoreError::NetworkLimitExceeded { .. }
+                | StoreError::Validation(vnet_core::ValidationError::ResourceLimitExceeded { .. })
+        ) {
+            "resource_limit_exceeded"
         } else if status == PRECONDITION_REQUIRED {
             "precondition_required"
         } else {
@@ -3011,6 +3021,44 @@ mod tests {
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(body["error"]["code"], "endpoint_limit_exceeded");
+    }
+
+    #[tokio::test]
+    async fn resource_limits_use_stable_conflict_and_unprocessable_errors() {
+        let network_response = ApiError::Store(StoreError::NetworkLimitExceeded {
+            limit: vnet_controller::MAX_NETWORKS,
+        })
+        .into_response();
+        assert_eq!(network_response.status(), StatusCode::CONFLICT);
+        let network_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(network_response.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(network_body["error"]["code"], "resource_limit_exceeded");
+        assert!(
+            network_body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1024")
+        );
+
+        let config_response = ApiError::Store(StoreError::Validation(
+            vnet_core::ValidationError::ResourceLimitExceeded {
+                resource: "policies_per_network",
+                limit: vnet_core::MAX_POLICIES_PER_NETWORK,
+            },
+        ))
+        .into_response();
+        assert_eq!(config_response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let config_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(config_response.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(config_body["error"]["code"], "resource_limit_exceeded");
+        assert!(
+            config_body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("policies_per_network")
+        );
     }
 
     #[test]

@@ -33,6 +33,8 @@ pub enum StoreError {
     TransitSlotsExhausted(String),
     #[error("network `{network}` has reached the endpoint limit of {limit}")]
     EndpointLimitExceeded { network: String, limit: usize },
+    #[error("controller has reached the active network limit of {limit}")]
+    NetworkLimitExceeded { limit: usize },
     #[error("subnet `{0}` has no free addresses")]
     Exhausted(String),
     #[error("endpoint `{0}` is pending dataplane deletion")]
@@ -135,6 +137,8 @@ struct VmEndpointIdentity {
 
 /// Maximum active or pending-cleanup endpoint records in one network.
 pub const MAX_ENDPOINTS_PER_NETWORK: usize = 1024;
+/// Maximum active networks stored by one controller.
+pub const MAX_NETWORKS: usize = 1024;
 
 /// Exact workload and endpoint incarnations needed for helper restart recovery.
 /// The record survives endpoint deletion until the helper clears the invocation.
@@ -881,6 +885,14 @@ impl Store {
                 expected,
                 current: 0,
             });
+        }
+        if old.is_none() {
+            let count: i64 = tx.query_row("SELECT COUNT(*) FROM networks", [], |row| row.get(0))?;
+            if count >= MAX_NETWORKS as i64 {
+                return Err(StoreError::NetworkLimitExceeded {
+                    limit: MAX_NETWORKS,
+                });
+            }
         }
         if old.is_some() {
             let prior = prior_config.as_ref().expect("existing network has config");
@@ -5154,6 +5166,35 @@ mod tests {
         config.network.cidr = cidr.parse().unwrap();
         config.subnets[0].cidr = subnet.parse().unwrap();
         config
+    }
+
+    #[test]
+    fn network_limit_rejects_new_network_atomically_but_allows_replacement_at_limit() {
+        let store = Store::in_memory().unwrap();
+        for index in 0..MAX_NETWORKS {
+            let first = index / 256;
+            let second = index % 256;
+            let network = format!("10.{first}.{second}.0/24");
+            let subnet = format!("10.{first}.{second}.0/28");
+            store
+                .apply(&second_config(
+                    &format!("network-{index}"),
+                    &network,
+                    &subnet,
+                ))
+                .unwrap();
+        }
+
+        let rejected = second_config("network-over", "10.4.0.0/24", "10.4.0.0/28");
+        assert!(store.apply(&rejected).is_err());
+        assert!(matches!(
+            store.get_network("network-over"),
+            Err(StoreError::NotFound(_))
+        ));
+        assert_eq!(store.networks().unwrap().len(), MAX_NETWORKS);
+
+        let replacement = second_config("network-0", "10.0.0.0/24", "10.0.0.0/28");
+        assert_eq!(store.apply(&replacement).unwrap().revision, 2);
     }
 
     #[test]
