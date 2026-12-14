@@ -14,12 +14,22 @@ server_pid=""
 other_server_pid=""
 probe_server_pid=""
 overlap_server_pid=""
+stream_server_pid=""
+stream_client_pid=""
 overlap_network=""
 
 cleanup() {
   if [[ -n "$overlap_server_pid" ]]; then
     kill "$overlap_server_pid" 2>/dev/null || true
     wait "$overlap_server_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$stream_client_pid" ]]; then
+    kill "$stream_client_pid" 2>/dev/null || true
+    wait "$stream_client_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$stream_server_pid" ]]; then
+    kill "$stream_server_pid" 2>/dev/null || true
+    wait "$stream_server_pid" 2>/dev/null || true
   fi
   if [[ -n "$server_pid" ]]; then
     kill "$server_pid" 2>/dev/null || true
@@ -62,6 +72,14 @@ source = "front"
 destination = "back"
 protocol = "tcp"
 ports = [18080]
+action = "allow"
+
+[[policies]]
+name = "front-to-back-stream"
+source = "front"
+destination = "back"
+protocol = "tcp"
+ports = [18083]
 action = "allow"
 EOF
 
@@ -275,6 +293,28 @@ fi
 ip -n "$client_ns" addr del 10.250.1.200/32 dev eth0
 
 # An explicit deny must override an allow with the same match.
+ip netns exec "$server_ns" python3 -u tests/integration/policy_flow_probe.py server \
+  10.250.2.2 18083 "$tmp/stream-listening" "$tmp/stream-release" >/dev/null 2>&1 &
+stream_server_pid=$!
+for _ in $(seq 1 30); do
+  [[ -e "$tmp/stream-listening" ]] && break
+  sleep 0.1
+done
+if [[ ! -e "$tmp/stream-listening" ]]; then
+  echo "established-flow probe server did not start" >&2
+  exit 1
+fi
+ip netns exec "$client_ns" python3 -u tests/integration/policy_flow_probe.py client \
+  10.250.2.2 18083 "$tmp/stream-client-ready" "$tmp/stream-received" "$tmp/stream-release" >/dev/null 2>&1 &
+stream_client_pid=$!
+for _ in $(seq 1 30); do
+  [[ -e "$tmp/stream-client-ready" ]] && break
+  sleep 0.1
+done
+if [[ ! -e "$tmp/stream-client-ready" ]]; then
+  echo "established-flow probe did not become active" >&2
+  exit 1
+fi
 cat >>"$tmp/allow.toml" <<EOF
 
 [[policies]]
@@ -284,8 +324,25 @@ destination = "back"
 protocol = "tcp"
 ports = [18080]
 action = "deny"
+
+[[policies]]
+name = "deny-front-to-back-stream"
+source = "front"
+destination = "back"
+protocol = "tcp"
+ports = [18083]
+action = "deny"
 EOF
 "$bin" --db "$db" apply "$tmp/allow.toml" >/dev/null
+touch "$tmp/stream-release"
+wait "$stream_client_pid"
+stream_client_pid=""
+if [[ -e "$tmp/stream-received" ]]; then
+  echo "explicit deny allowed reply data on an already established TCP flow" >&2
+  exit 1
+fi
+wait "$stream_server_pid" || true
+stream_server_pid=""
 if ip netns exec "$client_ns" curl -fsS --max-time 2 http://10.250.2.2:18080/ >/dev/null 2>&1; then
   echo "explicit deny did not override allow" >&2
   exit 1
@@ -334,6 +391,14 @@ source = "front"
 destination = "back"
 protocol = "tcp"
 ports = [18081]
+action = "allow"
+
+[[policies]]
+name = "front-to-back-stream-v6"
+source = "front"
+destination = "back"
+protocol = "tcp"
+ports = [18083]
 action = "allow"
 EOF
 "$bin" --db "$db" apply "$tmp/ipv6.toml" >/dev/null
@@ -405,6 +470,29 @@ if ip netns exec "$client6_ns" curl -g --interface fd00:250:1::200 -fsS --max-ti
 fi
 ip -n "$client6_ns" addr del fd00:250:1::200/128 dev eth0
 
+ip netns exec "$server6_ns" python3 -u tests/integration/policy_flow_probe.py server \
+  fd00:250:2::1 18083 "$tmp/stream-listening-v6" "$tmp/stream-release-v6" >/dev/null 2>&1 &
+stream_server_pid=$!
+for _ in $(seq 1 30); do
+  [[ -e "$tmp/stream-listening-v6" ]] && break
+  sleep 0.1
+done
+if [[ ! -e "$tmp/stream-listening-v6" ]]; then
+  echo "IPv6 established-flow probe server did not start" >&2
+  exit 1
+fi
+ip netns exec "$client6_ns" python3 -u tests/integration/policy_flow_probe.py client \
+  fd00:250:2::1 18083 "$tmp/stream-client-ready-v6" "$tmp/stream-received-v6" \
+  "$tmp/stream-release-v6" >/dev/null 2>&1 &
+stream_client_pid=$!
+for _ in $(seq 1 30); do
+  [[ -e "$tmp/stream-client-ready-v6" ]] && break
+  sleep 0.1
+done
+if [[ ! -e "$tmp/stream-client-ready-v6" ]]; then
+  echo "IPv6 established-flow probe did not become active" >&2
+  exit 1
+fi
 cat >>"$tmp/ipv6.toml" <<EOF
 
 [[policies]]
@@ -414,8 +502,25 @@ destination = "back"
 protocol = "tcp"
 ports = [18081]
 action = "deny"
+
+[[policies]]
+name = "deny-front-to-back-stream-v6"
+source = "front"
+destination = "back"
+protocol = "tcp"
+ports = [18083]
+action = "deny"
 EOF
 "$bin" --db "$db" apply "$tmp/ipv6.toml" >/dev/null
+touch "$tmp/stream-release-v6"
+wait "$stream_client_pid"
+stream_client_pid=""
+if [[ -e "$tmp/stream-received-v6" ]]; then
+  echo "explicit IPv6 deny allowed reply data on an already established TCP flow" >&2
+  exit 1
+fi
+wait "$stream_server_pid" || true
+stream_server_pid=""
 if ip netns exec "$client6_ns" curl -gfsS --max-time 2 'http://[fd00:250:2::1]:18081/' >/dev/null 2>&1; then
   echo "explicit IPv6 deny did not override allow" >&2
   exit 1
@@ -426,4 +531,4 @@ wait "$server_pid" 2>/dev/null || true
 server_pid=""
 "$bin" --db "$db" network delete "$network6" >/dev/null
 
-echo "local namespace integration passed (IPv4/IPv6 TCP and ICMP allow, overlapping-network isolation, IPv4/IPv6 anti-spoofing, deny precedence, no default egress, process and signal cleanup)"
+echo "local namespace integration passed (IPv4/IPv6 TCP and ICMP allow, overlapping-network isolation, IPv4/IPv6 anti-spoofing, deny precedence and established-flow revocation, no default egress, process and signal cleanup)"

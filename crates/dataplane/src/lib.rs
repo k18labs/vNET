@@ -1897,6 +1897,27 @@ mod linux {
                 },
                 nft_quote(&format!("policy:{}", policy.name))
             ));
+            if matches!(action, PolicyAction::Deny) && proto_ct.is_some() {
+                // An explicit deny must also revoke server-to-client packets
+                // from an already established flow. Those packets use the
+                // connection's original tuple and would otherwise match a
+                // still-present allow policy's reply rule below.
+                let mut reply = format!(
+                    "ct state established ct direction reply ct original {fam} saddr {} ct original {fam} daddr {}",
+                    source_match, destination_match
+                );
+                if let Some(proto_ct) = proto_ct {
+                    reply.push_str(&format!(" ct original protocol {proto_ct}"));
+                }
+                if let Some(proto_match) = proto_match {
+                    reply.push_str(&format!(" {proto_match}"));
+                }
+                append_policy_ports(&mut reply, "sport", &policy.ports);
+                rules.push(format!(
+                    "add rule inet vnet forward {reply} counter drop comment {}",
+                    nft_quote(&format!("policy:{}:reply-deny", policy.name))
+                ));
+            }
             if matches!(action, PolicyAction::Allow) {
                 // Ports are enforced on new flows. Established and related
                 // conntrack entries retain that decision. Match ports on the
@@ -3723,6 +3744,16 @@ exec "$@""#,
                     ports: vec![],
                     action: PolicyAction::Deny,
                 },
+                PolicySpec {
+                    name: "blocked-web".into(),
+                    source: "workload".into(),
+                    destination: "workload".into(),
+                    source_endpoint_id: None,
+                    destination_endpoint_id: None,
+                    protocol: Protocol::Tcp,
+                    ports: vec![443],
+                    action: PolicyAction::Deny,
+                },
             ];
             let script = firewall_script(&config, &[], None, &[]).unwrap();
             assert!(script.contains("counter accept comment \"policy:web\""));
@@ -3736,6 +3767,7 @@ exec "$@""#,
             assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 ct original protocol tcp tcp sport { 443 }"));
             assert!(!script.contains("ct original proto-dst"));
             assert!(script.contains("counter drop comment \"policy:blocked\""));
+            assert!(script.contains("ct state established ct direction reply ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 ct original protocol tcp tcp sport { 443 } counter drop comment \"policy:blocked-web:reply-deny\""), "{script}");
         }
 
         #[test]
