@@ -92,6 +92,9 @@ pub trait Dataplane: Send + Sync {
     fn decision_capture_namespace_identity(&self) -> Result<(u64, u64), String> {
         Err("decision capture requires Linux networking support".into())
     }
+    fn decision_capture_rules_ready(&self, _group: u16, _generation: u64) -> Result<bool, String> {
+        Err("decision capture requires Linux networking support".into())
+    }
     fn start_decision_collector(
         &self,
         _store: DecisionStore,
@@ -201,6 +204,10 @@ impl Dataplane for vnet_dataplane::NetworkWriter<'_> {
     }
     fn decision_capture_namespace_identity(&self) -> Result<(u64, u64), String> {
         self.decision_capture_namespace_identity()
+            .map_err(|error| error.to_string())
+    }
+    fn decision_capture_rules_ready(&self, group: u16, generation: u64) -> Result<bool, String> {
+        self.decision_capture_rules_ready(group, generation)
             .map_err(|error| error.to_string())
     }
     fn start_decision_collector(
@@ -430,7 +437,7 @@ impl<D: Dataplane> Agent<D> {
                 if self.enforcement_fingerprints.lock().expect("agent enforcement mutex poisoned").get(&network)
                     .zip(writer.enforcement_fingerprint(&state.config).ok().as_ref())
                     .is_some_and(|(previous, current)| previous == current))
-            && self.decision_capture_collector_ready(writer, &network)
+            && self.decision_capture_collector_ready(writer, &network, revision)
         {
             return self.acknowledge(&desired);
         }
@@ -613,18 +620,31 @@ impl<D: Dataplane> Agent<D> {
         Ok(())
     }
 
-    fn decision_capture_collector_ready(&self, writer: &dyn Dataplane, network: &str) -> bool {
-        if self.decision_audit.is_none() {
+    fn decision_capture_collector_ready(
+        &self,
+        writer: &dyn Dataplane,
+        network: &str,
+        revision: i64,
+    ) -> bool {
+        let Some(audit) = &self.decision_audit else {
             return true;
-        }
+        };
+        let Ok(generation) = u64::try_from(revision) else {
+            return false;
+        };
         let Ok(identity) = writer.decision_capture_namespace_identity() else {
             return false;
         };
-        self.decision_collectors
+        let collector_ready = self
+            .decision_collectors
             .lock()
             .expect("decision collector map mutex poisoned")
             .get(network)
-            .is_some_and(|active| active.identity == identity && active.collector.is_running())
+            .is_some_and(|active| active.identity == identity && active.collector.is_running());
+        collector_ready
+            && writer
+                .decision_capture_rules_ready(audit.group, generation)
+                .unwrap_or(false)
     }
 
     fn stop_decision_collector(&self, network: &str) {
@@ -761,6 +781,8 @@ mod tests {
         calls: Mutex<Vec<String>>,
         seen_endpoints: Mutex<Vec<Vec<String>>>,
         decision_captures: Mutex<Vec<(u16, u64)>>,
+        installed_decision_capture: Mutex<Option<(u16, u64)>>,
+        collector_starts: Mutex<usize>,
         decision_contexts: std::sync::Arc<Mutex<Vec<(u64, String)>>>,
         namespace_identity: Mutex<(u64, u64)>,
         before_lock: Option<std::sync::Arc<std::sync::Barrier>>,
@@ -836,6 +858,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((group, generation));
+            *self.installed_decision_capture.lock().unwrap() = Some((group, generation));
             self.reconcile_with_removals(config, endpoints, removed)
         }
 
@@ -847,11 +870,20 @@ mod tests {
             Ok(*self.namespace_identity.lock().unwrap())
         }
 
+        fn decision_capture_rules_ready(
+            &self,
+            group: u16,
+            generation: u64,
+        ) -> Result<bool, String> {
+            Ok(*self.installed_decision_capture.lock().unwrap() == Some((group, generation)))
+        }
+
         fn start_decision_collector(
             &self,
             _store: DecisionStore,
             config: CollectorConfig,
         ) -> Result<Box<dyn DecisionCollectorHandle>, String> {
+            *self.collector_starts.lock().unwrap() += 1;
             self.decision_contexts
                 .lock()
                 .unwrap()
@@ -1083,6 +1115,41 @@ mod tests {
                 .unwrap()
                 .get("production")
                 .is_some_and(|collector| collector.identity == (2, 2))
+        );
+    }
+
+    #[test]
+    fn decision_audit_repairs_helper_replaced_capture_rules_on_same_revision() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let dataplane = FakeDataplane::default();
+        let agent = Agent::with_dataplane_and_decision_audit(
+            store,
+            dataplane,
+            Duration::from_secs(1),
+            Some(DecisionAuditConfig {
+                store: DecisionStore::open_in_memory(Default::default()).unwrap(),
+                group: 7,
+                host_id: "test-host".into(),
+            }),
+        )
+        .unwrap();
+
+        agent.reconcile_once().unwrap();
+        agent.reconcile_once().unwrap();
+        assert_eq!(agent.dataplane().decision_captures.lock().unwrap().len(), 1);
+        assert_eq!(*agent.dataplane().collector_starts.lock().unwrap(), 1);
+
+        // Model a helper endpoint operation replacing the forward chain while
+        // leaving desired state and the enforcement fingerprint unchanged.
+        *agent.dataplane().installed_decision_capture.lock().unwrap() = None;
+        agent.reconcile_once().unwrap();
+
+        assert_eq!(agent.dataplane().decision_captures.lock().unwrap().len(), 2);
+        assert_eq!(*agent.dataplane().collector_starts.lock().unwrap(), 1);
+        assert_eq!(
+            *agent.dataplane().installed_decision_capture.lock().unwrap(),
+            Some((7, 1))
         );
     }
 

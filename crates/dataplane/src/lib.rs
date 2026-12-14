@@ -189,6 +189,26 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    /// Confirm that the router still has decision-capture rules for the
+    /// expected collector group and applied generation. Helper-driven policy
+    /// updates can atomically replace these observational rules without
+    /// changing the enforcement fingerprint.
+    pub fn decision_capture_rules_ready(
+        &self,
+        group: u16,
+        generation: u64,
+    ) -> Result<bool, DataplaneError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::decision_capture_rules_ready(self.network, group, generation)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (group, generation);
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     pub fn reconcile(
         &self,
         config: &NetworkConfig,
@@ -1368,6 +1388,42 @@ mod linux {
             ],
         )?;
         parse_policy_counters(&output.stdout)
+    }
+
+    pub(super) fn decision_capture_rules_ready(
+        network: &str,
+        group: u16,
+        generation: u64,
+    ) -> Result<bool, DataplaneError> {
+        let router = router_namespace_name(network);
+        let output = checked(
+            "ip",
+            &[
+                "netns", "exec", &router, "nft", "-s", "list", "chain", "inet", "vnet", "forward",
+            ],
+        )?;
+        Ok(decision_capture_rules_match(
+            &output.stdout,
+            group,
+            generation,
+        ))
+    }
+
+    fn decision_capture_rules_match(rules: &[u8], group: u16, generation: u64) -> bool {
+        let expected_group = format!(" log group {group} ");
+        let expected_generation = format!("prefix \"v1:{generation}:");
+        let capture_rules = rules
+            .split(|byte| *byte == b'\n')
+            .filter(|line| {
+                line.windows(b" log group ".len())
+                    .any(|part| part == b" log group ")
+            })
+            .collect::<Vec<_>>();
+        !capture_rules.is_empty()
+            && capture_rules.iter().all(|line| {
+                let line = String::from_utf8_lossy(line);
+                line.contains(&expected_group) && line.contains(&expected_generation)
+            })
     }
 
     pub(super) fn enforcement_fingerprint(
@@ -3984,6 +4040,22 @@ exec "$@""#,
                 ),
                 policy_fingerprint(b"1\n1\n", policy_without_capture)
             );
+        }
+
+        #[test]
+        fn decision_capture_health_requires_expected_group_and_generation() {
+            let installed = b"chain forward {\n rule log group 7 prefix \"v1:3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:allow\" snaplen 0 queue-threshold 1\n rule log group 7 prefix \"v1:3:00000000000000000000000000000000:deny\" snaplen 0 queue-threshold 1\n}\n";
+            assert!(decision_capture_rules_match(installed, 7, 3));
+            assert!(!decision_capture_rules_match(installed, 8, 3));
+            assert!(!decision_capture_rules_match(installed, 7, 4));
+            assert!(!decision_capture_rules_match(
+                b"chain forward { rule accept }\n",
+                7,
+                3
+            ));
+
+            let mixed_generation = b"chain forward {\n rule log group 7 prefix \"v1:3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:allow\" snaplen 0 queue-threshold 1\n rule log group 7 prefix \"v1:2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:deny\" snaplen 0 queue-threshold 1\n}\n";
+            assert!(!decision_capture_rules_match(mixed_generation, 7, 3));
         }
 
         #[test]

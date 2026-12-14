@@ -140,6 +140,7 @@ fixture_label_key=org.k18labs.vnet.acceptance
 fixture_label_value="${tmp##*/}"
 fixture_label="$fixture_label_key=$fixture_label_value"
 db="$tmp/vnet.db"
+decision_audit_db="$tmp/decisions.db"
 config="$tmp/network.toml"
 helper_pid=
 agent_pid=
@@ -306,7 +307,8 @@ start_helper() {
 if $run_agent; then
   # Continuous DNS belongs to the local agent so helper downtime does not
   # depend on a new Docker attachment to rebuild the private registry.
-  "$agent_bin" --db "$db" --interval-ms 500 >"$tmp/agent.log" 2>&1 &
+  "$agent_bin" --db "$db" --interval-ms 500 --decision-audit-db "$decision_audit_db" \
+    --decision-audit-group 11 >"$tmp/agent.log" 2>&1 &
   agent_pid=$!
   for _ in $(seq 1 60); do
     if ip netns exec "$router" ss -H -lntp 'sport = :53' | grep -F "pid=$agent_pid," >/dev/null; then
@@ -320,6 +322,34 @@ if $run_agent; then
     exit 1
   fi
 fi
+
+wait_for_capture_rules() {
+  if ! $run_agent; then
+    return
+  fi
+  local generation rules
+  generation=$(python3 - "$db" "$vnet_network" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    row = db.execute("SELECT revision FROM networks WHERE name=?", (sys.argv[2],)).fetchone()
+assert row is not None
+print(row[0])
+PY
+)
+  for _ in $(seq 1 60); do
+    rules=$(ip netns exec "$router" nft -s list chain inet vnet forward 2>/dev/null || true)
+    if grep -Fq "log group 11 prefix \"v1:${generation}:" <<<"$rules"; then
+      return
+    fi
+    kill -0 "$agent_pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  cat "$tmp/agent.log" >&2
+  echo "agent did not restore decision-capture rules for helper-applied generation $generation" >&2
+  printf '%s\n' "$rules" >&2
+  return 1
+}
+
 start_helper
 
 network_id=$("${docker_command[@]}" network create \
@@ -339,7 +369,9 @@ server_id=$("${docker_command[@]}" run -d --name "$server" "${container_options[
   httpd -f -p 8081 -h /www &
   exec httpd -f -p 8080 -h /www
 ')
+wait_for_capture_rules
 client_id=$("${docker_command[@]}" run -d --name "$client" "${container_options[@]}" busybox:1.37 sleep infinity)
+wait_for_capture_rules
 
 endpoint_id="$("${docker_command[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.EndpointID}}{{end}}' "$server")"
 server_ip="$("${docker_command[@]}" inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")"
@@ -444,6 +476,30 @@ probe_traffic() {
       exit 1
     fi
   ' sh "$dns_name" "$dns_server" "$server_ip"
+
+  if $run_agent; then
+    python3 - "$cli_bin" "$db" "$decision_audit_db" "$vnet_network" <<'PY'
+import json, sqlite3, subprocess, sys, time
+vnet, database, audit_database, network = sys.argv[1:]
+with sqlite3.connect(database) as db:
+    generation = db.execute("SELECT revision FROM networks WHERE name=?", (network,)).fetchone()[0]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    output = subprocess.check_output([
+        vnet, "--db", database, "--decision-audit-db", audit_database,
+        "decision-audit", "events", "--limit", "100",
+    ], text=True)
+    events = json.loads(output)["events"]
+    if any(event["network_id"] == network
+           and event["applied_revision"] == generation
+           and event["verdict"].lower() in ("allow", "deny")
+           for event in events):
+        break
+    time.sleep(.1)
+else:
+    raise AssertionError(f"no post-helper policy decision was stored at generation {generation}")
+PY
+  fi
 }
 
 snapshot >"$tmp/before.json"
@@ -473,6 +529,7 @@ if [[ "$restart_acceptance" == 1 ]]; then
   snapshot >"$tmp/after-docker.json"
   diff -u "$tmp/before.json" "$tmp/after-docker.json"
   probe_traffic
+  wait_for_capture_rules
   echo "Docker Engine restart preserved running containers, endpoint and IPAM state, DNS, and policy"
 fi
 

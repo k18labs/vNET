@@ -855,6 +855,13 @@ mod linux {
                 .identity_store
                 .as_ref()
                 .ok_or(ProtocolError::OverlayNotConfigured)?;
+            reject_manual_unenrolled_overlay(
+                &self.store,
+                identity_store,
+                network,
+                &profile.identity,
+                retire_stale_key,
+            )?;
             let writer =
                 vnet_dataplane::NetworkWriter::acquire(network).map_err(map_writer_error)?;
             let _publication = self
@@ -1125,6 +1132,32 @@ mod linux {
             };
             send(stream, response(request.request_id, result))
         }
+    }
+
+    fn reject_manual_unenrolled_overlay(
+        store: &Store,
+        identity_store: &IdentityStore,
+        network: &str,
+        identity: &str,
+        retire_stale_key: bool,
+    ) -> Result<(), ProtocolError> {
+        if retire_stale_key {
+            return Ok(());
+        }
+        let desired = store
+            .desired_state(network)
+            .map_err(|_| ProtocolError::Internal)?;
+        if matches!(desired, Some(DesiredState::Present(_)))
+            && !identity_store
+                .membership_exists(network, identity)
+                .map_err(|_| ProtocolError::Internal)?
+        {
+            // Manual reconciliation cannot retire an interface for a profile
+            // with no enrolled membership. Reject before acquiring or probing
+            // privileged dataplane state so the result is deterministic.
+            return Err(ProtocolError::InvalidDesiredState);
+        }
+        Ok(())
     }
 
     fn valid_network(network: &str) -> bool {
@@ -1625,6 +1658,27 @@ automatic_reconcile = true
             let store = Store::in_memory().unwrap();
             store.apply(&network_config(&network)).unwrap();
             let identity_store = IdentityStore::in_memory().unwrap();
+            assert_eq!(
+                reject_manual_unenrolled_overlay(
+                    &store,
+                    &identity_store,
+                    &network,
+                    "not-enrolled",
+                    false,
+                )
+                .unwrap_err(),
+                ProtocolError::InvalidDesiredState
+            );
+            assert_eq!(
+                reject_manual_unenrolled_overlay(
+                    &store,
+                    &identity_store,
+                    &network,
+                    "not-enrolled",
+                    true,
+                ),
+                Ok(())
+            );
             let key_path = std::env::temp_dir()
                 .join(format!("vnet-helper-unenrolled-key-{}", std::process::id()));
             fs::write(&key_path, "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\n").unwrap();
