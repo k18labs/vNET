@@ -1,6 +1,6 @@
 # Remote Agent Reconcile Stress Acceptance Design
 
-**Status:** Implemented and verified by the Linux two-agent fixture and hosted CI  
+**Status:** Implemented and verified by the Linux two-agent fixture and hosted CI
 **Date:** 2026-12-12
 
 ## Intent
