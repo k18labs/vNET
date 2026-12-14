@@ -760,7 +760,115 @@ else:
     raise SystemExit(f"expected startup and drift-repair audit rows, found {count}")
 PY
 
-phase="revoke the local overlay membership and retire its owned link"
+phase="rotate the active local overlay key and retire the stale owned link"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+rotated_overlay_key="$tmp/overlay-rotated.key"
+printf '%s\n' 'BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=' >"$rotated_overlay_key"
+chown root:root "$rotated_overlay_key"
+chmod 600 "$rotated_overlay_key"
+old_overlay_public_key="$(wg pubkey <"$overlay_key")"
+rotated_overlay_public_key="$(wg pubkey <"$rotated_overlay_key")"
+# Mirror rotate_membership_key's durable state transition: bind the new key,
+# then switch the active membership while retaining the historical key binding.
+python3 - "$identity_db" "$network" "$old_overlay_public_key" "$rotated_overlay_public_key" <<'PY'
+import sqlite3, sys
+path, network, old_key, new_key = sys.argv[1:]
+identity = "watcher-node"
+with sqlite3.connect(path) as db:
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute(
+        "INSERT INTO key_bindings(tunnel_key,network,identity) VALUES(?,?,?)",
+        (new_key, network, identity),
+    )
+    changed = db.execute(
+        "UPDATE memberships SET tunnel_key=? WHERE network=? AND identity=? AND tunnel_key=?",
+        (new_key, network, identity, old_key),
+    ).rowcount
+assert changed == 1, f"expected one old membership key binding, changed {changed}"
+PY
+for suffix in -wal -shm; do
+  sidecar="$identity_db$suffix"
+  if [[ -e "$sidecar" ]]; then
+    chown "$operator_user:$operator_group" "$sidecar"
+    chmod 600 "$sidecar"
+  fi
+done
+start_helper
+for _ in $(seq 1 100); do
+  if ! ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+if ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
+  echo "automatic watcher did not retire the interface using the rotated-out key" >&2
+  exit 1
+fi
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys, time
+path, network = sys.argv[1:]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count >= 3:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit(f"expected audited old-key retirement, found {count} applied rows")
+PY
+
+phase="restart with the rotated local overlay private key"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+cat >"$overlay_config" <<EOF
+[[overlays]]
+network = "$network"
+identity = "watcher-node"
+private_key_file = "$rotated_overlay_key"
+addresses = ["10.249.0.1/32"]
+listen_port = 51999
+automatic_reconcile = true
+EOF
+chown root:root "$overlay_config"
+chmod 644 "$overlay_config"
+start_helper
+for _ in $(seq 1 100); do
+  if ip netns exec "$router_ns" wg show vnet-wg0 public-key 2>/dev/null | grep -Fxq "$rotated_overlay_public_key"; then
+    break
+  fi
+  sleep 0.1
+done
+ip netns exec "$router_ns" wg show vnet-wg0 public-key | grep -Fx "$rotated_overlay_public_key" >/dev/null || {
+  echo "automatic watcher did not install the rotated local overlay key" >&2
+  exit 1
+}
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys, time
+path, network = sys.argv[1:]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count >= 4:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit(f"expected rotated-key installation audit, found {count} applied rows")
+PY
+
+phase="revoke the local overlay identity and retire its owned link"
 kill "$helper_pid"
 wait "$helper_pid" 2>/dev/null || true
 helper_pid=""
@@ -801,11 +909,11 @@ while time.monotonic() < deadline:
             "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
             (network,),
         ).fetchone()[0]
-    if count >= 3:
+    if count >= 5:
         break
     time.sleep(0.05)
 else:
-    raise SystemExit(f"expected one audited revocation retirement, found {count} applied rows")
+    raise SystemExit(f"expected one audited identity revocation retirement, found {count} applied rows")
 PY
 
 phase="restart revoked overlay without duplicating its retirement audit"
@@ -827,7 +935,7 @@ with sqlite3.connect(path) as db:
         "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
         (network,),
     ).fetchone()[0]
-assert count == 3, f"revoked no-op restart should not add an audit, found {count} rows"
+assert count == 5, f"revoked no-op restart should not add an audit, found {count} rows"
 PY
 
 # Remove the router policy to simulate drift. A same-network apply must restore it.

@@ -345,10 +345,14 @@ mod linux {
 
         fn overlay_watch_once(&self, network: &str, request_id: &str) -> Result<(), ProtocolError> {
             let mut event_id = None;
-            let result = self.reconcile_overlay_with_change(network, &mut || {
-                event_id = Some(self.record_overlay_watch_start(request_id, network)?);
-                Ok(())
-            });
+            let result = self.reconcile_overlay_with_change(
+                network,
+                &mut || {
+                    event_id = Some(self.record_overlay_watch_start(request_id, network)?);
+                    Ok(())
+                },
+                true,
+            );
             match result {
                 Ok((_, false)) if event_id.is_none() => Ok(()),
                 Ok((receipt, true)) => {
@@ -779,7 +783,7 @@ mod linux {
         }
 
         fn reconcile_overlay(&self, network: &str) -> Result<Receipt, ProtocolError> {
-            self.reconcile_overlay_with_change(network, &mut || Ok(()))
+            self.reconcile_overlay_with_change(network, &mut || Ok(()), false)
                 .map(|(receipt, _)| receipt)
         }
 
@@ -812,6 +816,7 @@ mod linux {
             &self,
             network: &str,
             before_change: &mut impl FnMut() -> Result<(), ProtocolError>,
+            retire_stale_key: bool,
         ) -> Result<(Receipt, bool), ProtocolError> {
             use vnet_overlay::{
                 InterfaceName, LinuxBackend, NamespaceName, OverlayContext, SocketNamespace,
@@ -896,18 +901,28 @@ mod linux {
                 profile.addresses.iter().copied().collect(),
                 Some(profile.listen_port),
             );
-            if matches!(
-                desired,
-                Err(vnet_identity::OverlayBridgeError::LocalIdentityNotActive(_)
-                    | vnet_identity::OverlayBridgeError::LocalKeyMismatch)
+            let local_identity_inactive = matches!(
+                &desired,
+                Err(vnet_identity::OverlayBridgeError::LocalIdentityNotActive(_))
             ) && identity_store
                 .inactive_membership_key(network, &profile.identity, &public_key)
-                .map_err(|_| ProtocolError::Internal)?
-            {
+                .map_err(|_| ProtocolError::Internal)?;
+            let local_key_rotated = retire_stale_key
+                && matches!(
+                    &desired,
+                    Err(vnet_identity::OverlayBridgeError::LocalKeyMismatch)
+                );
+            if local_identity_inactive || local_key_rotated {
                 let mut backend = LinuxBackend::new();
                 let changed = backend
                     .member_present(&context)
                     .map_err(|_| ProtocolError::ReconcileFailed)?;
+                if local_key_rotated && !changed {
+                    // With no receipt-owned tunnel left to retire, a key
+                    // mismatch remains an invalid profile and must be visible
+                    // as a failed watcher attempt until the profile is updated.
+                    return Err(ProtocolError::InvalidDesiredState);
+                }
                 if changed {
                     before_change()?;
                 }
@@ -917,8 +932,8 @@ mod linux {
                 return Ok((
                     Receipt {
                         revision: state.revision(),
-                        // Revocation closes the overlay while the network is
-                        // still present, so the desired network revision applied.
+                        // Revocation or credential rotation closes only the
+                        // receipt-owned overlay while the network remains present.
                         status: ReconcileStatus::Applied,
                         vm_endpoint: None,
                     },
