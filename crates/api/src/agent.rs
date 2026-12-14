@@ -24,6 +24,7 @@ use vnet_identity::{AgentCredential, IdentityError, IdentityStore};
 
 const MAX_AGENT_REQUEST_BYTES: usize = 8 * 1024;
 const REQUEST_LIMIT_PER_MINUTE: u32 = 120;
+const RATE_LIMIT_MAX_BUCKETS: usize = 4096;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Identity set by the daemon after Rustls verifies the peer certificate.
@@ -128,15 +129,24 @@ struct RateBucket {
     used: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AgentRateLimitError {
+    Limited,
+    Capacity,
+}
+
 impl AgentRateLimiter {
     fn new() -> Self {
         Self(Arc::new(Mutex::new(HashMap::new())))
     }
 
-    fn check(&self, fingerprint: &str) -> bool {
+    fn check(&self, fingerprint: &str) -> Result<(), AgentRateLimitError> {
         let now = Instant::now();
         let mut buckets = self.0.lock().expect("agent rate limiter poisoned");
         buckets.retain(|_, bucket| now.saturating_duration_since(bucket.started) < RATE_WINDOW);
+        if !buckets.contains_key(fingerprint) && buckets.len() >= RATE_LIMIT_MAX_BUCKETS {
+            return Err(AgentRateLimitError::Capacity);
+        }
         let bucket = buckets.entry(fingerprint.to_owned()).or_insert(RateBucket {
             started: now,
             used: 0,
@@ -146,10 +156,10 @@ impl AgentRateLimiter {
             bucket.used = 0;
         }
         if bucket.used >= REQUEST_LIMIT_PER_MINUTE {
-            return false;
+            return Err(AgentRateLimitError::Limited);
         }
         bucket.used += 1;
-        true
+        Ok(())
     }
 }
 
@@ -188,8 +198,17 @@ async fn authenticate_and_limit(
     if let Err(response) = credential_from_lookup(state.identity.agent_credential(&fingerprint.0)) {
         return response;
     }
-    if !state.limiter.check(&fingerprint.0) {
-        return agent_error(StatusCode::TOO_MANY_REQUESTS, "agent_rate_limited");
+    match state.limiter.check(&fingerprint.0) {
+        Ok(()) => {}
+        Err(AgentRateLimitError::Limited) => {
+            return agent_error(StatusCode::TOO_MANY_REQUESTS, "agent_rate_limited");
+        }
+        Err(AgentRateLimitError::Capacity) => {
+            return agent_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "agent_rate_limiter_capacity",
+            );
+        }
     }
     next.run(request).await
 }

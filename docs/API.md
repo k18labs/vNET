@@ -18,7 +18,7 @@ cargo run -p vnet-cli --bin vnetd -- \
   --api-token-file "$HOME/.config/vnet/api.token"
 ```
 
-`vnetd` rejects a non-loopback listen address unless mutual TLS is configured. The token is never printed. Unix token files accessible by group or other users are rejected. On Windows, apply an ACL that grants access only to the daemon and its API clients.
+`vnetd` rejects a non-loopback listen address unless mutual TLS is configured. The token is never printed. On Unix, the API token must be a regular, non-symlink file owned by the `vnetd` user with no group or other permissions (normally mode `0600`). On Windows, apply an ACL that grants access only to the daemon and its API clients.
 
 The existing `--api-token-file` credential remains a full administrator. To give other API clients limited access, pass `--admin-credentials-file /etc/vnet/admin-credentials.toml` (or set `VNET_ADMIN_CREDENTIALS_FILE`). On Unix, this optional file must be a regular, non-symlink file owned by the `vnetd` user with mode `0600` or stricter. The daemon refuses it on non-Unix hosts because it cannot verify those ownership and mode rules there. The file is limited to 64 KiB and 64 credentials.
 
@@ -82,7 +82,7 @@ sudo -u vnet-operator env VNET_PUBLICATION_LOCK_GID=2001 \
 
 Install `vnet-helper.service` before using non-root `vnet run`. If the helper is missing or unavailable, only a root CLI may use the existing direct-launch fallback; non-root runs fail. The helper gives workloads the operator's UID, primary and supplementary groups, and clears Linux capabilities. Workloads still share the host filesystem and process view: use a separate account or stronger isolation for untrusted code.
 
-For a remote listener, provide all three TLS options. The server certificate chain must match its private key; `--client-ca` is the operator-managed CA that signs client certificates. Partial TLS configuration is rejected, and Unix server-key files must be regular files with no group or world permissions.
+For a remote listener, provide all three TLS options. The server certificate chain must match its private key; `--client-ca` is the operator-managed CA that signs client certificates. Partial TLS configuration is rejected. On Unix, the server private key must be a regular, non-symlink file owned by the `vnetd` user with no group or other permissions (normally mode `0600`).
 
 ```sh
 cargo run -p vnet-cli --bin vnetd -- \
@@ -230,6 +230,8 @@ Underlay endpoints are optional administrator-managed socket addresses stored wi
 ## Remote Linux agent
 
 Enable the agent routes on `vnetd` by pairing `--agent-controller-id` with `--agent-lease-seconds`; the listener must use the mutual-TLS options above. Use a stable controller ID and choose a lease duration from 1 to 86400 seconds. Enroll the node, issue its client certificate, then provision the SHA-256 fingerprint of the client certificate's DER leaf. For example:
+
+Agent routes allow 120 requests per certificate fingerprint per minute and retain at most 4,096 active rate-limit buckets. A fingerprint over its request limit receives `429 agent_rate_limited`; if the bucket table is full, another authenticated fingerprint receives `503 agent_rate_limiter_capacity` until an expired bucket is pruned.
 
 ```sh
 openssl x509 -in agent-client.pem -outform DER | sha256sum
