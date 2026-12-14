@@ -601,35 +601,38 @@ fn enforce_database_limit(conn: &Connection, limit_bytes: u64) -> Result<(), Sto
         .checked_div(page_size)
         .and_then(|pages| i64::try_from(pages).ok())
         .ok_or_else(|| StoreError::Stored("invalid SQLite page limit".into()))?;
-    let over_limit = |pages| {
-        u64::try_from(pages)
-            .ok()
-            .and_then(|pages| pages.checked_mul(page_size))
-            .map_or_else(
-                || StoreError::Stored("invalid SQLite database size".into()),
-                |current_bytes| StoreError::DatabaseLimitExceeded {
-                    current_bytes,
-                    limit_bytes,
-                },
-            )
+    let check_page_count = || -> Result<(), StoreError> {
+        let page_count: i64 = conn.pragma_query_value(main, "page_count", |row| row.get(0))?;
+        if page_count > max_pages {
+            let current_bytes = u64::try_from(page_count)
+                .ok()
+                .and_then(|pages| pages.checked_mul(page_size))
+                .ok_or_else(|| StoreError::Stored("invalid SQLite database size".into()))?;
+            return Err(StoreError::DatabaseLimitExceeded {
+                current_bytes,
+                limit_bytes,
+            });
+        }
+        Ok(())
     };
 
-    let page_count: i64 = conn.pragma_query_value(main, "page_count", |row| row.get(0))?;
-    if page_count > max_pages {
-        return Err(over_limit(page_count));
-    }
+    check_page_count()?;
     if max_pages == 0 {
         return Err(StoreError::Stored(
             "controller database limit must allow at least one SQLite page".into(),
         ));
     }
 
-    let applied: i64 =
-        conn.pragma_update_and_check(main, "max_page_count", max_pages, |row| row.get(0))?;
-    // SQLite refuses to set the cap below the current size. Check the value it
-    // applied in case the database grew after the page_count check.
-    if applied > max_pages {
-        return Err(over_limit(applied));
+    conn.pragma_update(main, "max_page_count", max_pages)?;
+    let effective_max_pages: i64 =
+        conn.pragma_query_value(main, "max_page_count", |row| row.get(0))?;
+    // SQLite can clamp the limit to the current size if another connection
+    // grew the database after the first check.
+    check_page_count()?;
+    if effective_max_pages != max_pages {
+        return Err(StoreError::Stored(
+            "SQLite did not apply the configured controller database page limit".into(),
+        ));
     }
     Ok(())
 }
@@ -4174,6 +4177,35 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&path).unwrap(), original);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn storage_ceiling_is_applied_when_opening_a_restored_database() {
+        let backup_path = storage_test_path("backup");
+        let restored_path = storage_test_path("restored");
+        let store = Store::from_connection(storage_test_connection()).unwrap();
+        store.apply(&config()).unwrap();
+        store
+            .0
+            .lock()
+            .unwrap()
+            .backup("main", &backup_path, rusqlite::backup::NO_PROGRESS)
+            .unwrap();
+        let mut restored = Connection::open(&restored_path).unwrap();
+        restored
+            .restore("main", &backup_path, rusqlite::backup::NO_PROGRESS)
+            .unwrap();
+        drop(restored);
+
+        let reopened = Store::open_existing(&restored_path).unwrap();
+        assert_eq!(reopened.get_network("production").unwrap().0, 1);
+        let conn = reopened.0.lock().unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "page_size"), 1024);
+        assert_eq!(sqlite_page_pragma(&conn, "max_page_count"), 1_048_576);
+        drop(conn);
+        drop(reopened);
+        std::fs::remove_file(restored_path).unwrap();
+        std::fs::remove_file(backup_path).unwrap();
     }
 
     fn run_endpoint(id: &str) -> Endpoint {
