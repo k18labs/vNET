@@ -977,6 +977,8 @@ mod linux {
             let writer = std::thread::spawn(move || {
                 let mut writer = unsafe { std::fs::File::from_raw_fd(writer_fd) };
                 writer.write_all(&vec![b'x'; MAX_WORKLOAD_CHUNK]).unwrap();
+                // Keep stdin open until the session returns so EOF cannot unblock it.
+                writer
             });
 
             let (mut client, mut server) = UnixStream::pair().unwrap();
@@ -987,16 +989,19 @@ mod linux {
             let responder = std::thread::spawn(move || {
                 vnet_helper_protocol::write_workload_frame(&mut server, &WorkloadFrame::Started)
                     .unwrap();
-                match vnet_helper_protocol::read_workload_frame(&mut server).unwrap() {
-                    WorkloadFrame::StdinData(data) => assert_eq!(data.len(), MAX_WORKLOAD_CHUNK),
-                    other => panic!("expected full stdin window, received {other:?}"),
-                }
-                signal_sender.send(libc::SIGTERM).unwrap();
-                loop {
+                let mut received = 0;
+                while received < MAX_WORKLOAD_CHUNK {
                     match vnet_helper_protocol::read_workload_frame(&mut server).unwrap() {
-                        WorkloadFrame::Signal(WorkloadSignal::Term) => break,
-                        WorkloadFrame::StdinEof => {}
-                        other => panic!("unexpected frame while waiting for signal: {other:?}"),
+                        WorkloadFrame::StdinData(data) => received += data.len(),
+                        other => panic!("expected stdin data, received {other:?}"),
+                    }
+                }
+                assert_eq!(received, MAX_WORKLOAD_CHUNK);
+                signal_sender.send(libc::SIGTERM).unwrap();
+                match vnet_helper_protocol::read_workload_frame(&mut server).unwrap() {
+                    WorkloadFrame::Signal(WorkloadSignal::Term) => {}
+                    other => {
+                        panic!("expected signal after stdin credit ran out, received {other:?}")
                     }
                 }
                 vnet_helper_protocol::write_workload_frame(&mut server, &WorkloadFrame::Exit(143))
@@ -1015,7 +1020,7 @@ mod linux {
             )
             .unwrap();
             unsafe { libc::close(fds[0]) };
-            writer.join().unwrap();
+            drop(writer.join().unwrap());
             responder.join().unwrap();
             assert_eq!(status, 143);
         }

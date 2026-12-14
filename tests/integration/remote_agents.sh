@@ -52,12 +52,29 @@ agent_b=""
 traffic_pid=""
 http_pid_a=""
 http_pid_b=""
+observer_pid=""
+tunnel_loss_table=""
+start_tunnel_loss() {
+  local table="vnet_test_tloss_${tag}_${tmp##*.}"
+  nft -f - <<EOF || return 1
+create table inet $table
+add chain inet $table output { type filter hook output priority -10; policy accept; }
+add rule inet $table output udp dport 51821 drop
+EOF
+  tunnel_loss_table="$table"
+}
+stop_tunnel_loss() {
+  if [[ -n "$tunnel_loss_table" ]]; then
+    nft delete table inet "$tunnel_loss_table" || return 1
+    tunnel_loss_table=""
+  fi
+}
 cleanup() {
   local result=$?
   set +e
-  nft delete table inet vnet_test_tunnel_loss 2>/dev/null
+  stop_tunnel_loss 2>/dev/null
   if (( result != 0 )); then
-    for log in "$tmp"/{vnetd,agent-a,agent-b,http-a,http-b}.log; do
+    for log in "$tmp"/{vnetd,agent-a,agent-b,http-a,http-b,restart-monitor-error}.log; do
       if [[ -f "$log" ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
     done
     for worker in "$worker_a" "$worker_b"; do
@@ -75,10 +92,10 @@ cleanup() {
     done
     echo "Preserving failed run data in $tmp" >&2
   fi
-  for p in "$traffic_pid" "$http_pid_a" "$http_pid_b" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$traffic_pid" "$http_pid_a" "$http_pid_b" "$observer_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && kill "$p" 2>/dev/null
   done
-  for p in "$traffic_pid" "$http_pid_a" "$http_pid_b" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
+  for p in "$traffic_pid" "$http_pid_a" "$http_pid_b" "$observer_pid" "$agent_a" "$agent_b" "$daemon_pid" "$worker_a" "$worker_b"; do
     [[ -n "$p" ]] && wait "$p" 2>/dev/null
   done
   ip netns del "$host_a" 2>/dev/null
@@ -381,9 +398,120 @@ expect_http_denied() {
   return 1
 }
 
+start_restart_observer() {
+  # Timestamp notifications for the IPv4 lease expiry, and keep the monitor PID
+  # in the fixture's cleanup trap. Observe B directly since A can block traffic.
+  nsenter -t "$worker_b" -m -n -- ip netns exec "$router_b" nft -a monitor \
+    > >(while IFS= read -r event; do printf '%s\t%s\n' "$EPOCHREALTIME" "$event"; done >"$tmp/restart-monitor.log") \
+    2>"$tmp/restart-monitor-error.log" & observer_pid=$!
+  for _ in $(seq 1 100); do
+    kill -0 "$observer_pid" 2>/dev/null || break
+    nsrun "$worker_b" ip netns exec "$router_b" nft create table inet vnet_test_restart_ready
+    nsrun "$worker_b" ip netns exec "$router_b" nft delete table inet vnet_test_restart_ready
+    if grep -Eq '(add|create) table inet vnet_test_restart_ready' "$tmp/restart-monitor.log"; then return; fi
+    sleep .02
+  done
+  echo "node-b nft monitor did not capture the readiness marker" >&2
+  return 1
+}
+
+check_restart_observer() {
+  # Each generation is an atomic commit. Track policy rule order and the IPv4
+  # lease element so a staged allow behind a closed gate is not an exposure.
+  python3 - "$tmp/restart-monitor.log" "$addr_a" "$addr_b" <<'PY'
+import re
+import sys
+
+path, source, destination = sys.argv[1:]
+selector = re.escape(f"ip saddr {source} ip daddr {destination} tcp dport 18080")
+policy_rule = re.compile(
+    rf'add rule inet vnet forward .*{selector} .* (accept|drop) comment "policy:(?:allow|deny)-http" # handle (\d+)'
+)
+policy_delete = re.compile(r"delete rule inet vnet forward handle (\d+)")
+gate_element = "element inet vnet_lease active_family { ipv4 "
+gate_timeout = re.compile(r"expires (?:(\d+)s)?(?:(\d+)ms)? : accept")
+window = "table inet vnet_test_restart_window"
+rules = {}
+expires = 0
+calibrated_allow = False
+phase = "before"
+boundary = ""
+generation = None
+
+with open(path) as events:
+    for line in events:
+        timestamp, event = line.rstrip().split("\t", 1)
+        if rule := policy_rule.fullmatch(event):
+            verdict, handle = rule.groups()
+            rules[handle] = verdict
+        elif deleted := policy_delete.fullmatch(event):
+            rules.pop(deleted[1], None)
+        elif event == "delete table inet vnet" or event.startswith(
+            ("delete table inet vnet ", "delete chain inet vnet forward")
+        ):
+            rules.clear()
+        elif event.startswith(f"add {gate_element}"):
+            expiry = gate_timeout.search(event)
+            if expiry is None:
+                sys.exit(f"Could not read node-b IPv4 lease event: {event}")
+            seconds, milliseconds = expiry.groups()
+            expires = float(timestamp) + int(seconds or 0) + int(milliseconds or 0) / 1000
+        elif event.startswith((f"delete {gate_element}", "delete map inet vnet_lease active_family", "delete table inet vnet_lease")):
+            expires = 0
+        elif event.startswith((f"add {window}", f"create {window}")):
+            boundary = "begin"
+        elif event.startswith(f"delete {window}"):
+            boundary = "end"
+        elif event.startswith("# new generation "):
+            updated_generation = int(event.split()[3])
+            if generation is not None and updated_generation != generation + 1:
+                sys.exit(f"node-b monitor missed an nft generation after {generation}")
+            generation = updated_generation
+            gate_open = float(timestamp) < expires
+            verdict = next(iter(rules.values()), None)
+            if phase == "before" and gate_open and verdict == "accept":
+                calibrated_allow = True
+            if boundary == "begin":
+                if not calibrated_allow or not gate_open or verdict != "drop":
+                    sys.exit("node-b monitor did not observe the preceding allow and current deny with an open gate")
+                phase = "during"
+            if phase == "during" and gate_open and verdict == "accept":
+                sys.exit(f"node-b reopened the previous HTTP allow during restart ({event})")
+            if boundary == "end":
+                if phase != "during" or not gate_open or verdict != "drop":
+                    sys.exit("node-b monitor did not observe deny with an open gate after restart")
+                break
+            boundary = ""
+    else:
+        sys.exit("node-b monitor missed the end of the restart window")
+PY
+}
+
+stop_restart_observer() {
+  local window_closed=""
+  nsrun "$worker_b" ip netns exec "$router_b" nft delete table inet vnet_test_restart_window
+  for _ in $(seq 1 100); do
+    kill -0 "$observer_pid" 2>/dev/null || break
+    if awk '/delete table inet vnet_test_restart_window/ { ending = 1 }
+            ending && /# new generation / { seen = 1 } END { exit !seen }' "$tmp/restart-monitor.log"; then
+      window_closed=1
+      break
+    fi
+    sleep .02
+  done
+  [[ -n "$window_closed" && ! -s "$tmp/restart-monitor-error.log" ]] || {
+    echo "node-b nft monitor did not capture the restart window cleanly" >&2; return 1;
+  }
+  kill "$observer_pid"
+  wait "$observer_pid" 2>/dev/null || true
+  observer_pid=""
+  check_restart_observer
+}
+
 # Verify each directional policy after both agents acknowledge that revision.
 for round in 1 2 3; do
   for action in deny allow; do
+    if [[ "$round" == 1 && "$action" == allow ]]; then start_restart_observer; fi
     publish_policy "$action" expected_revisions
     wait_revision "$expected_revisions"
     nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_a:18080/" >/dev/null
@@ -392,6 +520,7 @@ for round in 1 2 3; do
       expect_http_denied A-to-B "$worker_a" "$epns_a" "$addr_b"
       expect_http_denied B-to-A "$worker_b" "$epns_b" "$addr_a"
       if [[ "$round" == 2 ]]; then
+        nsrun "$worker_b" ip netns exec "$router_b" nft create table inet vnet_test_restart_window
         kill -KILL "$agent_b"
         wait "$agent_b" 2>/dev/null || true
         agent_b=""
@@ -403,6 +532,8 @@ for round in 1 2 3; do
         nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null
         expect_http_denied A-to-B "$worker_a" "$epns_a" "$addr_b"
         expect_http_denied B-to-A "$worker_b" "$epns_b" "$addr_a"
+        stop_restart_observer
+        echo "Agent B enforced deny with an open IPv4 gate before and after restart, with no intervening effective allow"
         echo "Agent B restarted and both agents acknowledged deny revisions (A, B): $expected_revisions"
       fi
     else
@@ -416,9 +547,7 @@ done
 # Block the WireGuard underlay and verify the agent reports degradation without
 # opening a plaintext path. Restore UDP and require status plus encrypted traffic
 # to recover after a fresh handshake.
-nft add table inet vnet_test_tunnel_loss
-nft 'add chain inet vnet_test_tunnel_loss output { type filter hook output priority -10; policy accept; }'
-nft add rule inet vnet_test_tunnel_loss output udp dport 51821 drop
+start_tunnel_loss
 for _ in $(seq 1 240); do
   if status_json a | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if r.get("status")=="degraded" else 1)' 2>/dev/null; then break; fi
   sleep 1
@@ -427,7 +556,7 @@ status_json a | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("last
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null 2>&1; then
   echo "cross-host traffic passed while the WireGuard underlay was blocked" >&2; exit 1
 fi
-nft delete table inet vnet_test_tunnel_loss
+stop_tunnel_loss
 for _ in $(seq 1 90); do
   if status_json a | python3 -c 'import json,sys;x=json.load(sys.stdin);r=x.get("lastReport") or {};sys.exit(0 if r.get("status")=="applied" else 1)' 2>/dev/null && nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_b:18080/" >/dev/null 2>&1; then break; fi
   sleep 1
