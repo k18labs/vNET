@@ -1,9 +1,14 @@
 use super::authority::*;
 use super::*;
+use crate::DecisionCollectorHandle;
 use std::{
     cell::{Cell, RefCell},
     collections::VecDeque,
     os::unix::fs::PermissionsExt,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use vnet_overlay::{OverlayConfig, OverlayContext};
 
@@ -36,6 +41,7 @@ impl Fixture {
                 tunnel_mtu: 1420,
                 accepted_state: dir.join("state"),
                 max_lease_seconds: 6,
+                decision_audit: None,
             },
             dir,
         }
@@ -82,6 +88,30 @@ struct Router {
     dns_state: RefCell<VecDeque<bool>>,
     endpoint_routes: RefCell<VecDeque<bool>>,
     policy_endpoint_ids: RefCell<Vec<String>>,
+    capture_installed: Cell<bool>,
+    capture_contexts: Arc<Mutex<Vec<(u64, String)>>>,
+    collector_running: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+}
+
+struct FakeDecisionCollector {
+    running: Arc<AtomicBool>,
+    contexts: Arc<Mutex<Vec<(u64, String)>>>,
+}
+
+impl DecisionCollectorHandle for FakeDecisionCollector {
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+    }
+    fn update_context(&self, generation: u64, fingerprint: String) -> Result<(), String> {
+        self.contexts
+            .lock()
+            .unwrap()
+            .push((generation, fingerprint));
+        Ok(())
+    }
+    fn stop(&mut self) {
+        self.running.store(false, Ordering::Release);
+    }
 }
 impl Router {
     fn step(&self, event: &'static str) -> Result<(), RemoteAgentError> {
@@ -235,13 +265,53 @@ impl RouterWriter for Router {
         _: &[Endpoint],
         _: &[DirectPeer],
     ) -> Result<(), RemoteAgentError> {
+        self.step("policy")?;
+        self.capture_installed.set(false);
         self.policy_endpoint_ids.replace(
             policy_endpoints
                 .iter()
                 .map(|endpoint| endpoint.id.clone())
                 .collect(),
         );
-        self.step("policy")
+        Ok(())
+    }
+    fn policy_with_capture(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
+        removed: &[Endpoint],
+        direct_peers: &[DirectPeer],
+        capture: Option<(u16, u64)>,
+    ) -> Result<(), RemoteAgentError> {
+        assert!(capture.is_some());
+        self.policy(config, endpoints, policy_endpoints, removed, direct_peers)?;
+        self.capture_installed.set(true);
+        self.step("policy-capture")
+    }
+    fn capture_namespace_identity(&self, _: &str) -> Result<(u64, u64), RemoteAgentError> {
+        self.step("capture-namespace")?;
+        Ok((7, 11))
+    }
+    fn enforcement_fingerprint(&self, _: &NetworkConfig) -> Result<String, RemoteAgentError> {
+        self.step("enforcement-fingerprint").map(|_| "f".repeat(64))
+    }
+    fn start_decision_collector(
+        &self,
+        _: vnet_decision_audit::DecisionStore,
+        config: vnet_decision_audit::CollectorConfig,
+    ) -> Result<Box<dyn DecisionCollectorHandle>, RemoteAgentError> {
+        self.step("start-collector")?;
+        self.capture_contexts
+            .lock()
+            .unwrap()
+            .push((config.applied_revision, config.enforcement_fingerprint));
+        let running = Arc::new(AtomicBool::new(true));
+        *self.collector_running.lock().unwrap() = Some(Arc::clone(&running));
+        Ok(Box::new(FakeDecisionCollector {
+            running,
+            contexts: Arc::clone(&self.capture_contexts),
+        }))
     }
     fn overlay(&self, desired: &OverlayConfig) -> Result<(), RemoteAgentError> {
         assert_eq!(
@@ -362,6 +432,219 @@ fn changed_authority_and_same_revision_healthy_renewal() {
     let mut restarted = Session::default();
     router.run(&f, &mut restarted, &r).unwrap();
     assert!(router.events.take().contains(&"policy"));
+}
+
+fn enable_decision_capture(fixture: &mut Fixture) {
+    fixture.cfg.decision_audit = Some(DecisionAuditConfig {
+        store: vnet_decision_audit::DecisionStore::open_in_memory(
+            vnet_decision_audit::Retention::default(),
+        )
+        .unwrap(),
+        group: 17,
+        host_id: "remote-node".into(),
+    });
+}
+
+#[test]
+fn remote_capture_listener_and_exact_generation_precede_lease_arm() {
+    let mut f = Fixture::new();
+    enable_decision_capture(&mut f);
+    let router = Router::default();
+    let mut session = Session::default();
+    let response = f.response(13);
+
+    assert_eq!(
+        router.run(&f, &mut session, &response).unwrap(),
+        ReportStatus::Applied
+    );
+    assert!(router.capture_installed.get());
+    let events = router.events.take();
+    let position = |event| events.iter().position(|seen| *seen == event).unwrap();
+    assert!(position("close") < position("policy"));
+    assert!(position("policy") < position("overlay"));
+    assert!(position("enforcement-fingerprint") < position("start-collector"));
+    assert!(position("start-collector") < position("policy-capture"));
+    assert!(position("policy-capture") < position("arm"));
+    assert_eq!(
+        router.capture_contexts.lock().unwrap()[0],
+        (13, "f".repeat(64))
+    );
+
+    // A converged renewal retains the listener and does not rewrite policy.
+    router.run(&f, &mut session, &response).unwrap();
+    let renewed = router.events.take();
+    assert!(!renewed.contains(&"policy-capture"));
+    assert!(!renewed.contains(&"start-collector"));
+    assert_eq!(renewed.last(), Some(&"arm"));
+
+    // An exited listener is repaired under the closed-to-open lease sequence.
+    router
+        .collector_running
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .store(false, Ordering::Release);
+    router.run(&f, &mut session, &response).unwrap();
+    let repaired = router.events.take();
+    let position = |event| repaired.iter().position(|seen| *seen == event).unwrap();
+    assert!(position("start-collector") < position("policy-capture"));
+    assert!(position("policy-capture") < position("arm"));
+}
+
+#[test]
+fn remote_capture_shutdown_closes_gate_then_removes_observer_rules() {
+    let mut f = Fixture::new();
+    enable_decision_capture(&mut f);
+    let router = Router::default();
+    let mut session = Session::default();
+    router.run(&f, &mut session, &f.response(16)).unwrap();
+    router.events.take();
+
+    router.close().unwrap();
+    shutdown_capture(&mut session, &router).unwrap();
+
+    assert!(!router.open.get());
+    assert!(!router.capture_installed.get());
+    assert!(!session.capture_is_active());
+    let events = router.events.take();
+    assert_eq!(events.first(), Some(&"close"));
+    assert_eq!(events.last(), Some(&"policy"));
+}
+
+#[test]
+fn remote_capture_failure_closes_gate_strips_rules_and_stops_listener() {
+    let mut f = Fixture::new();
+    enable_decision_capture(&mut f);
+    let router = Router::default();
+    router.unhealthy.set(Some("arm"));
+    let mut session = Session::default();
+
+    assert!(router.run(&f, &mut session, &f.response(14)).is_err());
+    assert!(!router.open.get());
+    assert!(!router.capture_installed.get());
+    let events = router.events.take();
+    let arm = events.iter().position(|event| *event == "arm").unwrap();
+    let close = events.iter().rposition(|event| *event == "close").unwrap();
+    let stripped = events.iter().rposition(|event| *event == "policy").unwrap();
+    assert!(arm < close && close < stripped);
+    assert!(!session.capture_is_active());
+    assert!(
+        !router
+            .collector_running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .load(Ordering::Acquire)
+    );
+}
+
+#[test]
+fn failed_capture_listener_restart_keeps_policy_for_rule_cleanup() {
+    let mut f = Fixture::new();
+    enable_decision_capture(&mut f);
+    let router = Router::default();
+    let mut session = Session::default();
+    let response = f.response(18);
+    router.run(&f, &mut session, &response).unwrap();
+    assert!(router.capture_installed.get());
+
+    router
+        .collector_running
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .store(false, Ordering::Release);
+    router.unhealthy.set(Some("start-collector"));
+
+    assert!(router.run(&f, &mut session, &response).is_err());
+    assert!(!router.open.get());
+    assert!(!router.capture_installed.get());
+    assert!(!session.capture_is_active());
+    assert!(
+        router
+            .collector_running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|running| !running.load(Ordering::Acquire))
+    );
+    let events = router.events.take();
+    let restart = events
+        .iter()
+        .position(|event| *event == "start-collector")
+        .unwrap();
+    let close = events.iter().rposition(|event| *event == "close").unwrap();
+    let stripped = events.iter().rposition(|event| *event == "policy").unwrap();
+    assert!(restart < close && close < stripped);
+}
+
+#[test]
+fn failed_shutdown_policy_restore_still_stops_listener() {
+    let mut f = Fixture::new();
+    enable_decision_capture(&mut f);
+    let router = Router::default();
+    let mut session = Session::default();
+    router.run(&f, &mut session, &f.response(19)).unwrap();
+    assert!(router.capture_installed.get());
+    router.events.take();
+    router.unhealthy.set(Some("policy"));
+
+    router.close().unwrap();
+    assert!(shutdown_capture(&mut session, &router).is_err());
+
+    assert!(!router.open.get());
+    assert!(router.capture_installed.get());
+    assert!(!session.capture_is_active());
+    assert!(
+        router
+            .collector_running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|running| !running.load(Ordering::Acquire))
+    );
+}
+
+#[test]
+fn failed_gate_close_still_strips_capture_rules_and_stops_listener() {
+    let mut f = Fixture::new();
+    enable_decision_capture(&mut f);
+    let router = Router::default();
+    let mut session = Session::default();
+    router.run(&f, &mut session, &f.response(20)).unwrap();
+    assert!(router.capture_installed.get());
+    router.events.take();
+    router.unhealthy.set(Some("close"));
+
+    assert!(close_and_shutdown_capture(&mut session, &router).is_err());
+
+    assert!(!router.open.get());
+    assert!(!router.capture_installed.get());
+    assert!(!session.capture_is_active());
+    assert!(
+        router
+            .collector_running
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|running| !running.load(Ordering::Acquire))
+    );
+    let events = router.events.take();
+    assert_eq!(events.first(), Some(&"close"));
+    assert_eq!(events.last(), Some(&"policy"));
+}
+
+#[test]
+fn remote_capture_is_disabled_by_default_and_not_started_for_late_grants() {
+    let f = Fixture::new();
+    let router = Router::default();
+    let mut session = Session::default();
+    router.elapsed.set(6);
+    assert!(router.run(&f, &mut session, &f.response(15)).is_err());
+    assert!(!router.events.borrow().contains(&"start-collector"));
 }
 
 #[test]

@@ -406,6 +406,16 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
         self.inner.enforcement_fingerprint(config)
     }
 
+    /// Namespace identity used to detect router recreation while a decision
+    /// collector thread still pins the former namespace.
+    pub fn decision_capture_namespace_identity_for(
+        &self,
+        network: &str,
+    ) -> Result<(u64, u64), DataplaneError> {
+        self.inner.check_scope(network)?;
+        self.inner.decision_capture_namespace_identity()
+    }
+
     pub fn dns_ready(&self, config: &vnet_core::NetworkConfig) -> Result<bool, DataplaneError> {
         self.inner.dns_ready(config)
     }

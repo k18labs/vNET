@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use crate::DecisionAuditConfig;
 use rand::RngCore;
 use reqwest::{Certificate, Client, Identity, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -24,7 +25,7 @@ use authority::{ProcessLifetime, Session, apply, restricted_file};
 const MAX_LEASE_SECONDS: u32 = vnet_controller::MAX_AUTHORITY_LEASE_SECONDS;
 const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct RemoteAgentConfig {
     pub controller_url: String,
     pub controller_id: String,
@@ -39,6 +40,8 @@ pub struct RemoteAgentConfig {
     pub tunnel_mtu: u32,
     pub accepted_state: PathBuf,
     pub max_lease_seconds: u32,
+    /// Optional privacy-limited policy decision capture for this remote router.
+    pub decision_audit: Option<DecisionAuditConfig>,
 }
 
 #[derive(Debug, Error)]
@@ -69,7 +72,6 @@ pub enum RemoteAgentError {
     SequenceExhausted,
 }
 
-#[derive(Debug)]
 pub struct RemoteAgent {
     config: RemoteAgentConfig,
     client: Client,
@@ -125,6 +127,11 @@ impl RemoteAgent {
 
     /// A single in-flight challenge owns this request clock and its one opportunity to arm.
     pub async fn poll_once(&self) -> Result<(), RemoteAgentError> {
+        if self.config.decision_audit.is_some() {
+            return Err(RemoteAgentError::Config(
+                "remote decision capture requires a resident agent process",
+            ));
+        }
         self.poll_for(ProcessLifetime::OneShot).await
     }
 
@@ -253,13 +260,15 @@ impl RemoteAgent {
     async fn close_gate_on_shutdown(&self) -> Result<(), RemoteAgentError> {
         // The select has dropped any cancelled poll. Take the agent state lock
         // before the network lock, in the same order as poll_for.
-        let _state = self.state.lock().await;
+        let mut state = self.state.lock().await;
         if let Some(writer) = RemoteNetworkWriter::existing_for_close(
             &self.config.network,
             &self.config.controller_id,
             &self.config.node,
         )? {
-            writer.close()?;
+            authority::close_and_shutdown_capture(&mut state.session, &writer)?;
+        } else {
+            authority::stop_capture_only(&mut state.session);
         }
         Ok(())
     }
@@ -317,7 +326,7 @@ impl RemoteAgent {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct PollState {
     session: Session,
     last_grant: Option<LastGrant>,
@@ -662,6 +671,7 @@ mod tests {
                 tunnel_mtu: 1420,
                 accepted_state: PathBuf::new(),
                 max_lease_seconds: 60,
+                decision_audit: None,
             },
             client: Client::new(),
             sequence: AtomicI64::new(0),
@@ -769,6 +779,7 @@ mod tests {
             tunnel_mtu: 1420,
             accepted_state: "state".into(),
             max_lease_seconds: 60,
+            decision_audit: None,
         };
         assert!(matches!(
             validate_config_fields(&cfg),
@@ -792,6 +803,7 @@ mod tests {
             tunnel_mtu: 1279,
             accepted_state: "state".into(),
             max_lease_seconds: 60,
+            decision_audit: None,
         };
         assert!(matches!(
             validate_config_fields(&cfg),

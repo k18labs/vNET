@@ -27,7 +27,7 @@ struct Args {
     #[arg(long)]
     once: bool,
     /// Store privacy-limited first-flow decisions in this separate database.
-    /// Providing a path opts in to NFLOG capture for local routers.
+    /// Providing a path opts in to NFLOG capture for local or remote routers.
     #[arg(long, env = "VNET_DECISION_AUDIT_DB")]
     decision_audit_db: Option<PathBuf>,
     /// NFLOG group used by the local decision audit reader (1-32).
@@ -106,18 +106,30 @@ async fn main() -> Result<()> {
     ];
     #[cfg(target_os = "linux")]
     if remote_values.iter().any(|value| *value) {
-        if args.decision_audit_db.is_some() {
-            bail!("decision audit capture is supported only by the local agent mode");
-        }
         if remote_values.iter().any(|value| !*value) {
             bail!(
                 "remote mode requires controller URL/ID, node, network, CA, client certificate/key, WireGuard key, tunnel addresses, listen port, accepted state file and maximum lease"
             );
         }
+        let remote_node = args.remote_node.unwrap();
+        let decision_audit = args
+            .decision_audit_db
+            .as_ref()
+            .map(|path| {
+                Ok::<_, anyhow::Error>(DecisionAuditConfig {
+                    store: vnet_decision_audit::DecisionStore::open(
+                        path,
+                        vnet_decision_audit::Retention::default(),
+                    )?,
+                    group: args.decision_audit_group,
+                    host_id: remote_node.clone(),
+                })
+            })
+            .transpose()?;
         let remote = RemoteAgent::new(RemoteAgentConfig {
             controller_url: args.remote_controller_url.unwrap(),
             controller_id: args.remote_controller_id.unwrap(),
-            node: args.remote_node.unwrap(),
+            node: remote_node,
             network: args.remote_network.unwrap(),
             ca_certificate: args.remote_ca_certificate.unwrap(),
             client_certificate: args.remote_client_certificate.unwrap(),
@@ -128,6 +140,7 @@ async fn main() -> Result<()> {
             tunnel_mtu: args.remote_tunnel_mtu,
             accepted_state: args.remote_accepted_state.unwrap(),
             max_lease_seconds: args.remote_max_lease_seconds.unwrap(),
+            decision_audit,
         })
         .context("failed to configure remote agent")?;
         if args.once {

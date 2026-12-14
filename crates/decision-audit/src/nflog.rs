@@ -13,8 +13,8 @@ use crate::{DecisionReason, PolicyId, Protocol, Verdict};
 pub const MAX_NFLOG_DATAGRAM: usize = 16 * 1024;
 const NFULNL_MSG_PACKET: u16 = 4 << 8;
 const NFULA_PACKET_HDR: u16 = 1;
-const NFULA_PREFIX: u16 = 9;
-const NFULA_PAYLOAD: u16 = 10;
+const NFULA_PAYLOAD: u16 = 9;
+const NFULA_PREFIX: u16 = 10;
 const NLA_TYPE_MASK: u16 = 0x3fff;
 const DEFAULT_DENY_ID: &str = "00000000000000000000000000000000";
 
@@ -282,6 +282,12 @@ mod tests {
         let len = bytes.len() as u32;
         bytes[0..4].copy_from_slice(&len.to_ne_bytes());
         bytes
+    }
+
+    #[test]
+    fn kernel_attribute_ids_match_nfnetlink_log_uapi() {
+        assert_eq!(NFULA_PAYLOAD, 9);
+        assert_eq!(NFULA_PREFIX, 10);
     }
 
     #[test]

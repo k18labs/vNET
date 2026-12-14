@@ -580,14 +580,16 @@ fn open_nflog_socket(group: u16) -> Result<RawFd, CollectorError> {
             group,
             &mut sequence,
             NFULA_CFG_CMD,
-            &[NFULNL_CFG_CMD_BIND, 0, 0, 0],
+            // `struct nfulnl_msg_config_cmd` is a single `u8` in the Linux UAPI.
+            &[NFULNL_CFG_CMD_BIND],
         )?;
         send_config(
             fd,
             group,
             &mut sequence,
             NFULA_CFG_MODE,
-            &[0, 0, 0, 0, NFULNL_COPY_NONE],
+            // `struct nfulnl_msg_config_mode` is packed as be32, u8, u8 pad.
+            &[0, 0, 0, 0, NFULNL_COPY_NONE, 0],
         )?;
         Ok(())
     })();
@@ -671,8 +673,15 @@ fn wait_ack(fd: RawFd, sequence: u32) -> io::Result<()> {
         revents: 0,
     };
     // SAFETY: poll_fd points to one valid pollfd.
-    if unsafe { libc::poll(&mut poll_fd, 1, 2_000) } <= 0 {
+    let ready = unsafe { libc::poll(&mut poll_fd, 1, 2_000) };
+    if ready < 0 {
         return Err(io::Error::last_os_error());
+    }
+    if ready == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "timed out waiting for NFLOG configuration acknowledgement",
+        ));
     }
     let mut buffer = [0u8; 4096];
     // SAFETY: buffer is writable and sized correctly.

@@ -4156,7 +4156,12 @@ exec "$@""#,
             assert!(enabled.contains(" snaplen 0 queue-threshold 1"));
             assert!(enabled.contains("ct state new log group 42 prefix \"v1:19:00000000000000000000000000000000:deny\" snaplen 0 queue-threshold 1"));
             assert!(enabled.contains("ct state new counter drop comment \"vnet default deny\""));
-            assert!(!enabled.contains("human-readable-policy-name"));
+            assert!(
+                enabled
+                    .lines()
+                    .filter(|line| line.contains(" log group "))
+                    .all(|line| !line.contains("human-readable-policy-name"))
+            );
 
             config.policies[0].name = "renamed-policy".into();
             let renamed = firewall_script_with_decision_capture(
