@@ -35,6 +35,8 @@ pub enum StoreError {
     EndpointLimitExceeded { network: String, limit: usize },
     #[error("controller has reached the active or pending-removal network limit of {limit}")]
     NetworkLimitExceeded { limit: usize },
+    #[error("network has reached the remote agent assignment limit of {limit}")]
+    AgentAssignmentLimitExceeded { limit: usize },
     #[error("subnet `{0}` has no free addresses")]
     Exhausted(String),
     #[error("endpoint `{0}` is pending dataplane deletion")]
@@ -139,6 +141,8 @@ struct VmEndpointIdentity {
 pub const MAX_ENDPOINTS_PER_NETWORK: usize = 1024;
 /// Maximum active or pending-removal network records stored by one controller.
 pub const MAX_NETWORKS: usize = 1024;
+/// Maximum active or pending-cleanup remote agent assignments per network.
+pub const MAX_AGENT_ASSIGNMENTS_PER_NETWORK: usize = 1024;
 
 /// Exact workload and endpoint incarnations needed for helper restart recovery.
 /// The record survives endpoint deletion until the helper clears the invocation.
@@ -1581,12 +1585,24 @@ impl Store {
             .query_map(params![node, network], |row| row.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
         drop(statement);
-        if current == requested {
-            let has_authority: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM authority_assignments WHERE node=?1 AND network=?2)",
-                params![node, network],
+        let has_authority: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM authority_assignments WHERE node=?1 AND network=?2)",
+            params![node, network],
+            |row| row.get(0),
+        )?;
+        if !has_authority {
+            let assignments: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM authority_assignments WHERE network=?1",
+                [network],
                 |row| row.get(0),
             )?;
+            if assignments >= MAX_AGENT_ASSIGNMENTS_PER_NETWORK as i64 {
+                return Err(StoreError::AgentAssignmentLimitExceeded {
+                    limit: MAX_AGENT_ASSIGNMENTS_PER_NETWORK,
+                });
+            }
+        }
+        if current == requested {
             if !has_authority {
                 tx.execute(
                     "INSERT INTO authority_assignments(node,network,revision,dirty,generation)
@@ -5251,6 +5267,59 @@ mod tests {
                 .apply(&second_config("network-over", "10.4.0.0/24", "10.4.0.0/28"))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn agent_assignment_limit_rejects_new_assignment_atomically_but_allows_update_at_limit() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let first = store
+            .create_endpoint("production", "frontend", "first")
+            .unwrap();
+        let second = store
+            .create_endpoint("production", "frontend", "second")
+            .unwrap();
+        store
+            .set_agent_endpoints("node-0", "production", std::slice::from_ref(&first.id))
+            .unwrap();
+        for index in 1..MAX_AGENT_ASSIGNMENTS_PER_NETWORK {
+            store
+                .set_agent_endpoints(&format!("node-{index}"), "production", &[])
+                .unwrap();
+        }
+
+        let count: i64 = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM authority_assignments WHERE network='production'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, MAX_AGENT_ASSIGNMENTS_PER_NETWORK as i64);
+        assert!(matches!(
+            store.set_agent_endpoints("node-over", "production", &[]),
+            Err(StoreError::AgentAssignmentLimitExceeded {
+                limit: MAX_AGENT_ASSIGNMENTS_PER_NETWORK
+            })
+        ));
+        let after_rejection: i64 = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM authority_assignments WHERE network='production'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(after_rejection, count, "rejected assignment leaves no row");
+
+        store
+            .set_agent_endpoints("node-0", "production", std::slice::from_ref(&second.id))
+            .unwrap();
     }
 
     #[test]

@@ -29,6 +29,11 @@ pub enum IdentityError {
     Random(#[from] rand::Error),
     #[error("identity, key, and token values must be non-empty safe ASCII")]
     InvalidValue,
+    #[error("identity resource `{resource}` exceeds the configured limit of {limit}")]
+    ResourceLimitExceeded {
+        resource: &'static str,
+        limit: usize,
+    },
     #[error("at least one authorized prefix is required")]
     EmptyPrefixes,
     #[error("enrollment token is invalid")]
@@ -75,6 +80,20 @@ pub enum OverlayBridgeError {
 
 #[derive(Clone)]
 pub struct IdentityStore(Arc<Mutex<Connection>>);
+
+/// Maximum distinct identities retained in one identity database.
+pub const MAX_IDENTITIES: usize = 65_536;
+/// Maximum membership rows retained for one network, including revoked nodes.
+pub const MAX_MEMBERSHIPS_PER_NETWORK: usize = 1_024;
+/// Maximum authorized prefixes attached to one enrollment or membership.
+pub const MAX_PREFIXES_PER_ENROLLMENT: usize = 64;
+pub const MAX_PREFIXES_PER_MEMBERSHIP: usize = 64;
+/// Maximum unconsumed enrollment tokens retained by one identity database.
+pub const MAX_PENDING_ENROLLMENTS: usize = 10_000;
+/// Maximum unconsumed enrollment tokens for one network.
+pub const MAX_PENDING_ENROLLMENTS_PER_NETWORK: usize = 1_024;
+/// Number of most recent inactive credential fingerprints retained per membership.
+pub const MAX_INACTIVE_CREDENTIALS_PER_MEMBERSHIP: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnrollmentToken {
@@ -138,15 +157,69 @@ impl IdentityStore {
         prefixes: &[IpNet],
         expires_at: i64,
     ) -> Result<EnrollmentToken, IdentityError> {
+        self.issue_enrollment_inner(network, identity, prefixes, None, expires_at)
+    }
+
+    /// Issues an enrollment token after pruning expired tokens using the caller's
+    /// current Unix timestamp. Management APIs should use this form so expired,
+    /// unconsumed tokens do not permanently consume pending-token capacity.
+    pub fn issue_enrollment_at(
+        &self,
+        network: &str,
+        identity: &str,
+        prefixes: &[IpNet],
+        now: i64,
+        expires_at: i64,
+    ) -> Result<EnrollmentToken, IdentityError> {
+        self.issue_enrollment_inner(network, identity, prefixes, Some(now), expires_at)
+    }
+
+    fn issue_enrollment_inner(
+        &self,
+        network: &str,
+        identity: &str,
+        prefixes: &[IpNet],
+        now: Option<i64>,
+        expires_at: i64,
+    ) -> Result<EnrollmentToken, IdentityError> {
         validate_value(network)?;
         validate_value(identity)?;
         validate_prefixes(prefixes)?;
+        if let Some(now) = now
+            && expires_at <= now
+        {
+            return Err(IdentityError::ExpiredToken);
+        }
         let mut bytes = [0_u8; 32];
         OsRng.try_fill_bytes(&mut bytes)?;
         let secret = hex(&bytes);
         let hash = token_hash(&secret);
         let mut guard = self.0.lock().expect("identity database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(now) = now {
+            tx.execute("DELETE FROM enrollment_tokens WHERE expires_at<=?1", [now])?;
+        }
+        let total_pending: i64 =
+            tx.query_row("SELECT COUNT(*) FROM enrollment_tokens", [], |row| {
+                row.get(0)
+            })?;
+        if total_pending >= MAX_PENDING_ENROLLMENTS as i64 {
+            return Err(IdentityError::ResourceLimitExceeded {
+                resource: "pending_enrollments",
+                limit: MAX_PENDING_ENROLLMENTS,
+            });
+        }
+        let network_pending: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM enrollment_tokens WHERE network=?1",
+            [network],
+            |row| row.get(0),
+        )?;
+        if network_pending >= MAX_PENDING_ENROLLMENTS_PER_NETWORK as i64 {
+            return Err(IdentityError::ResourceLimitExceeded {
+                resource: "pending_enrollments_per_network",
+                limit: MAX_PENDING_ENROLLMENTS_PER_NETWORK,
+            });
+        }
         tx.execute(
             "INSERT INTO enrollment_tokens(token_hash,network,identity,expires_at) VALUES(?1,?2,?3,?4)",
             params![hash.as_slice(), network, identity, expires_at],
@@ -243,6 +316,48 @@ impl IdentityStore {
         {
             return Err(IdentityError::IdentityKeyMismatch);
         }
+
+        // Revoked identities and memberships are retained for local key cleanup,
+        // so these quotas count historical rows as well as currently active ones.
+        if existing_key.is_none() {
+            let memberships: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM memberships WHERE network=?1",
+                [&network],
+                |row| row.get(0),
+            )?;
+            if memberships >= MAX_MEMBERSHIPS_PER_NETWORK as i64 {
+                return Err(IdentityError::ResourceLimitExceeded {
+                    resource: "memberships_per_network",
+                    limit: MAX_MEMBERSHIPS_PER_NETWORK,
+                });
+            }
+        }
+        let node_exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM nodes WHERE identity=?1)",
+            [&identity],
+            |row| row.get(0),
+        )?;
+        if !node_exists {
+            let nodes: i64 = tx.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))?;
+            if nodes >= MAX_IDENTITIES as i64 {
+                return Err(IdentityError::ResourceLimitExceeded {
+                    resource: "identities",
+                    limit: MAX_IDENTITIES,
+                });
+            }
+        }
+        ensure_prefixes_available(&tx, &network, &prefixes)?;
+        let current_prefixes: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM node_prefixes WHERE network=?1 AND identity=?2",
+            params![network, identity],
+            |row| row.get(0),
+        )?;
+        if current_prefixes + prefixes.len() as i64 > MAX_PREFIXES_PER_MEMBERSHIP as i64 {
+            return Err(IdentityError::ResourceLimitExceeded {
+                resource: "prefixes_per_membership",
+                limit: MAX_PREFIXES_PER_MEMBERSHIP,
+            });
+        }
         bind_key(&tx, tunnel_public_key, &network, &identity)?;
         tx.execute(
             "INSERT OR IGNORE INTO nodes(identity,active) VALUES(?1,1)",
@@ -252,7 +367,6 @@ impl IdentityStore {
             "INSERT OR IGNORE INTO memberships(network,identity,tunnel_key) VALUES(?1,?2,?3)",
             params![network, identity, tunnel_public_key],
         )?;
-        ensure_prefixes_available(&tx, &network, &prefixes)?;
         for prefix in &prefixes {
             tx.execute(
                 "INSERT INTO node_prefixes(identity,network,prefix) VALUES(?1,?2,?3)",
@@ -325,6 +439,14 @@ impl IdentityStore {
             "UPDATE agent_credentials SET active=0 WHERE identity=?1",
             [identity],
         )?;
+        let networks: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT network FROM memberships WHERE identity=?1")?;
+            stmt.query_map([identity], |row| row.get(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        for network in networks {
+            trim_inactive_credentials(&tx, &network, identity)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -356,6 +478,7 @@ impl IdentityStore {
              VALUES(?1,?2,?3,1)",
             params![fingerprint, network, identity],
         )?;
+        trim_inactive_credentials(&tx, network, identity)?;
         tx.commit()?;
         Ok(AgentCredential {
             fingerprint: fingerprint.into(),
@@ -396,6 +519,7 @@ impl IdentityStore {
              VALUES(?1,?2,?3,1)",
             params![new_fingerprint, network, identity],
         )?;
+        trim_inactive_credentials(&tx, network, identity)?;
         tx.commit()?;
         Ok(AgentCredential {
             fingerprint: new_fingerprint.into(),
@@ -412,14 +536,17 @@ impl IdentityStore {
     ) -> Result<(), IdentityError> {
         validate_value(network)?;
         validate_value(identity)?;
-        let guard = self.0.lock().expect("identity database mutex poisoned");
-        if guard.execute(
+        let mut guard = self.0.lock().expect("identity database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx.execute(
             "UPDATE agent_credentials SET active=0 WHERE network=?1 AND identity=?2 AND active=1",
             params![network, identity],
         )? == 0
         {
             return Err(IdentityError::AgentCredentialNotFound);
         }
+        trim_inactive_credentials(&tx, network, identity)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -582,11 +709,14 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
         )));
     }
     if version == SCHEMA_VERSION {
+        trim_legacy_credential_history(&tx)?;
+        tx.commit()?;
         return Ok(());
     }
 
     if version == 3 {
         create_agent_credential_schema(&tx)?;
+        trim_legacy_credential_history(&tx)?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tx.commit()?;
         return Ok(());
@@ -672,6 +802,7 @@ fn migrate(conn: &mut Connection) -> Result<(), IdentityError> {
          DROP TABLE nodes_v2;"
     )?;
     create_agent_credential_schema(&tx)?;
+    trim_legacy_credential_history(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -689,6 +820,42 @@ fn create_agent_credential_schema(tx: &Transaction<'_>) -> Result<(), rusqlite::
          CREATE UNIQUE INDEX one_active_agent_credential_per_membership
             ON agent_credentials(network,identity) WHERE active=1;",
     )
+}
+
+fn trim_inactive_credentials(
+    tx: &Transaction<'_>,
+    network: &str,
+    identity: &str,
+) -> Result<(), IdentityError> {
+    tx.execute(
+        "DELETE FROM agent_credentials
+         WHERE network=?1 AND identity=?2 AND active=0
+           AND rowid NOT IN (
+               SELECT rowid FROM agent_credentials
+               WHERE network=?1 AND identity=?2 AND active=0
+               ORDER BY rowid DESC LIMIT ?3
+           )",
+        params![
+            network,
+            identity,
+            MAX_INACTIVE_CREDENTIALS_PER_MEMBERSHIP as i64
+        ],
+    )?;
+    Ok(())
+}
+
+fn trim_legacy_credential_history(tx: &Transaction<'_>) -> Result<(), rusqlite::Error> {
+    tx.execute(
+        "DELETE FROM agent_credentials
+         WHERE active=0 AND rowid NOT IN (
+             SELECT rowid FROM agent_credentials AS recent
+             WHERE recent.network=agent_credentials.network
+               AND recent.identity=agent_credentials.identity AND recent.active=0
+             ORDER BY recent.rowid DESC LIMIT ?1
+         )",
+        [MAX_INACTIVE_CREDENTIALS_PER_MEMBERSHIP as i64],
+    )?;
+    Ok(())
 }
 
 fn token_prefixes(tx: &Transaction<'_>, hash: &[u8; 32]) -> Result<Vec<IpNet>, IdentityError> {
@@ -768,6 +935,12 @@ fn ensure_prefixes_available(
 fn validate_prefixes(prefixes: &[IpNet]) -> Result<(), IdentityError> {
     if prefixes.is_empty() {
         return Err(IdentityError::EmptyPrefixes);
+    }
+    if prefixes.len() > MAX_PREFIXES_PER_ENROLLMENT {
+        return Err(IdentityError::ResourceLimitExceeded {
+            resource: "prefixes_per_enrollment",
+            limit: MAX_PREFIXES_PER_ENROLLMENT,
+        });
     }
     for (index, prefix) in prefixes.iter().enumerate() {
         if prefixes[index + 1..]
@@ -934,6 +1107,236 @@ mod tests {
             store.enroll(&expired.secret, KEY_B, 99),
             Err(IdentityError::InvalidToken)
         ));
+    }
+
+    #[test]
+    fn identity_resource_quotas_bound_prefixes_memberships_and_expired_tokens() {
+        let store = IdentityStore::in_memory().unwrap();
+        let too_many_prefixes: Vec<IpNet> = (0..65)
+            .map(|index| format!("10.0.{index}.0/24").parse().unwrap())
+            .collect();
+        assert!(matches!(
+            store.issue_enrollment_at("blue", "node-a", &too_many_prefixes, 100, 1),
+            Err(IdentityError::ResourceLimitExceeded {
+                resource: "prefixes_per_enrollment",
+                limit: 64
+            })
+        ));
+        let token = store
+            .issue_enrollment_at("blue", "node-a", &too_many_prefixes[..64], 1, 100)
+            .unwrap();
+        store.enroll(&token.secret, KEY_A, 2).unwrap();
+        let extra = store
+            .issue_enrollment_at("blue", "node-a", &[prefix("10.0.64.0/24")], 3, 100)
+            .unwrap();
+        assert!(matches!(
+            store.enroll(&extra.secret, KEY_A, 4),
+            Err(IdentityError::ResourceLimitExceeded {
+                resource: "prefixes_per_membership",
+                limit: 64
+            })
+        ));
+        assert_eq!(store.enrollment_network(&extra.secret).unwrap(), "blue");
+
+        // Expired, unconsumed tokens and their prefixes are reclaimed atomically
+        // before applying the next pending-token quota check.
+        {
+            let guard = store.0.lock().unwrap();
+            guard
+                .execute(
+                    "UPDATE enrollment_tokens SET expires_at=5 WHERE network='blue'",
+                    [],
+                )
+                .unwrap();
+        }
+        store
+            .issue_enrollment_at("blue", "node-b", &[prefix("10.1.0.0/24")], 6, 200)
+            .unwrap();
+        let stale_count: i64 = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM enrollment_tokens WHERE expires_at<=6",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_count, 0);
+    }
+
+    #[test]
+    fn identity_and_pending_enrollment_limits_reject_atomically_at_capacity() {
+        let store = IdentityStore::in_memory().unwrap();
+        {
+            let mut guard = store.0.lock().unwrap();
+            let tx = guard.transaction().unwrap();
+            for index in 0..MAX_IDENTITIES {
+                let identity = format!("existing-{index}");
+                tx.execute(
+                    "INSERT INTO nodes(identity,active) VALUES(?1,1)",
+                    [&identity],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let token = store
+            .issue_enrollment_at("blue", "new-node", &[prefix("10.0.0.0/24")], 1, 100)
+            .unwrap();
+        assert!(matches!(
+            store.enroll(&token.secret, KEY_A, 2),
+            Err(IdentityError::ResourceLimitExceeded {
+                resource: "identities",
+                limit: MAX_IDENTITIES
+            })
+        ));
+        assert_eq!(store.enrollment_network(&token.secret).unwrap(), "blue");
+
+        let memberships = IdentityStore::in_memory().unwrap();
+        enroll(&memberships, "node-a", KEY_A, "10.0.0.0/24");
+        {
+            let mut guard = memberships.0.lock().unwrap();
+            let tx = guard.transaction().unwrap();
+            for index in 1..MAX_MEMBERSHIPS_PER_NETWORK {
+                let identity = format!("member-{index}");
+                tx.execute(
+                    "INSERT INTO nodes(identity,active) VALUES(?1,1)",
+                    [&identity],
+                )
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO memberships(network,identity,tunnel_key) VALUES('blue',?1,?2)",
+                    params![identity, format!("test-key-{index}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let existing = memberships
+            .issue_enrollment_at("blue", "node-a", &[prefix("10.10.0.0/24")], 1, 100)
+            .unwrap();
+        memberships.enroll(&existing.secret, KEY_A, 2).unwrap();
+        let extra = memberships
+            .issue_enrollment_at("blue", "new-member", &[prefix("10.11.0.0/24")], 3, 100)
+            .unwrap();
+        assert!(matches!(
+            memberships.enroll(&extra.secret, KEY_B, 4),
+            Err(IdentityError::ResourceLimitExceeded {
+                resource: "memberships_per_network",
+                limit: MAX_MEMBERSHIPS_PER_NETWORK
+            })
+        ));
+        assert_eq!(
+            memberships.enrollment_network(&extra.secret).unwrap(),
+            "blue"
+        );
+
+        let tokens = IdentityStore::in_memory().unwrap();
+        for index in 0..MAX_PENDING_ENROLLMENTS_PER_NETWORK {
+            tokens
+                .issue_enrollment_at(
+                    "blue",
+                    &format!("node-{index}"),
+                    &[prefix(&format!("10.{}.0.0/16", index / 256))],
+                    1,
+                    100,
+                )
+                .unwrap();
+            // Remove the token prefix conflict from the fixture; all tokens are
+            // intentionally outstanding so only the cardinality boundary applies.
+            let guard = tokens.0.lock().unwrap();
+            guard
+                .execute("DELETE FROM enrollment_prefixes", [])
+                .unwrap();
+        }
+        assert!(matches!(
+            tokens.issue_enrollment_at("blue", "overflow", &[prefix("10.250.0.0/16")], 1, 100),
+            Err(IdentityError::ResourceLimitExceeded {
+                resource: "pending_enrollments_per_network",
+                limit: MAX_PENDING_ENROLLMENTS_PER_NETWORK
+            })
+        ));
+        let count: i64 = tokens
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM enrollment_tokens", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, MAX_PENDING_ENROLLMENTS_PER_NETWORK as i64);
+
+        let total_tokens = IdentityStore::in_memory().unwrap();
+        {
+            let guard = total_tokens.0.lock().unwrap();
+            for index in 0..MAX_PENDING_ENROLLMENTS {
+                let mut hash = [0_u8; 32];
+                hash[..8].copy_from_slice(&(index as u64).to_le_bytes());
+                guard.execute(
+                    "INSERT INTO enrollment_tokens(token_hash,network,identity,expires_at) VALUES(?1,?2,?3,100)",
+                    params![hash.as_slice(), format!("network-{index}"), format!("node-{index}")],
+                ).unwrap();
+            }
+        }
+        assert!(matches!(
+            total_tokens.issue_enrollment_at("overflow", "node", &[prefix("192.0.2.0/24")], 1, 2),
+            Err(IdentityError::ResourceLimitExceeded {
+                resource: "pending_enrollments",
+                limit: MAX_PENDING_ENROLLMENTS
+            })
+        ));
+        let count: i64 = total_tokens
+            .0
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM enrollment_tokens", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(count, MAX_PENDING_ENROLLMENTS as i64);
+    }
+
+    #[test]
+    fn inactive_agent_credential_history_is_bounded_during_rotation() {
+        let store = IdentityStore::in_memory().unwrap();
+        enroll(&store, "node-a", KEY_A, "10.0.0.0/24");
+        let fingerprint = |index: u64| format!("{index:064x}");
+        let mut current = fingerprint(1);
+        store
+            .provision_agent_credential("blue", "node-a", &current)
+            .unwrap();
+        for index in 2..=100 {
+            let next = fingerprint(index);
+            store
+                .replace_agent_credential("blue", "node-a", &current, &next)
+                .unwrap();
+            current = next;
+        }
+        assert_eq!(
+            store
+                .agent_credential(&current)
+                .unwrap()
+                .unwrap()
+                .fingerprint,
+            current
+        );
+        let rows: i64 = store
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM agent_credentials WHERE network='blue' AND identity='node-a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            rows,
+            MAX_INACTIVE_CREDENTIALS_PER_MEMBERSHIP as i64 + 1,
+            "the active credential and the newest inactive history are retained"
+        );
+        assert!(store.agent_credential(&fingerprint(1)).unwrap().is_none());
     }
 
     #[test]

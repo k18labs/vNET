@@ -1454,7 +1454,8 @@ async fn issue_enrollment(
     if body.prefixes.is_empty() {
         return Err(IdentityError::EmptyPrefixes.into());
     }
-    let expires_at = unix_time_seconds()?
+    let now = unix_time_seconds()?;
+    let expires_at = now
         .checked_add(body.expires_in_seconds as i64)
         .ok_or(ProtocolError {
             status: StatusCode::BAD_REQUEST,
@@ -1472,7 +1473,13 @@ async fn issue_enrollment(
         .identity
         .as_ref()
         .expect("identity routes require an identity store")
-        .issue_enrollment(&body.network, &body.identity, &body.prefixes, expires_at)?;
+        .issue_enrollment_at(
+            &body.network,
+            &body.identity,
+            &body.prefixes,
+            now,
+            expires_at,
+        )?;
     Ok((
         StatusCode::CREATED,
         [(header::CACHE_CONTROL, "no-store")],
@@ -2096,6 +2103,7 @@ impl axum::response::IntoResponse for ApiError {
             | StoreError::TransitSlotsExhausted(_)
             | StoreError::EndpointLimitExceeded { .. }
             | StoreError::NetworkLimitExceeded { .. }
+            | StoreError::AgentAssignmentLimitExceeded { .. }
             | StoreError::DeletionPending(_)
             | StoreError::NetworkInUse(_)
             | StoreError::PeerPrefixOverlap
@@ -2114,6 +2122,7 @@ impl axum::response::IntoResponse for ApiError {
         } else if matches!(
             error,
             StoreError::NetworkLimitExceeded { .. }
+                | StoreError::AgentAssignmentLimitExceeded { .. }
                 | StoreError::Validation(vnet_core::ValidationError::ResourceLimitExceeded { .. })
         ) {
             "resource_limit_exceeded"
@@ -2132,6 +2141,9 @@ impl axum::response::IntoResponse for ApiError {
 
 fn identity_error(error: IdentityError) -> Response {
     let (status, code) = match &error {
+        IdentityError::ResourceLimitExceeded { .. } => {
+            (StatusCode::CONFLICT, "resource_limit_exceeded")
+        }
         IdentityError::NetworkRequired
         | IdentityError::InvalidValue
         | IdentityError::InvalidCertificateFingerprint
@@ -3058,6 +3070,42 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("policies_per_network")
+        );
+
+        let assignment_response = ApiError::Store(StoreError::AgentAssignmentLimitExceeded {
+            limit: vnet_controller::MAX_AGENT_ASSIGNMENTS_PER_NETWORK,
+        })
+        .into_response();
+        assert_eq!(assignment_response.status(), StatusCode::CONFLICT);
+        let assignment_body: serde_json::Value = serde_json::from_slice(
+            &to_bytes(assignment_response.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(assignment_body["error"]["code"], "resource_limit_exceeded");
+        assert!(
+            assignment_body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("1024")
+        );
+
+        let identity_response = ApiError::Identity(IdentityError::ResourceLimitExceeded {
+            resource: "memberships_per_network",
+            limit: vnet_identity::MAX_MEMBERSHIPS_PER_NETWORK,
+        })
+        .into_response();
+        assert_eq!(identity_response.status(), StatusCode::CONFLICT);
+        let identity_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(identity_response.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(identity_body["error"]["code"], "resource_limit_exceeded");
+        assert!(
+            identity_body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("memberships_per_network")
         );
     }
 
