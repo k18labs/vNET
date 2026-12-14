@@ -1,6 +1,6 @@
 # vNET benchmarks
 
-Run these benchmarks on a Linux host from a trusted checkout. They report idle agent cost, local routing against a same-host Linux baseline, kernel WireGuard throughput, IPv4 NAT, default-deny filtering, and local endpoint readiness. Each scenario can run independently.
+Run these benchmarks on a Linux host from a trusted checkout. They report idle agent cost, local routing against direct and router-based same-host Linux references, kernel WireGuard throughput, IPv4 NAT, default-deny filtering, and local endpoint readiness. Each scenario can run independently.
 
 ## Prerequisites
 
@@ -60,7 +60,7 @@ The run's `manifest.json` uses the same top-level fields. Its `samples` array co
 | Result | What to read |
 | --- | --- |
 | `idle-agent.json` | RSS after the warmup and observed CPU time as a percentage of one logical core, while the agent polls an empty local database. |
-| `routing-ipv4.json`, `routing-ipv6.json` | Separate vNET and plain Linux veth results. Use the vNET-to-baseline throughput ratio on identical address-family, MTU, payload, flow, duration, warmup, and offered-rate settings. |
+| `routing-ipv4.json`, `routing-ipv6.json` | Three paths: `linux_direct` joins two namespaces with one veth, `linux_routed` routes between endpoint namespaces through a third namespace and two veths, and `vnet` adds vNET's nftables policy. The proposed routing ratio compares vNET with the topology-matched `linux_routed` path; `linux_routed_to_direct_throughput_ratio` shows the cost of adding the router topology. Compare identical address-family, MTU, payload, flow, duration, warmup, and offered-rate settings. The Linux routed reference does not include vNET's firewall policy, so it isolates routed forwarding but does not measure policy overhead separately. |
 | `overlay-ipv4.json`, `overlay-ipv6.json` | Encrypted kernel WireGuard between two router namespaces on one host. The virtual underlay provides functional encrypted-path measurements. Physical cross-host behavior remains unmeasured. |
 | `gateway-nat-ipv4.json` | Authorized IPv4 masquerade on the isolated gateway, with nftables rules recorded. |
 | `gateway-filtering-ipv4.json`, `gateway-filtering-ipv6.json` | Authorized traffic through a default-deny gateway, with the rules and a verified one-way drop of the denied probe recorded. |

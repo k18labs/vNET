@@ -65,7 +65,7 @@ route_cleanup() {
     wait "$measure_pid" 2>/dev/null || true
     measure_pid=""
   fi
-  for ns in "$client_ns" "$server_ns"; do
+  for ns in "$client_ns" "$server_ns" "$routed_client" "$routed_router" "$routed_server"; do
     if [[ -n "$ns" ]]; then
       for pid in $(ip netns pids "$ns"); do
         kill -KILL "$pid" 2>/dev/null || true
@@ -122,6 +122,9 @@ run_family() {
   network="vnetbench-${tag}-${suffix_family}"
   native_client="$tag-client"
   native_server="$tag-server"
+  routed_client="$tag-routed-client"
+  routed_router="$tag-routed-router"
+  routed_server="$tag-routed-server"
   client_ns=""
   server_ns=""
   vnet_dirty=0
@@ -211,8 +214,33 @@ EOF
     ip -n "$native_server" -6 addr add "$native_dst/64" dev eth0 nodad
   fi
 
+  # Topology-matched Linux reference: endpoint namespaces route through a
+  # dedicated router namespace over two veth links, like the vNET datapath.
+  bench_namespace "$routed_client"
+  bench_namespace "$routed_router"
+  bench_namespace "$routed_server"
+  bench_veth "$routed_client" eth0 "$routed_router" client0 "$mtu"
+  bench_veth "$routed_router" server0 "$routed_server" eth0 "$mtu"
+  if [[ "$fam" == "ipv4" ]]; then
+    ip -n "$routed_client" addr add 198.18.1.2/30 dev eth0
+    ip -n "$routed_router" addr add 198.18.1.1/30 dev client0
+    ip -n "$routed_router" addr add 198.18.2.1/30 dev server0
+    ip -n "$routed_server" addr add 198.18.2.2/30 dev eth0
+    ip -n "$routed_client" route add 198.18.2.0/30 via 198.18.1.1
+    ip -n "$routed_server" route add 198.18.1.0/30 via 198.18.2.1
+    bench_forwarding "$routed_router" ipv4
+  else
+    ip -n "$routed_client" -6 addr add fd80:1::2/64 dev eth0 nodad
+    ip -n "$routed_router" -6 addr add fd80:1::1/64 dev client0 nodad
+    ip -n "$routed_router" -6 addr add fd80:2::1/64 dev server0 nodad
+    ip -n "$routed_server" -6 addr add fd80:2::2/64 dev eth0 nodad
+    ip -n "$routed_client" -6 route add fd80:2::/64 via fd80:1::1
+    ip -n "$routed_server" -6 route add fd80:1::/64 via fd80:2::1
+    bench_forwarding "$routed_router" ipv6
+  fi
+
   creating_resource=1
-  python3 - "$output" "$fam" "$network" "$client_ns" "$server_ns" "$native_client" "$native_server" "$src_addr" "$dst_addr" "$native_src" "$native_dst" "$duration" "$flows" "$warmup" "$probes" "$iterations" "$mtu" "$packet_bytes" "$udp_rate" <<'PY' &
+  python3 - "$output" "$fam" "$network" "$client_ns" "$server_ns" "$native_client" "$native_server" "$routed_client" "$routed_server" "$src_addr" "$dst_addr" "$native_src" "$native_dst" "$duration" "$flows" "$warmup" "$probes" "$iterations" "$mtu" "$packet_bytes" "$udp_rate" <<'PY' &
 import json
 import signal
 import subprocess
@@ -232,11 +260,14 @@ for signum in CANCEL_SIGNALS:
     signal.signal(signum, interrupt)
 
 (output, family, network, vnet_client, vnet_server, native_client, native_server,
+ routed_client, routed_server,
  vnet_source, vnet_destination, native_source, native_destination, duration,
  flows, warmup, probes, iterations, mtu, packet_bytes, udp_rate) = sys.argv[1:]
 duration, flows, warmup, probes, iterations, mtu, packet_bytes = map(
     int, (duration, flows, warmup, probes, iterations, mtu, packet_bytes))
-paths = [("linux_baseline", native_client, native_server, native_destination),
+paths = [("linux_direct", native_client, native_server, native_destination),
+         ("linux_routed", routed_client, routed_server,
+          "fd80:2::2" if family == "ipv6" else "198.18.2.2"),
          ("vnet", vnet_client, vnet_server, vnet_destination)]
 samples = []
 
@@ -274,12 +305,14 @@ for datapath, client, server, destination in paths:
             sample["rtt_probe_count"] = rtt["probe_count"]
 
 rates = {path: [sample["throughput_mbps"] for sample in samples if sample["datapath"] == path]
-         for path in ("linux_baseline", "vnet")}
-baseline_mean = sum(rates["linux_baseline"]) / len(rates["linux_baseline"])
+         for path in ("linux_direct", "linux_routed", "vnet")}
+baseline_mean = sum(rates["linux_routed"]) / len(rates["linux_routed"])
+direct_mean = sum(rates["linux_direct"]) / len(rates["linux_direct"])
 vnet_mean = sum(rates["vnet"]) / len(rates["vnet"])
 summary = {
     "throughput_mbps": {path: summarize(values) for path, values in rates.items()},
-    "vnet_to_linux_baseline_throughput_ratio": vnet_mean / baseline_mean if baseline_mean else None,
+    "vnet_to_linux_routed_baseline_throughput_ratio": vnet_mean / baseline_mean if baseline_mean else None,
+    "linux_routed_to_direct_throughput_ratio": baseline_mean / direct_mean if direct_mean else None,
     "proposed_target_ratio": 0.95,
     "target_met_on_this_host": bool(baseline_mean and vnet_mean / baseline_mean >= 0.95),
 }
@@ -297,8 +330,8 @@ scenario = {
     "iperf_protocol": "UDP",
     "iperf_bandwidth_mode": "bounded_offered_rate",
     "offered_udp_rate": udp_rate,
-    "paths": ["linux_baseline", "vnet"],
-    "note": "Native baseline is a same-host Linux veth pair; virtualized hosts are labeled in host metadata.",
+    "paths": ["linux_direct", "linux_routed", "vnet"],
+    "note": "linux_direct is a single-veth reference; linux_routed matches the two-veth, three-namespace routing topology without firewall policy; vnet includes its nftables policy. Virtualized hosts are labeled in metadata.",
 }
 write_result(output, scenario, samples, summary)
 print(json.dumps({"output": output, "summary": summary}, indent=2))
