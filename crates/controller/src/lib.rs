@@ -450,7 +450,7 @@ const CREATE_AUDIT_EVENTS: &str = "CREATE TABLE audit_events(
     response_status INTEGER,
     source TEXT NOT NULL DEFAULT 'http' CHECK(source IN ('http','cli','helper')),
     actor_uid INTEGER CHECK(actor_uid BETWEEN 0 AND 4294967295),
-    operation TEXT CHECK(operation IN ('network.apply','network.delete','endpoint.create','endpoint.delete','endpoint.cleanup','network.reconcile','overlay.reconcile','identity.endpoint.set')),
+    operation TEXT CHECK(operation IN ('network.apply','network.delete','endpoint.create','endpoint.delete','endpoint.cleanup','network.reconcile','overlay.reconcile','overlay.automatic_reconcile','identity.endpoint.set')),
     revision INTEGER CHECK(revision >= 0),
     outcome TEXT CHECK(outcome IN ('accepted','rejected','applied','failed')),
     identity_operation TEXT CHECK(identity_operation IN ('enrollment.issue','enrollment.consume','membership.endpoint.set','membership.key.rotate','membership.revoke','agent_credential.provision','agent_credential.replace','agent_credential.revoke','agent_endpoint.assignments.set')),
@@ -501,7 +501,9 @@ fn migrate_audit_events(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError
             [],
             |row| row.get(0),
         )?;
-        if !schema.contains("identity.endpoint.set") {
+        if !schema.contains("identity.endpoint.set")
+            || !schema.contains("overlay.automatic_reconcile")
+        {
             let sequence: Option<i64> = tx
                 .query_row(
                     "SELECT seq FROM sqlite_sequence WHERE name='audit_events'",

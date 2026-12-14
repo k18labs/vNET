@@ -191,6 +191,7 @@ identity = "not-enrolled"
 private_key_file = "$overlay_key"
 addresses = ["10.249.0.1/32"]
 listen_port = 51999
+automatic_reconcile = true
 EOF
 chown root:root "$overlay_config"
 chmod 644 "$overlay_config"
@@ -592,6 +593,35 @@ grep -q 'InvalidDesiredState' "$tmp/overlay-output.txt" || {
   echo "overlay reconciliation did not return the expected membership error" >&2
   exit 1
 }
+
+# The opt-in watcher starts with the helper and retries failed authorization
+# independently of manual CLI requests. This profile intentionally has no
+# enrolled identity, so the expected outcome is a durable, redacted failure.
+phase="record automatic overlay watcher failure for an unenrolled identity"
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys, time
+path, network = sys.argv[1:]
+deadline = time.monotonic() + 12
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        row = db.execute(
+            "SELECT source, operation, outcome, target FROM audit_events "
+            "WHERE source='helper' AND operation='overlay.automatic_reconcile' "
+            "AND outcome='failed' AND target=?",
+            (network,),
+        ).fetchone()
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='failed' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if row and count >= 2:
+        assert row[0] == 'helper' and row[1] == 'overlay.automatic_reconcile'
+        break
+    time.sleep(0.1)
+else:
+    raise SystemExit('automatic watcher did not durably record its failed reconciliation')
+PY
 
 # Remove the router policy to simulate drift. A same-network apply must restore it.
 phase="repair intentional router firewall drift"
