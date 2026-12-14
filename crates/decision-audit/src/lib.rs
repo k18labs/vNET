@@ -252,16 +252,15 @@ impl PolicyDecisionEvent {
                 "revision exceeds SQLite integer range",
             ));
         }
-        if let Some(fingerprint) = &self.enforcement_fingerprint {
-            if fingerprint.len() != 64
+        if let Some(fingerprint) = &self.enforcement_fingerprint
+            && (fingerprint.len() != 64
                 || !fingerprint
                     .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-            {
-                return Err(DecisionStoreError::InvalidEvent(
-                    "invalid enforcement fingerprint",
-                ));
-            }
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+        {
+            return Err(DecisionStoreError::InvalidEvent(
+                "invalid enforcement fingerprint",
+            ));
         }
         if self.applied_revision.is_some() != self.enforcement_fingerprint.is_some() {
             return Err(DecisionStoreError::InvalidEvent(

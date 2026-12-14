@@ -551,10 +551,8 @@ impl<D: Dataplane> Agent<D> {
         let replace = collectors
             .get(&state.name)
             .is_some_and(|active| active.identity != identity || !active.collector.is_running());
-        if replace {
-            if let Some(mut old) = collectors.remove(&state.name) {
-                old.collector.stop();
-            }
+        if replace && let Some(mut old) = collectors.remove(&state.name) {
+            old.collector.stop();
         }
 
         if let Some(active) = collectors.get_mut(&state.name) {

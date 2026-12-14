@@ -11,7 +11,7 @@ use thiserror::Error;
 use crate::{DecisionReason, PolicyId, Protocol, Verdict};
 
 pub const MAX_NFLOG_DATAGRAM: usize = 16 * 1024;
-const NFULNL_MSG_PACKET: u16 = (4 << 8) | 0;
+const NFULNL_MSG_PACKET: u16 = 4 << 8;
 const NFULA_PACKET_HDR: u16 = 1;
 const NFULA_PREFIX: u16 = 9;
 const NFULA_PAYLOAD: u16 = 10;
