@@ -56,7 +56,7 @@ Network deletion must retire a configured overlay while the existing network wri
 - Deleting an owned interface, route or peer is repaired on the next watcher pass without changing desired revision.
 - Key or membership revocation and network deletion retire only the receipt-owned interface and routes; foreign links and ambiguous routes remain untouched and are reported.
 - A transient backend failure retries with bounded backoff, does not stall another configured profile, and later converges after the fault is removed.
-- Restarting the helper restores configured overlays; the first pass is immediate. Privileged integration currently verifies startup invocation and repeated audit of a rejected profile, but successful repair after restart remains to be accepted.
+- Restarting the helper restores configured overlays; the first pass is immediate. Privileged integration verifies startup installation for an authorized profile and periodic recreation of a deleted owned tunnel interface.
 - No-op watcher passes do not add audit rows; repairs, retirements and failures are auditable and contain no secrets.
-- Package and systemd acceptance verifies the existing helper lifecycle. Privileged integration verifies watcher startup invocation and repeated failure auditing; drift repair, successful restart recovery, revocation, network deletion and shutdown acceptance remain open.
+- Package and systemd acceptance verifies the existing helper lifecycle. Privileged integration verifies successful startup installation, periodic owned-link recreation, and repeated failure auditing; membership/key revocation, network deletion and graceful shutdown acceptance remain open.
 - The full CI matrix for the pushed PR head passes.

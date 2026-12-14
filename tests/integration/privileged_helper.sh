@@ -623,6 +623,120 @@ else:
     raise SystemExit('automatic watcher did not durably record its failed reconciliation')
 PY
 
+# Restart with an enrolled local identity so the opt-in watcher's startup pass
+# can install a real owned interface. Seed the identity tables to the same
+# post-enrollment state produced by IdentityStore::enroll; stop the helper first
+# so the fixture does not race its SQLite connection.
+phase="prepare an authorized local overlay identity for automatic reconciliation"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+overlay_public_key="$(wg pubkey <"$overlay_key")"
+python3 - "$identity_db" "$network" "$overlay_public_key" <<'PY'
+import sqlite3, sys
+path, network, public_key = sys.argv[1:]
+identity = "watcher-node"
+with sqlite3.connect(path) as db:
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("INSERT INTO nodes(identity,active) VALUES(?,1)", (identity,))
+    db.execute(
+        "INSERT INTO memberships(network,identity,tunnel_key) VALUES(?,?,?)",
+        (network, identity, public_key),
+    )
+    db.execute(
+        "INSERT INTO key_bindings(tunnel_key,network,identity) VALUES(?,?,?)",
+        (public_key, network, identity),
+    )
+    db.execute(
+        "INSERT INTO node_prefixes(identity,network,prefix) VALUES(?,?,?)",
+        (identity, network, "10.249.0.1/32"),
+    )
+PY
+for suffix in -wal -shm; do
+  sidecar="$identity_db$suffix"
+  if [[ -e "$sidecar" ]]; then
+    chown "$operator_user:$operator_group" "$sidecar"
+    chmod 600 "$sidecar"
+  fi
+done
+cat >"$overlay_config" <<EOF
+[[overlays]]
+network = "$network"
+identity = "watcher-node"
+private_key_file = "$overlay_key"
+addresses = ["10.249.0.1/32"]
+listen_port = 51999
+automatic_reconcile = true
+EOF
+chown root:root "$overlay_config"
+chmod 644 "$overlay_config"
+
+phase="reconcile the authorized local overlay during helper startup"
+start_helper
+for _ in $(seq 1 100); do
+  if ip netns exec "$router_ns" ip -o -4 address show dev vnet-wg0 2>/dev/null | grep -Fq '10.249.0.1/32'; then
+    break
+  fi
+  sleep 0.1
+done
+ip netns exec "$router_ns" wg show vnet-wg0 >/dev/null
+ip netns exec "$router_ns" ip -d -o link show dev vnet-wg0 | grep -F 'vnet-overlay:' >/dev/null || {
+  echo "automatic watcher interface is missing its ownership alias" >&2
+  exit 1
+}
+ip netns exec "$router_ns" ip -o -4 address show dev vnet-wg0 | grep -F '10.249.0.1/32' >/dev/null || {
+  echo "automatic watcher did not install the authorized overlay address at startup" >&2
+  exit 1
+}
+
+phase="restart helper with a converged overlay without auditing a no-op"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+start_helper
+# The startup worker starts before the helper socket becomes ready. Give its
+# no-op inspection time to finish, then ensure it emitted no repair event.
+sleep 2
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys
+path, network = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    count = db.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+        "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+        (network,),
+    ).fetchone()[0]
+assert count == 1, f"converged helper restart should not add a repair audit, found {count} rows"
+PY
+
+phase="repair owned local overlay link drift on a periodic watcher pass"
+ip netns exec "$router_ns" ip link del dev vnet-wg0
+for _ in $(seq 1 140); do
+  if ip netns exec "$router_ns" ip -o -4 address show dev vnet-wg0 2>/dev/null | grep -Fq '10.249.0.1/32'; then
+    break
+  fi
+  sleep 0.25
+done
+ip netns exec "$router_ns" ip -o -4 address show dev vnet-wg0 | grep -F '10.249.0.1/32' >/dev/null || {
+  echo "automatic watcher did not recreate the deleted owned overlay link" >&2
+  exit 1
+}
+ip netns exec "$router_ns" ip -d -o link show dev vnet-wg0 | grep -F 'vnet-overlay:' >/dev/null || {
+  echo "automatic watcher recreated the overlay without its ownership alias" >&2
+  exit 1
+}
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys
+path, network = sys.argv[1:]
+with sqlite3.connect(path) as db:
+    count = db.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+        "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+        (network,),
+    ).fetchone()[0]
+assert count >= 2, f"expected startup and drift-repair audit rows, found {count}"
+PY
+
 # Remove the router policy to simulate drift. A same-network apply must restore it.
 phase="repair intentional router firewall drift"
 ip netns exec "$router_ns" nft delete table inet vnet
