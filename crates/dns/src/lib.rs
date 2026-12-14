@@ -133,6 +133,7 @@ impl ForwardingPolicy {
                     || ip.is_loopback()
                     || ip.is_multicast()
                     || matches!(ip, IpAddr::V4(address) if address.is_broadcast())
+                    || matches!(ip, IpAddr::V6(address) if address.to_ipv4_mapped().is_some())
                 {
                     return Err(DnsError::InvalidForwardingRule(format!(
                         "upstream {upstream} must have a nonzero port and a unicast non-loopback address"
@@ -802,5 +803,20 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn snapshot_rejects_ipv4_mapped_ipv6_forwarding_upstream() {
+        let mut snapshot = snapshot_fixture();
+        snapshot.forwarding.push(DnsForwardingSnapshot {
+            zone: "example.net".into(),
+            upstreams: vec!["[::ffff:192.0.2.53]:53".parse().unwrap()],
+        });
+        assert!(matches!(
+            Registry::from_snapshot(&snapshot),
+            Err(DnsControlError::Registry(DnsError::InvalidForwardingRule(
+                _
+            )))
+        ));
     }
 }

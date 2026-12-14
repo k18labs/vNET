@@ -129,7 +129,7 @@ jobs:
         run: sudo bash tests/integration/privileged_helper.sh target/debug/vnet target/debug/vnet-helper
       - name: Exercise local namespaces and firewall
         run: sudo bash tests/integration/local_network.sh target/debug/vnet
-      - name: Exercise namespace-scoped private DNS
+      - name: Exercise namespace-scoped private DNS and suffix forwarding
         run: sudo bash tests/integration/private_dns.sh target/debug/vnet
       - name: Build controller and remote agent
         run: cargo build --locked -p vnet-cli -p vnet-agent

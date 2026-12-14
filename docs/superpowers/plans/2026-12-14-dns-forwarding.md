@@ -94,8 +94,8 @@
 - [x] Run the focused DNS server tests and confirm failures.
 - [x] Implement the async forwarding path and bounded concurrency.
 - [x] Run the complete `vnet-dns` test suite and formatting.
-- [ ] Commit the forwarding server change.
-- [ ] Add privileged router-namespace integration coverage for forwarding, including private-zone refusal to leak and configured suffix success.
+- [x] Commit the forwarding server change (`dec193a4 Add explicit DNS suffix forwarding`).
+- [x] Add privileged router-namespace integration coverage for forwarding, including private-zone refusal to leak and configured suffix success.
 
 ### Task 4: Document deployment behavior and publish full acceptance
 
@@ -107,7 +107,7 @@
 - Modify: this plan
 
 - [x] Document suffix configuration, upstream reachability from the router namespace, privacy behavior, default refusal, timeout, and response limits.
-- [x] Update implementation status to distinguish unit-tested forwarding from privileged router-namespace acceptance and DNSSEC/caching support not implemented.
+- [x] Update implementation status to record privileged router-namespace forwarding acceptance and DNSSEC/caching support not implemented.
 - [ ] Run the DNS package tests and full repository CI acceptance relevant to config, API, Linux networking, and QEMU.
 - [ ] Verify the current PR head and push commits to `feature/manual-overlay-reconcile`.
 - [ ] Mark this plan complete only after all checks for the pushed head finish successfully.

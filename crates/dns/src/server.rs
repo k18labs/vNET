@@ -304,7 +304,8 @@ async fn build_response(
 
     let query = request.queries[0].clone();
     response.add_query(query.clone());
-    let Ok(name) = Fqdn::parse(query.name().to_ascii()) else {
+    // DNS labels are case-insensitive on the wire; registry names are normalized lowercase.
+    let Ok(name) = Fqdn::parse(query.name().to_ascii().to_ascii_lowercase()) else {
         response.metadata.response_code = ResponseCode::FormErr;
         return response;
     };
@@ -561,6 +562,10 @@ mod tests {
         assert!(a.metadata.authoritative);
         assert_eq!(a.metadata.response_code, ResponseCode::NoError);
         assert_eq!(a.answers.len(), 1);
+        let mixed_case = exchange(&server, &query("API.SVC.INTERNAL.", RecordType::A)).await;
+        assert!(mixed_case.metadata.authoritative);
+        assert_eq!(mixed_case.metadata.response_code, ResponseCode::NoError);
+        assert_eq!(mixed_case.answers.len(), 1);
         let aaaa = exchange(&server, &query("api.svc.internal.", RecordType::AAAA)).await;
         assert_eq!(aaaa.metadata.response_code, ResponseCode::NoError);
         assert!(aaaa.answers.is_empty());

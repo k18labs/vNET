@@ -2279,6 +2279,12 @@ mod linux {
         script.push_str(
             "add chain inet vnet input { type filter hook input priority filter; policy drop; }\n",
         );
+        script.push_str(
+            "add rule inet vnet input iifname \"lo\" accept comment \"vnet router loopback\"\n",
+        );
+        script.push_str(
+            "add rule inet vnet input ct state established,related accept comment \"vnet router initiated replies\"\n",
+        );
         script.push_str("add rule inet vnet input icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert } accept comment \"vnet IPv6 neighbor discovery\"\n");
         if config.dns.as_ref().is_some_and(|dns| dns.enabled) {
             for endpoint in endpoints {
@@ -3782,6 +3788,10 @@ exec "$@""#,
                 },
             ];
             let script = firewall_script(&config, &[], None, &[]).unwrap();
+            assert!(script.contains("iifname \"lo\" accept comment \"vnet router loopback\""));
+            assert!(script.contains(
+                "ct state established,related accept comment \"vnet router initiated replies\""
+            ));
             assert!(script.contains("counter accept comment \"policy:web\""));
             assert!(script.contains("counter accept comment \"policy:web:established\""));
             assert!(script.contains("counter accept comment \"policy:web:reply\""));
@@ -4423,6 +4433,16 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
             );
             assert!(
                 rules.contains("hook input priority filter; policy drop;"),
+                "{rules}"
+            );
+            assert!(
+                rules.contains("iifname \"lo\" accept comment \"vnet router loopback\""),
+                "{rules}"
+            );
+            assert!(
+                rules.contains(
+                    "ct state established,related accept comment \"vnet router initiated replies\""
+                ),
                 "{rules}"
             );
             assert_eq!(state, "1\n1\n");

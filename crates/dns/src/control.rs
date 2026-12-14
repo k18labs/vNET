@@ -195,7 +195,10 @@ impl Registry {
                     .iter()
                     .map(|rule| {
                         Ok(ForwardingRule {
-                            zone: Fqdn::parse(&rule.zone)?,
+                            zone: Fqdn::parse(format!(
+                                "{}.",
+                                rule.zone.strip_suffix('.').unwrap_or(&rule.zone)
+                            ))?,
                             upstreams: rule.upstreams.clone(),
                         })
                     })

@@ -546,13 +546,13 @@ fn validate_config_resource_limits(config: &NetworkConfig) -> Result<(), Validat
         }
     }
 
-    if let Some(dns) = &config.dns {
-        if dns.forwarding.len() > MAX_DNS_FORWARDING_RULES {
-            return Err(ValidationError::ResourceLimitExceeded {
-                resource: "DNS forwarding rules",
-                limit: MAX_DNS_FORWARDING_RULES,
-            });
-        }
+    if let Some(dns) = &config.dns
+        && dns.forwarding.len() > MAX_DNS_FORWARDING_RULES
+    {
+        return Err(ValidationError::ResourceLimitExceeded {
+            resource: "DNS forwarding rules",
+            limit: MAX_DNS_FORWARDING_RULES,
+        });
     }
 
     if let Some(gateway) = &config.gateway {
