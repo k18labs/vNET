@@ -1,7 +1,11 @@
+import os
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from benchmarks.topology_result import parse_options
 
 
 class TopologyValidationTests(unittest.TestCase):
@@ -54,3 +58,33 @@ class TopologyValidationTests(unittest.TestCase):
 
     def test_rejects_unrecognized_scenario_label(self):
         self.assert_rejected("scenario", scenario="linux_baseline")
+
+    def test_rejects_invalid_offered_udp_rate_before_measurement(self):
+        environment = {**os.environ, "VNET_BENCH_UDP_RATE": "0G"}
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "benchmarks.topology_result", "wireguard_overlay",
+             "ipv4", "1420", "1320", "1", "1", "1", "3", "1"],
+            cwd=Path(__file__).resolve().parents[1],
+            capture_output=True,
+            text=True,
+            env=environment,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("offered UDP rate", result.stderr)
+
+    def test_accepts_offered_rate_from_environment_and_cli_override(self):
+        arguments = ["topology_result", "wireguard_overlay", "ipv4", "1420", "1320",
+                     "1", "1", "1", "3", "1"]
+        environment = os.environ.copy()
+        environment.pop("VNET_BENCH_UDP_RATE", None)
+        with patch.dict(os.environ, environment, clear=True), patch.object(sys, "argv", arguments):
+            self.assertEqual(parse_options().offered_rate, "10G")
+        with patch.dict(os.environ, {"VNET_BENCH_UDP_RATE": "600M"}), patch.object(
+            sys, "argv", arguments
+        ):
+            self.assertEqual(parse_options().offered_rate, "600M")
+        with patch.dict(os.environ, {"VNET_BENCH_UDP_RATE": "600M"}), patch.object(
+            sys, "argv", [*arguments, "--offered-rate", "400M"]
+        ):
+            self.assertEqual(parse_options().offered_rate, "400M")

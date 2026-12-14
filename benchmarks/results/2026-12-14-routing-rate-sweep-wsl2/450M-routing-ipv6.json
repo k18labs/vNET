@@ -1,0 +1,442 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Ubuntu 24.04.5 LTS",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-14T07:31:54.261706+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-6.1.0, libbpf 1.3.0",
+      "iperf3": "iperf 3.16 (cJSON 1.7.15)",
+      "nft": "nftables v1.0.9 (Old Doc Yak #3)",
+      "python3": "Python 3.12.3"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "cpu_utilization_percent": {
+        "host_system": 17.388619241342713,
+        "host_total": 101.29320897901346,
+        "host_user": 83.90458973767075,
+        "remote_total": 45.802814817628644
+      },
+      "datapath": "linux_baseline",
+      "duration_seconds": 1.000325,
+      "iteration": 1,
+      "jitter_ms": 0.006011414837507904,
+      "loss_percent": 0.03237132398715108,
+      "lost_packets": 13,
+      "offered_packets_per_second": 40148.80220424012,
+      "packets": 40159,
+      "packets_per_second": 40132.956789043565,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.018,
+        "mean": 0.016999999999999998,
+        "median": 0.018,
+        "min": 0.015,
+        "p95": 0.018
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 449.489116037288
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 95.66738377327307,
+        "host_total": 100.67437331444143,
+        "host_user": 5.006989541168347,
+        "remote_total": 47.07939195774452
+      },
+      "datapath": "linux_baseline",
+      "duration_seconds": 1.000368,
+      "iteration": 2,
+      "jitter_ms": 0.008348857280595727,
+      "loss_percent": 0.6324386235745232,
+      "lost_packets": 254,
+      "offered_packets_per_second": 40150.39653540127,
+      "packets": 40162,
+      "packets_per_second": 39893.31925851287,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.018,
+        "mean": 0.016999999999999998,
+        "median": 0.018,
+        "min": 0.015,
+        "p95": 0.018
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 446.80517569534413
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 64.3545862840216,
+        "host_total": 100.97590079691071,
+        "host_user": 36.62121457425141,
+        "remote_total": 48.04621739530309
+      },
+      "datapath": "linux_baseline",
+      "duration_seconds": 1.000291,
+      "iteration": 3,
+      "jitter_ms": 0.008329633333752686,
+      "loss_percent": 1.045973003934851,
+      "lost_packets": 420,
+      "offered_packets_per_second": 40144.56602698366,
+      "packets": 40154,
+      "packets_per_second": 39722.44076973601,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.018,
+        "mean": 0.016999999999999998,
+        "median": 0.018,
+        "min": 0.015,
+        "p95": 0.018
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 444.89133662104325
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 90.60170098719612,
+        "host_total": 101.2808867277631,
+        "host_user": 10.679185740566975,
+        "remote_total": 45.443558423876375
+      },
+      "datapath": "linux_baseline",
+      "duration_seconds": 1.000341,
+      "iteration": 4,
+      "jitter_ms": 0.008244056792159435,
+      "loss_percent": 0.08468033174765262,
+      "lost_packets": 34,
+      "offered_packets_per_second": 40139.96151058459,
+      "packets": 40151,
+      "packets_per_second": 40103.32476625471,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.018,
+        "mean": 0.016999999999999998,
+        "median": 0.018,
+        "min": 0.015,
+        "p95": 0.018
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 449.15723738205276
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 11.086604132229754,
+        "host_total": 101.27220868619719,
+        "host_user": 90.18550461612877,
+        "remote_total": 58.546013999436184
+      },
+      "datapath": "linux_baseline",
+      "duration_seconds": 1.000316,
+      "iteration": 5,
+      "jitter_ms": 0.015139942130960508,
+      "loss_percent": 6.093064966121961,
+      "lost_packets": 2446,
+      "offered_packets_per_second": 40134.40787651751,
+      "packets": 40144,
+      "packets_per_second": 37686.09119518232,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.018,
+        "mean": 0.016999999999999998,
+        "median": 0.018,
+        "min": 0.015,
+        "p95": 0.018
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 422.084221386042
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 98.4906693470791,
+        "host_total": 101.081990046371,
+        "host_user": 2.5913206992918956,
+        "remote_total": 61.439530099502
+      },
+      "datapath": "vnet",
+      "duration_seconds": 1.000339,
+      "iteration": 1,
+      "jitter_ms": 0.010902007817920204,
+      "loss_percent": 6.5995348345491065,
+      "lost_packets": 2497,
+      "offered_packets_per_second": 37826.46773013201,
+      "packets": 37836,
+      "packets_per_second": 35327.02413881694,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.058,
+        "mean": 0.04566666666666667,
+        "median": 0.051,
+        "min": 0.028,
+        "p95": 0.058
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 395.6626703547497
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 100.11112276967506,
+        "host_total": 101.09443936464157,
+        "host_user": 0.9833165949664984,
+        "remote_total": 60.812019853150666
+      },
+      "datapath": "vnet",
+      "duration_seconds": 1.000309,
+      "iteration": 2,
+      "jitter_ms": 0.016348425107086867,
+      "loss_percent": 4.271735039518254,
+      "lost_packets": 1589,
+      "offered_packets_per_second": 37189.223343290985,
+      "packets": 37198,
+      "packets_per_second": 35598.00021793266,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.058,
+        "mean": 0.04566666666666667,
+        "median": 0.051,
+        "min": 0.028,
+        "p95": 0.058
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 398.69760244084586
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 99.28855105862883,
+        "host_total": 101.10250101435689,
+        "host_user": 1.8138500190878981,
+        "remote_total": 60.006957606583335
+      },
+      "datapath": "vnet",
+      "duration_seconds": 1.000314,
+      "iteration": 3,
+      "jitter_ms": 0.00788418689566588,
+      "loss_percent": 3.2212575347011003,
+      "lost_packets": 1165,
+      "offered_packets_per_second": 36157.50298679811,
+      "packets": 36166,
+      "packets_per_second": 34990.013135875335,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.058,
+        "mean": 0.04566666666666667,
+        "median": 0.051,
+        "min": 0.028,
+        "p95": 0.058
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 391.88814712180374
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 99.2769603557243,
+        "host_total": 101.06227673552996,
+        "host_user": 1.7853163798056504,
+        "remote_total": 57.861576753531054
+      },
+      "datapath": "vnet",
+      "duration_seconds": 1.000374,
+      "iteration": 4,
+      "jitter_ms": 0.010823566913024484,
+      "loss_percent": 0.0,
+      "lost_packets": 0,
+      "offered_packets_per_second": 32600.839164194862,
+      "packets": 32610,
+      "packets_per_second": 32597.808419651046,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.058,
+        "mean": 0.04566666666666667,
+        "median": 0.051,
+        "min": 0.028,
+        "p95": 0.058
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 365.0954543000917
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 96.7804534884999,
+        "host_total": 101.05422935833906,
+        "host_user": 4.273775869839148,
+        "remote_total": 61.06944398628933
+      },
+      "datapath": "vnet",
+      "duration_seconds": 1.000353,
+      "iteration": 5,
+      "jitter_ms": 0.004433321198571156,
+      "loss_percent": 0.0,
+      "lost_packets": 0,
+      "offered_packets_per_second": 34757.44170353153,
+      "packets": 34767,
+      "packets_per_second": 34754.73157975235,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.058,
+        "mean": 0.04566666666666667,
+        "median": 0.051,
+        "min": 0.028,
+        "p95": 0.058
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 389.2529936932263
+    }
+  ],
+  "scenario": {
+    "family": "ipv6",
+    "iperf_bandwidth_mode": "bounded_offered_rate",
+    "iperf_protocol": "UDP",
+    "iterations_per_path": 5,
+    "measurement_seconds": 1,
+    "mtu_bytes": 1500,
+    "name": "native_routing_comparison",
+    "network": "vnetbench-vnb-151233-15606-31056-6",
+    "note": "Native baseline is a same-host Linux veth pair; virtualized hosts are labeled in host metadata.",
+    "offered_udp_rate": "450M",
+    "parallel_flows": 1,
+    "paths": [
+      "linux_baseline",
+      "vnet"
+    ],
+    "rtt_probes_per_path": 3,
+    "udp_payload_bytes": 1400,
+    "warmup_seconds": 1
+  },
+  "schema_version": 1,
+  "summary": {
+    "proposed_target_ratio": 0.95,
+    "target_met_on_this_host": false,
+    "throughput_mbps": {
+      "linux_baseline": {
+        "count": 5,
+        "max": 449.489116037288,
+        "mean": 442.485417424354,
+        "median": 446.80517569534413,
+        "min": 422.084221386042,
+        "p95": 449.489116037288
+      },
+      "vnet": {
+        "count": 5,
+        "max": 398.69760244084586,
+        "mean": 388.11937358214345,
+        "median": 391.88814712180374,
+        "min": 365.0954543000917,
+        "p95": 398.69760244084586
+      }
+    },
+    "vnet_to_linux_baseline_throughput_ratio": 0.8771348349541829
+  }
+}

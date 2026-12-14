@@ -14,6 +14,7 @@ from pathlib import Path
 
 from benchmarks.common import _tool_version, summarize, write_result
 from benchmarks.iperf_result import parse_iperf3
+from benchmarks.offered_rate import DEFAULT_OFFERED_RATE, validate_offered_rate
 from benchmarks.rtt_result import parse_ping
 
 SCENARIOS = {
@@ -22,7 +23,6 @@ SCENARIOS = {
     "gateway_default_deny_filtering": {"ipv4", "ipv6"},
 }
 IPERF_PORT = 5201
-UDP_RATE = "10G"
 RTT_INTERVAL = 0.01
 RTT_PAYLOAD = 56
 
@@ -45,10 +45,19 @@ def parse_options() -> argparse.Namespace:
     parser.add_argument("warmup", type=decimal)
     parser.add_argument("probes", type=decimal)
     parser.add_argument("iterations", type=decimal)
+    parser.add_argument(
+        "--offered-rate", default=os.environ.get("VNET_BENCH_UDP_RATE", DEFAULT_OFFERED_RATE),
+        help="bounded iperf3 UDP rate per flow (default: %(default)s)",
+    )
     parser.add_argument("--measure", nargs=5, metavar=("OUTPUT", "CLIENT", "SERVER", "SOURCE", "DESTINATION"))
     parser.add_argument("--rules", type=Path, help="file containing the applied nftables ruleset")
     parser.add_argument("--denied-echo", help="destination of the verified denied echo request")
     options = parser.parse_args()
+
+    try:
+        options.offered_rate = validate_offered_rate(options.offered_rate)
+    except ValueError as error:
+        parser.error(str(error))
 
     if options.family not in SCENARIOS[options.scenario]:
         parser.error(f"family {options.family} is unsupported for {options.scenario}")
@@ -89,7 +98,7 @@ def collect_traffic(options: argparse.Namespace, client: str, server: str,
     version = f"-{options.family[-1]}"
     command = [
         "iperf3", version, "-c", destination, "-B", source, "-p", str(IPERF_PORT),
-        "-u", "-b", UDP_RATE, "-l", str(options.payload), "-P", str(options.flows),
+        "-u", "-b", options.offered_rate, "-l", str(options.payload), "-P", str(options.flows),
         "--connect-timeout", "2000",
     ]
     samples = []
@@ -159,7 +168,7 @@ def measure(options: argparse.Namespace) -> None:
         "iperf_protocol": "UDP",
         "iperf_port": IPERF_PORT,
         "iperf_bandwidth_mode": "bounded_offered_rate_per_flow",
-        "offered_udp_rate": UDP_RATE,
+        "offered_udp_rate": options.offered_rate,
         "encryption": "wireguard" if options.scenario == "wireguard_overlay" else "none",
         "nat": "ipv4_masquerade" if options.scenario == "gateway_ipv4_nat" else "disabled",
         "filtering": "nftables_default_deny" if options.rules else "no_benchmark_rules",

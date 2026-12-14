@@ -1,0 +1,3 @@
+idle RSS after warmup: 6.10 MiB
+idle CPU: 0.00% of one logical core
+result: $RUN_DIR/idle-agent.json

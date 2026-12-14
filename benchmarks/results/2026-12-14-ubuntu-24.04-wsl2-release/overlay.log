@@ -1,0 +1,2 @@
+{"output": "$RUN_DIR/overlay-ipv4.json", "throughput_mbps_median": 729.6579944297047, "rtt_ms_p95": 1.93, "rtt_packet_loss_percent": 0.0}
+{"output": "$RUN_DIR/overlay-ipv6.json", "throughput_mbps_median": 742.7122105128634, "rtt_ms_p95": 0.252, "rtt_packet_loss_percent": 0.0}

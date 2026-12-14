@@ -14,7 +14,7 @@ probes="${VNET_BENCH_RTT_PROBES:-100}"
 iterations="${VNET_BENCH_ITERATIONS:-3}"
 mtu="${VNET_BENCH_MTU:-1500}"
 packet_bytes="${VNET_BENCH_UDP_PAYLOAD_BYTES:-1400}"
-udp_rate=10G
+udp_rate="${VNET_BENCH_UDP_RATE:-10G}"
 
 if [[ "$(id -u)" != 0 ]]; then
   echo "run as root (the benchmark creates Linux network namespaces)" >&2
@@ -34,6 +34,10 @@ if ! [[ "$duration" =~ ^[0-9]+$ ]] || (( duration < 1 || duration > 3600 )); the
 fi
 if ! [[ "$flows" =~ ^[0-9]+$ ]] || (( flows < 1 || flows > 128 )); then
   echo "parallel flows must be an integer from 1 to 128" >&2
+  exit 2
+fi
+if ! python3 -c 'import sys; from benchmarks.offered_rate import validate_offered_rate; print(validate_offered_rate(sys.argv[1]))' "$udp_rate" >/dev/null; then
+  echo "VNET_BENCH_UDP_RATE is invalid; use a positive integer with optional K, M, or G suffix, up to 1000G" >&2
   exit 2
 fi
 for value_name in warmup probes iterations mtu packet_bytes; do

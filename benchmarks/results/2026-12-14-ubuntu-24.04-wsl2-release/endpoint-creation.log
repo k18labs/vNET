@@ -1,0 +1,5 @@
+successful endpoint creations: 20
+min:    165.17 ms
+median: 215.43 ms
+p95:    215.67 ms
+max:    215.68 ms

@@ -1,0 +1,52 @@
+{
+  "output": "$RUN_DIR/routing-ipv4.json",
+  "summary": {
+    "throughput_mbps": {
+      "linux_baseline": {
+        "count": 3,
+        "min": 1250.9255687999746,
+        "median": 1256.4066978178714,
+        "p95": 1309.2416320151647,
+        "max": 1309.2416320151647,
+        "mean": 1272.191299544337
+      },
+      "vnet": {
+        "count": 3,
+        "min": 432.0338396052046,
+        "median": 445.17559834629714,
+        "p95": 448.7224220885888,
+        "max": 448.7224220885888,
+        "mean": 441.9772866800302
+      }
+    },
+    "vnet_to_linux_baseline_throughput_ratio": 0.34741417178244655,
+    "proposed_target_ratio": 0.95,
+    "target_met_on_this_host": false
+  }
+}
+{
+  "output": "$RUN_DIR/routing-ipv6.json",
+  "summary": {
+    "throughput_mbps": {
+      "linux_baseline": {
+        "count": 3,
+        "min": 1186.2046023214104,
+        "median": 1192.0625975219643,
+        "p95": 1195.4083426171226,
+        "max": 1195.4083426171226,
+        "mean": 1191.2251808201656
+      },
+      "vnet": {
+        "count": 3,
+        "min": 388.181562578697,
+        "median": 400.15530501008,
+        "p95": 440.11656677993443,
+        "max": 440.11656677993443,
+        "mean": 409.4844781229038
+      }
+    },
+    "vnet_to_linux_baseline_throughput_ratio": 0.34375069022715865,
+    "proposed_target_ratio": 0.95,
+    "target_met_on_this_host": false
+  }
+}

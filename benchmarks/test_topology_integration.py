@@ -55,6 +55,16 @@ printf '%s\\n' "$created"
                 self.assertEqual(sorted(self.temp.iterdir()), [self.tools])
                 self.assertEqual(result.returncode, 128 + signum, result.stderr)
 
+    def test_routing_rejects_invalid_offered_rate_before_creating_output(self):
+        output = self.temp / "not-created"
+        self.environment["VNET_BENCH_UDP_RATE"] = "0G"
+        result = self.run_bash(
+            "benchmarks/routing.sh", "/bin/true", str(output), "ipv4", "1", "1"
+        )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("VNET_BENCH_UDP_RATE is invalid", result.stderr)
+        self.assertFalse(output.exists())
+
     def test_signal_during_namespace_creation_cleans_only_owned_namespaces(self):
         namespaces = self.temp / "namespaces"
         namespaces.mkdir()

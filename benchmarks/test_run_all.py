@@ -145,7 +145,7 @@ class BenchmarkRunnerTests(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "requires Linux process groups")
     def test_interrupt_stops_real_routing_shell_during_ipv4(self):
         scripts = self.runner.parent
-        for script in ("routing.sh", "topology_common.sh"):
+        for script in ("routing.sh", "topology_common.sh", "offered_rate.py"):
             shutil.copyfile(SOURCE / script, scripts / script)
         fixture_tools = self.workspace / "tools"
         fixture_tools.mkdir()
