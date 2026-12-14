@@ -265,26 +265,7 @@ fn build_tls_config(paths: &TlsPaths) -> Result<axum_server::tls_rustls::RustlsC
         "TLS certificate file contains no certificates"
     );
 
-    let key_file = File::open(&paths.private_key).with_context(|| {
-        format!(
-            "failed to open TLS private key `{}`",
-            paths.private_key.display()
-        )
-    })?;
-    let key_metadata = key_file.metadata()?;
-    anyhow::ensure!(
-        key_metadata.is_file(),
-        "TLS private key path is not a regular file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        anyhow::ensure!(
-            key_metadata.permissions().mode() & 0o077 == 0,
-            "TLS private key file must not be accessible by group or other users"
-        );
-    }
+    let key_file = open_secret_file(&paths.private_key, "TLS private key")?;
     let private_key: PrivateKeyDer<'static> =
         PrivateKeyDer::pem_reader_iter(std::io::BufReader::new(key_file))
             .next()
@@ -340,19 +321,8 @@ fn build_server_config(
 }
 
 fn load_api_token(path: &Path) -> Result<vnet_api::ApiToken> {
-    let file = File::open(path)?;
+    let file = open_secret_file(path, "API token")?;
     let metadata = file.metadata()?;
-    anyhow::ensure!(metadata.is_file(), "API token path is not a regular file");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        anyhow::ensure!(
-            metadata.permissions().mode() & 0o077 == 0,
-            "API token file must not be accessible by group or other users"
-        );
-    }
 
     anyhow::ensure!(
         metadata.len() <= MAX_TOKEN_FILE_BYTES,
@@ -372,6 +342,43 @@ fn load_api_token(path: &Path) -> Result<vnet_api::ApiToken> {
         .or_else(|| contents.strip_suffix('\n'))
         .unwrap_or(contents);
     Ok(vnet_api::ApiToken::new(token)?)
+}
+
+fn open_secret_file(path: &Path, label: &str) -> Result<File> {
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("failed to open {label} `{}`", path.display()))?;
+        let metadata = file.metadata()?;
+        anyhow::ensure!(metadata.is_file(), "{label} path is not a regular file");
+        anyhow::ensure!(
+            metadata.uid() == unsafe { libc::geteuid() },
+            "{label} file must be owned by vnetd"
+        );
+        anyhow::ensure!(
+            metadata.permissions().mode() & 0o077 == 0,
+            "{label} file must not be accessible by group or other users"
+        );
+        file
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let file = File::open(path)
+            .with_context(|| format!("failed to open {label} `{}`", path.display()))?;
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "{label} path is not a regular file"
+        );
+        file
+    };
+
+    Ok(file)
 }
 
 #[cfg(unix)]
