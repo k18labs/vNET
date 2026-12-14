@@ -361,6 +361,16 @@ mod tests {
         message.to_vec().unwrap()
     }
 
+    fn edns_query(name: &str, kind: RecordType, max_payload: u16) -> Vec<u8> {
+        let mut message = Message::new(42, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+        let mut edns = Edns::new();
+        edns.set_max_payload(max_payload);
+        message.set_edns(edns);
+        message.to_vec().unwrap()
+    }
+
     async fn exchange(server: &AuthoritativeServer, bytes: &[u8]) -> Message {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         socket.send_to(bytes, server.local_addr()).await.unwrap();
@@ -411,6 +421,65 @@ mod tests {
         assert_eq!(outside.metadata.response_code, ResponseCode::Refused);
         assert!(!outside.metadata.authoritative);
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn edns_query_receives_opt_and_server_payload_limit() {
+        let server = AuthoritativeServer::bind("127.0.0.1:0".parse().unwrap(), registry(), "red")
+            .await
+            .unwrap();
+        let response = exchange(
+            &server,
+            &edns_query("api.svc.internal.", RecordType::A, 4096),
+        )
+        .await;
+        let edns = response.edns.expect("EDNS query gets an OPT response");
+        assert_eq!(edns.max_payload(), MAX_UDP_RESPONSE as u16);
+        assert_eq!(response.answers.len(), 1);
+        server.shutdown().await;
+    }
+
+    #[test]
+    fn udp_limit_uses_edns_advertisement_and_safe_server_cap() {
+        let standard = Message::from_vec(&query("api.svc.internal.", RecordType::A)).unwrap();
+        let small =
+            Message::from_vec(&edns_query("api.svc.internal.", RecordType::A, 600)).unwrap();
+        let oversized =
+            Message::from_vec(&edns_query("api.svc.internal.", RecordType::A, u16::MAX)).unwrap();
+
+        assert_eq!(udp_response_limit(&standard), 512);
+        assert_eq!(udp_response_limit(&small), 600);
+        assert_eq!(udp_response_limit(&oversized), MAX_UDP_RESPONSE);
+    }
+
+    #[test]
+    fn udp_response_truncates_to_client_limit_and_keeps_question_and_opt() {
+        let name = Name::from_ascii("large.svc.internal.").unwrap();
+        let mut response = Message::response(7, OpCode::Query);
+        response.metadata.authoritative = true;
+        response.add_query(Query::query(name.clone(), RecordType::A));
+        let mut edns = Edns::new();
+        edns.set_max_payload(MAX_UDP_RESPONSE as u16);
+        response.set_edns(edns);
+        for index in 0..80 {
+            response.add_answer(Record::from_rdata(
+                name.clone(),
+                DEFAULT_TTL,
+                RData::A(A(std::net::Ipv4Addr::new(
+                    10,
+                    ((index >> 16) & 0xff) as u8,
+                    ((index >> 8) & 0xff) as u8,
+                    (index & 0xff) as u8,
+                ))),
+            ));
+        }
+
+        let bytes = encode_udp_response(response, 512).unwrap();
+        let bounded = Message::from_vec(&bytes).unwrap();
+        assert!(bytes.len() <= 512);
+        assert!(bounded.metadata.truncation);
+        assert_eq!(bounded.queries.len(), 1);
+        assert!(bounded.edns.is_some());
     }
 
     #[tokio::test]
