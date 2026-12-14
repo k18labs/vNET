@@ -3,6 +3,8 @@
 //! Decision records deliberately contain no packet tuple, address, port, DNS
 //! name, or payload fields. This store is independent from controller and
 //! lifecycle audit databases.
+pub mod nflog;
+
 use rusqlite::{Connection, params, types::Type};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};

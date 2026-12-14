@@ -35,6 +35,7 @@ vnet-api = { path = "../api" }
 vnet-controller = { path = "../controller" }
 vnet-core = { path = "../core" }
 vnet-dataplane = { path = "../dataplane" }
+vnet-decision-audit = { path = "../decision-audit" }
 vnet-identity = { path = "../identity" }
 vnet-helper-protocol = { path = "../helper-protocol" }
 

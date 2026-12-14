@@ -34,6 +34,14 @@ struct Cli {
     helper_socket: PathBuf,
     #[arg(long, global = true, env = "VNET_IDENTITY_DB")]
     identity_db: Option<PathBuf>,
+    /// Local policy decision audit database. Reading commands never create it.
+    #[arg(
+        long,
+        global = true,
+        env = "VNET_DECISION_AUDIT_DB",
+        default_value = "vnet-decisions.db"
+    )]
+    decision_audit_db: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -62,6 +70,11 @@ enum Command {
         /// Output format. Prometheus output requires `--live`.
         #[arg(long, value_enum, default_value = "text")]
         format: StatsFormat,
+    },
+    /// Read local policy decision audit events and collector health.
+    DecisionAudit {
+        #[command(subcommand)]
+        command: DecisionAuditCommand,
     },
     /// List authorized route intent.
     Routes {
@@ -125,6 +138,21 @@ enum Command {
         #[command(subcommand)]
         command: OverlayCommand,
     },
+}
+
+#[derive(Subcommand)]
+enum DecisionAuditCommand {
+    /// Show newest-first local decision records as JSON.
+    Events {
+        /// Return records with an internal row ID older than this cursor.
+        #[arg(long)]
+        before_id: Option<i64>,
+        /// Maximum records to return (1-1000).
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+    },
+    /// Show local collector and retained-event counters.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -330,6 +358,29 @@ fn require_state_database(path: &Path) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn open_decision_audit_if_present(
+    path: &Path,
+) -> Result<Option<vnet_decision_audit::DecisionStore>> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error)
+            .with_context(|| format!("inspect decision audit database `{}`", path.display())),
+        Ok(metadata) => {
+            anyhow::ensure!(
+                metadata.is_file() && !metadata.file_type().is_symlink(),
+                "decision audit database `{}` must be a regular non-symlink file",
+                path.display()
+            );
+            vnet_decision_audit::DecisionStore::open(
+                path,
+                vnet_decision_audit::Retention::default(),
+            )
+            .map(Some)
+            .with_context(|| format!("open decision audit database `{}`", path.display()))
+        }
+    }
 }
 
 fn identity_database(cli: &Cli) -> PathBuf {
@@ -1760,6 +1811,47 @@ fn main() -> Result<ExitCode> {
                 }
             }
         }
+        Command::DecisionAudit { command } => {
+            let store = open_decision_audit_if_present(&cli.decision_audit_db)?;
+            match command {
+                DecisionAuditCommand::Events { before_id, limit } => {
+                    if let Some(before_id) = before_id {
+                        anyhow::ensure!(before_id > 0, "--before-id must be positive");
+                    }
+                    anyhow::ensure!(
+                        (1..=vnet_decision_audit::MAX_PAGE_SIZE).contains(&limit),
+                        "--limit must be between 1 and {}",
+                        vnet_decision_audit::MAX_PAGE_SIZE
+                    );
+                    let (enabled, events) = match store {
+                        Some(store) => (true, store.page(before_id, limit)?),
+                        None => (false, Vec::new()),
+                    };
+                    let next_before_id = events.last().map(|event| event.id);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "enabled": enabled,
+                            "events": events,
+                            "next_before_id": next_before_id,
+                        }))?
+                    );
+                }
+                DecisionAuditCommand::Status => {
+                    let (enabled, health) = match store {
+                        Some(store) => (true, store.health()?),
+                        None => (false, vnet_decision_audit::CollectorHealth::default()),
+                    };
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "enabled": enabled,
+                            "collector": health,
+                        }))?
+                    );
+                }
+            }
+        }
         Command::Routes {
             command: RoutesCommand::List { network },
         } => {
@@ -2308,6 +2400,47 @@ mod tests {
     use ipnet::IpNet;
     use std::str::FromStr;
     use vnet_core::{GatewaySpec, NetworkSpec, PolicyAction, PolicySpec, SubnetSpec};
+
+    #[test]
+    fn missing_decision_audit_database_is_not_created_by_read_path() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-cli-decision-audit-missing-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        assert!(open_decision_audit_if_present(&path).unwrap().is_none());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn decision_audit_cli_accepts_read_only_pagination_options() {
+        let cli = Cli::try_parse_from([
+            "vnet",
+            "--decision-audit-db",
+            "decisions.sqlite",
+            "decision-audit",
+            "events",
+            "--before-id",
+            "42",
+            "--limit",
+            "25",
+        ])
+        .unwrap();
+        assert_eq!(cli.decision_audit_db, PathBuf::from("decisions.sqlite"));
+        assert!(matches!(
+            cli.command,
+            Command::DecisionAudit {
+                command: DecisionAuditCommand::Events {
+                    before_id: Some(42),
+                    limit: 25
+                }
+            }
+        ));
+    }
 
     #[test]
     fn local_mutation_rejections_are_recorded_with_the_os_actor() {
