@@ -13,12 +13,25 @@ use std::{
 use thiserror::Error;
 use vnet_core::{ApplyResult, Endpoint, EndpointAttachment, NetworkConfig, validate_config};
 
+pub const MAX_CONTROLLER_DATABASE_BYTES: u64 = 1_073_741_824;
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
-    Sql(#[from] rusqlite::Error),
+    Sql(rusqlite::Error),
+    #[error(
+        "controller database storage exhausted (configured main database limit is {limit_bytes} bytes)"
+    )]
+    StorageExhausted { limit_bytes: u64 },
+    #[error(
+        "controller database size of {current_bytes} bytes exceeds the configured limit of {limit_bytes} bytes"
+    )]
+    DatabaseLimitExceeded {
+        current_bytes: u64,
+        limit_bytes: u64,
+    },
     #[error(transparent)]
     Validation(#[from] vnet_core::ValidationError),
     #[error("network `{0}` was not found")]
@@ -126,6 +139,18 @@ pub enum StoreError {
     },
     #[error("invalid stored data: {0}")]
     Stored(String),
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DiskFull) {
+            Self::StorageExhausted {
+                limit_bytes: MAX_CONTROLLER_DATABASE_BYTES,
+            }
+        } else {
+            Self::Sql(error)
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -567,6 +592,48 @@ fn trim_audit_events(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
 pub const MAX_AUTHORITY_LEASE_SECONDS: u32 = 24 * 60 * 60;
 pub const AUTHORITY_GRANTS_PER_ASSIGNMENT: i64 = 256;
 
+fn enforce_database_limit(conn: &Connection, limit_bytes: u64) -> Result<(), StoreError> {
+    let main = Some("main");
+    let page_size: i64 = conn.pragma_query_value(main, "page_size", |row| row.get(0))?;
+    let page_size = u64::try_from(page_size)
+        .map_err(|_| StoreError::Stored("invalid SQLite page size".into()))?;
+    let max_pages = limit_bytes
+        .checked_div(page_size)
+        .and_then(|pages| i64::try_from(pages).ok())
+        .ok_or_else(|| StoreError::Stored("invalid SQLite page limit".into()))?;
+    let over_limit = |pages| {
+        u64::try_from(pages)
+            .ok()
+            .and_then(|pages| pages.checked_mul(page_size))
+            .map_or_else(
+                || StoreError::Stored("invalid SQLite database size".into()),
+                |current_bytes| StoreError::DatabaseLimitExceeded {
+                    current_bytes,
+                    limit_bytes,
+                },
+            )
+    };
+
+    let page_count: i64 = conn.pragma_query_value(main, "page_count", |row| row.get(0))?;
+    if page_count > max_pages {
+        return Err(over_limit(page_count));
+    }
+    if max_pages == 0 {
+        return Err(StoreError::Stored(
+            "controller database limit must allow at least one SQLite page".into(),
+        ));
+    }
+
+    let applied: i64 =
+        conn.pragma_update_and_check(main, "max_page_count", max_pages, |row| row.get(0))?;
+    // SQLite refuses to set the cap below the current size. Check the value it
+    // applied in case the database grew after the page_count check.
+    if applied > max_pages {
+        return Err(over_limit(applied));
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
@@ -698,7 +765,15 @@ impl Store {
         Ok(())
     }
 
-    fn from_connection(mut conn: Connection) -> Result<Self, StoreError> {
+    fn from_connection(conn: Connection) -> Result<Self, StoreError> {
+        Self::from_connection_with_limit(conn, MAX_CONTROLLER_DATABASE_BYTES)
+    }
+
+    fn from_connection_with_limit(
+        mut conn: Connection,
+        limit_bytes: u64,
+    ) -> Result<Self, StoreError> {
+        enforce_database_limit(&conn, limit_bytes)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         migrate_endpoints(&mut conn)?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
@@ -3951,6 +4026,155 @@ mod tests {
     use super::*;
     use std::str::FromStr;
     use vnet_core::{NetworkSpec, PolicyAction, PolicySpec, Protocol, SubnetSpec};
+
+    fn storage_test_connection() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "page_size", 1024).unwrap();
+        conn.execute_batch("CREATE TABLE storage_fill(payload BLOB);")
+            .unwrap();
+        conn
+    }
+
+    fn sqlite_page_pragma(conn: &Connection, pragma: &str) -> u64 {
+        let value: i64 = conn
+            .pragma_query_value(None, pragma, |row| row.get(0))
+            .unwrap();
+        u64::try_from(value).unwrap()
+    }
+
+    fn storage_test_path(name: &str) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-controller-storage-{name}-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    #[test]
+    fn storage_ceiling_rounds_down_using_the_actual_page_size() {
+        let store = Store::from_connection_with_limit(storage_test_connection(), 131_999).unwrap();
+        let conn = store.0.lock().unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "page_size"), 1024);
+        assert_eq!(sqlite_page_pragma(&conn, "max_page_count"), 128);
+    }
+
+    #[test]
+    fn storage_ceiling_allows_the_last_page_and_rejects_the_next_write() {
+        let store = Store::from_connection(storage_test_connection()).unwrap();
+        let conn = Arc::try_unwrap(store.0).unwrap().into_inner().unwrap();
+        let cap = sqlite_page_pragma(&conn, "page_count") + 1;
+        let store = Store::from_connection_with_limit(conn, cap * 1024).unwrap();
+        let conn = store.0.lock().unwrap();
+        let insert = "INSERT INTO storage_fill VALUES (zeroblob(1024));";
+        conn.execute(insert, []).unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "page_count"), cap);
+        let error = conn.execute(insert, []).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM storage_fill", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn storage_ceiling_rolls_back_a_failed_network_apply() {
+        let store = Store::from_connection(storage_test_connection()).unwrap();
+        assert_eq!(store.apply(&config()).unwrap().revision, 1);
+        store
+            .record_reconciliation("next", 1, 1, None, "error", Some("prior failure"))
+            .unwrap();
+        let conn = Arc::try_unwrap(store.0).unwrap().into_inner().unwrap();
+        // The insert runs after apply deletes the old reconciliation status.
+        conn.execute_batch(
+            "CREATE TRIGGER fill_on_apply AFTER INSERT ON networks BEGIN
+                 INSERT INTO storage_fill VALUES (zeroblob(4096));
+             END;",
+        )
+        .unwrap();
+        let cap = sqlite_page_pragma(&conn, "page_count");
+        let store = Store::from_connection_with_limit(conn, cap * 1024).unwrap();
+        let next = second_config("next", "10.101.0.0/16", "10.101.1.0/24");
+        assert!(matches!(
+            store.apply(&next),
+            Err(StoreError::StorageExhausted { .. })
+        ));
+        assert!(matches!(
+            store.get_network("next"),
+            Err(StoreError::NotFound(_))
+        ));
+        assert_eq!(store.get_network("production").unwrap().0, 1);
+        assert_eq!(
+            store
+                .reconciliation_status("next")
+                .unwrap()
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("prior failure")
+        );
+    }
+
+    #[test]
+    fn storage_ceiling_is_reapplied_when_reopening_a_database() {
+        let path = storage_test_path("reopen");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "page_size", 1024).unwrap();
+        conn.execute_batch("CREATE TABLE storage_fill(payload BLOB);")
+            .unwrap();
+        let store = Store::from_connection(conn).unwrap();
+        let cap = sqlite_page_pragma(&store.0.lock().unwrap(), "page_count");
+        drop(store);
+
+        let reopened = Store::open_existing(&path).unwrap();
+        assert_eq!(
+            sqlite_page_pragma(&reopened.0.lock().unwrap(), "max_page_count"),
+            1_048_576
+        );
+        drop(reopened);
+
+        let reopened =
+            Store::from_connection_with_limit(Connection::open(&path).unwrap(), cap * 1024)
+                .unwrap();
+        let conn = reopened.0.lock().unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "max_page_count"), cap);
+        let error = conn
+            .execute("INSERT INTO storage_fill VALUES (zeroblob(1024));", [])
+            .unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::DiskFull)
+        );
+        drop(conn);
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn storage_ceiling_rejects_an_oversized_database_before_wal_or_migrations() {
+        let path = storage_test_path("oversized");
+        let conn = Connection::open(&path).unwrap();
+        conn.pragma_update(None, "page_size", 1024).unwrap();
+        conn.execute_batch("CREATE TABLE storage_fill(payload BLOB);")
+            .unwrap();
+        assert_eq!(sqlite_page_pragma(&conn, "page_count"), 2);
+        drop(conn);
+        let original = std::fs::read(&path).unwrap();
+
+        let result = Store::from_connection_with_limit(Connection::open(&path).unwrap(), 2047);
+        assert!(matches!(
+            result,
+            Err(StoreError::DatabaseLimitExceeded {
+                current_bytes: 2048,
+                limit_bytes: 2047,
+            })
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn run_endpoint(id: &str) -> Endpoint {
         Endpoint {
