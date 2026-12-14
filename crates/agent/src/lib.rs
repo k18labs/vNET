@@ -602,6 +602,9 @@ impl<D: Dataplane> Agent<D> {
             generation,
         );
         if let Err(error) = result {
+            eprintln!(
+                "vnet-agent: policy decision capture apply failed for revision {generation}: {error}"
+            );
             if newly_started {
                 if let Some(mut active) = collectors.remove(&state.name) {
                     active.collector.stop();
@@ -617,6 +620,7 @@ impl<D: Dataplane> Agent<D> {
             }
             return Err(error);
         }
+        eprintln!("vnet-agent: policy decision capture active for revision {generation}");
         Ok(())
     }
 

@@ -358,6 +358,8 @@ PY
   return 1
 }
 
+wait_for_capture_rules
+
 start_helper
 
 network_id=$("${docker_command[@]}" network create \
