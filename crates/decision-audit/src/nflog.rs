@@ -252,6 +252,9 @@ impl BoundedDecisionQueue {
 mod tests {
     use super::*;
 
+    // Keep this test helper compatible with the declared Rust 1.89 MSRV,
+    // before `usize::is_multiple_of` was stabilized.
+    #[allow(clippy::manual_is_multiple_of)]
     fn attr(kind: u16, payload: &[u8], out: &mut Vec<u8>) {
         let len = 4 + payload.len();
         out.extend_from_slice(&(len as u16).to_ne_bytes());
