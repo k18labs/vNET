@@ -341,6 +341,8 @@ pub enum LocalAuditOperation {
     NetworkReconcile,
     #[serde(rename = "overlay.reconcile")]
     OverlayReconcile,
+    #[serde(rename = "overlay.automatic_reconcile")]
+    OverlayAutomaticReconcile,
     #[serde(rename = "identity.endpoint.set")]
     IdentityEndpointSet,
 }

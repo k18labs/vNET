@@ -39,6 +39,8 @@ pub enum LocalAuditOperation {
     NetworkReconcile,
     #[serde(rename = "overlay.reconcile")]
     OverlayReconcile,
+    #[serde(rename = "overlay.automatic_reconcile")]
+    OverlayAutomaticReconcile,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]

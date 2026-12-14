@@ -43,6 +43,9 @@ mod linux {
 
     const IO_TIMEOUT: Duration = Duration::from_secs(5);
     const CONNECTION_WORKERS: usize = 16;
+    const OVERLAY_WATCH_INTERVAL: Duration = Duration::from_secs(30);
+    const OVERLAY_RETRY_INITIAL: Duration = Duration::from_secs(1);
+    const OVERLAY_RETRY_MAX: Duration = Duration::from_secs(60);
 
     #[derive(Debug, Parser)]
     #[command(about = "Root-owned local vNET reconciliation helper")]
@@ -76,6 +79,9 @@ mod linux {
         mtu: u32,
         #[serde(default = "default_interface")]
         interface: String,
+        /// Reconcile this overlay automatically while vnet-helper is running.
+        #[serde(default)]
+        automatic_reconcile: bool,
     }
 
     fn default_mtu() -> u32 {
@@ -337,6 +343,72 @@ mod linux {
             )
         }
 
+        fn overlay_watch_once(&self, network: &str, request_id: &str) -> Result<(), ProtocolError> {
+            let mut event_id = None;
+            let result = self.reconcile_overlay_with_change(network, &mut || {
+                event_id = Some(self.record_overlay_watch_start(request_id, network)?);
+                Ok(())
+            });
+            match result {
+                Ok((_, false)) if event_id.is_none() => Ok(()),
+                Ok((receipt, true)) => {
+                    let id = event_id.ok_or(ProtocolError::Internal)?;
+                    self.complete_overlay_watch_audit(
+                        id,
+                        LocalAuditOutcome::Applied,
+                        Some(receipt.revision),
+                    )?;
+                    Ok(())
+                }
+                Err(error) => {
+                    let id = match event_id {
+                        Some(id) => id,
+                        None => self.record_overlay_watch_start(request_id, network)?,
+                    };
+                    self.complete_overlay_watch_audit(id, LocalAuditOutcome::Failed, None)?;
+                    Err(error)
+                }
+                Ok(_) => Err(ProtocolError::Internal),
+            }
+        }
+
+        fn record_overlay_watch_start(
+            &self,
+            request_id: &str,
+            network: &str,
+        ) -> Result<i64, ProtocolError> {
+            let occurred_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| ProtocolError::Internal)?
+                .as_secs();
+            let event = LocalAuditEvent {
+                occurred_at: i64::try_from(occurred_at).map_err(|_| ProtocolError::Internal)?,
+                request_id: request_id.to_owned(),
+                actor_uid: 0,
+                operation: LocalAuditOperation::OverlayAutomaticReconcile,
+                target: network.to_owned(),
+            };
+            self.store
+                .record_helper_audit_start(&event)
+                .map_err(|_| ProtocolError::Internal)
+        }
+
+        fn complete_overlay_watch_audit(
+            &self,
+            id: i64,
+            outcome: LocalAuditOutcome,
+            revision: Option<i64>,
+        ) -> Result<(), ProtocolError> {
+            let completed_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .ok()
+                .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+                .unwrap_or_default();
+            self.store
+                .complete_local_audit_event(id, completed_at, outcome, revision)
+                .map_err(|_| ProtocolError::Internal)
+        }
+
         fn record_audited_reconcile(
             &self,
             actor_uid: u32,
@@ -454,10 +526,13 @@ mod linux {
                         &present.removed_endpoints,
                     ),
                 ),
-                DesiredState::Removed(removed) => (
-                    ReconcileStatus::Removed,
-                    writer.remove_network(&removed.endpoints),
-                ),
+                DesiredState::Removed(removed) => {
+                    self.retire_overlay_locked(network)?;
+                    (
+                        ReconcileStatus::Removed,
+                        writer.remove_network(&removed.endpoints),
+                    )
+                }
             };
             if let Err(error) = operation {
                 eprintln!("vnet-helper: local reconciliation of `{network}` failed: {error}");
@@ -704,6 +779,40 @@ mod linux {
         }
 
         fn reconcile_overlay(&self, network: &str) -> Result<Receipt, ProtocolError> {
+            self.reconcile_overlay_with_change(network, &mut || Ok(()))
+                .map(|(receipt, _)| receipt)
+        }
+
+        /// Retire a configured overlay before its router namespace is deleted.
+        /// The caller holds the network writer and publication locks in that order.
+        fn retire_overlay_locked(&self, network: &str) -> Result<(), ProtocolError> {
+            let Some(profile) = self.overlays.iter().find(|p| p.network == network) else {
+                return Ok(());
+            };
+            let namespace =
+                vnet_overlay::NamespaceName::new(vnet_dataplane::router_namespace_name(network))
+                    .map_err(|_| ProtocolError::InvalidDesiredState)?;
+            let context = vnet_overlay::OverlayContext::new(
+                vnet_overlay::InterfaceName::new(profile.interface.clone())
+                    .map_err(|_| ProtocolError::InvalidDesiredState)?,
+                Some(namespace),
+                254,
+            )
+            .with_socket_namespace(vnet_overlay::SocketNamespace::Root)
+            .with_owner(
+                vnet_overlay::NodeIdentity::new(&profile.identity)
+                    .map_err(|_| ProtocolError::InvalidDesiredState)?,
+            );
+            vnet_overlay::LinuxBackend::new()
+                .retire_member(&context)
+                .map_err(|_| ProtocolError::ReconcileFailed)
+        }
+
+        fn reconcile_overlay_with_change(
+            &self,
+            network: &str,
+            before_change: &mut impl FnMut() -> Result<(), ProtocolError>,
+        ) -> Result<(Receipt, bool), ProtocolError> {
             use vnet_overlay::{
                 InterfaceName, LinuxBackend, NamespaceName, OverlayContext, SocketNamespace,
             };
@@ -722,11 +831,6 @@ mod linux {
                 .publication
                 .acquire()
                 .map_err(|_| ProtocolError::Internal)?;
-            let state = current_desired_state(&self.store, network)?;
-            validate_desired_state(network, &state)?;
-            if !matches!(state, DesiredState::Present(_)) {
-                return Err(ProtocolError::NetworkAbsent);
-            }
             let namespace = NamespaceName::new(vnet_dataplane::router_namespace_name(network))
                 .map_err(|_| ProtocolError::InvalidDesiredState)?;
             let context = OverlayContext::new(
@@ -740,6 +844,38 @@ mod linux {
                 vnet_overlay::NodeIdentity::new(&profile.identity)
                     .map_err(|_| ProtocolError::InvalidDesiredState)?,
             );
+            let state = match current_desired_state(&self.store, network) {
+                Ok(state) => state,
+                Err(ProtocolError::NetworkAbsent) => {
+                    // Network deletion retires the owned interface while its
+                    // namespace and locks still exist. Once desired state is
+                    // gone there is no live namespace left for this profile.
+                    return Ok((
+                        Receipt {
+                            revision: 0,
+                            status: ReconcileStatus::Removed,
+                            vm_endpoint: None,
+                        },
+                        false,
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            validate_desired_state(network, &state)?;
+            if !matches!(state, DesiredState::Present(_)) {
+                before_change()?;
+                LinuxBackend::new()
+                    .retire_member(&context)
+                    .map_err(|_| ProtocolError::ReconcileFailed)?;
+                return Ok((
+                    Receipt {
+                        revision: state.revision(),
+                        status: ReconcileStatus::Removed,
+                        vm_endpoint: None,
+                    },
+                    true,
+                ));
+            }
             let key = read_private_key(&profile.private_key_file)
                 .map_err(|_| ProtocolError::InvalidDesiredState)?;
             let public_key = key.public_key();
@@ -759,27 +895,40 @@ mod linux {
                 .inactive_membership_key(network, &profile.identity, &public_key)
                 .map_err(|_| ProtocolError::Internal)?
             {
+                before_change()?;
                 LinuxBackend::new()
                     .retire_member(&context)
                     .map_err(|_| ProtocolError::ReconcileFailed)?;
-                return Ok(Receipt {
-                    revision: state.revision(),
-                    status: ReconcileStatus::Applied,
-                    vm_endpoint: None,
-                });
+                return Ok((
+                    Receipt {
+                        revision: state.revision(),
+                        status: ReconcileStatus::Removed,
+                        vm_endpoint: None,
+                    },
+                    true,
+                ));
             }
             let desired = desired
                 .map_err(|_| ProtocolError::InvalidDesiredState)?
                 .with_mtu(profile.mtu)
                 .map_err(|_| ProtocolError::InvalidDesiredState)?;
-            vnet_overlay::reconcile(&mut LinuxBackend::new(), &desired)
+            let mut backend = LinuxBackend::new();
+            let changed = !vnet_overlay::is_applied(&mut backend, &desired)
                 .map_err(|_| ProtocolError::ReconcileFailed)?;
+            if changed {
+                before_change()?;
+                vnet_overlay::reconcile(&mut backend, &desired)
+                    .map_err(|_| ProtocolError::ReconcileFailed)?;
+            }
             drop(writer);
-            Ok(Receipt {
-                revision: state.revision(),
-                status: ReconcileStatus::Applied,
-                vm_endpoint: None,
-            })
+            Ok((
+                Receipt {
+                    revision: state.revision(),
+                    status: ReconcileStatus::Applied,
+                    vm_endpoint: None,
+                },
+                changed,
+            ))
         }
 
         fn handle(&self, stream: &mut UnixStream, allowed: &[u32]) -> io::Result<()> {
@@ -938,6 +1087,58 @@ mod linux {
         Ok(config.overlays)
     }
 
+    fn next_overlay_retry(delay: Duration) -> Duration {
+        (delay * 2).min(OVERLAY_RETRY_MAX)
+    }
+
+    fn start_overlay_watcher(service: std::sync::Arc<Service>) -> io::Result<()> {
+        let networks: Vec<String> = service
+            .overlays
+            .iter()
+            .filter(|profile| profile.automatic_reconcile)
+            .map(|profile| profile.network.clone())
+            .collect();
+        if networks.is_empty() {
+            return Ok(());
+        }
+        std::thread::Builder::new()
+            .name("vnet-overlay-watch".into())
+            .spawn(move || {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+                let now = Instant::now();
+                let mut schedules: Vec<_> = networks
+                    .into_iter()
+                    .map(|network| (network, now, OVERLAY_RETRY_INITIAL))
+                    .collect();
+                loop {
+                    let now = Instant::now();
+                    for (network, next_attempt, retry_delay) in &mut schedules {
+                        if now < *next_attempt {
+                            continue;
+                        }
+                        let sequence = REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+                        let request_id = format!("overlay-watch-{}-{sequence}", std::process::id());
+                        match service.overlay_watch_once(network, &request_id) {
+                            Ok(()) => {
+                                *retry_delay = OVERLAY_RETRY_INITIAL;
+                                *next_attempt = now + OVERLAY_WATCH_INTERVAL;
+                            }
+                            Err(error) => {
+                                eprintln!(
+                                    "vnet-helper: automatic overlay reconciliation failed for `{network}`: {error:?}"
+                                );
+                                *next_attempt = now + *retry_delay;
+                                *retry_delay = next_overlay_retry(*retry_delay);
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            })?;
+        Ok(())
+    }
+
     fn prepare_identity_database(
         path: &Path,
         operator_gid: u32,
@@ -1092,6 +1293,7 @@ mod linux {
             skip_dataplane_reconcile: false,
         });
         service.recover_runs()?;
+        start_overlay_watcher(std::sync::Arc::clone(&service))?;
         let listener = prepare_socket(&args.socket, args.socket_gid)?;
         if let Some(path) = &args.docker_socket {
             let docker_listener = docker::prepare_docker_socket(path)?;
@@ -1165,6 +1367,44 @@ mod linux {
             assert!(valid_network("blue-net"));
             assert!(!valid_network("../etc"));
             assert!(!valid_network(""));
+        }
+
+        #[test]
+        fn overlay_automatic_reconcile_is_opt_in_and_retries_are_bounded() {
+            let defaulted: OverlayFile = toml::from_str(
+                r#"[[overlays]]
+network = "blue"
+identity = "router-west"
+private_key_file = "/etc/vnet/key"
+addresses = ["10.90.0.1/32"]
+listen_port = 51820
+"#,
+            )
+            .unwrap();
+            assert!(!defaulted.overlays[0].automatic_reconcile);
+
+            let enabled: OverlayFile = toml::from_str(
+                r#"[[overlays]]
+network = "blue"
+identity = "router-west"
+private_key_file = "/etc/vnet/key"
+addresses = ["10.90.0.1/32"]
+listen_port = 51820
+automatic_reconcile = true
+"#,
+            )
+            .unwrap();
+            assert!(enabled.overlays[0].automatic_reconcile);
+
+            assert_eq!(
+                next_overlay_retry(OVERLAY_RETRY_INITIAL),
+                Duration::from_secs(2)
+            );
+            assert_eq!(
+                next_overlay_retry(Duration::from_secs(32)),
+                OVERLAY_RETRY_MAX
+            );
+            assert_eq!(next_overlay_retry(OVERLAY_RETRY_MAX), OVERLAY_RETRY_MAX);
         }
 
         #[test]

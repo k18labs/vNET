@@ -99,6 +99,12 @@ unprivileged operator. The `vnet overlay reconcile --network NAME` CLI command
 then requests reconciliation through the helper; it does not accept privileged
 key or interface parameters from the caller.
 
+Automatic local overlay repair is opt-in per profile with
+`automatic_reconcile = true`. The helper reconciles such profiles on startup
+and every 30 seconds, retrying failures with per-profile backoff from 1 to 60
+seconds. Profiles without this setting remain manual. Reconciliation uses the
+same identity authorization and network/publication locks as the CLI command.
+
 For a remote host, copy `vnet-agent.env.example` to `/etc/default/vnet-agent`,
 configure all remote options, and create `/var/lib/vnet-agent` as a root-owned
 mode `0700` directory for the accepted-state file. Provision the referenced CA, client

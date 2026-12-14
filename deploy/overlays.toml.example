@@ -11,3 +11,5 @@
 # listen_port = 51820
 # mtu = 1420
 # interface = "vnet-wg0"
+# Set true to reconcile at helper startup and every 30 seconds. Defaults to false.
+# automatic_reconcile = false
