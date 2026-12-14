@@ -491,7 +491,9 @@ mod linux {
     };
     use vnet_core::dataplane_hash as hash;
     use vnet_core::{PolicyAction, Protocol, address_in_subnet};
-    use vnet_dns::{DnsEndpointSnapshot, REGISTRY_SNAPSHOT_VERSION, RegistrySnapshot};
+    use vnet_dns::{
+        DnsEndpointSnapshot, DnsForwardingSnapshot, REGISTRY_SNAPSHOT_VERSION, RegistrySnapshot,
+    };
 
     fn capability_mask(status: &str) -> Option<u64> {
         status
@@ -681,6 +683,14 @@ mod linux {
             version: REGISTRY_SNAPSHOT_VERSION,
             network: config.network.name.clone(),
             zone: format!("{domain}."),
+            forwarding: dns
+                .forwarding
+                .iter()
+                .map(|rule| DnsForwardingSnapshot {
+                    zone: rule.zone.clone(),
+                    upstreams: rule.upstreams.clone(),
+                })
+                .collect(),
             endpoints: endpoints
                 .iter()
                 .map(|endpoint| DnsEndpointSnapshot {
@@ -3498,6 +3508,7 @@ exec "$@""#,
             config.dns = Some(DnsSpec {
                 enabled: true,
                 domain: "test.vnet.internal".into(),
+                forwarding: Vec::new(),
             });
             endpoint.attachment = EndpointAttachment::Docker;
             let endpoints = [endpoint.clone()];
@@ -4306,6 +4317,7 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
             config.dns = Some(vnet_core::DnsSpec {
                 enabled: true,
                 domain: [label.as_str(); 3].join("."),
+                forwarding: Vec::new(),
             });
             endpoint.name = label;
             vnet_core::validate_config(&config).unwrap();
@@ -4592,6 +4604,7 @@ exec "$VNET_TEST_REAL_TOOL" "$@"
             config.dns = Some(vnet_core::DnsSpec {
                 enabled: true,
                 domain: "example.test".into(),
+                forwarding: Vec::new(),
             });
             let endpoints = [endpoint.clone()];
             reconcile(&config, &endpoints).unwrap();

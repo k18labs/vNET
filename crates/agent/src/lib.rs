@@ -989,6 +989,7 @@ mod tests {
         desired.dns = Some(vnet_core::DnsSpec {
             enabled: true,
             domain: "example.test".into(),
+            forwarding: Vec::new(),
         });
         store.apply(&desired).unwrap();
         store

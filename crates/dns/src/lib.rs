@@ -2,15 +2,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use thiserror::Error;
 
 mod control;
 pub use control::{
     DNS_CONTROL_VERSION, DnsControlError, DnsControlOperation, DnsControlRequest,
-    DnsControlResponse, DnsControlResult, DnsEndpointSnapshot, REGISTRY_SNAPSHOT_VERSION,
-    RegistrySnapshot, ValidatedDnsControlOperation,
+    DnsControlResponse, DnsControlResult, DnsEndpointSnapshot, DnsForwardingSnapshot,
+    REGISTRY_SNAPSHOT_VERSION, RegistrySnapshot, ValidatedDnsControlOperation,
 };
 mod server;
 pub use server::{AuthoritativeServer, ServerError};
@@ -37,6 +37,10 @@ pub enum DnsError {
         address: IpAddr,
         owner: String,
     },
+    #[error("invalid DNS forwarding rule: {0}")]
+    InvalidForwardingRule(String),
+    #[error("duplicate DNS forwarding zone: {0}")]
+    DuplicateForwardingZone(String),
 }
 
 /// A validated lowercase absolute DNS name, including the final dot.
@@ -74,10 +78,22 @@ fn valid_fqdn(value: &str) -> bool {
     })
 }
 
-/// Forwarding requires an explicit policy and is never performed by this crate.
+/// One suffix-scoped forwarding rule and its ordered literal upstream endpoints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardingRule {
+    pub zone: Fqdn,
+    pub upstreams: Vec<SocketAddr>,
+}
+
+pub const MAX_FORWARDING_RULES: usize = 32;
+pub const MAX_FORWARDING_UPSTREAMS: usize = 4;
+
+/// DNS forwarding is disabled unless explicit suffix rules are configured.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForwardingPolicy {
     Disabled,
+    Rules(Vec<ForwardingRule>),
+    /// Zone-only policy retained for registry policy checks; it cannot be snapshotted or forwarded.
     AllowZones(BTreeSet<Fqdn>),
 }
 
@@ -85,8 +101,46 @@ impl ForwardingPolicy {
     fn allows(&self, name: &Fqdn) -> bool {
         match self {
             Self::Disabled => false,
+            Self::Rules(rules) => rules.iter().any(|rule| name.is_within(&rule.zone)),
             Self::AllowZones(zones) => zones.iter().any(|z| name.is_within(z)),
         }
+    }
+
+    fn validate(&self) -> Result<(), DnsError> {
+        let Self::Rules(rules) = self else {
+            return Ok(());
+        };
+        if rules.len() > MAX_FORWARDING_RULES {
+            return Err(DnsError::InvalidForwardingRule(format!(
+                "at most {MAX_FORWARDING_RULES} zones are allowed"
+            )));
+        }
+        let mut zones = BTreeSet::new();
+        for rule in rules {
+            if !zones.insert(&rule.zone) {
+                return Err(DnsError::DuplicateForwardingZone(rule.zone.as_str().into()));
+            }
+            if rule.upstreams.is_empty() || rule.upstreams.len() > MAX_FORWARDING_UPSTREAMS {
+                return Err(DnsError::InvalidForwardingRule(format!(
+                    "zone {} must have between 1 and {MAX_FORWARDING_UPSTREAMS} upstreams",
+                    rule.zone.as_str()
+                )));
+            }
+            for upstream in &rule.upstreams {
+                let ip = upstream.ip();
+                if upstream.port() == 0
+                    || ip.is_unspecified()
+                    || ip.is_loopback()
+                    || ip.is_multicast()
+                    || matches!(ip, IpAddr::V4(address) if address.is_broadcast())
+                {
+                    return Err(DnsError::InvalidForwardingRule(format!(
+                        "upstream {upstream} must have a nonzero port and a unicast non-loopback address"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -152,6 +206,7 @@ impl Registry {
         forwarding: ForwardingPolicy,
     ) -> Result<(), DnsError> {
         let network = network.into();
+        forwarding.validate()?;
         if self.networks.contains_key(&network) {
             return Err(DnsError::DuplicateNetwork(network));
         }
@@ -261,6 +316,26 @@ impl Registry {
         Ok(!name.is_within(&state.zone) && state.forwarding.allows(name))
     }
 
+    /// Return ordered upstreams for the most-specific matching out-of-zone suffix.
+    pub fn forwarding_upstreams(
+        &self,
+        network: &str,
+        name: &Fqdn,
+    ) -> Result<Option<Vec<SocketAddr>>, DnsError> {
+        let state = self.network(network)?;
+        if name.is_within(&state.zone) {
+            return Ok(None);
+        }
+        let ForwardingPolicy::Rules(rules) = &state.forwarding else {
+            return Ok(None);
+        };
+        Ok(rules
+            .iter()
+            .filter(|rule| name.is_within(&rule.zone))
+            .max_by_key(|rule| rule.zone.as_str().len())
+            .map(|rule| rule.upstreams.clone()))
+    }
+
     /// Reports whether this registry is authoritative for the name in the selected network.
     pub fn is_authoritative(&self, network: &str, name: &Fqdn) -> Result<bool, DnsError> {
         Ok(name.is_within(&self.network(network)?.zone))
@@ -332,6 +407,7 @@ mod tests {
             version: REGISTRY_SNAPSHOT_VERSION,
             network: "red".into(),
             zone: "svc.internal.".into(),
+            forwarding: Vec::new(),
             endpoints: vec![DnsEndpointSnapshot {
                 endpoint_id: "one".into(),
                 name: "api.svc.internal.".into(),
@@ -643,5 +719,88 @@ mod tests {
             r.resolve("closed", &n("x.closed.internal.")),
             Err(DnsError::UnknownNetwork(_))
         ));
+    }
+
+    #[test]
+    fn suffix_forwarding_uses_most_specific_rule_and_never_matches_private_zone() {
+        use std::net::SocketAddr;
+
+        let mut registry = Registry::new();
+        let rules = vec![
+            ForwardingRule {
+                zone: n("example.net."),
+                upstreams: vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()],
+            },
+            ForwardingRule {
+                zone: n("internal.example.net."),
+                upstreams: vec!["[2001:db8::53]:5353".parse::<SocketAddr>().unwrap()],
+            },
+        ];
+        registry
+            .add_network("prod", n("svc.internal."), ForwardingPolicy::Rules(rules))
+            .unwrap();
+
+        assert_eq!(
+            registry
+                .forwarding_upstreams("prod", &n("www.example.net."))
+                .unwrap(),
+            Some(vec!["192.0.2.53:53".parse().unwrap()])
+        );
+        assert_eq!(
+            registry
+                .forwarding_upstreams("prod", &n("db.internal.example.net."))
+                .unwrap(),
+            Some(vec!["[2001:db8::53]:5353".parse().unwrap()])
+        );
+        assert_eq!(
+            registry
+                .forwarding_upstreams("prod", &n("missing.svc.internal."))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            registry
+                .forwarding_upstreams("prod", &n("www.example.org."))
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn dns_snapshots_preserve_forwarding_and_accept_legacy_disabled_shape() {
+        use std::net::SocketAddr;
+
+        let mut registry = Registry::new();
+        registry
+            .add_network(
+                "prod",
+                n("svc.internal."),
+                ForwardingPolicy::Rules(vec![ForwardingRule {
+                    zone: n("example.net."),
+                    upstreams: vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()],
+                }]),
+            )
+            .unwrap();
+        let snapshot = registry.snapshot_for("prod").unwrap();
+        assert_eq!(snapshot.version, 2);
+        let rebuilt = Registry::from_snapshot(&snapshot).unwrap();
+        assert_eq!(
+            rebuilt
+                .forwarding_upstreams("prod", &n("www.example.net."))
+                .unwrap(),
+            Some(vec!["192.0.2.53:53".parse().unwrap()])
+        );
+
+        let legacy: RegistrySnapshot = serde_json::from_str(
+            r#"{"version":1,"network":"legacy","zone":"svc.internal.","endpoints":[]}"#,
+        )
+        .unwrap();
+        let legacy_registry = Registry::from_snapshot(&legacy).unwrap();
+        assert_eq!(
+            legacy_registry
+                .forwarding_upstreams("legacy", &n("www.example.net."))
+                .unwrap(),
+            None
+        );
     }
 }

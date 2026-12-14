@@ -10,7 +10,7 @@ use hickory_proto::{
 };
 use std::{
     io,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -25,11 +25,19 @@ use tokio::{
 const MAX_DATAGRAM: usize = 4096;
 // Keep IPv6 UDP DNS replies below the common 1280-byte minimum MTU after IP/UDP headers.
 const MAX_UDP_RESPONSE: usize = 1232;
+const MAX_UDP_IN_FLIGHT: usize = 64;
 const MAX_TCP_MESSAGE: usize = 4096;
 const MAX_TCP_CONNECTIONS: usize = 64;
 const MAX_TCP_QUERIES_PER_CONNECTION: usize = 100;
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_TTL: u32 = 30;
+
+#[derive(Clone, Copy)]
+enum UpstreamTransport {
+    Udp,
+    Tcp,
+}
 
 #[derive(Debug, Error)]
 pub enum ServerError {
@@ -121,19 +129,22 @@ async fn run(
     registry: Arc<RwLock<Registry>>,
     network: String,
 ) {
+    let socket = Arc::new(socket);
     let mut buffer = [0_u8; MAX_DATAGRAM];
+    let mut udp_queries = JoinSet::new();
     let mut tcp_connections = JoinSet::new();
     loop {
         tokio::select! {
-            received = socket.recv_from(&mut buffer) => {
+            received = socket.recv_from(&mut buffer), if udp_queries.len() < MAX_UDP_IN_FLIGHT => {
                 let Ok((length, peer)) = received else { break };
                 // Hickory owns packet decoding. Invalid input is ignored and cannot unwind the task.
-                let Ok(request) = Message::from_vec(&buffer[..length]) else { continue };
-                let response = build_response(&request, &registry, &network);
-                let Some(bytes) = encode_udp_response(response, udp_response_limit(&request)) else {
-                    continue;
-                };
-                let _ = socket.send_to(&bytes, peer).await;
+                let packet = buffer[..length].to_vec();
+                let socket = Arc::clone(&socket);
+                let registry = Arc::clone(&registry);
+                let network = network.clone();
+                udp_queries.spawn(async move {
+                    serve_udp_query(socket, packet, peer, registry, network).await;
+                });
             }
             accepted = tcp.accept(), if tcp_connections.len() < MAX_TCP_CONNECTIONS => {
                 let Ok((stream, _peer)) = accepted else { break };
@@ -143,9 +154,28 @@ async fn run(
                     serve_tcp_connection(stream, registry, network).await;
                 });
             }
+            _ = udp_queries.join_next(), if !udp_queries.is_empty() => {}
             _ = tcp_connections.join_next(), if !tcp_connections.is_empty() => {}
         }
     }
+}
+
+async fn serve_udp_query(
+    socket: Arc<UdpSocket>,
+    packet: Vec<u8>,
+    peer: SocketAddr,
+    registry: Arc<RwLock<Registry>>,
+    network: String,
+) {
+    let Ok(request) = Message::from_vec(&packet) else {
+        return;
+    };
+    let limit = udp_response_limit(&request);
+    let response = build_response(&request, &registry, &network, UpstreamTransport::Udp).await;
+    let Some(bytes) = encode_udp_response(response, limit) else {
+        return;
+    };
+    let _ = socket.send_to(&bytes, peer).await;
 }
 
 async fn serve_tcp_connection(
@@ -176,7 +206,7 @@ async fn serve_tcp_connection(
         let Ok(request) = Message::from_vec(&buffer) else {
             return;
         };
-        let response = build_response(&request, &registry, &network);
+        let response = build_response(&request, &registry, &network, UpstreamTransport::Tcp).await;
         let Some(bytes) = encode_bounded_response(response) else {
             return;
         };
@@ -221,10 +251,15 @@ fn encode_udp_response(mut response: Message, limit: usize) -> Option<Vec<u8>> {
         return Some(bytes);
     }
 
-    // Remove trailing answers until the complete DNS message, including OPT, fits.
+    // Remove trailing resource records from optional sections first, then answers.
     // Keep the question and response OPT so clients can retry over TCP when TC is set.
-    while !response.answers.is_empty() {
-        response.answers.pop();
+    while !response.additionals.is_empty()
+        || !response.authorities.is_empty()
+        || !response.answers.is_empty()
+    {
+        if response.additionals.pop().is_none() && response.authorities.pop().is_none() {
+            response.answers.pop();
+        }
         response.metadata.truncation = true;
         bytes = response.to_vec().ok()?;
         if bytes.len() <= limit {
@@ -237,7 +272,7 @@ fn encode_udp_response(mut response: Message, limit: usize) -> Option<Vec<u8>> {
     (bytes.len() <= limit).then_some(bytes)
 }
 
-fn build_response(request: &Message, registry: &RwLock<Registry>, network: &str) -> Message {
+fn response_shell(request: &Message) -> Message {
     let mut response = Message::response(request.metadata.id, request.metadata.op_code);
     response.metadata.authoritative = true;
     response.metadata.recursion_desired = request.metadata.recursion_desired;
@@ -248,6 +283,16 @@ fn build_response(request: &Message, registry: &RwLock<Registry>, network: &str)
         edns.set_max_payload(MAX_UDP_RESPONSE as u16);
         response.set_edns(edns);
     }
+    response
+}
+
+async fn build_response(
+    request: &Message,
+    registry: &RwLock<Registry>,
+    network: &str,
+    transport: UpstreamTransport,
+) -> Message {
+    let mut response = response_shell(request);
 
     if request.metadata.message_type != MessageType::Query
         || request.metadata.op_code != OpCode::Query
@@ -263,24 +308,51 @@ fn build_response(request: &Message, registry: &RwLock<Registry>, network: &str)
         response.metadata.response_code = ResponseCode::FormErr;
         return response;
     };
-    let Ok(guard) = registry.read() else {
-        response.metadata.response_code = ResponseCode::ServFail;
-        return response;
-    };
-    let Ok(authoritative) = guard.is_authoritative(network, &name) else {
-        response.metadata.response_code = ResponseCode::ServFail;
-        return response;
+    let (authoritative, answers, upstreams) = {
+        let Ok(guard) = registry.read() else {
+            response.metadata.response_code = ResponseCode::ServFail;
+            return response;
+        };
+        let Ok(authoritative) = guard.is_authoritative(network, &name) else {
+            response.metadata.response_code = ResponseCode::ServFail;
+            return response;
+        };
+        if authoritative {
+            let Ok(answers) = guard.resolve(network, &name) else {
+                response.metadata.response_code = ResponseCode::ServFail;
+                return response;
+            };
+            (true, Some(answers), None)
+        } else {
+            let upstreams = match guard.forwarding_upstreams(network, &name) {
+                Ok(upstreams) => upstreams,
+                Err(_) => {
+                    response.metadata.response_code = ResponseCode::ServFail;
+                    return response;
+                }
+            };
+            (false, None, upstreams)
+        }
     };
     if !authoritative {
-        // The adapter never forwards and does not claim authority outside its private zone.
+        if let Some(upstreams) = upstreams {
+            return forward_to_upstreams(request, &upstreams, transport)
+                .await
+                .unwrap_or_else(|| {
+                    let mut failed = response_shell(request);
+                    if let Some(query) = request.queries.first() {
+                        failed.add_query(query.clone());
+                    }
+                    failed.metadata.authoritative = false;
+                    failed.metadata.response_code = ResponseCode::ServFail;
+                    failed
+                });
+        }
         response.metadata.authoritative = false;
         response.metadata.response_code = ResponseCode::Refused;
         return response;
     }
-    let Ok(answers) = guard.resolve(network, &name) else {
-        response.metadata.response_code = ResponseCode::ServFail;
-        return response;
-    };
+    let answers = answers.expect("authoritative lookup returns answers");
     if answers.is_empty() {
         response.metadata.response_code = ResponseCode::NXDomain;
         return response;
@@ -310,6 +382,83 @@ fn build_response(request: &Message, registry: &RwLock<Registry>, network: &str)
     // An existing name with no records of the requested type is authoritative NODATA.
     response.metadata.response_code = ResponseCode::NoError;
     response
+}
+
+async fn forward_to_upstreams(
+    request: &Message,
+    upstreams: &[SocketAddr],
+    transport: UpstreamTransport,
+) -> Option<Message> {
+    let request_bytes = request.to_vec().ok()?;
+    if request_bytes.len() > MAX_TCP_MESSAGE || upstreams.len() > crate::MAX_FORWARDING_UPSTREAMS {
+        return None;
+    }
+    for upstream in upstreams {
+        let result = timeout(UPSTREAM_TIMEOUT, async {
+            match transport {
+                UpstreamTransport::Udp => forward_udp(&request_bytes, *upstream).await,
+                UpstreamTransport::Tcp => forward_tcp(&request_bytes, *upstream).await,
+            }
+        })
+        .await;
+        let Ok(Ok(response)) = result else {
+            continue;
+        };
+        if response_matches(request, &response) {
+            return Some(response);
+        }
+    }
+    None
+}
+
+async fn forward_udp(request: &[u8], upstream: SocketAddr) -> io::Result<Message> {
+    let bind = match upstream.ip() {
+        IpAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        IpAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    let socket = UdpSocket::bind(bind).await?;
+    socket.connect(upstream).await?;
+    socket.send(request).await?;
+    let mut response = [0_u8; MAX_DATAGRAM];
+    let length = socket.recv(&mut response).await?;
+    Message::from_vec(&response[..length])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+async fn forward_tcp(request: &[u8], upstream: SocketAddr) -> io::Result<Message> {
+    let mut stream = TcpStream::connect(upstream).await?;
+    let length = u16::try_from(request.len())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    stream.write_all(&length.to_be_bytes()).await?;
+    stream.write_all(request).await?;
+    let mut response_length = [0_u8; 2];
+    stream.read_exact(&mut response_length).await?;
+    let length = usize::from(u16::from_be_bytes(response_length));
+    if !(12..=MAX_TCP_MESSAGE).contains(&length) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "upstream DNS TCP frame length is outside limits",
+        ));
+    }
+    let mut response = vec![0_u8; length];
+    stream.read_exact(&mut response).await?;
+    Message::from_vec(&response).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn response_matches(request: &Message, response: &Message) -> bool {
+    if response.metadata.message_type != MessageType::Response
+        || response.metadata.id != request.metadata.id
+        || response.metadata.op_code != request.metadata.op_code
+        || request.queries.len() != 1
+        || response.queries.len() != 1
+    {
+        return false;
+    }
+    let expected = &request.queries[0];
+    let actual = &response.queries[0];
+    expected.name() == actual.name()
+        && expected.query_type() == actual.query_type()
+        && expected.query_class() == actual.query_class()
 }
 
 #[cfg(test)]
@@ -514,6 +663,102 @@ mod tests {
         assert_eq!(outside.metadata.response_code, ResponseCode::Refused);
         assert!(!outside.metadata.authoritative);
         server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn forwards_other_record_types_over_udp_and_matches_the_question() {
+        let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut packet = [0_u8; MAX_DATAGRAM];
+            let (length, client) = upstream.recv_from(&mut packet).await.unwrap();
+            let query = Message::from_vec(&packet[..length]).unwrap();
+            assert_eq!(query.queries[0].query_type(), RecordType::MX);
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            response.add_query(query.queries[0].clone());
+            upstream
+                .send_to(&response.to_vec().unwrap(), client)
+                .await
+                .unwrap();
+        });
+
+        let request = Message::from_vec(&query("example.net.", RecordType::MX)).unwrap();
+        let response = forward_to_upstreams(&request, &[upstream_addr], UpstreamTransport::Udp)
+            .await
+            .unwrap();
+        assert_eq!(response.queries[0].query_type(), RecordType::MX);
+        assert_eq!(response.metadata.id, request.metadata.id);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mismatched_udp_response_uses_the_next_configured_upstream() {
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let first_addr = first.local_addr().unwrap();
+        let second_addr = second.local_addr().unwrap();
+        let first_task = tokio::spawn(async move {
+            let mut packet = [0_u8; MAX_DATAGRAM];
+            let (length, client) = first.recv_from(&mut packet).await.unwrap();
+            let query = Message::from_vec(&packet[..length]).unwrap();
+            let mut response =
+                Message::response(query.metadata.id.wrapping_add(1), query.metadata.op_code);
+            response.add_query(query.queries[0].clone());
+            first
+                .send_to(&response.to_vec().unwrap(), client)
+                .await
+                .unwrap();
+        });
+        let second_task = tokio::spawn(async move {
+            let mut packet = [0_u8; MAX_DATAGRAM];
+            let (length, client) = second.recv_from(&mut packet).await.unwrap();
+            let query = Message::from_vec(&packet[..length]).unwrap();
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            response.add_query(query.queries[0].clone());
+            second
+                .send_to(&response.to_vec().unwrap(), client)
+                .await
+                .unwrap();
+        });
+
+        let request = Message::from_vec(&query("example.net.", RecordType::A)).unwrap();
+        let response =
+            forward_to_upstreams(&request, &[first_addr, second_addr], UpstreamTransport::Udp)
+                .await
+                .unwrap();
+        assert_eq!(response.metadata.id, request.metadata.id);
+        first_task.await.unwrap();
+        second_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn forwards_tcp_queries_over_tcp() {
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut stream, _) = upstream.accept().await.unwrap();
+            let mut length = [0_u8; 2];
+            stream.read_exact(&mut length).await.unwrap();
+            let mut packet = vec![0_u8; usize::from(u16::from_be_bytes(length))];
+            stream.read_exact(&mut packet).await.unwrap();
+            let query = Message::from_vec(&packet).unwrap();
+            assert_eq!(query.queries[0].query_type(), RecordType::TXT);
+            let mut response = Message::response(query.metadata.id, query.metadata.op_code);
+            response.add_query(query.queries[0].clone());
+            let bytes = response.to_vec().unwrap();
+            stream
+                .write_all(&(bytes.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&bytes).await.unwrap();
+        });
+
+        let request = Message::from_vec(&query("example.net.", RecordType::TXT)).unwrap();
+        let response = forward_to_upstreams(&request, &[upstream_addr], UpstreamTransport::Tcp)
+            .await
+            .unwrap();
+        assert_eq!(response.queries[0].query_type(), RecordType::TXT);
+        task.await.unwrap();
     }
 
     #[tokio::test]

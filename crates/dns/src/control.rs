@@ -1,12 +1,16 @@
 //! Validated wire messages for replacing the private DNS registry of one network.
 
-use crate::{DnsError, EndpointRecord, ForwardingPolicy, Fqdn, Registry};
+use crate::{DnsError, EndpointRecord, ForwardingPolicy, ForwardingRule, Fqdn, Registry};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, net::IpAddr};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, SocketAddr},
+};
 use thiserror::Error;
 
 pub const DNS_CONTROL_VERSION: u16 = 1;
-pub const REGISTRY_SNAPSHOT_VERSION: u16 = 1;
+pub const LEGACY_REGISTRY_SNAPSHOT_VERSION: u16 = 1;
+pub const REGISTRY_SNAPSHOT_VERSION: u16 = 2;
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DnsControlError {
@@ -22,7 +26,7 @@ pub enum DnsControlError {
     EmptyEndpoint,
     #[error("IP address {0} occurs more than once in a DNS snapshot endpoint")]
     DuplicateEndpointAddress(IpAddr),
-    #[error("DNS control snapshots require forwarding to be disabled")]
+    #[error("DNS snapshots require explicit upstreams for forwarding zones")]
     ForwardingEnabled,
     #[error("DNS control response does not match the request ID")]
     RequestMismatch,
@@ -32,14 +36,23 @@ pub enum DnsControlError {
     Registry(#[from] DnsError),
 }
 
-/// Unvalidated DNS snapshot for one network with forwarding disabled.
+/// Unvalidated DNS snapshot for one network.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RegistrySnapshot {
     pub version: u16,
     pub network: String,
     pub zone: String,
+    #[serde(default)]
+    pub forwarding: Vec<DnsForwardingSnapshot>,
     pub endpoints: Vec<DnsEndpointSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsForwardingSnapshot {
+    pub zone: String,
+    pub upstreams: Vec<SocketAddr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,13 +175,35 @@ fn require_network(network: &str) -> Result<(), DnsControlError> {
 impl Registry {
     /// Rebuild one private DNS scope through the registry's validation APIs.
     pub fn from_snapshot(snapshot: &RegistrySnapshot) -> Result<Self, DnsControlError> {
-        if snapshot.version != REGISTRY_SNAPSHOT_VERSION {
+        if !matches!(
+            snapshot.version,
+            LEGACY_REGISTRY_SNAPSHOT_VERSION | REGISTRY_SNAPSHOT_VERSION
+        ) {
             return Err(DnsControlError::SnapshotVersion(snapshot.version));
         }
         require_network(&snapshot.network)?;
         let zone = Fqdn::parse(&snapshot.zone)?;
+        let forwarding = if snapshot.version == LEGACY_REGISTRY_SNAPSHOT_VERSION {
+            if !snapshot.forwarding.is_empty() {
+                return Err(DnsControlError::SnapshotVersion(snapshot.version));
+            }
+            ForwardingPolicy::Disabled
+        } else {
+            ForwardingPolicy::Rules(
+                snapshot
+                    .forwarding
+                    .iter()
+                    .map(|rule| {
+                        Ok(ForwardingRule {
+                            zone: Fqdn::parse(&rule.zone)?,
+                            upstreams: rule.upstreams.clone(),
+                        })
+                    })
+                    .collect::<Result<Vec<_>, DnsError>>()?,
+            )
+        };
         let mut registry = Registry::new();
-        registry.add_network(&snapshot.network, zone, ForwardingPolicy::Disabled)?;
+        registry.add_network(&snapshot.network, zone, forwarding)?;
         for endpoint in &snapshot.endpoints {
             if endpoint.endpoint_id.trim().is_empty() {
                 return Err(DnsControlError::EmptyEndpoint);
@@ -189,9 +224,17 @@ impl Registry {
     pub fn snapshot_for(&self, network: &str) -> Result<RegistrySnapshot, DnsControlError> {
         require_network(network)?;
         let state = self.network(network)?;
-        if state.forwarding != ForwardingPolicy::Disabled {
-            return Err(DnsControlError::ForwardingEnabled);
-        }
+        let forwarding = match &state.forwarding {
+            ForwardingPolicy::Disabled => Vec::new(),
+            ForwardingPolicy::Rules(rules) => rules
+                .iter()
+                .map(|rule| DnsForwardingSnapshot {
+                    zone: rule.zone.as_str().into(),
+                    upstreams: rule.upstreams.clone(),
+                })
+                .collect(),
+            ForwardingPolicy::AllowZones(_) => return Err(DnsControlError::ForwardingEnabled),
+        };
         let mut endpoints = Vec::with_capacity(state.endpoints.len());
         for endpoint in state.endpoints.values() {
             if endpoint.endpoint_id.trim().is_empty() {
@@ -207,6 +250,7 @@ impl Registry {
             version: REGISTRY_SNAPSHOT_VERSION,
             network: network.into(),
             zone: state.zone.as_str().into(),
+            forwarding,
             endpoints,
         })
     }

@@ -128,6 +128,24 @@ Authenticated mutations use process-local fixed-window limits per bearer credent
 
 ## Policy selectors
 
+## DNS forwarding
+
+DNS is enabled per network with a private authoritative `domain`. Forwarding is opt-in through suffix rules; each rule lists one or more literal upstream IP addresses and ports. For example:
+
+```toml
+[dns]
+enabled = true
+domain = "production.vnet.internal"
+
+[[dns.forwarding]]
+zone = "example.net"
+upstreams = ["192.0.2.53:53", "[2001:db8::53]:53"]
+```
+
+Queries inside the private domain are answered locally and never sent upstream. Queries outside it are forwarded only when they match a configured suffix; other external names are refused. If rules overlap, the most specific suffix applies. Upstreams are tried in listed order, with a one second timeout per upstream. The router namespace must have a route and firewall policy permitting DNS traffic to each upstream. Forwarded UDP replies are limited to the client's advertised EDNS size and 1,232 bytes (512 bytes without EDNS); oversized replies are truncated. TCP and upstream DNS frames are limited to 4,096 bytes. Forwarded answers are not cached, and no resolver is selected implicitly.
+
+## Policy selectors
+
 Network `[[policies]]` entries keep their required `source` and `destination` subnet names. They can optionally narrow either side to a specific persistent endpoint ID with `source_endpoint_id` and `destination_endpoint_id`. Read IDs with `vnet endpoint list --network production` or `GET /v1/networks/production/endpoints`; use the exact `id` value, not the endpoint's display name or IP address. Remote-authority routers receive the network's active endpoint IDs and addresses for policy evaluation while still configuring links only for endpoints assigned to that node.
 
 ```toml

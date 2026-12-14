@@ -1079,6 +1079,7 @@ mod tests {
         config.dns = Some(vnet_core::DnsSpec {
             enabled: true,
             domain: "test.vnet.internal".into(),
+            forwarding: Vec::new(),
         });
         service.store.apply(&config).unwrap();
         let pool = service

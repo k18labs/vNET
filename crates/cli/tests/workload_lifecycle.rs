@@ -102,6 +102,7 @@ fn run_pins_namespace_preserves_replacement_and_agent_recovers_dns_owner() {
         dns: Some(DnsSpec {
             enabled: true,
             domain: "test.internal".into(),
+            forwarding: Vec::new(),
         }),
         gateway: None,
     };

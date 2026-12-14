@@ -194,6 +194,7 @@ fn cross_process_dns_owner_lifecycle() {
     config.dns = Some(vnet_core::DnsSpec {
         enabled: true,
         domain: "test.internal".into(),
+        forwarding: Vec::new(),
     });
     if child_network.is_some() {
         reconcile(&config, std::slice::from_ref(&worker)).unwrap();

@@ -841,6 +841,7 @@ mod tests {
         config.dns = Some(vnet_core::DnsSpec {
             enabled: true,
             domain: "guest.test".into(),
+            forwarding: Vec::new(),
         });
         let settings = settings(&config, &ep).unwrap();
         assert_eq!(settings.prefix_length, 24);
