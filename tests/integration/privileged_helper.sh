@@ -688,6 +688,23 @@ ip netns exec "$router_ns" ip -o -4 address show dev vnet-wg0 | grep -F '10.249.
   echo "automatic watcher did not install the authorized overlay address at startup" >&2
   exit 1
 }
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys, time
+path, network = sys.argv[1:]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count >= 1:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit("automatic startup install was not durably audited")
+PY
 
 phase="restart helper with a converged overlay without auditing a no-op"
 kill "$helper_pid"
@@ -726,6 +743,82 @@ ip netns exec "$router_ns" ip -d -o link show dev vnet-wg0 | grep -F 'vnet-overl
   exit 1
 }
 python3 - "$db" "$network" <<'PY'
+import sqlite3, sys, time
+path, network = sys.argv[1:]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count >= 2:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit(f"expected startup and drift-repair audit rows, found {count}")
+PY
+
+phase="revoke the local overlay membership and retire its owned link"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+python3 - "$identity_db" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    changed = db.execute(
+        "UPDATE nodes SET active=0 WHERE identity='watcher-node'"
+    ).rowcount
+assert changed == 1, f"expected one active watcher identity, changed {changed}"
+PY
+for suffix in -wal -shm; do
+  sidecar="$identity_db$suffix"
+  if [[ -e "$sidecar" ]]; then
+    chown "$operator_user:$operator_group" "$sidecar"
+    chmod 600 "$sidecar"
+  fi
+done
+start_helper
+for _ in $(seq 1 100); do
+  if ! ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+if ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
+  echo "automatic watcher did not retire the revoked identity's owned interface" >&2
+  exit 1
+fi
+python3 - "$db" "$network" <<'PY'
+import sqlite3, sys, time
+path, network = sys.argv[1:]
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count >= 3:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit(f"expected one audited revocation retirement, found {count} applied rows")
+PY
+
+phase="restart revoked overlay without duplicating its retirement audit"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+start_helper
+sleep 2
+if ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
+  echo "revoked overlay interface reappeared after helper restart" >&2
+  exit 1
+fi
+python3 - "$db" "$network" <<'PY'
 import sqlite3, sys
 path, network = sys.argv[1:]
 with sqlite3.connect(path) as db:
@@ -734,7 +827,7 @@ with sqlite3.connect(path) as db:
         "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
         (network,),
     ).fetchone()[0]
-assert count >= 2, f"expected startup and drift-repair audit rows, found {count}"
+assert count == 3, f"revoked no-op restart should not add an audit, found {count} rows"
 PY
 
 # Remove the router policy to simulate drift. A same-network apply must restore it.

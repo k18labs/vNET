@@ -214,6 +214,39 @@ impl LinuxBackend {
         }
         Ok(())
     }
+
+    /// Check for a receipt-owned interface that `retire_member` would remove.
+    /// An unreceipted interface with the configured name is rejected, and a
+    /// receipt for another namespace or membership does not confer ownership.
+    pub fn member_present(&mut self, context: &OverlayContext) -> io::Result<bool> {
+        ownership::verify_root(context)?;
+        let Some(record) = ownership::read(context)? else {
+            if Self::interface_is_up(context.namespace(), context.interface().as_str())?.is_some() {
+                ownership::verify_link(context)?;
+            }
+            return Ok(false);
+        };
+        if record["target"] != ownership::namespace_id(context.namespace())? {
+            return Ok(false);
+        }
+        if record["owner"] != serde_json::json!(context.owner().map(ToString::to_string)) {
+            return Err(invalid("interface ownership belongs to another identity"));
+        }
+        let interface = record["interface"]
+            .as_str()
+            .ok_or_else(|| invalid("invalid interface ownership record"))?;
+        let mut target = context.clone();
+        target.set_interface(
+            InterfaceName::new(interface)
+                .map_err(|_| invalid("invalid interface ownership record"))?,
+        );
+        if Self::interface_is_up(target.namespace(), target.interface().as_str())?.is_some() {
+            ownership::verify_link(&target)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     fn set_key_and_port(
         namespace: Option<&str>,
         interface: &str,

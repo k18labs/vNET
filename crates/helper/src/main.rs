@@ -863,8 +863,14 @@ mod linux {
             };
             validate_desired_state(network, &state)?;
             if !matches!(state, DesiredState::Present(_)) {
-                before_change()?;
-                LinuxBackend::new()
+                let mut backend = LinuxBackend::new();
+                let changed = backend
+                    .member_present(&context)
+                    .map_err(|_| ProtocolError::ReconcileFailed)?;
+                if changed {
+                    before_change()?;
+                }
+                backend
                     .retire_member(&context)
                     .map_err(|_| ProtocolError::ReconcileFailed)?;
                 return Ok((
@@ -876,7 +882,7 @@ mod linux {
                         status: ReconcileStatus::Applied,
                         vm_endpoint: None,
                     },
-                    true,
+                    changed,
                 ));
             }
             let key = read_private_key(&profile.private_key_file)
@@ -898,8 +904,14 @@ mod linux {
                 .inactive_membership_key(network, &profile.identity, &public_key)
                 .map_err(|_| ProtocolError::Internal)?
             {
-                before_change()?;
-                LinuxBackend::new()
+                let mut backend = LinuxBackend::new();
+                let changed = backend
+                    .member_present(&context)
+                    .map_err(|_| ProtocolError::ReconcileFailed)?;
+                if changed {
+                    before_change()?;
+                }
+                backend
                     .retire_member(&context)
                     .map_err(|_| ProtocolError::ReconcileFailed)?;
                 return Ok((
@@ -910,7 +922,7 @@ mod linux {
                         status: ReconcileStatus::Applied,
                         vm_endpoint: None,
                     },
-                    true,
+                    changed,
                 ));
             }
             let desired = desired
