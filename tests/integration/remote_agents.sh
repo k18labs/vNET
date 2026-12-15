@@ -286,7 +286,7 @@ wait_decision() {
     echo "--- node-b router audit rules ($router) ---" >&2
     nsrun "$worker_b" ip netns exec "$router" nft -a list table inet vnet >&2 || true
     echo "--- node-b router Netlink sockets ---" >&2
-    nsenter -t "$worker_b" -m -n -- cat /proc/net/netlink >&2 || true
+    nsrun "$worker_b" ip netns exec "$router" cat /proc/net/netlink >&2 || true
   fi
   return 1
 }
