@@ -362,8 +362,8 @@ async fn export_decision_events(
     }
     let received_at = unix_time_seconds()
         .map_err(|_| agent_error(StatusCode::SERVICE_UNAVAILABLE, "agent_control_unavailable"))?;
-    let mut events = Vec::with_capacity(request.events.len());
-    let mut source_ids = std::collections::HashSet::with_capacity(request.events.len());
+    let mut events = Vec::new();
+    let mut source_ids = std::collections::HashSet::new();
     for item in request.events {
         if !valid_source_store_id(&item.source_store_id)
             || item.source_event_id == 0
