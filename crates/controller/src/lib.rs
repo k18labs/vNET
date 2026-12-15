@@ -7956,6 +7956,21 @@ mod tests {
         assert_eq!(operation.kind, "network.delete");
         assert_eq!(operation.revision, removed.revision);
         assert_eq!(operation.status, "pending");
+        store
+            .acknowledge_removed("production", removed.revision)
+            .unwrap();
+        store.apply(&config()).unwrap();
+        let recreated = store
+            .operations(Some("production"), None, 1)
+            .unwrap()
+            .0
+            .remove(0);
+        assert_eq!(recreated.kind, "network.apply");
+        assert_ne!(recreated.id, deletion_id);
+        let preserved_deletion = store.operation(&deletion_id).unwrap().unwrap();
+        assert_eq!(preserved_deletion.kind, "network.delete");
+        assert_eq!(preserved_deletion.revision, removed.revision);
+        assert_eq!(preserved_deletion.status, "pending");
     }
 
     #[test]

@@ -2544,6 +2544,42 @@ mod tests {
             .unwrap();
         assert_eq!(read.status(), StatusCode::OK);
 
+        let operations_read = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::get("/v1/operations"), READ)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(operations_read.status(), StatusCode::OK);
+
+        let operations_write = app
+            .clone()
+            .oneshot(
+                authorized_as(Request::get("/v1/operations"), NETWORK_WRITE)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(operations_write.status(), StatusCode::FORBIDDEN);
+
+        let operation_write = app
+            .clone()
+            .oneshot(
+                authorized_as(
+                    Request::get("/v1/operations/op_0000000000000000000000000000000000000000000000000000000000000000"),
+                    NETWORK_WRITE,
+                )
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(operation_write.status(), StatusCode::FORBIDDEN);
+
         let read_identity = app
             .clone()
             .oneshot(
