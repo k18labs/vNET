@@ -521,7 +521,7 @@ phase="recover after helper death during first reconcile, before trampoline crea
 # Gate reconciliation's first namespace-local forwarding change at open_exec.
 # The allocation and childless cleanup intent are already visible in one commit.
 python3 - "$tmp/bin/sysctl" "$tmp/lease-ready" "$helper_pid" "$db" <<'PY' &
-import fcntl, os, pathlib, signal, sqlite3, sys
+import fcntl, os, pathlib, signal, sqlite3, sys, time
 image, ready, helper, database = sys.argv[1:]
 helper = int(helper)
 assert os.getpgid(helper) == helper
@@ -530,10 +530,16 @@ with open(image, "rb") as fd:
     fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
     pathlib.Path(ready).touch()
     assert signal.sigtimedwait({signal.SIGIO}, 20)
-    with sqlite3.connect(database) as db:
-        assert db.execute("SELECT r.child_pid,r.child_start_time,r.boot_id,e.name "
-                          "FROM run_sessions r JOIN endpoints e ON e.id=r.endpoint_id").fetchall() == [
-                              (None,None,None,"supervised-worker")]
+    deadline = time.monotonic() + 3
+    rows = []
+    while time.monotonic() < deadline:
+        with sqlite3.connect(database, timeout=0.1) as db:
+            rows = db.execute("SELECT r.child_pid,r.child_start_time,r.boot_id,e.name "
+                              "FROM run_sessions r JOIN endpoints e ON e.id=r.endpoint_id").fetchall()
+        if rows == [(None, None, None, "supervised-worker")]:
+            break
+        time.sleep(0.01)
+    assert rows == [(None, None, None, "supervised-worker")], rows
     os.killpg(helper, signal.SIGKILL)
 PY
 lease_pid=$!
