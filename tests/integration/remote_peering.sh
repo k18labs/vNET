@@ -376,7 +376,7 @@ if ! nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show | grep -q '10.91
   nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show >&2
   exit 1
 fi
-nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18081/" >/dev/null
+wait_for_http "$worker_a" "$epns_a" "$addr_b" 18081
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b_unselected:18081/" >/dev/null 2>&1; then
   echo "endpoint selector allowed an unselected destination in the authorized subnet" >&2; exit 1
 fi
