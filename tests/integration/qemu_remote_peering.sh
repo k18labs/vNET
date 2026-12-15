@@ -687,6 +687,33 @@ echo "QEMU_TIMING host-after-agent-start=$(date -u +%s.%N)"
 peer_status() {
   admin_curl -fsS "https://$host_ctrl_ip:$controller_port/v1/identity/networks/$2/nodes/$1/status"
 }
+dump_qemu_network_diagnostics() {
+  echo "--- latest controller peer reports ---" >&2
+  peer_status peer-a "$net_a" >&2 || true
+  peer_status peer-b "$net_b" >&2 || true
+  for entry in "peer-a:$ssh_port_a" "peer-b:$ssh_port_b"; do
+    IFS=: read -r node port <<<"$entry"
+    echo "--- $node agent and router state ---" >&2
+    ssh_guest "$port" 'set +e
+      echo "[agent service]"; systemctl status vnet-agent.service --no-pager
+      echo "[agent journal]"; journalctl -u vnet-agent.service --no-pager -n 100
+      router=$(ip netns list | awk '\''$1 ~ /^vnet-r-/ {print $1; exit}'\'')
+      if [[ -n "$router" ]]; then
+        echo "[router namespace] $router"
+        echo "[router WireGuard]"; ip netns exec "$router" wg show vnet-wg0
+        echo "[router routes]"; ip -n "$router" -4 route show table all; ip -n "$router" -6 route show table all
+        echo "[router rules]"; ip -n "$router" -4 rule show; ip -n "$router" -6 rule show
+        echo "[router nftables]"; ip netns exec "$router" nft list table inet vnet
+        echo "[router conntrack]"; ip netns exec "$router" conntrack -L -f ipv4; ip netns exec "$router" conntrack -L -f ipv6
+      else
+        echo "[router namespace] missing"
+      fi
+    ' >&2 || true
+  done
+  echo "--- UDP relay process and recent logs ---" >&2
+  if [[ -n ${relay_pid:-} ]]; then ps -o pid,stat,cmd -p "$relay_pid" >&2 || true; fi
+  tail -n 80 "$tmp/relay.log" "$tmp/relay.stdout" >&2 || true
+}
 wait_peer_applied() {
   local node="$1" network="$2" grant_after="${3:-0}"
   for _ in $(seq 1 600); do
@@ -694,7 +721,7 @@ wait_peer_applied() {
     sleep .2
   done
   echo "$node did not report applied state for $network" >&2
-  ssh_guest "$([[ $node == peer-a ]] && echo "$ssh_port_a" || echo "$ssh_port_b")" 'systemctl status vnet-agent.service --no-pager; journalctl -u vnet-agent.service --no-pager -n 80' >&2 || true
+  dump_qemu_network_diagnostics
   return 1
 }
 peer_report_has_status() {
@@ -710,8 +737,7 @@ wait_both_peer_reports() {
     sleep 1
   done
   echo "both agents did not report $expected within 240 seconds" >&2
-  peer_status peer-a "$net_a" >&2 || true
-  peer_status peer-b "$net_b" >&2 || true
+  dump_qemu_network_diagnostics
   return 1
 }
 wait_peer_applied peer-a "$net_a"
