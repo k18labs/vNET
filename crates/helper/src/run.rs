@@ -13,6 +13,9 @@ use vnet_helper_protocol::{
     MAX_WORKLOAD_CHUNK, WorkloadError, WorkloadFrame, read_workload_frame, write_workload_frame,
 };
 
+// Give a workload's cleanup handler time while keeping disconnect cleanup bounded.
+const DISCONNECT_TERMINATION_GRACE: Duration = Duration::from_secs(2);
+
 fn number(result: i32) -> io::Result<i32> {
     if result < 0 {
         Err(io::Error::last_os_error())
@@ -508,7 +511,7 @@ pub(crate) fn supervise(
         if let Err(error) = signal_group(&run.child, libc::SIGTERM) {
             eprintln!("vnet-helper: could not terminate workload group: {error}");
         }
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(DISCONNECT_TERMINATION_GRACE);
         if let Err(error) = signal_group(&run.child, libc::SIGKILL) {
             eprintln!("vnet-helper: could not kill workload group: {error}");
             let _ = run.child.kill();
