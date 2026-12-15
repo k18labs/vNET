@@ -815,9 +815,23 @@ else:
 PY
 
 phase="restart helper with a converged overlay without auditing a no-op"
-kill "$helper_pid"
-wait "$helper_pid" 2>/dev/null || true
+watcher_interface_before="$(ip netns exec "$router_ns" wg show vnet-wg0 public-key)"
+kill -TERM "$helper_pid"
+shutdown_deadline=$((SECONDS + 10))
+while kill -0 "$helper_pid" 2>/dev/null && (( SECONDS < shutdown_deadline )); do
+  sleep 0.05
+done
+if kill -0 "$helper_pid" 2>/dev/null; then
+  echo "helper did not exit promptly after SIGTERM while the overlay watcher was enabled" >&2
+  exit 1
+fi
+wait "$helper_pid"
 helper_pid=""
+watcher_interface_after="$(ip netns exec "$router_ns" wg show vnet-wg0 public-key)"
+[[ "$watcher_interface_after" == "$watcher_interface_before" ]] || {
+  echo "graceful helper shutdown changed or removed the owned WireGuard overlay" >&2
+  exit 1
+}
 start_helper
 # The startup worker starts before the helper socket becomes ready. Give its
 # no-op inspection time to finish, then ensure it emitted no repair event.
