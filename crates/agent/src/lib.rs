@@ -578,11 +578,6 @@ impl<D: Dataplane> Agent<D> {
             .lock()
             .expect("decision collector map mutex poisoned");
         let fingerprint = &current.fingerprint;
-        // A previously installed observer still needs shutdown cleanup when its
-        // listener exits or an atomic observer replacement fails.
-        let previously_installed = collectors
-            .get(&state.name)
-            .is_some_and(|entry| entry.identity == identity);
         let identity_changed = collectors
             .get(&state.name)
             .is_some_and(|entry| entry.identity != identity);
@@ -669,9 +664,10 @@ impl<D: Dataplane> Agent<D> {
             if let Some(collector) = active.collector.as_ref() {
                 collector.request_stop();
             }
-            if !previously_installed {
-                collectors.remove(&state.name);
-            }
+            // Keep the handle until its worker reaches a terminal state. A
+            // renewal can retry immediately after an observer update failure;
+            // dropping a still-stopping handle here could start a second
+            // NFLOG owner for the same group before the first one exits.
             if self.inspect_enforcement(writer, state)? != *current {
                 return Err("local enforcement changed during decision capture repair".into());
             }
@@ -1272,10 +1268,18 @@ mod tests {
                 .status,
             "applied"
         );
-        assert!(agent.decision_collectors.lock().unwrap().is_empty());
+        assert!(
+            agent
+                .decision_collectors
+                .lock()
+                .unwrap()
+                .get("production")
+                .is_some_and(|active| active.collector.is_some())
+        );
         *dp.observer_failure.lock().unwrap() = false;
         agent.reconcile_once().unwrap();
         assert_eq!(*dp.installed_decision_capture.lock().unwrap(), Some((7, 1)));
+        assert_eq!(*dp.collector_starts.lock().unwrap(), 3);
         assert_eq!(
             dp.calls
                 .lock()
