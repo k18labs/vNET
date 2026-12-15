@@ -562,6 +562,23 @@ with sqlite3.connect(Path(sys.argv[1]).as_uri() + "?mode=ro", uri=True) as conn:
                   "docker_address_leases", "endpoints", "removed_endpoints"):
         assert conn.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,), f"stale rows in {table}"
 PY
+python3 - "$db" "$vnet_network" <<'PY'
+from pathlib import Path
+import sqlite3
+import sys
+
+database, network = sys.argv[1:]
+with sqlite3.connect(Path(database).as_uri() + "?mode=ro", uri=True) as conn:
+    present = conn.execute("SELECT name,revision FROM networks WHERE name=?", (network,)).fetchall()
+    removed = conn.execute("SELECT name,revision FROM removed_networks WHERE name=?", (network,)).fetchall()
+    recent = conn.execute(
+        "SELECT operation,target,outcome,revision FROM audit_events "
+        "WHERE target=? OR target LIKE ? ORDER BY id DESC LIMIT 10",
+        (network, f"{network}/%"),
+    ).fetchall()
+print(f"after Docker network removal: present={present!r} removed={removed!r} audit={recent!r}")
+assert len(present) == 1 and not removed, "Docker plugin removal unexpectedly changed vNET network lifecycle"
+PY
 reused_ip=$("${cli[@]}" endpoint create "$vnet_network" apps reused | \
   python3 -c 'import json,sys; print(json.load(sys.stdin)["address"])')
 if [[ "$reused_ip" != "$server_ip" && "$reused_ip" != "$client_ip" ]]; then

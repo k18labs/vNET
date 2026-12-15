@@ -252,7 +252,16 @@ pub(crate) fn ready(network: &str, capture: DecisionCaptureConfig) -> Result<boo
                         .as_array()
                         .and_then(|expr| expr.split_last())
                         .ok_or_else(invalid)?;
-                    if actual != selector
+                    // Reply-deny logging is sampled before its deny verdict;
+                    // the rate-limit expression is intentionally absent from
+                    // the enforcement anchor.
+                    let actual = if decision == "reply_denied" {
+                        actual
+                            .strip_suffix(&[json!({"limit":{"rate":10,"burst":50,"per":"second"}})])
+                    } else {
+                        Some(actual)
+                    };
+                    if !actual.is_some_and(|actual| actual == selector)
                         || !log["log"]["prefix"]
                             .as_str()
                             .is_some_and(|tag| tag.ends_with(decision))

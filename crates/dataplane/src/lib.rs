@@ -4589,7 +4589,9 @@ exec "$@""#,
                         .iter()
                         .filter_map(|row| capture::observer(&row["rule"]))
                         .count(),
-                    4
+                    // Anti-spoof, explicit deny, reply-deny, explicit allow,
+                    // and the forward chain's default-deny observer.
+                    5
                 );
                 install(first);
                 assert_eq!(capture::inventory(&router).unwrap(), installed);
