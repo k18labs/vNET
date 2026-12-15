@@ -565,10 +565,13 @@ fn open_nflog_socket(group: u16) -> Result<RawFd, CollectorError> {
         {
             return Err(io::Error::last_os_error());
         }
+        // Let the kernel assign the port ID to this socket. A process can own
+        // several Netlink sockets (including from different threads), so its
+        // PID is not a reliable socket identity.
         // SAFETY: sockaddr_nl is a C ABI struct initialized with valid fields.
         let mut address: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
         address.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-        address.nl_pid = unsafe { libc::getpid() as u32 };
+        address.nl_pid = 0;
         address.nl_groups = 0;
         if unsafe {
             libc::bind(
@@ -580,9 +583,31 @@ fn open_nflog_socket(group: u16) -> Result<RawFd, CollectorError> {
         {
             return Err(io::Error::last_os_error());
         }
+        // SAFETY: address is writable and its length is initialized for the
+        // sockaddr_nl ABI. getsockname returns the port ID assigned by bind.
+        let mut local: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+        let mut local_len = std::mem::size_of_val(&local) as libc::socklen_t;
+        if unsafe {
+            libc::getsockname(
+                fd,
+                (&mut local as *mut libc::sockaddr_nl).cast(),
+                &mut local_len,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if local.nl_family as i32 != libc::AF_NETLINK || local.nl_pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "kernel returned an invalid Netlink socket port ID",
+            ));
+        }
+        let port_id = local.nl_pid;
         let mut sequence = 1u32;
         send_config(
             fd,
+            port_id,
             group,
             &mut sequence,
             NFULA_CFG_CMD,
@@ -591,6 +616,7 @@ fn open_nflog_socket(group: u16) -> Result<RawFd, CollectorError> {
         )?;
         send_config(
             fd,
+            port_id,
             group,
             &mut sequence,
             NFULA_CFG_MODE,
@@ -617,6 +643,7 @@ fn open_nflog_socket(_: u16) -> Result<RawFd, CollectorError> {
 #[cfg(target_os = "linux")]
 fn send_config(
     fd: RawFd,
+    port_id: u32,
     group: u16,
     sequence: &mut u32,
     attribute: u16,
@@ -630,7 +657,7 @@ fn send_config(
     message.extend_from_slice(&(NLM_F_REQUEST | NLM_F_ACK).to_ne_bytes());
     message.extend_from_slice(&sequence.to_ne_bytes());
     // Netlink port ID is supplied by the socket bind above.
-    message.extend_from_slice(&(unsafe { libc::getpid() as u32 }).to_ne_bytes());
+    message.extend_from_slice(&port_id.to_ne_bytes());
     // nfgenmsg: AF_UNSPEC, NFNETLINK_V0, host-order big-endian group.
     message.push(libc::AF_UNSPEC as u8);
     message.push(0);
