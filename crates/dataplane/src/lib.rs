@@ -223,11 +223,116 @@ impl<'a> NetworkWriter<'a> {
     ) -> Result<bool, DataplaneError> {
         #[cfg(target_os = "linux")]
         {
-            linux::decision_capture_rules_ready(self.network, group, generation)
+            linux::capture::ready(self.network, DecisionCaptureConfig { group, generation })
         }
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (group, generation);
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    /// Install only observers for the already applied policy, or remove them.
+    /// The writer lock covers both the handle snapshot and the atomic edit.
+    /// `expected` binds the listener's fingerprint and namespace (device, inode).
+    pub fn update_decision_capture(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<DecisionCaptureConfig>,
+        expected: (&str, (u64, u64)),
+    ) -> Result<(), DataplaneError> {
+        let script = self.decision_capture_changes(
+            config,
+            endpoints,
+            policy_endpoints,
+            peers,
+            capture,
+            expected,
+        )?;
+        #[cfg(target_os = "linux")]
+        {
+            linux::capture::apply(self.network, &script)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = script;
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    /// Require every expected observer at its verdict, including ingress and
+    /// the implicit forward-chain default deny.
+    pub fn decision_capture_matches(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: DecisionCaptureConfig,
+        expected: (&str, (u64, u64)),
+    ) -> Result<bool, DataplaneError> {
+        Ok(self
+            .decision_capture_changes(
+                config,
+                endpoints,
+                policy_endpoints,
+                peers,
+                Some(capture),
+                expected,
+            )?
+            .is_empty())
+    }
+
+    fn decision_capture_changes(
+        &self,
+        config: &NetworkConfig,
+        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<DecisionCaptureConfig>,
+        expected: (&str, (u64, u64)),
+    ) -> Result<String, DataplaneError> {
+        self.check_scope(&config.network.name)?;
+        for endpoint in endpoints.iter().chain(policy_endpoints) {
+            self.check_scope(&endpoint.network)?;
+        }
+        let capture = capture.map(DecisionCaptureConfig::validate).transpose()?;
+        let (fingerprint, identity) = expected;
+        if self.existing_decision_capture_namespace_identity()? != Some(identity) {
+            return Err(DataplaneError::Authority(
+                "decision capture namespace changed".into(),
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            linux::capture::changes(
+                config,
+                endpoints,
+                policy_endpoints,
+                peers,
+                capture,
+                fingerprint,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (peers, capture, fingerprint);
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
+    /// Best-effort callers can clean up even after desired state is withdrawn.
+    /// This never creates a router or modifies the authority gate.
+    pub fn clear_decision_capture(&self) -> Result<(), DataplaneError> {
+        #[cfg(target_os = "linux")]
+        {
+            linux::capture::clear(self.network)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
             Err(DataplaneError::Unsupported)
         }
     }
@@ -608,6 +713,7 @@ impl<'a> NetworkWriter<'a> {
 #[cfg(target_os = "linux")]
 #[path = "."]
 mod linux {
+    pub(super) mod capture;
     mod dns_control;
     mod dns_owner;
     mod gateway;
@@ -1413,45 +1519,15 @@ mod linux {
         parse_policy_counters(&output.stdout)
     }
 
-    pub(super) fn decision_capture_rules_ready(
-        network: &str,
-        group: u16,
-        generation: u64,
-    ) -> Result<bool, DataplaneError> {
-        let router = router_namespace_name(network);
-        let output = checked(
-            "ip",
-            &[
-                "netns", "exec", &router, "nft", "-s", "list", "chain", "inet", "vnet", "forward",
-            ],
-        )?;
-        Ok(decision_capture_rules_match(
-            &output.stdout,
-            group,
-            generation,
-        ))
-    }
-
-    fn decision_capture_rules_match(rules: &[u8], group: u16, generation: u64) -> bool {
-        let expected_group = format!(" log group {group} ");
-        let expected_generation = format!("prefix \"v1:{generation}:");
-        let capture_rules = rules
-            .split(|byte| *byte == b'\n')
-            .filter(|line| {
-                line.windows(b" log group ".len())
-                    .any(|part| part == b" log group ")
-            })
-            .collect::<Vec<_>>();
-        !capture_rules.is_empty()
-            && capture_rules.iter().all(|line| {
-                let line = String::from_utf8_lossy(line);
-                line.contains(&expected_group) && line.contains(&expected_generation)
-            })
-    }
-
     pub(super) fn enforcement_fingerprint(
         config: &NetworkConfig,
     ) -> Result<String, DataplaneError> {
+        enforcement_snapshot(config).map(|(fingerprint, _)| fingerprint)
+    }
+
+    fn enforcement_snapshot(
+        config: &NetworkConfig,
+    ) -> Result<(String, Vec<serde_json::Value>), DataplaneError> {
         let router = router_namespace_name(&config.network.name);
         let forwarding = checked(
             "ip",
@@ -1465,32 +1541,11 @@ mod linux {
                 "net.ipv6.conf.all.forwarding",
             ],
         )?;
-        let policy = checked(
-            "ip",
-            &[
-                "netns", "exec", &router, "nft", "-s", "list", "table", "inet", "vnet",
-            ],
-        )?;
-        // NFLOG statements observe decisions but do not change enforcement.
-        // Exclude those dedicated rules so the collector records the same
-        // fingerprint before and after capture is enabled.
-        let enforcement_policy = without_decision_capture_rules(&policy.stdout);
+        let rows = capture::inventory(&router)?;
+        let enforcement_policy = capture::enforcement_policy(rows.clone())?;
         let fingerprint = policy_fingerprint(&forwarding.stdout, &enforcement_policy)
             .ok_or_else(|| DataplaneError::Authority("router enforcement is incomplete".into()))?;
-        Ok(fingerprint)
-    }
-
-    fn without_decision_capture_rules(policy: &[u8]) -> Vec<u8> {
-        let mut enforcement = Vec::with_capacity(policy.len());
-        for line in policy.split_inclusive(|byte| *byte == b'\n') {
-            if !line
-                .windows(b" log group ".len())
-                .any(|window| window == b" log group ")
-            {
-                enforcement.extend_from_slice(line);
-            }
-        }
-        enforcement
+        Ok((fingerprint, rows))
     }
 
     fn policy_fingerprint(forwarding: &[u8], policy: &[u8]) -> Option<String> {
@@ -2681,7 +2736,8 @@ mod linux {
                 "deny",
             ));
             script.push('\n');
-            script.push_str("add rule inet vnet forward ct state new counter drop comment \"vnet default deny\"\n");
+            // The inet forward chain already drops unmatched IPv4 and IPv6
+            // traffic. Observing it must not introduce another verdict.
         }
         Ok(script)
     }
@@ -4076,35 +4132,6 @@ exec "$@""#,
         }
 
         #[test]
-        fn endpoint_policy_fingerprint_ignores_decision_capture_rules() {
-            let policy_without_capture = b"table inet vnet {\n rule accept\n}\n";
-            let policy_with_capture = b"table inet vnet {\n rule log group 7 prefix \"v1:3:0123456789abcdef0123456789abcdef:allow\" snaplen 0 queue-threshold 1\n rule accept\n}\n";
-            assert_eq!(
-                policy_fingerprint(
-                    b"1\n1\n",
-                    &without_decision_capture_rules(policy_with_capture)
-                ),
-                policy_fingerprint(b"1\n1\n", policy_without_capture)
-            );
-        }
-
-        #[test]
-        fn decision_capture_health_requires_expected_group_and_generation() {
-            let installed = b"chain forward {\n rule log group 7 prefix \"v1:3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:allow\" snaplen 0 queue-threshold 1\n rule log group 7 prefix \"v1:3:00000000000000000000000000000000:deny\" snaplen 0 queue-threshold 1\n}\n";
-            assert!(decision_capture_rules_match(installed, 7, 3));
-            assert!(!decision_capture_rules_match(installed, 8, 3));
-            assert!(!decision_capture_rules_match(installed, 7, 4));
-            assert!(!decision_capture_rules_match(
-                b"chain forward { rule accept }\n",
-                7,
-                3
-            ));
-
-            let mixed_generation = b"chain forward {\n rule log group 7 prefix \"v1:3:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:allow\" snaplen 0 queue-threshold 1\n rule log group 7 prefix \"v1:2:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb:deny\" snaplen 0 queue-threshold 1\n}\n";
-            assert!(!decision_capture_rules_match(mixed_generation, 7, 3));
-        }
-
-        #[test]
         fn resolver_file_health_requires_exact_regular_file_contents() {
             use std::os::unix::fs::symlink;
 
@@ -4273,7 +4300,8 @@ exec "$@""#,
             assert!(enabled.contains("ct state new ip saddr 10.211.1.0/24 ip daddr 10.211.1.0/24 tcp dport { 443 } log group 42 prefix \"v1:19:"));
             assert!(enabled.contains(" snaplen 0 queue-threshold 1"));
             assert!(enabled.contains("ct state new log group 42 prefix \"v1:19:00000000000000000000000000000000:deny\" snaplen 0 queue-threshold 1"));
-            assert!(enabled.contains("ct state new counter drop comment \"vnet default deny\""));
+            assert!(!enabled.contains("vnet default deny"));
+            assert!(enabled.contains("hook forward priority filter; policy drop;"));
             assert!(
                 enabled
                     .lines()
@@ -4302,6 +4330,244 @@ exec "$@""#,
                     .to_owned()
             };
             assert_eq!(tag(&enabled), tag(&renamed));
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2, conntrack and nftables with NFLOG"]
+        fn decision_capture_edits_preserve_live_enforcement() {
+            for ipv6 in [false, true] {
+                let network = format!("observers-{}-{ipv6}", std::process::id());
+                let (mut config, mut endpoint) = fixture(network.clone());
+                if ipv6 {
+                    config.network.cidr = "fd00:211::/32".parse().unwrap();
+                    config.subnets[0].cidr = "fd00:211:1::/64".parse().unwrap();
+                    endpoint.address = "fd00:211:1::2".parse().unwrap();
+                }
+                for (name, action, ports) in [
+                    ("deny", PolicyAction::Deny, vec![443]),
+                    ("allow", PolicyAction::Allow, vec![80, 8080]),
+                ] {
+                    config.policies.push(PolicySpec {
+                        name: name.into(),
+                        source: "workload".into(),
+                        destination: "workload".into(),
+                        source_endpoint_id: None,
+                        destination_endpoint_id: None,
+                        protocol: Protocol::Tcp,
+                        ports,
+                        action,
+                    });
+                }
+                let endpoints = &[endpoint];
+                let writer = NetworkWriter::acquire(&network).unwrap();
+                let router = router_namespace_name(&network);
+                writer.clear_decision_capture().unwrap();
+                assert!(!ns_exists(&router));
+                ensure_namespace(&router).unwrap();
+                let _cleanup = TestNamespace(router.clone());
+                writer.clear_decision_capture().unwrap();
+                let baseline = firewall_script(&config, endpoints, None, &[])
+                    .unwrap()
+                    .replace("counter accept", "counter packets 9 bytes 900 accept");
+                checked_stdin(
+                    "ip",
+                    &["netns", "exec", &router, "nft", "-f", "-"],
+                    &baseline,
+                )
+                .unwrap();
+                set_forwarding(&router, true).unwrap();
+                checked(
+                    "ip",
+                    &[
+                        "netns",
+                        "exec",
+                        &router,
+                        "conntrack",
+                        "-I",
+                        "-p",
+                        "udp",
+                        "-s",
+                        "10.211.1.2",
+                        "-d",
+                        "10.211.1.3",
+                        "--sport",
+                        "4080",
+                        "--dport",
+                        "1234",
+                        "--timeout",
+                        "300",
+                    ],
+                )
+                .unwrap();
+                let fingerprint = writer.enforcement_fingerprint(&config).unwrap();
+                let identity = writer
+                    .existing_decision_capture_namespace_identity()
+                    .unwrap()
+                    .unwrap();
+                let expected = (fingerprint.as_str(), identity);
+                let original = capture::inventory(&router).unwrap();
+                let counters = writer.policy_counters().unwrap();
+                assert!(counters.iter().any(|c| c.packets >= 9));
+                let verify = || {
+                    let mut rows = capture::inventory(&router).unwrap();
+                    rows.retain(|row| capture::observer(&row["rule"]).is_none());
+                    assert_eq!(rows, original, "enforcement handles changed");
+                    assert_eq!(
+                        writer.enforcement_fingerprint(&config).unwrap(),
+                        fingerprint
+                    );
+                    assert_eq!(writer.policy_counters().unwrap(), counters);
+                    let flows = checked(
+                        "ip",
+                        &["netns", "exec", &router, "conntrack", "-L", "-p", "udp"],
+                    )
+                    .unwrap();
+                    assert!(String::from_utf8_lossy(&flows.stdout).contains("sport=4080"));
+                };
+                let first = DecisionCaptureConfig {
+                    group: 7,
+                    generation: 3,
+                };
+                let next = DecisionCaptureConfig {
+                    group: 8,
+                    generation: 4,
+                };
+                let matches = |settings| {
+                    writer
+                        .decision_capture_matches(
+                            &config,
+                            endpoints,
+                            endpoints,
+                            &[],
+                            settings,
+                            expected,
+                        )
+                        .unwrap()
+                };
+                let install = |settings| {
+                    writer
+                        .update_decision_capture(
+                            &config,
+                            endpoints,
+                            endpoints,
+                            &[],
+                            Some(settings),
+                            expected,
+                        )
+                        .unwrap()
+                };
+                assert!(!matches(first));
+                assert!(
+                    writer
+                        .update_decision_capture(
+                            &config,
+                            endpoints,
+                            endpoints,
+                            &[],
+                            Some(first),
+                            (&fingerprint, (0, 0))
+                        )
+                        .is_err()
+                );
+                assert_eq!(capture::inventory(&router).unwrap(), original);
+                install(first);
+                assert!(matches(first));
+                assert!(
+                    writer
+                        .decision_capture_rules_ready(first.group, first.generation)
+                        .unwrap()
+                );
+                verify();
+                let installed = capture::inventory(&router).unwrap();
+                assert_eq!(
+                    installed
+                        .iter()
+                        .filter_map(|row| capture::observer(&row["rule"]))
+                        .count(),
+                    4
+                );
+                install(first);
+                assert_eq!(capture::inventory(&router).unwrap(), installed);
+                // Reject a stale anchor after the delete operations have
+                // already been queued. nft must roll back the whole batch.
+                let mut batch: serde_json::Value = serde_json::from_str(
+                    &capture::changes(&config, endpoints, endpoints, &[], Some(next), &fingerprint)
+                        .unwrap(),
+                )
+                .unwrap();
+                let insert = batch["nftables"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|cmd| cmd.get("insert").is_some())
+                    .unwrap();
+                insert["insert"]["rule"]["handle"] = serde_json::json!(999999);
+                assert!(capture::apply(&network, &batch.to_string()).is_err());
+                assert_eq!(capture::inventory(&router).unwrap(), installed);
+                for chain in ["ingress", "forward"] {
+                    let rows = capture::inventory(&router).unwrap();
+                    let observer = rows
+                        .iter()
+                        .map(|row| &row["rule"])
+                        .find(|rule| rule["chain"] == chain && capture::observer(rule).is_some())
+                        .unwrap();
+                    checked(
+                        "ip",
+                        &[
+                            "netns",
+                            "exec",
+                            &router,
+                            "nft",
+                            "delete",
+                            "rule",
+                            "inet",
+                            "vnet",
+                            chain,
+                            "handle",
+                            &observer["handle"].to_string(),
+                        ],
+                    )
+                    .unwrap();
+                    assert!(!matches(first));
+                    assert!(
+                        !writer
+                            .decision_capture_rules_ready(first.group, first.generation)
+                            .unwrap()
+                    );
+                    install(first);
+                    assert!(matches(first));
+                    verify();
+                }
+                install(next);
+                assert!(matches(next));
+                assert!(!matches(first));
+                verify();
+                writer.clear_decision_capture().unwrap();
+                assert_eq!(capture::inventory(&router).unwrap(), original);
+                verify();
+                let drifted = baseline.replace("dport { 443 }", "dport { 444 }");
+                assert_ne!(baseline, drifted);
+                checked_stdin(
+                    "ip",
+                    &["netns", "exec", &router, "nft", "-f", "-"],
+                    &drifted,
+                )
+                .unwrap();
+                let changed = capture::inventory(&router).unwrap();
+                assert!(
+                    writer
+                        .update_decision_capture(
+                            &config,
+                            endpoints,
+                            endpoints,
+                            &[],
+                            Some(next),
+                            expected
+                        )
+                        .is_err()
+                );
+                assert_eq!(capture::inventory(&router).unwrap(), changed);
+            }
         }
 
         #[test]

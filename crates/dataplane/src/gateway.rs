@@ -671,6 +671,9 @@ fn rule_inventory_ready(script: &str, inventory: &serde_json::Value) -> bool {
     };
     let mut actual = BTreeMap::<&str, Vec<String>>::new();
     for row in rows.iter().filter_map(|row| row.get("rule")) {
+        if super::capture::observer(row).is_some() {
+            continue;
+        }
         let (Some(chain), Some(comment)) = (row["chain"].as_str(), row["comment"].as_str()) else {
             return false;
         };
@@ -978,6 +981,24 @@ mod tests {
         ]
         .map(|needle| script.find(needle).unwrap());
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn inventory_skips_only_pure_vnet_observers() {
+        let script = "add rule inet vnet forward counter accept comment \"policy:permit\"";
+        let mut actual = serde_json::json!({"nftables":[
+            {"rule":{"family":"inet","table":"vnet","chain":"forward","comment":"policy:permit"}},
+            {"rule":{"family":"inet","table":"vnet","chain":"forward","expr":[
+                {"match":{"op":"in","left":{"ct":{"key":"state"}},"right":"new"}},
+                {"log":{"prefix":"v1:3:00000000000000000000000000000000:deny","group":7,"snaplen":0,"queue-threshold":1}}
+            ]}}
+        ]});
+        assert!(rule_inventory_ready(script, &actual));
+        actual["nftables"][1]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"drop":null}));
+        assert!(!rule_inventory_ready(script, &actual));
     }
 
     #[test]

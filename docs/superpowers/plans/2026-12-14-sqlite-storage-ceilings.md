@@ -85,17 +85,17 @@
 - Add HTTP 507 / `storage_exhausted` to the machine-readable OpenAPI contract and route/security parity checker.
 - Existing CLI backup/restore data and revocation checks remain covered; crate-local controller and identity tests inspect the effective cap on the actual stores opened from SQLite backup files.
 
-- [ ] Add API response tests for direct controller and identity errors and their authority-wrapped causes.
-- [ ] Add a middleware regression proving audit-start storage exhaustion prevents the handler from running and returns HTTP 507.
-- [ ] Assert the authority error body retains pending-publication/fencing language and does not claim rollback.
-- [ ] Add agent pull/status/certificate lookup response tests and update the OpenAPI contract/parity checker and its fixtures for HTTP 507.
-- [ ] Verify controller and identity crate restore tests inspect the effective `max_page_count` on the actual reopened stores.
-- [ ] Document the byte ceilings and the WAL/sidecar caveat in implementation status.
-- [ ] Run the full workspace test, formatting, Clippy, and diff checks; stage only plan/spec and intended source/docs.
+- [x] Add API response tests for direct controller and identity errors and their authority-wrapped causes.
+- [x] Add a middleware regression proving audit-start storage exhaustion prevents the handler from running and returns HTTP 507.
+- [x] Assert the authority error body retains pending-publication/fencing language and does not claim rollback.
+- [x] Add agent pull/status/certificate lookup response tests and update the OpenAPI contract/parity checker and its fixtures for HTTP 507.
+- [x] Verify controller and identity crate restore tests inspect the effective `max_page_count` on the actual reopened stores.
+- [x] Document the byte ceilings and the WAL/sidecar caveat in implementation status.
+- [x] Run full workspace Rust tests, formatting, Clippy, Python API contract tests/parity, storage-focused Linux tests, and diff checks; only plan/spec and intended source/docs are eligible for staging.
 
 ### Task 4: Publish and verify
 
 **Files:** branch and GitHub PR.
 
-- [ ] Commit and push the storage ceiling work to `feature/manual-overlay-reconcile`.
-- [ ] Verify PR CI and CodeQL for the resulting commit; resolve any failures.
+- [ ] Record the already-published storage ceiling implementation in this plan and push the plan update to `feature/manual-overlay-reconcile`.
+- [ ] Verify the full PR CI matrix and CodeQL for the resulting commit; resolve any failures.

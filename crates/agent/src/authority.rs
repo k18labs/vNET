@@ -12,8 +12,10 @@ use std::{
     path::Path,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use vnet_core::{Endpoint, NetworkConfig};
-use vnet_dataplane::{LeaseGateState, RemoteNetworkWriter, router_namespace_name};
+use vnet_core::{Endpoint, NetworkConfig, PeeringNetworkSpec};
+use vnet_dataplane::{
+    DecisionCaptureConfig, LeaseGateState, RemoteNetworkWriter, router_namespace_name,
+};
 use vnet_decision_audit::{CollectorConfig, DecisionStore};
 use vnet_overlay::{
     InterfaceName, LinuxBackend, NamespaceName, NodeIdentity, OverlayConfig, OverlayContext,
@@ -306,7 +308,7 @@ pub(super) struct Session {
     accepted: Option<AcceptedAuthority>,
     // A disk watermark alone is never evidence of an applied data plane.
     policy_fingerprint: Option<String>,
-    overlay_configured_at: Option<Instant>,
+    pub(super) overlay_configured_at: Option<Instant>,
     capture: Option<ActiveCapture>,
     capture_policy: Option<CapturePolicy>,
 }
@@ -330,7 +332,6 @@ struct CapturePolicy {
     config: NetworkConfig,
     endpoints: Vec<Endpoint>,
     policy_endpoints: Vec<Endpoint>,
-    removed: Vec<Endpoint>,
     peers: Vec<super::DirectPeer>,
 }
 
@@ -354,18 +355,25 @@ pub(super) trait RouterWriter {
         removed: &[Endpoint],
         direct_peers: &[super::DirectPeer],
     ) -> Result<(), Error>;
-    fn policy_with_capture(
-        &self,
-        config: &NetworkConfig,
-        endpoints: &[Endpoint],
-        policy_endpoints: &[Endpoint],
-        removed: &[Endpoint],
-        direct_peers: &[super::DirectPeer],
-        _capture: Option<(u16, u64)>,
-    ) -> Result<(), Error> {
-        self.policy(config, endpoints, policy_endpoints, removed, direct_peers)
-    }
     fn capture_namespace_identity(&self, _network: &str) -> Result<(u64, u64), Error> {
+        Err(Error::Config(
+            "decision capture is unavailable for this router writer",
+        ))
+    }
+    fn update_decision_capture(
+        &self,
+        _config: &NetworkConfig,
+        _endpoints: &[Endpoint],
+        _policy_endpoints: &[Endpoint],
+        _peers: &[PeeringNetworkSpec],
+        _capture: Option<DecisionCaptureConfig>,
+        _expected: (&str, (u64, u64)),
+    ) -> Result<(), Error> {
+        Err(Error::Config(
+            "decision capture is unavailable for this router writer",
+        ))
+    }
+    fn clear_decision_capture(&self) -> Result<(), Error> {
         Err(Error::Config(
             "decision capture is unavailable for this router writer",
         ))
@@ -453,37 +461,30 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
             &peers,
         )?)
     }
-    fn policy_with_capture(
+    fn capture_namespace_identity(&self, network: &str) -> Result<(u64, u64), Error> {
+        Ok(self.decision_capture_namespace_identity_for(network)?)
+    }
+    fn update_decision_capture(
         &self,
         config: &NetworkConfig,
         endpoints: &[Endpoint],
         policy_endpoints: &[Endpoint],
-        removed: &[Endpoint],
-        direct_peers: &[super::DirectPeer],
-        capture: Option<(u16, u64)>,
+        peers: &[PeeringNetworkSpec],
+        capture: Option<DecisionCaptureConfig>,
+        expected: (&str, (u64, u64)),
     ) -> Result<(), Error> {
-        let peers = direct_peers
-            .iter()
-            .map(|peer| vnet_core::PeeringNetworkSpec {
-                network: peer.network.clone(),
-                subnets: peer.subnets.clone(),
-                policies: peer.policies.clone(),
-                endpoints: peer.endpoints.clone(),
-            })
-            .collect::<Vec<_>>();
-        Ok(self.reconcile_with_decision_capture(
+        Ok(RemoteNetworkWriter::update_decision_capture(
+            self,
             config,
             endpoints,
             policy_endpoints,
-            removed,
-            &peers,
-            capture.map(
-                |(group, generation)| vnet_dataplane::DecisionCaptureConfig { group, generation },
-            ),
+            peers,
+            capture,
+            expected,
         )?)
     }
-    fn capture_namespace_identity(&self, network: &str) -> Result<(u64, u64), Error> {
-        Ok(self.decision_capture_namespace_identity_for(network)?)
+    fn clear_decision_capture(&self) -> Result<(), Error> {
+        Ok(RemoteNetworkWriter::clear_decision_capture(self)?)
     }
     fn enforcement_fingerprint(&self, config: &NetworkConfig) -> Result<String, Error> {
         Ok(RemoteNetworkWriter::enforcement_fingerprint(self, config)?)
@@ -608,17 +609,7 @@ pub(super) fn shutdown_capture(
     session: &mut Session,
     writer: &impl RouterWriter,
 ) -> Result<(), Error> {
-    let restore = if let Some(policy) = session.capture_policy.clone() {
-        writer.policy(
-            &policy.config,
-            &policy.endpoints,
-            &policy.policy_endpoints,
-            &policy.removed,
-            &policy.peers,
-        )
-    } else {
-        Ok(())
-    };
+    let restore = writer.clear_decision_capture();
     stop_capture(session);
     restore
 }
@@ -636,14 +627,13 @@ pub(super) fn stop_capture_only(session: &mut Session) {
     stop_capture(session);
 }
 
-fn configure_capture(
+fn ensure_capture_listener(
     session: &mut Session,
     writer: &impl RouterWriter,
     audit: &DecisionAuditConfig,
     policy: &CapturePolicy,
     revision: u64,
     fingerprint: String,
-    install_rules: bool,
 ) -> Result<bool, Error> {
     let identity = writer.capture_namespace_identity(&policy.config.network.name)?;
     let restart = session
@@ -651,9 +641,6 @@ fn configure_capture(
         .as_ref()
         .is_none_or(|capture| capture.identity != identity || !capture.collector.is_running());
     if restart {
-        // Retain the last policy snapshot until the replacement listener has
-        // started. If startup fails, the enclosing error path uses that
-        // snapshot to remove any existing NFLOG rules.
         stop_collector(session);
         let config = CollectorConfig {
             group: audit.group,
@@ -674,7 +661,7 @@ fn configure_capture(
         session.capture = Some(ActiveCapture {
             identity,
             generation: revision,
-            fingerprint: fingerprint.clone(),
+            fingerprint,
             collector,
         });
     } else if let Some(active) = session.capture.as_mut()
@@ -685,22 +672,71 @@ fn configure_capture(
             .update_context(revision, fingerprint.clone())
             .map_err(Error::Authority)?;
         active.generation = revision;
-        active.fingerprint = fingerprint.clone();
+        active.fingerprint = fingerprint;
     }
+    Ok(restart)
+}
 
-    let rules_repaired = install_rules || restart;
-    if rules_repaired {
-        session.capture_policy = Some(policy.clone());
-        writer.policy_with_capture(
-            &policy.config,
-            &policy.endpoints,
-            &policy.policy_endpoints,
-            &policy.removed,
-            &policy.peers,
-            Some((audit.group, revision)),
-        )?;
+fn configure_capture(
+    session: &mut Session,
+    writer: &impl RouterWriter,
+    audit: &DecisionAuditConfig,
+    policy: &CapturePolicy,
+    revision: u64,
+    fingerprint: String,
+) -> Result<bool, Error> {
+    if let Err(error) = ensure_capture_listener(
+        session,
+        writer,
+        audit,
+        policy,
+        revision,
+        fingerprint.clone(),
+    ) {
+        // Collection is optional. A missing listener must not close a
+        // healthy enforcement lease; retry during the next renewal.
+        stop_collector(session);
+        eprintln!("vnet-agent remote decision collector unavailable: {error}");
+        return Ok(false);
     }
-    Ok(rules_repaired)
+    let Some(identity) = session.capture.as_ref().map(|capture| capture.identity) else {
+        return Ok(false);
+    };
+    let peers = policy
+        .peers
+        .iter()
+        .map(|peer| PeeringNetworkSpec {
+            network: peer.network.clone(),
+            subnets: peer.subnets.clone(),
+            policies: peer.policies.clone(),
+            endpoints: peer.endpoints.clone(),
+        })
+        .collect::<Vec<_>>();
+    if let Err(error) = writer.update_decision_capture(
+        &policy.config,
+        &policy.endpoints,
+        &policy.policy_endpoints,
+        &peers,
+        Some(DecisionCaptureConfig {
+            group: audit.group,
+            generation: revision,
+        }),
+        (&fingerprint, identity),
+    ) {
+        // The observer transaction is atomic. Before treating its failure as
+        // optional, prove the existing enforcement and listener namespace are
+        // still the ones validated above.
+        if writer.capture_namespace_identity(&policy.config.network.name)? != identity
+            || writer.policy_health(&policy.config)? != fingerprint
+        {
+            return Err(error);
+        }
+        eprintln!("vnet-agent remote decision observers unavailable: {error}");
+        stop_collector(session);
+        return Ok(false);
+    }
+    session.capture_policy = Some(policy.clone());
+    Ok(true)
 }
 
 fn scoped_endpoints(cfg: &RemoteAgentConfig, endpoints: &[Endpoint]) -> bool {
@@ -866,7 +902,6 @@ pub(super) fn apply(
                                 .as_deref()
                                 .unwrap_or(&endpoints)
                                 .to_vec(),
-                            removed: removed_endpoints.to_vec(),
                             peers: direct_peers.to_vec(),
                         };
                         if configure_capture(
@@ -878,7 +913,6 @@ pub(super) fn apply(
                                 Error::InvalidSnapshot("invalid policy revision".into())
                             })?,
                             writer.enforcement_fingerprint(&node_network_config)?,
-                            false,
                         )? {
                             let actual = writer.policy_health(&node_network_config)?;
                             if actual
@@ -919,7 +953,12 @@ pub(super) fn apply(
                 &direct_peers,
             )?;
             writer.overlay(&desired)?;
-            session.overlay_configured_at = Some(Instant::now());
+            // A same-revision repair must not restart the first-handshake
+            // grace period. Otherwise repeated inspection drift can keep a
+            // dead tunnel reporting healthy forever.
+            if changed || session.overlay_configured_at.is_none() {
+                session.overlay_configured_at = Some(Instant::now());
+            }
             let gate = writer.gate()?;
             if !gate.installed {
                 return Err(Error::Authority(
@@ -947,13 +986,17 @@ pub(super) fn apply(
                     "staged endpoint state is unhealthy".into(),
                 ));
             }
+            let configured_for = session
+                .overlay_configured_at
+                .map(|configured| configured.elapsed())
+                .unwrap_or_default();
+            let tunnel_healthy = writer.tunnel_healthy(&desired, configured_for)?;
             let mut policy = writer.policy_health(&node_network_config)?;
             if let Some(audit) = &cfg.decision_audit {
                 let capture_policy = CapturePolicy {
                     config: node_network_config.clone(),
                     endpoints: endpoints.to_vec(),
                     policy_endpoints: policy_endpoints.to_vec(),
-                    removed: removed_endpoints.to_vec(),
                     peers: direct_peers.to_vec(),
                 };
                 let revision = u64::try_from(response.revision)
@@ -965,14 +1008,17 @@ pub(super) fn apply(
                     &capture_policy,
                     revision,
                     writer.enforcement_fingerprint(&node_network_config)?,
-                    true,
                 )?;
                 policy = writer.policy_health(&node_network_config)?;
             }
             arm()?;
             session.applied_revision = Some(response.revision);
             session.policy_fingerprint = Some(policy);
-            Ok(ReportStatus::Applied)
+            Ok(if tunnel_healthy {
+                ReportStatus::Applied
+            } else {
+                ReportStatus::Degraded
+            })
         }
         _ => Err(Error::InvalidSnapshot(
             "snapshot schema or network scope is invalid".into(),

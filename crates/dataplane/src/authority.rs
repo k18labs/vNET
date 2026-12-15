@@ -399,6 +399,50 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
         )
     }
 
+    /// Edit observers under the existing writer lock. This does not enter
+    /// the revocation path, rearm the lease or flush established flows.
+    pub fn update_decision_capture(
+        &self,
+        config: &vnet_core::NetworkConfig,
+        endpoints: &[vnet_core::Endpoint],
+        policy_endpoints: &[vnet_core::Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: Option<super::DecisionCaptureConfig>,
+        expected: (&str, (u64, u64)),
+    ) -> Result<(), DataplaneError> {
+        self.inner.update_decision_capture(
+            config,
+            endpoints,
+            policy_endpoints,
+            peers,
+            capture,
+            expected,
+        )
+    }
+
+    pub fn decision_capture_matches(
+        &self,
+        config: &vnet_core::NetworkConfig,
+        endpoints: &[vnet_core::Endpoint],
+        policy_endpoints: &[vnet_core::Endpoint],
+        peers: &[vnet_core::PeeringNetworkSpec],
+        capture: super::DecisionCaptureConfig,
+        expected: (&str, (u64, u64)),
+    ) -> Result<bool, DataplaneError> {
+        self.inner.decision_capture_matches(
+            config,
+            endpoints,
+            policy_endpoints,
+            peers,
+            capture,
+            expected,
+        )
+    }
+
+    pub fn clear_decision_capture(&self) -> Result<(), DataplaneError> {
+        self.inner.clear_decision_capture()
+    }
+
     pub fn enforcement_fingerprint(
         &self,
         config: &vnet_core::NetworkConfig,
@@ -407,13 +451,16 @@ add element inet vnet_lease active_family {{ ipv4 timeout {milliseconds}ms : acc
     }
 
     /// Namespace identity used to detect router recreation while a decision
-    /// collector thread still pins the former namespace.
+    /// collector thread still pins the former namespace. Observation must
+    /// never recreate a withdrawn router or install a new lease guard.
     pub fn decision_capture_namespace_identity_for(
         &self,
         network: &str,
     ) -> Result<(u64, u64), DataplaneError> {
         self.inner.check_scope(network)?;
-        self.inner.decision_capture_namespace_identity()
+        self.inner
+            .existing_decision_capture_namespace_identity()?
+            .ok_or_else(|| DataplaneError::Authority("decision capture router is absent".into()))
     }
 
     pub fn dns_ready(&self, config: &vnet_core::NetworkConfig) -> Result<bool, DataplaneError> {
@@ -593,7 +640,7 @@ fn lease_guard_present(router: &str) -> Result<bool, DataplaneError> {
     }
 }
 
-fn nft_table_missing(error: &DataplaneError) -> bool {
+pub(super) fn nft_table_missing(error: &DataplaneError) -> bool {
     matches!(
         error,
         DataplaneError::Command {
@@ -1313,6 +1360,98 @@ mod tests {
             lease_install_reserve(Duration::from_secs(1)),
             Duration::from_millis(250)
         );
+    }
+
+    #[test]
+    #[ignore = "requires root, iproute2, conntrack and nftables with NFLOG and timed verdict maps"]
+    fn remote_decision_capture_preserves_active_lease_and_conntrack_until_revocation() {
+        use crate::{DecisionCaptureConfig, linux::checked};
+        use vnet_core::{NetworkConfig, NetworkSpec};
+
+        let fixture = TestRouter::new("vnet-remote-observers");
+        let writer = RemoteNetworkWriter::for_poll(&fixture.network, "controller", "node").unwrap();
+        assert!(
+            writer
+                .decision_capture_namespace_identity_for(&fixture.network)
+                .is_err()
+        );
+        writer.clear_decision_capture().unwrap();
+        assert!(!namespace_present(&fixture.router).unwrap());
+        let config = NetworkConfig {
+            network: NetworkSpec {
+                name: fixture.network.clone(),
+                cidr: "10.211.0.0/16".parse().unwrap(),
+                default_policy: "deny".into(),
+                encryption: "wireguard".into(),
+            },
+            subnets: vec![],
+            policies: vec![],
+            peering_policies: vec![],
+            dns: None,
+            gateway: None,
+        };
+        writer.reconcile(&config, &[]).unwrap();
+        writer.arm(Duration::from_secs(60)).unwrap();
+        let identity = writer
+            .decision_capture_namespace_identity_for(&fixture.network)
+            .unwrap();
+        let fingerprint = writer.enforcement_fingerprint(&config).unwrap();
+        let conntrack = |args: &[&str]| {
+            let command = [&["netns", "exec", &fixture.router, "conntrack"][..], args].concat();
+            checked("ip", &command).unwrap().stdout
+        };
+        conntrack(&[
+            "-I",
+            "-p",
+            "udp",
+            "-s",
+            "10.211.1.2",
+            "-d",
+            "10.211.1.3",
+            "--sport",
+            "4080",
+            "--dport",
+            "1234",
+            "--timeout",
+            "300",
+        ]);
+        let live = || !conntrack(&["-L", "-p", "udp"]).is_empty();
+        for generation in [1, 2] {
+            let capture = DecisionCaptureConfig {
+                group: 7,
+                generation,
+            };
+            writer
+                .update_decision_capture(
+                    &config,
+                    &[],
+                    &[],
+                    &[],
+                    Some(capture),
+                    (&fingerprint, identity),
+                )
+                .unwrap();
+            assert!(
+                writer
+                    .decision_capture_matches(
+                        &config,
+                        &[],
+                        &[],
+                        &[],
+                        capture,
+                        (&fingerprint, identity)
+                    )
+                    .unwrap()
+            );
+            let gate = writer.inspect().unwrap();
+            assert!(gate.open_ipv4 && gate.open_ipv6 && live());
+        }
+        writer.clear_decision_capture().unwrap();
+        assert!(live());
+        writer.close().unwrap();
+        writer.reconcile(&config, &[]).unwrap();
+        let gate = writer.inspect().unwrap();
+        assert!(!gate.open_ipv4 && !gate.open_ipv6 && !live());
     }
 
     #[test]
