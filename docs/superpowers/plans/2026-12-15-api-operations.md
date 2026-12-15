@@ -50,5 +50,6 @@
 - [x] Verify an operation remains queryable after the live network is removed; querying after name recreation and cleanup completion remains open.
 - [x] API list/get, bounded pagination, Rust SDK, OpenAPI and API docs are implemented.
 - [x] Verify migration of a populated database that predates the operation tables.
-- [ ] Add authorization isolation, bounded-retention, deletion/recreation and cleanup-completion acceptance; verify full workspace CI and privileged integration on the resulting commit.
+- [x] Verify bounded operation retention removes the oldest parent rows and cascades their targets.
+- [ ] Add authorization isolation and deletion/recreation/cleanup-completion acceptance; verify full workspace CI and privileged integration on the resulting commit.
 - [ ] Push the validated implementation to the existing draft PR.

@@ -7958,6 +7958,41 @@ mod tests {
         assert_eq!(operation.status, "pending");
     }
 
+    #[test]
+    fn operation_retention_keeps_only_the_newest_bounded_history() {
+        let store = Store::in_memory().unwrap();
+        {
+            let mut guard = store.0.lock().unwrap();
+            let tx = guard.transaction().unwrap();
+            for index in 0..MAX_RETAINED_OPERATIONS {
+                tx.execute(
+                    "INSERT INTO operations(public_id,network,revision,kind) VALUES(?1,'old',1,'network.apply')",
+                    [format!("op_{index:064x}")],
+                ).unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        store.apply(&config()).unwrap();
+        let guard = store.0.lock().unwrap();
+        let count: i64 = guard
+            .query_row("SELECT COUNT(*) FROM operations", [], |row| row.get(0))
+            .unwrap();
+        let oldest_retained: i64 = guard
+            .query_row("SELECT MIN(id) FROM operations", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, MAX_RETAINED_OPERATIONS);
+        assert_eq!(oldest_retained, 2);
+        assert!(
+            guard
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM operations WHERE network='production')",
+                    [],
+                    |row| row.get::<_, bool>(0)
+                )
+                .unwrap()
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn database_and_sidecar_files_are_owner_only() {
