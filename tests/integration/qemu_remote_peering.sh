@@ -1207,9 +1207,31 @@ for _ in $(seq 1 240); do
 done
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
-ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b'" >/dev/null || {
-  echo "encrypted workload traffic did not recover after the UDP relay resumed" >&2; exit 1;
-}
+if ! ssh_guest "$ssh_port_a" "ip netns exec '$epns_a' curl -fsS --max-time 3 '$http_b'" >/dev/null; then
+  echo "encrypted workload traffic did not recover after the UDP relay resumed" >&2
+  echo "--- latest controller peer reports ---" >&2
+  peer_status peer-a "$net_a" >&2 || true
+  peer_status peer-b "$net_b" >&2 || true
+  for entry in "peer-a:$ssh_port_a:$epns_a:$router_ns_a" "peer-b:$ssh_port_b:$epns_b:$router_ns_b"; do
+    IFS=: read -r node port endpoint_ns router_ns <<<"$entry"
+    echo "--- $node WireGuard, routes, firewall, conntrack, and agent journal ---" >&2
+    ssh_guest "$port" "set +e
+      echo '[agent service]'; systemctl status vnet-agent.service --no-pager
+      echo '[agent journal]'; journalctl -u vnet-agent.service --no-pager -n 80
+      echo '[router WireGuard]'; ip netns exec '$router_ns' wg show vnet-wg0
+      echo '[router routes]'; ip -n '$router_ns' -$workload_family route show table all
+      echo '[router rules]'; ip -n '$router_ns' -$workload_family rule show
+      echo '[router nftables]'; ip netns exec '$router_ns' nft list table inet vnet
+      echo '[endpoint routes]'; ip netns exec '$endpoint_ns' ip -$workload_family route show table all
+      echo '[endpoint rules]'; ip netns exec '$endpoint_ns' ip -$workload_family rule show
+      echo '[router conntrack]'; ip netns exec '$router_ns' conntrack -L -f ipv$workload_family
+    " >&2 || true
+  done
+  echo "--- UDP relay process and recent logs ---" >&2
+  ps -o pid,stat,cmd -p "$relay_pid" >&2 || true
+  tail -n 80 "$tmp/relay.log" "$tmp/relay.stdout" >&2 || true
+  exit 1
+fi
 
 # Keep one TCP echo connection active while bilateral peering is revoked.
 start_traffic_client revoke 120
