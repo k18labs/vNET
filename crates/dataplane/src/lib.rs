@@ -2087,6 +2087,7 @@ mod linux {
                     .collect::<Vec<_>>()
                     .join(",");
                 rules.push(capture.log_rule(
+                    "forward",
                     &decision_selector,
                     &stable_policy_id(&format!(
                         "local|{}|{}|{}|{}|{}|{}|{}|{}",
@@ -2099,7 +2100,7 @@ mod linux {
                         ports,
                         decision
                     )),
-                    matches!(action, PolicyAction::Allow),
+                    decision,
                 ));
             }
             rules.push(format!(
@@ -2405,9 +2406,10 @@ mod linux {
                         decision
                     );
                     rules.push(capture.log_rule(
+                        "forward",
                         &decision_selector,
                         &stable_policy_id(&identity),
-                        matches!(action, PolicyAction::Allow),
+                        decision,
                     ));
                 }
                 if matches!(action, PolicyAction::Deny) {
@@ -2525,15 +2527,11 @@ mod linux {
     type PolicyDecisionCapture = DecisionCaptureConfig;
 
     impl PolicyDecisionCapture {
-        fn log_rule(&self, selector: &str, policy_id: &str, allow: bool) -> String {
+        fn log_rule(&self, chain: &str, selector: &str, policy_id: &str, decision: &str) -> String {
             format!(
-                "add rule inet vnet forward {selector} log group {} prefix {} snaplen 0 queue-threshold 1",
+                "add rule inet vnet {chain} {selector} log group {} prefix {} snaplen 0 queue-threshold 1",
                 self.group,
-                nft_quote(&format!(
-                    "v1:{}:{policy_id}:{}",
-                    self.generation,
-                    if allow { "allow" } else { "deny" }
-                ))
+                nft_quote(&format!("v1:{}:{policy_id}:{decision}", self.generation))
             )
         }
     }
@@ -2591,9 +2589,33 @@ mod linux {
                 vm_tap::append_ingress(&mut script, endpoint)?;
             } else if endpoint.address.is_ipv4() {
                 let (_, transit, _) = transit_pair(endpoint)?;
+                if let Some(capture) = &capture {
+                    script.push_str(&capture.log_rule(
+                        "ingress",
+                        &format!(
+                            "iifname {rif} ip saddr != {} ip saddr != {transit}",
+                            endpoint.address
+                        ),
+                        "00000000000000000000000000000000",
+                        "anti_spoof",
+                    ));
+                    script.push('\n');
+                }
                 script.push_str(&format!("add rule inet vnet ingress iifname {rif} ip saddr != {} ip saddr != {transit} drop comment \"vnet anti-spoof\"\n", endpoint.address));
             } else {
                 let (_, transit, _) = transit_pair(endpoint)?;
+                if let Some(capture) = &capture {
+                    script.push_str(&capture.log_rule(
+                        "ingress",
+                        &format!(
+                            "iifname {rif} ip6 saddr != {} ip6 saddr != {transit} ip6 saddr != fe80::/10 ip6 saddr != ::",
+                            endpoint.address
+                        ),
+                        "00000000000000000000000000000000",
+                        "anti_spoof",
+                    ));
+                    script.push('\n');
+                }
                 script.push_str(&format!("add rule inet vnet ingress iifname {rif} ip6 saddr != {} ip6 saddr != {transit} ip6 saddr != fe80::/10 ip6 saddr != :: drop comment \"vnet anti-spoof\"\n", endpoint.address));
             }
         }
@@ -2630,9 +2652,10 @@ mod linux {
         }
         if let Some(capture) = capture {
             script.push_str(&capture.log_rule(
+                "forward",
                 "ct state new",
                 "00000000000000000000000000000000",
-                false,
+                "deny",
             ));
             script.push('\n');
             script.push_str("add rule inet vnet forward ct state new counter drop comment \"vnet default deny\"\n");
@@ -4256,6 +4279,67 @@ exec "$@""#,
                     .to_owned()
             };
             assert_eq!(tag(&enabled), tag(&renamed));
+        }
+
+        #[test]
+        fn decision_capture_logs_endpoint_anti_spoof_drops_before_the_drop() {
+            let (config, endpoint) = fixture("decision-anti-spoof".into());
+            let script = firewall_script_with_decision_capture(
+                &config,
+                std::slice::from_ref(&endpoint),
+                std::slice::from_ref(&endpoint),
+                None,
+                &[],
+                Some(PolicyDecisionCapture {
+                    group: 42,
+                    generation: 19,
+                }),
+            )
+            .unwrap();
+            let log = script
+                .lines()
+                .position(|line| {
+                    line.contains("prefix \"v1:19:00000000000000000000000000000000:anti_spoof\"")
+                })
+                .expect("anti-spoof log rule is present");
+            let drop = script
+                .lines()
+                .position(|line| line.contains("comment \"vnet anti-spoof\""))
+                .expect("anti-spoof drop rule is present");
+            assert!(
+                script
+                    .lines()
+                    .nth(log)
+                    .unwrap()
+                    .starts_with("add rule inet vnet ingress ")
+            );
+            assert!(
+                log < drop,
+                "NFLOG observation must precede the unchanged drop"
+            );
+        }
+
+        #[test]
+        fn decision_capture_logs_ipv6_endpoint_anti_spoof_drops() {
+            let (config, mut endpoint) = fixture("decision-anti-spoof-v6".into());
+            endpoint.address = "fd00:211:1::2".parse().unwrap();
+            let script = firewall_script_with_decision_capture(
+                &config,
+                std::slice::from_ref(&endpoint),
+                std::slice::from_ref(&endpoint),
+                None,
+                &[],
+                Some(PolicyDecisionCapture {
+                    group: 42,
+                    generation: 20,
+                }),
+            )
+            .unwrap();
+            let (_, transit, _) = transit_pair(&endpoint).unwrap();
+            assert!(script.contains(&format!(
+                "ip6 saddr != {} ip6 saddr != {transit} ip6 saddr != fe80::/10 ip6 saddr != :: log group 42 prefix \"v1:20:00000000000000000000000000000000:anti_spoof\" snaplen 0 queue-threshold 1",
+                endpoint.address
+            )));
         }
 
         #[test]

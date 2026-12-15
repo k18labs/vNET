@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use thiserror::Error;
 
-use crate::{DecisionReason, PolicyId, Protocol, Verdict};
+use crate::{DecisionReason, Direction, PolicyId, Protocol, Verdict};
 
 pub const MAX_NFLOG_DATAGRAM: usize = 16 * 1024;
 const NFULNL_MSG_PACKET: u16 = 4 << 8;
@@ -31,6 +31,7 @@ pub struct ParsedDecision {
     pub group: u16,
     pub generation: u64,
     pub policy_id: PolicyId,
+    pub direction: Direction,
     pub verdict: Verdict,
     pub reason: DecisionReason,
     pub family: AddressFamily,
@@ -145,12 +146,17 @@ pub fn parse_nflog_v1(datagram: &[u8]) -> Result<ParsedDecision, ParseError> {
         .ok_or(ParseError::InvalidPrefix)?;
     let policy_id = PolicyId::new(fields.next().ok_or(ParseError::InvalidPrefix)?)
         .map_err(|_| ParseError::InvalidPrefix)?;
-    let (verdict, reason) = match fields.next() {
-        Some("allow") => (Verdict::Allow, DecisionReason::Policy),
-        Some("deny") if policy_id.as_str() == DEFAULT_DENY_ID => {
-            (Verdict::Deny, DecisionReason::DefaultDeny)
+    let (verdict, reason, direction) = match fields.next() {
+        Some("allow") => (Verdict::Allow, DecisionReason::Policy, Direction::Forward),
+        Some("deny") if policy_id.as_str() == DEFAULT_DENY_ID => (
+            Verdict::Deny,
+            DecisionReason::DefaultDeny,
+            Direction::Forward,
+        ),
+        Some("deny") => (Verdict::Deny, DecisionReason::Policy, Direction::Forward),
+        Some("anti_spoof") if policy_id.as_str() == DEFAULT_DENY_ID => {
+            (Verdict::Deny, DecisionReason::AntiSpoof, Direction::Ingress)
         }
-        Some("deny") => (Verdict::Deny, DecisionReason::Policy),
         _ => return Err(ParseError::InvalidPrefix),
     };
     if fields.next().is_some() {
@@ -160,6 +166,7 @@ pub fn parse_nflog_v1(datagram: &[u8]) -> Result<ParsedDecision, ParseError> {
         group,
         generation,
         policy_id,
+        direction,
         verdict,
         reason,
         family,
@@ -324,6 +331,19 @@ mod tests {
         assert_eq!(parsed.family, AddressFamily::Ipv6);
         assert_eq!(parsed.reason, DecisionReason::DefaultDeny);
         assert_eq!(parsed.verdict, Verdict::Deny);
+    }
+
+    #[test]
+    fn parses_anti_spoof_decisions_as_ingress_denies() {
+        let parsed = parse_nflog_v1(&datagram(
+            "v1:9:00000000000000000000000000000000:anti_spoof",
+            0x0800,
+            &[],
+        ))
+        .unwrap();
+        assert_eq!(parsed.reason, DecisionReason::AntiSpoof);
+        assert_eq!(parsed.verdict, Verdict::Deny);
+        assert_eq!(parsed.direction, crate::Direction::Ingress);
     }
 
     #[test]

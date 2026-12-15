@@ -2,7 +2,7 @@
 
 ## Current implementation status
 
-The bounded local store, local paginated CLI reads, NFLOG parser and collector, and opt-in local Linux agent lifecycle are implemented. NFLOG setup completes before capture rules are enabled; orderly shutdown removes capture rules before stopping collectors. Current events use `forward` direction and unknown endpoint attribution. Remote-agent/helper integration, precise direction and endpoint attribution, reply-deny and anti-spoof event coverage, remote export, and privileged live-NFLOG acceptance remain open.
+The bounded local store, local paginated CLI reads, NFLOG parser and collector, and opt-in local Linux agent lifecycle are implemented. NFLOG setup completes before capture rules are enabled; orderly shutdown removes capture rules before stopping collectors. IPv4 and IPv6 ingress anti-spoof drops now emit zero-snaplen NFLOG records tagged `anti_spoof`, parsed as ingress denies; parser and generated-rule unit tests pass, and privileged Debian 13 Docker acceptance on WSL2 Linux 6.18.58.1 (iproute2 6.15.0, nftables 1.1.3) verifies the IPv4 and IPv6 NFLOG records reach SQLite without retaining the spoofed source address. Other flow events use `forward` direction and endpoint attribution remains unknown. Remote-agent/helper integration, precise endpoint attribution, reply-deny events, remote export, and broader privileged live-NFLOG acceptance remain open.
 
 ## Task 1: Event identity and local decision store
 

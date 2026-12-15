@@ -158,6 +158,20 @@ PY
   done
 done
 
+# Give the workload a second source address and bind to it explicitly. The
+# router's ingress anti-spoof rule must log the denial before dropping it.
+ip -n "$client_ns" address add 10.247.1.99/24 dev eth0
+for _ in $(seq 1 3); do
+  ip netns exec "$client_ns" python3 - "$server_ip" <<'PY' >/dev/null 2>&1 || true
+import socket, sys
+s=socket.socket(); s.settimeout(.3); s.bind(("10.247.1.99",0))
+try: s.connect((sys.argv[1],18080))
+except OSError: pass
+s.close()
+PY
+  sleep 0.1
+done
+
 python3 - "$vnet_bin" "$db" "$audit_db" "$network" <<'PY'
 import json, subprocess, sys, time
 vnet, db, audit, network = sys.argv[1:]
@@ -168,7 +182,8 @@ while time.monotonic()<deadline:
     events=json.loads(raw)["events"]
     if any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events) \
-       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events):
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" for e in events):
         break
     time.sleep(.1)
 if not events:
@@ -181,12 +196,18 @@ for event in events:
     assert event["network_id"] == network
     assert event["applied_revision"] is not None and event["applied_revision"] > 0
     assert len(event["enforcement_fingerprint"]) == 64
-    assert event["direction"].lower() == "forward"
+    if event["reason"].lower() == "antispoof":
+        assert event["direction"].lower() == "ingress"
+        assert event["endpoint_id"] is None
+    else:
+        assert event["direction"].lower() == "forward"
+assert "10.247.1.99" not in json.dumps(events), "event stored the spoofed source address"
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events), "missing allowed-flow event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing terminal default-deny event"
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" and e["direction"].lower()=="ingress" for e in events), "missing IPv4 ingress anti-spoof event"
 health=json.loads(subprocess.check_output([vnet,"--db",db,"--decision-audit-db",audit,"decision-audit","status"],text=True))["collector"]
-assert health["received"] >= 3, f"collector did not persist all three kernel NFLOG decisions: {health}"
+assert health["received"] >= 4, f"collector did not persist all four kernel NFLOG decisions: {health}"
 PY
 
 # Exercise the same capture lifecycle on a separate IPv6-only network. vNET's
@@ -279,6 +300,7 @@ if [[ "$allowed6_flow" != true ]]; then
   exit 1
 fi
 
+ip -6 -n "$client6_ns" address add fd10:247:1::99/64 dev eth0
 for _ in $(seq 1 5); do
   ip netns exec "$client6_ns" python3 - "$server6_ip" >/dev/null 2>&1 <<'PY' || true
 import socket, sys
@@ -287,6 +309,17 @@ s.settimeout(.5)
 s.connect((sys.argv[1],18083))
 s.close()
 PY
+done
+
+for _ in $(seq 1 3); do
+  ip netns exec "$client6_ns" python3 - "$server6_ip" <<'PY' >/dev/null 2>&1 || true
+import socket, sys
+s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM); s.settimeout(.3); s.bind(("fd10:247:1::99",0))
+try: s.connect((sys.argv[1],18083))
+except OSError: pass
+s.close()
+PY
+  sleep 0.1
 done
 
 for _ in $(seq 1 5); do
@@ -315,7 +348,8 @@ while time.monotonic()<deadline:
     events=[event for event in json.loads(raw)["events"] if event["network_id"] == network]
     if any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events) \
-       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events):
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" for e in events):
         break
     time.sleep(.1)
 assert events, "kernel NFLOG produced no IPv6 SQLite decision events"
@@ -325,6 +359,8 @@ for event in events:
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events), "missing IPv6 allowed-flow event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing IPv6 explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing IPv6 terminal default-deny event"
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" and e["direction"].lower()=="ingress" for e in events), "missing IPv6 ingress anti-spoof event"
+assert all("fd10:247:1::99" not in str(event) for event in events), "IPv6 event stored the spoofed source address"
 PY
 
 kill "$agent_pid"
@@ -338,4 +374,4 @@ if ip netns exec "$router6_ns" nft list chain inet vnet forward | grep -Eq 'log 
   echo "orderly agent shutdown left IPv6 decision capture rules installed" >&2
   exit 1
 fi
-echo "privileged decision-audit integration passed (kernel NFLOG, SQLite, applied generation, allow/deny, orderly cleanup)"
+echo "privileged decision-audit integration passed (kernel NFLOG, IPv4/IPv6 allow/deny/anti-spoof, privacy, applied generation, orderly cleanup)"

@@ -5,7 +5,7 @@
 //! hands fixed-size metadata events to a bounded SQLite worker; queue pressure,
 //! malformed input, and storage errors are counted and never affect verdicts.
 
-use crate::{Attribution, CollectorConfig, DecisionStore, Direction, PolicyDecisionEvent, nflog};
+use crate::{Attribution, CollectorConfig, DecisionStore, PolicyDecisionEvent, nflog};
 use std::{
     io,
     os::fd::RawFd,
@@ -378,7 +378,7 @@ fn event_from_decision(
         host_id: config.host_id.clone(),
         network_id: config.network_id.clone(),
         endpoint_id: None,
-        direction: Direction::Forward,
+        direction: decision.direction.clone(),
         protocol: decision.protocol.clone(),
         verdict: decision.verdict.clone(),
         reason: decision.reason.clone(),
@@ -721,7 +721,7 @@ fn wait_ack(fd: RawFd, sequence: u32) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DecisionReason, PolicyId, Protocol, Retention, Verdict};
+    use crate::{DecisionReason, Direction, PolicyId, Protocol, Retention, Verdict};
 
     fn config() -> CollectorConfig {
         CollectorConfig {
@@ -775,6 +775,7 @@ mod tests {
         let decision = nflog::ParsedDecision {
             group: config.group,
             generation: config.applied_revision + 1,
+            direction: Direction::Ingress,
             verdict: Verdict::Deny,
             reason: DecisionReason::Policy,
             policy_id: PolicyId::new("00000000000000000000000000000001").unwrap(),
@@ -785,6 +786,7 @@ mod tests {
         assert_eq!(event.applied_revision, None);
         assert_eq!(event.enforcement_fingerprint, None);
         assert_eq!(event.attribution, Attribution::Unknown);
+        assert_eq!(event.direction, Direction::Ingress);
     }
 
     #[test]
@@ -793,6 +795,7 @@ mod tests {
         let decision = nflog::ParsedDecision {
             group: config.group,
             generation: config.applied_revision,
+            direction: Direction::Forward,
             verdict: Verdict::Allow,
             reason: DecisionReason::Policy,
             policy_id: PolicyId::new("00000000000000000000000000000002").unwrap(),
