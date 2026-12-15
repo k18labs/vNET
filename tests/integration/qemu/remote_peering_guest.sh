@@ -24,21 +24,29 @@ expected_version=${5:?expected distro version required}
 kernel_package=${6:?guest kernel package name required}
 [[ $name == a || $name == b ]]
 acceptance_mode=${7:-}
-if [[ -n $acceptance_mode ]]; then
-  if (( $# != 7 )) || [[ $name != a ]]; then
-    echo "guest acceptance mode requires exactly seven arguments and guest A" >&2
+wireguard_crash_mode=${8:-}
+[[ $acceptance_mode == - ]] && acceptance_mode=""
+if [[ -n $acceptance_mode || -n $wireguard_crash_mode ]]; then
+  if (( $# < 7 || $# > 8 )) || [[ $name != a ]]; then
+    echo "guest acceptance modes require seven or eight arguments and guest A" >&2
     exit 2
   fi
-  case "$acceptance_mode" in
-    recovery-acceptance) ;;
-    local-acceptance)
-      [[ $expected_id:$expected_version == ubuntu:24.04 || $expected_id:$expected_version == debian:13 ]] || {
-        echo "local-acceptance requires an accepted SO_PEERPIDFD-capable guest A" >&2
-        exit 2
-      }
-      ;;
-    *) echo "unknown guest acceptance mode: $acceptance_mode" >&2; exit 2 ;;
-  esac
+  if [[ -n $acceptance_mode ]]; then
+    case "$acceptance_mode" in
+      recovery-acceptance) ;;
+      local-acceptance)
+        [[ $expected_id:$expected_version == ubuntu:24.04 || $expected_id:$expected_version == debian:13 ]] || {
+          echo "local-acceptance requires an accepted SO_PEERPIDFD-capable guest A" >&2
+          exit 2
+        }
+        ;;
+      *) echo "unknown guest acceptance mode: $acceptance_mode" >&2; exit 2 ;;
+    esac
+  fi
+fi
+if [[ -n $wireguard_crash_mode && $wireguard_crash_mode != wireguard-crash-acceptance ]]; then
+  echo "unknown WireGuard acceptance mode: $wireguard_crash_mode" >&2
+  exit 2
 fi
 
 . /etc/os-release
@@ -53,6 +61,9 @@ for command_name in ip nft wg conntrack curl sshd; do
     exit 1
   }
 done
+if [[ $wireguard_crash_mode == wireguard-crash-acceptance ]]; then
+  command -v ping >/dev/null || { echo "guest is missing required WireGuard recovery tool: ping" >&2; exit 1; }
+fi
 
 doctor=$(vnet doctor)
 peer_pidfd_line=$(printf '%s\n' "$doctor" | grep 'SO_PEERPIDFD' || true)
@@ -91,7 +102,7 @@ case "$expected_id:$expected_version" in
     ;;
 esac
 printf 'KERNEL_CAPABILITY name=%s %s\n' "$name" "$peer_pidfd_line"
-if [[ -n $acceptance_mode ]]; then
+if [[ -n $acceptance_mode || -n $wireguard_crash_mode ]]; then
   acceptance_dir=/var/tmp/vnet-acceptance
   [[ -d $acceptance_dir && ! -L $acceptance_dir && $(stat -c '%u:%g:%a' "$acceptance_dir") == 0:0:755 ]] || {
     echo "local acceptance directory is not root-owned mode 0755" >&2
@@ -101,13 +112,23 @@ if [[ -n $acceptance_mode ]]; then
     echo "dataplane acceptance test binary is missing or not executable" >&2
     exit 1
   }
+  if [[ $wireguard_crash_mode == wireguard-crash-acceptance ]]; then
+    [[ -x $acceptance_dir/vnet-overlay-tests ]] || {
+      echo "WireGuard overlay acceptance test binary is missing or not executable" >&2
+      exit 1
+    }
+  fi
   if [[ $acceptance_mode == local-acceptance ]]; then
     [[ -x $acceptance_dir/privileged_helper.sh && -r $acceptance_dir/helper_workload.py ]] || {
       echo "capable-kernel helper acceptance artifacts are missing or not executable" >&2
       exit 1
     }
   fi
-  sha256sum "$acceptance_dir/privileged_helper.sh" "$acceptance_dir/helper_workload.py" "$acceptance_dir/vnet-dataplane-tests"
+  acceptance_files=("$acceptance_dir/privileged_helper.sh" "$acceptance_dir/helper_workload.py" "$acceptance_dir/vnet-dataplane-tests")
+  if [[ $wireguard_crash_mode == wireguard-crash-acceptance ]]; then
+    acceptance_files+=("$acceptance_dir/vnet-overlay-tests")
+  fi
+  sha256sum "${acceptance_files[@]}"
 fi
 
 ip -o -4 addr show | grep -F '10.0.2.15/' >/dev/null || {
@@ -163,4 +184,11 @@ if [[ -n $acceptance_mode ]]; then
     echo "LOCAL_ACCEPTANCE_PASS $test_name"
   done
   echo "RECOVERY_ACCEPTANCE_PASS mode=$acceptance_mode kernel=$kernel"
+fi
+
+if [[ $wireguard_crash_mode == wireguard-crash-acceptance ]]; then
+  test_name=tests::linux_backend_establishes_encrypted_connectivity_between_namespaces
+  echo "WIREGUARD_CRASH_RECOVERY_BEGIN $test_name kernel=$kernel"
+  /var/tmp/vnet-acceptance/vnet-overlay-tests --ignored --exact "$test_name" --nocapture --test-threads=1
+  echo "WIREGUARD_CRASH_RECOVERY_PASS kernel=$kernel"
 fi

@@ -210,6 +210,31 @@ jobs:
           shutil.copyfile(binary, staged)
           staged.chmod(0o755)
           PY
+      - name: Build WireGuard overlay recovery tests
+        run: |
+          cargo test --locked -p vnet-overlay --lib --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/overlay-artifacts.jsonl"
+          python3 - "$RUNNER_TEMP/overlay-artifacts.jsonl" <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import shutil
+          import sys
+
+          manifest = Path.cwd() / "crates/overlay/Cargo.toml"
+          with open(sys.argv[1]) as stream:
+              executables = [msg["executable"] for msg in map(json.loads, stream)
+                             if msg["reason"] == "compiler-artifact" and msg["manifest_path"] == str(manifest)
+                             and msg["target"]["kind"] == ["lib"] and msg["profile"]["test"] and msg["executable"]]
+          if len(executables) != 1:
+              sys.exit(f"expected one overlay library test executable, found {executables!r}")
+          binary = Path(executables[0])
+          if not binary.is_absolute() or not binary.is_file() or not os.access(binary, os.X_OK):
+              sys.exit(f"invalid overlay test executable: {binary}")
+          staged = Path("target/qemu-test/overlay-tests")
+          staged.parent.mkdir(parents=True, exist_ok=True)
+          shutil.copyfile(binary, staged)
+          staged.chmod(0o755)
+          PY
       - name: Enforce the guest glibc symbol ceiling
         run: |
           python3 - <<'PY'
@@ -217,19 +242,19 @@ jobs:
           import subprocess
           import sys
 
-          binary = "target/qemu-test/dataplane-tests"
-          result = subprocess.run(["readelf", "--version-info", binary], check=True, capture_output=True, text=True)
-          versions = [tuple(map(int, version.split("."))) for version in re.findall(r"Name: GLIBC_(\d+\.\d+)", result.stdout)]
-          newest = max(versions, default=(0, 0))
-          print(f"Highest referenced glibc symbol version: GLIBC_{newest[0]}.{newest[1]}")
-          if newest > (2, 35):
-              sys.exit(f"QEMU test harness requires GLIBC_{newest[0]}.{newest[1]}, above the Ubuntu 22.04 baseline")
+          for binary in ("target/qemu-test/dataplane-tests", "target/qemu-test/overlay-tests"):
+              result = subprocess.run(["readelf", "--version-info", binary], check=True, capture_output=True, text=True)
+              versions = [tuple(map(int, version.split("."))) for version in re.findall(r"Name: GLIBC_(\d+\.\d+)", result.stdout)]
+              newest = max(versions, default=(0, 0))
+              print(f"{binary}: highest referenced glibc symbol version GLIBC_{newest[0]}.{newest[1]}")
+              if newest > (2, 35):
+                  sys.exit(f"{binary} requires GLIBC_{newest[0]}.{newest[1]}, above the Ubuntu 22.04 baseline")
           PY
       - name: Package the test binary and checksum with executable mode
         run: |
           cd target/qemu-test
-          sha256sum dataplane-tests > dataplane-tests.sha256
-          tar -czf "$RUNNER_TEMP/vnet-qemu-dataplane-tests.tar.gz" dataplane-tests dataplane-tests.sha256
+          sha256sum dataplane-tests overlay-tests > test-binaries.sha256
+          tar -czf "$RUNNER_TEMP/vnet-qemu-dataplane-tests.tar.gz" dataplane-tests overlay-tests test-binaries.sha256
       - uses: actions/upload-artifact@v4
         with:
           name: vnet-qemu-dataplane-tests
@@ -261,15 +286,33 @@ jobs:
         run: |
           mkdir -p target/qemu-test
           tar -xzf target/qemu-test-artifact/vnet-qemu-dataplane-tests.tar.gz -C target/qemu-test
-          (cd target/qemu-test && sha256sum --check dataplane-tests.sha256)
+          (cd target/qemu-test && sha256sum --check test-binaries.sha256)
           test -x target/qemu-test/dataplane-tests
+          test -x target/qemu-test/overlay-tests
           python3 - <<'PY'
           import os
           from pathlib import Path
 
-          binary = Path.cwd() / "target/qemu-test/dataplane-tests"
+          dataplane = Path.cwd() / "target/qemu-test/dataplane-tests"
+          overlay = Path.cwd() / "target/qemu-test/overlay-tests"
           with open(os.environ["GITHUB_ENV"], "a") as output:
-              print(f"VNET_QEMU_DATAPLANE_TEST_BIN={binary}", file=output)
+              print(f"VNET_QEMU_DATAPLANE_TEST_BIN={dataplane}", file=output)
+              print(f"VNET_QEMU_OVERLAY_TEST_BIN={overlay}", file=output)
+          PY
+      - name: Validate WireGuard crash recovery test filter
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          binary = os.environ["VNET_QEMU_OVERLAY_TEST_BIN"]
+          result = subprocess.run([binary, "--list"], check=True, capture_output=True, text=True)
+          required = "tests::linux_backend_establishes_encrypted_connectivity_between_namespaces"
+          available = {line.split(": test", 1)[0] for line in result.stdout.splitlines() if ": test" in line}
+          if required not in available:
+              sys.exit(f"overlay test binary is missing WireGuard crash recovery filter {required!r}")
+          print(f"validated WireGuard crash recovery filter: {required}")
           PY
       - name: Validate kernel-independent crash recovery test filters
         run: |
@@ -328,7 +371,7 @@ jobs:
       - name: Exercise peering and systemd suspend across two guest kernels
         env:
           VNET_QEMU_DIAGNOSTICS_DIR: ${{ runner.temp }}/vnet-qemu-diagnostics
-        run: sudo --preserve-env=VNET_QEMU_DATAPLANE_TEST_BIN,VNET_QEMU_DIAGNOSTICS_DIR env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" VNET_QEMU_GUEST_DISTRIBUTION="${{ matrix.guest_distribution }}" bash tests/integration/qemu_remote_peering.sh
+        run: sudo --preserve-env=VNET_QEMU_DATAPLANE_TEST_BIN,VNET_QEMU_OVERLAY_TEST_BIN,VNET_QEMU_DIAGNOSTICS_DIR env VNET_QEMU_WORKLOAD_FAMILY="${{ matrix.family }}" VNET_QEMU_GUEST_DISTRIBUTION="${{ matrix.guest_distribution }}" bash tests/integration/qemu_remote_peering.sh
       - name: Upload suspend failure QMP diagnostics
         if: failure()
         uses: actions/upload-artifact@v4

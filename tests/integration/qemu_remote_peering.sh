@@ -44,6 +44,11 @@ dataplane_test_bin=${VNET_QEMU_DATAPLANE_TEST_BIN:-}
   echo "set VNET_QEMU_DATAPLANE_TEST_BIN to the executable built by cargo test -p vnet-dataplane --lib --no-run" >&2
   exit 2
 }
+overlay_test_bin=${VNET_QEMU_OVERLAY_TEST_BIN:-}
+[[ -f $overlay_test_bin && -r $overlay_test_bin && -x $overlay_test_bin ]] || {
+  echo "set VNET_QEMU_OVERLAY_TEST_BIN to the executable built by cargo test -p vnet-overlay --lib --no-run" >&2
+  exit 2
+}
 guest_a_check_args=(recovery-acceptance)
 if [[ ( $guest_distribution == ubuntu-24.04 || $guest_distribution == debian-13 ) && $workload_family == 4 ]]; then
   guest_a_check_args=(local-acceptance)
@@ -269,6 +274,7 @@ if [[ -z $rootfs_cache ]]; then
     }
   chroot "$template" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get update >>"$tmp/provision.log" 2>&1
   chroot "$template" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$VNET_QEMU_KERNEL_PACKAGE" >>"$tmp/provision.log" 2>&1
+  chroot "$template" /usr/bin/env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iputils-ping >>"$tmp/provision.log" 2>&1
   chroot "$template" apt-get clean >>"$tmp/provision.log" 2>&1
 else
   [[ -f "$template/etc/os-release" && -d "$template/boot" ]] || {
@@ -307,6 +313,7 @@ prepare_guest() {
     install -o root -g root -m 0755 "$repo_root/tests/integration/privileged_helper.sh" "$acceptance_dir/" || return
     install -o root -g root -m 0644 "$repo_root/tests/integration/helper_workload.py" "$acceptance_dir/" || return
     install -o root -g root -m 0755 -- "$dataplane_test_bin" "$acceptance_dir/vnet-dataplane-tests" || return
+    install -o root -g root -m 0755 -- "$overlay_test_bin" "$acceptance_dir/vnet-overlay-tests" || return
   fi
   install -d -m 700 "$root/root/.ssh" "$root/etc/ssh/sshd_config.d" "$root/etc/systemd/network" "$root/etc/vnet"
   install -m 600 "$tmp/ssh_key.pub" "$root/root/.ssh/authorized_keys"
@@ -572,6 +579,17 @@ boot_b=$(sed -n 's/^GUEST_READY name=b .*boot_id=\([^ ]*\).*/\1/p' "$tmp/guest-b
 }
 grep -Fq 'CONTROLLER_REACHABLE name=a' "$tmp/guest-a.ssh.log"
 grep -Fq 'CONTROLLER_REACHABLE name=b' "$tmp/guest-b.ssh.log"
+
+# Run the production overlay backend's SIGKILL recovery scenario on each
+# distro's IPv4 guest kernel (Ubuntu 22.04/24.04 and Debian 12/13).
+if [[ $workload_family == 4 ]]; then
+  ssh_guest "$ssh_port_a" '/usr/local/sbin/vnet-qemu-guest-check a' "https://$host_ctrl_ip:$controller_port" "$guest_a_underlay" \
+    "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" \
+    - wireguard-crash-acceptance \
+    >"$tmp/guest-a-wireguard-recovery.ssh.log" 2>&1
+  cat "$tmp/guest-a-wireguard-recovery.ssh.log"
+  grep -Fq 'WIREGUARD_CRASH_RECOVERY_PASS' "$tmp/guest-a-wireguard-recovery.ssh.log"
+fi
 
 # Create two networks and enroll one guest agent into each. The advertised peer
 # endpoint is the relay address on the receiver's own point-to-point /30; the
