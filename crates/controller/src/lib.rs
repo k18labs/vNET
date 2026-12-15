@@ -139,6 +139,8 @@ pub enum StoreError {
     },
     #[error("invalid stored data: {0}")]
     Stored(String),
+    #[error("decision event identity was reused with a different payload")]
+    DecisionEventConflict,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -314,6 +316,7 @@ pub struct AgentStatusReport {
 pub struct ExportedDecisionEvent {
     pub node: String,
     pub network: String,
+    pub source_store_id: String,
     pub source_event_id: i64,
     pub timestamp_micros: i64,
     pub event_json: String,
@@ -571,6 +574,32 @@ fn migrate_audit_events(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError
     Ok(())
 }
 
+fn migrate_exported_decision_events(tx: &rusqlite::Transaction<'_>) -> Result<(), StoreError> {
+    let has_store_id: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('exported_decision_events') WHERE name='source_store_id')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_store_id {
+        tx.execute_batch(
+            "ALTER TABLE exported_decision_events RENAME TO exported_decision_events_legacy;
+             CREATE TABLE exported_decision_events(
+               id INTEGER PRIMARY KEY AUTOINCREMENT,node TEXT NOT NULL,network TEXT NOT NULL,
+               source_store_id TEXT NOT NULL,source_event_id INTEGER NOT NULL CHECK(source_event_id>0),
+               timestamp_micros INTEGER NOT NULL CHECK(timestamp_micros>=0),event_json TEXT NOT NULL,
+               received_at INTEGER NOT NULL,UNIQUE(node,network,source_store_id,source_event_id));
+             INSERT INTO exported_decision_events(id,node,network,source_store_id,source_event_id,timestamp_micros,event_json,received_at)
+               SELECT id,node,network,'legacy',source_event_id,timestamp_micros,event_json,received_at
+               FROM exported_decision_events_legacy;
+             DROP TABLE exported_decision_events_legacy;",
+        )?;
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS exported_decisions_scope ON exported_decision_events(network,node,id DESC);",
+    )?;
+    Ok(())
+}
+
 fn audit_enum_text(value: impl serde::Serialize) -> Result<String, StoreError> {
     serde_json::to_value(value)
         .map_err(|error| StoreError::Stored(error.to_string()))?
@@ -808,10 +837,10 @@ impl Store {
             CREATE TABLE IF NOT EXISTS authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0), PRIMARY KEY(node,network));
             CREATE TABLE IF NOT EXISTS authority_snapshots(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, controller TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(node,network,revision));
             CREATE TABLE IF NOT EXISTS authority_grants(grant_id INTEGER PRIMARY KEY, challenge TEXT NOT NULL, node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, issued_at INTEGER NOT NULL, UNIQUE(node,network,challenge), FOREIGN KEY(node,network,revision) REFERENCES authority_snapshots(node,network,revision));
-            CREATE TABLE IF NOT EXISTS exported_decision_events(id INTEGER PRIMARY KEY AUTOINCREMENT,node TEXT NOT NULL,network TEXT NOT NULL,source_event_id INTEGER NOT NULL CHECK(source_event_id>0),timestamp_micros INTEGER NOT NULL CHECK(timestamp_micros>=0),event_json TEXT NOT NULL,received_at INTEGER NOT NULL,UNIQUE(node,network,source_event_id));
-            CREATE INDEX IF NOT EXISTS exported_decisions_scope ON exported_decision_events(network,node,id DESC);
+            CREATE TABLE IF NOT EXISTS exported_decision_events(id INTEGER PRIMARY KEY AUTOINCREMENT,node TEXT NOT NULL,network TEXT NOT NULL,source_store_id TEXT NOT NULL,source_event_id INTEGER NOT NULL CHECK(source_event_id>0),timestamp_micros INTEGER NOT NULL CHECK(timestamp_micros>=0),event_json TEXT NOT NULL,received_at INTEGER NOT NULL,UNIQUE(node,network,source_store_id,source_event_id));
             CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);")?;
         migrate_audit_events(&tx)?;
+        migrate_exported_decision_events(&tx)?;
         tx.execute_batch(CREATE_RUN_SESSIONS)?;
         // Keep the Docker mapping after its endpoint moves to the tombstone
         // table. The exact Docker IDs are needed to retry cleanup until the
@@ -1968,7 +1997,18 @@ impl Store {
         let guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.unchecked_transaction()?;
         for event in events {
-            tx.execute("INSERT OR IGNORE INTO exported_decision_events(node,network,source_event_id,timestamp_micros,event_json,received_at) VALUES(?1,?2,?3,?4,?5,?6)", params![event.node,event.network,event.source_event_id,event.timestamp_micros,event.event_json,event.received_at])?;
+            let prior: Option<(i64, String)> = tx.query_row(
+                "SELECT timestamp_micros,event_json FROM exported_decision_events WHERE node=?1 AND network=?2 AND source_store_id=?3 AND source_event_id=?4",
+                params![event.node,event.network,event.source_store_id,event.source_event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?;
+            if let Some((timestamp, payload)) = prior {
+                if timestamp != event.timestamp_micros || payload != event.event_json {
+                    return Err(StoreError::DecisionEventConflict);
+                }
+                continue;
+            }
+            tx.execute("INSERT INTO exported_decision_events(node,network,source_store_id,source_event_id,timestamp_micros,event_json,received_at) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![event.node,event.network,event.source_store_id,event.source_event_id,event.timestamp_micros,event.event_json,event.received_at])?;
         }
         tx.execute("DELETE FROM exported_decision_events WHERE id NOT IN (SELECT id FROM exported_decision_events ORDER BY id DESC LIMIT ?1)", [MAX_RETAINED_EXPORTED_DECISION_EVENTS])?;
         tx.commit()?;
@@ -4101,6 +4141,66 @@ mod tests {
         ));
         let _ = std::fs::remove_file(&path);
         path
+    }
+
+    fn exported_event(
+        source_store_id: &str,
+        source_event_id: i64,
+        payload: &str,
+    ) -> ExportedDecisionEvent {
+        ExportedDecisionEvent {
+            node: "node-a".into(),
+            network: "blue".into(),
+            source_store_id: source_store_id.into(),
+            source_event_id,
+            timestamp_micros: 1_000_000,
+            event_json: payload.into(),
+            received_at: 2,
+        }
+    }
+
+    #[test]
+    fn exported_decisions_deduplicate_by_store_and_reject_payload_conflicts() {
+        let store = Store::from_connection(Connection::open_in_memory().unwrap()).unwrap();
+        let first = exported_event("store-a", 1, "{\"verdict\":\"deny\"}");
+        store
+            .record_exported_decisions(std::slice::from_ref(&first))
+            .unwrap();
+        store
+            .record_exported_decisions(std::slice::from_ref(&first))
+            .unwrap();
+        assert_eq!(store.exported_decision_event_count().unwrap(), 1);
+
+        let second_store = exported_event("store-b", 1, "{\"verdict\":\"deny\"}");
+        store
+            .record_exported_decisions(std::slice::from_ref(&second_store))
+            .unwrap();
+        assert_eq!(store.exported_decision_event_count().unwrap(), 2);
+
+        let conflict = exported_event("store-a", 1, "{\"verdict\":\"allow\"}");
+        assert!(matches!(
+            store.record_exported_decisions(&[conflict]),
+            Err(StoreError::DecisionEventConflict)
+        ));
+        assert_eq!(store.exported_decision_event_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn exported_decision_schema_migration_preserves_rows_under_legacy_identity() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE exported_decision_events(id INTEGER PRIMARY KEY AUTOINCREMENT,node TEXT NOT NULL,network TEXT NOT NULL,source_event_id INTEGER NOT NULL CHECK(source_event_id>0),timestamp_micros INTEGER NOT NULL CHECK(timestamp_micros>=0),event_json TEXT NOT NULL,received_at INTEGER NOT NULL,UNIQUE(node,network,source_event_id)); CREATE INDEX exported_decisions_scope ON exported_decision_events(network,node,id DESC); INSERT INTO exported_decision_events(id,node,network,source_event_id,timestamp_micros,event_json,received_at) VALUES(7,'node-a','blue',3,100,'{\"verdict\":\"deny\"}',9);") .unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        migrate_exported_decision_events(&tx).unwrap();
+        tx.commit().unwrap();
+        let row: (i64, String, i64, String, i64) = conn.query_row(
+            "SELECT id,source_store_id,source_event_id,event_json,received_at FROM exported_decision_events WHERE node='node-a' AND network='blue'",
+            [],
+            |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?)),
+        ).unwrap();
+        assert_eq!(
+            row,
+            (7, "legacy".into(), 3, "{\"verdict\":\"deny\"}".into(), 9)
+        );
     }
 
     #[test]

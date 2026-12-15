@@ -78,9 +78,13 @@ impl DecisionExporter {
     }
 
     async fn export_pass(&self) -> Result<usize, String> {
+        let source_store_id = self
+            .store
+            .source_store_id()
+            .map_err(|error| error.to_string())?;
         let mut cursor = self
             .store
-            .export_cursor(&self.export_key)
+            .export_cursor(&source_store_cursor_key(&self.export_key, &source_store_id))
             .map_err(|error| error.to_string())?;
         let mut total = 0usize;
         for _ in 0..MAX_BATCHES_PER_PASS {
@@ -94,7 +98,10 @@ impl DecisionExporter {
             let last_id = rows.last().expect("nonempty batch").id;
             let batch = DecisionEventExportRequest {
                 network: &self.network,
-                events: rows.iter().map(exported_event).collect(),
+                events: rows
+                    .iter()
+                    .map(|row| exported_event(row, &source_store_id))
+                    .collect(),
             };
             let response = self
                 .client
@@ -115,7 +122,10 @@ impl DecisionExporter {
                 ));
             }
             self.store
-                .advance_export_cursor(&self.export_key, last_id)
+                .advance_export_cursor(
+                    &source_store_cursor_key(&self.export_key, &source_store_id),
+                    last_id,
+                )
                 .map_err(|error| error.to_string())?;
             cursor = last_id;
             total = total.saturating_add(rows.len());
@@ -134,12 +144,14 @@ struct DecisionEventExportRequest<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExportedDecisionEventRequest {
+    source_store_id: String,
     source_event_id: u64,
     event: PolicyDecisionEvent,
 }
 
-fn exported_event(record: &StoredDecision) -> ExportedDecisionEventRequest {
+fn exported_event(record: &StoredDecision, source_store_id: &str) -> ExportedDecisionEventRequest {
     ExportedDecisionEventRequest {
+        source_store_id: source_store_id.to_owned(),
         source_event_id: u64::try_from(record.id).unwrap_or_default(),
         event: PolicyDecisionEvent {
             schema_version: record.schema_version,
@@ -163,6 +175,19 @@ fn cursor_key(controller_id: &str, node: &str, network: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"vnet-decision-export-cursor-v1\0");
     for value in [controller_id, node, network] {
+        hash.update((value.len() as u32).to_be_bytes());
+        hash.update(value.as_bytes());
+    }
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn source_store_cursor_key(export_key: &str, source_store_id: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(b"vnet-decision-export-cursor-v2\0");
+    for value in [export_key, source_store_id] {
         hash.update((value.len() as u32).to_be_bytes());
         hash.update(value.as_bytes());
     }
@@ -215,14 +240,20 @@ mod tests {
         assert_ne!(first, cursor_key("c1", "node-b", "blue"));
         assert_ne!(first, cursor_key("c1", "node-a", "green"));
         assert_eq!(first.len(), 64);
+        assert_ne!(
+            source_store_cursor_key(&first, "0123456789abcdef0123456789abcdef"),
+            source_store_cursor_key(&first, "abcdef0123456789abcdef0123456789")
+        );
     }
 
     #[test]
     fn export_serialization_uses_local_row_id_and_keeps_scope_fields() {
         let store = DecisionStore::open_in_memory(Retention::default()).unwrap();
         let row = record(&store, "node-a", "blue");
-        let value = serde_json::to_value(exported_event(&row)).unwrap();
+        let value =
+            serde_json::to_value(exported_event(&row, "0123456789abcdef0123456789abcdef")).unwrap();
         assert_eq!(value["sourceEventId"], row.id as u64);
+        assert_eq!(value["sourceStoreId"], "0123456789abcdef0123456789abcdef");
         assert_eq!(value["event"]["network_id"], "blue");
         assert_eq!(value["event"]["host_id"], "node-a");
         assert!(value["event"].get("source_ip").is_none());

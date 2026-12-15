@@ -109,8 +109,10 @@ async fn main() -> Result<()> {
         args.remote_listen_port.is_some(),
         args.remote_accepted_state.is_some(),
         args.remote_max_lease_seconds.is_some(),
-        args.decision_audit_export,
     ];
+    if args.decision_audit_export && !remote_values.iter().any(|value| *value) {
+        bail!("decision event export requires remote agent mode");
+    }
     #[cfg(target_os = "linux")]
     if remote_values.iter().any(|value| *value) {
         if remote_values.iter().any(|value| !*value) {

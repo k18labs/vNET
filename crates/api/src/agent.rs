@@ -126,6 +126,7 @@ pub struct DecisionEventExportRequest {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExportedDecisionEventRequest {
+    pub source_store_id: String,
     pub source_event_id: u64,
     pub event: PolicyDecisionEvent,
 }
@@ -364,9 +365,10 @@ async fn export_decision_events(
     let mut events = Vec::with_capacity(request.events.len());
     let mut source_ids = std::collections::HashSet::with_capacity(request.events.len());
     for item in request.events {
-        if item.source_event_id == 0
+        if !valid_source_store_id(&item.source_store_id)
+            || item.source_event_id == 0
             || item.source_event_id > i64::MAX as u64
-            || !source_ids.insert(item.source_event_id)
+            || !source_ids.insert((item.source_store_id.clone(), item.source_event_id))
             || item.event.network_id != principal.network
             || item.event.host_id != principal.identity
             || item.event.timestamp_micros
@@ -391,6 +393,7 @@ async fn export_decision_events(
         events.push(ExportedDecisionEvent {
             node: principal.identity.clone(),
             network: principal.network.clone(),
+            source_store_id: item.source_store_id,
             source_event_id: item.source_event_id as i64,
             timestamp_micros: item.event.timestamp_micros,
             event_json,
@@ -400,17 +403,24 @@ async fn export_decision_events(
     state
         .store
         .record_exported_decisions(&events)
-        .map_err(|error| {
-            if matches!(error, StoreError::StorageExhausted { .. }) {
-                agent_storage_exhausted()
-            } else {
-                agent_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "decision_export_unavailable",
-                )
+        .map_err(|error| match error {
+            StoreError::StorageExhausted { .. } => agent_storage_exhausted(),
+            StoreError::DecisionEventConflict => {
+                agent_error(StatusCode::CONFLICT, "decision_event_conflict")
             }
+            _ => agent_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "decision_export_unavailable",
+            ),
         })?;
     Ok(Json(AgentStatusResponse { accepted: true }))
+}
+
+fn valid_source_store_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 fn resolve_principal(
@@ -787,10 +797,14 @@ mod tests {
     }
 
     fn export_body(items: Vec<(u64, PolicyDecisionEvent)>) -> String {
+        export_body_from("0123456789abcdef0123456789abcdef", items)
+    }
+
+    fn export_body_from(source_store_id: &str, items: Vec<(u64, PolicyDecisionEvent)>) -> String {
         serde_json::json!({
             "network": "blue",
             "events": items.into_iter().map(|(source_event_id, event)| {
-                serde_json::json!({"sourceEventId":source_event_id,"event":event})
+                serde_json::json!({"sourceStoreId":source_store_id,"sourceEventId":source_event_id,"event":event})
             }).collect::<Vec<_>>()
         })
         .to_string()
@@ -834,10 +848,46 @@ mod tests {
         assert_eq!(retry.status(), StatusCode::OK);
         assert_eq!(store.exported_decision_event_count().unwrap(), 2);
 
+        // A recreated local decision database can start its integer row IDs
+        // from one. Its persistent source-store identity keeps those events
+        // distinct from retained rows belonging to the old database.
+        let other_store = export_body_from(
+            "abcdef0123456789abcdef0123456789",
+            vec![(1, event.clone()), (2, event.clone())],
+        );
+        let accepted_other_store = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/agent/decision-events",
+                &other_store,
+                Some(CERT),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted_other_store.status(), StatusCode::OK);
+        assert_eq!(store.exported_decision_event_count().unwrap(), 4);
+
+        let mut conflicting_event = event.clone();
+        conflicting_event.verdict = vnet_decision_audit::Verdict::Allow;
+        let conflict = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/agent/decision-events",
+                &export_body(vec![(1, conflicting_event)]),
+                Some(CERT),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(store.exported_decision_event_count().unwrap(), 4);
+
         let invalid = [
             export_body(vec![]),
             export_body(vec![(0, event.clone())]),
             export_body(vec![(3, event.clone()), (3, event.clone())]),
+            export_body_from("NOT-A-VALID-SOURCE-STORE-ID", vec![(3, event.clone())]),
             export_body(vec![(4, decision_event("node-b", "blue"))]),
             export_body(vec![(5, decision_event("node-a", "green"))]),
         ];
@@ -854,7 +904,7 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         }
-        assert_eq!(store.exported_decision_event_count().unwrap(), 2);
+        assert_eq!(store.exported_decision_event_count().unwrap(), 4);
 
         let too_many = (1..=MAX_EXPORTED_DECISION_EVENTS + 1)
             .map(|id| (id as u64, event.clone()))

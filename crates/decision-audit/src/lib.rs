@@ -326,6 +326,11 @@ impl DecisionStore {
     fn initialize(conn: Connection, retention: Retention) -> Result<Self, DecisionStoreError> {
         conn.busy_timeout(std::time::Duration::from_secs(2))?;
         conn.execute_batch("PRAGMA foreign_keys=ON;
+            CREATE TABLE IF NOT EXISTS decision_store_metadata(
+              singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+              source_store_id TEXT NOT NULL CHECK(length(source_store_id)=32 AND source_store_id NOT GLOB '*[^0-9a-f]*'));
+            INSERT INTO decision_store_metadata(singleton,source_store_id)
+              VALUES(1,lower(hex(randomblob(16)))) ON CONFLICT(singleton) DO NOTHING;
             CREATE TABLE IF NOT EXISTS decision_events(
               id INTEGER PRIMARY KEY AUTOINCREMENT, schema_version INTEGER NOT NULL CHECK(schema_version=1), timestamp_micros INTEGER NOT NULL,
               host_id TEXT NOT NULL, network_id TEXT NOT NULL, endpoint_id TEXT,
@@ -342,6 +347,18 @@ impl DecisionStore {
             retention,
         })
     }
+    /// Persistent identity of this decision database, independent of local row IDs.
+    /// Reopening or copying a database preserves the identity; a new store gets
+    /// a fresh 128-bit lowercase hexadecimal identifier.
+    pub fn source_store_id(&self) -> Result<String, DecisionStoreError> {
+        let conn = self.conn.lock().expect("decision store mutex poisoned");
+        Ok(conn.query_row(
+            "SELECT source_store_id FROM decision_store_metadata WHERE singleton=1",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn record(&self, event: &PolicyDecisionEvent) -> Result<i64, DecisionStoreError> {
         event.validate()?;
         let conn = self.conn.lock().expect("decision store mutex poisoned");
@@ -703,6 +720,84 @@ mod tests {
             attribution: Attribution::Known,
         }
     }
+    #[test]
+    fn source_store_id_is_stable_across_reopen() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-decision-source-{}-{}.db",
+            std::process::id(),
+            now_micros()
+        ));
+        let store = DecisionStore::open(&path, Retention::default()).unwrap();
+        let source_id = store.source_store_id().unwrap();
+        assert_eq!(source_id.len(), 32);
+        assert!(
+            source_id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        drop(store);
+
+        let reopened = DecisionStore::open(&path, Retention::default()).unwrap();
+        assert_eq!(reopened.source_store_id().unwrap(), source_id);
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn distinct_stores_have_distinct_source_store_ids() {
+        let first = DecisionStore::open_in_memory(Retention::default()).unwrap();
+        let second = DecisionStore::open_in_memory(Retention::default()).unwrap();
+        assert_ne!(
+            first.source_store_id().unwrap(),
+            second.source_store_id().unwrap()
+        );
+        assert_eq!(
+            first.clone().source_store_id().unwrap(),
+            first.source_store_id().unwrap()
+        );
+    }
+
+    #[test]
+    fn legacy_store_gets_source_id_without_changing_events_or_cursors() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE decision_events(
+              id INTEGER PRIMARY KEY AUTOINCREMENT, schema_version INTEGER NOT NULL,
+              timestamp_micros INTEGER NOT NULL, host_id TEXT NOT NULL,
+              network_id TEXT NOT NULL, endpoint_id TEXT, direction TEXT NOT NULL,
+              protocol TEXT NOT NULL, verdict TEXT NOT NULL, reason TEXT NOT NULL,
+              policy_id TEXT NOT NULL, applied_revision INTEGER,
+              enforcement_fingerprint TEXT, attribution TEXT NOT NULL);
+             CREATE TABLE decision_export_cursors(
+              export_key TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL);
+             CREATE TABLE collector_health(singleton INTEGER PRIMARY KEY,
+              received INTEGER NOT NULL, suppressed INTEGER NOT NULL, dropped INTEGER NOT NULL);
+             INSERT INTO collector_health VALUES(1,1,2,3);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO decision_events VALUES(42,1,?1,'host-a','net-a',NULL,
+             'forward','tcp','deny','policy','0123456789abcdef0123456789abcdef',
+             NULL,NULL,'unknown')",
+            [now_micros()],
+        )
+        .unwrap();
+        let key = "a".repeat(64);
+        conn.execute("INSERT INTO decision_export_cursors VALUES(?1,42)", [&key])
+            .unwrap();
+
+        let store = DecisionStore::initialize(conn, Retention::default()).unwrap();
+        let source_id = store.source_store_id().unwrap();
+        assert_eq!(source_id.len(), 32);
+        assert_eq!(store.page(None, 10).unwrap()[0].id, 42);
+        assert_eq!(store.export_cursor(&key).unwrap(), 42);
+        assert_eq!(store.health().unwrap().received, 1);
+        assert_eq!(store.health().unwrap().suppressed, 2);
+        assert_eq!(store.health().unwrap().dropped, 3);
+        assert!(store.record(&event(now_micros())).unwrap() > 42);
+        assert_eq!(store.source_store_id().unwrap(), source_id);
+    }
+
     #[test]
     fn persists_pages_and_tracks_collector_health() {
         let dir = std::env::temp_dir().join(format!("vnet-decision-{}.db", std::process::id()));

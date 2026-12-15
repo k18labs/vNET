@@ -2752,7 +2752,7 @@
       "post": {
         "operationId": "exportAgentDecisionEvents",
         "summary": "Export bounded privacy-limited policy decisions",
-        "description": "Available only on the mutual-TLS agent listener. The certificate scopes the node and network; retries with the same source event IDs are idempotent. Export is opt-in and disabled by default.",
+        "description": "Available only on the mutual-TLS agent listener. The certificate scopes the node and network; retries with the same source store ID and source event ID are idempotent, and conflicting payloads for an existing event identity are rejected. Export is opt-in and disabled by default.",
         "tags": [
           "Remote agent"
         ],
@@ -2768,6 +2768,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/AgentStatusResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A source store ID and event ID already exist with a different event payload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
                 }
               }
             }
@@ -3820,10 +3830,16 @@
       "ExportedDecisionEventRequest": {
         "type": "object",
         "required": [
+          "sourceStoreId",
           "sourceEventId",
           "event"
         ],
         "properties": {
+          "sourceStoreId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "Persistent 128-bit identity of the local decision database."
+          },
           "sourceEventId": {
             "type": "integer",
             "minimum": 1,
