@@ -620,7 +620,6 @@ impl<D: Dataplane> Agent<D> {
             }
             return Err(error);
         }
-        eprintln!("vnet-agent: policy decision capture active for revision {generation}");
         Ok(())
     }
 

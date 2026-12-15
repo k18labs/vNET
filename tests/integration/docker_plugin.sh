@@ -338,7 +338,13 @@ PY
 )
   for _ in $(seq 1 60); do
     rules=$(ip netns exec "$router" nft -s list chain inet vnet forward 2>/dev/null || true)
-    if grep -Fq "log group 11 prefix \"v1:${generation}:" <<<"$rules"; then
+    if awk -v group="group 11" -v prefix="prefix \"v1:${generation}:" '
+      / log / {
+        seen = 1
+        if (!index($0, group) || !index($0, prefix)) bad = 1
+      }
+      END { exit !(seen && !bad) }
+    ' <<<"$rules"; then
       return
     fi
     kill -0 "$agent_pid" 2>/dev/null || break
