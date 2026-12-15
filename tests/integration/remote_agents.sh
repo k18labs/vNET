@@ -297,9 +297,29 @@ wait_decision() {
   fi
   return 1
 }
+wait_capture() {
+  local revision="$1" router rules groups
+  router="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
+  [[ -n "$router" ]] || { echo "node-b router namespace missing before capture test" >&2; return 1; }
+  for _ in $(seq 1 100); do
+    rules="$(nsrun "$worker_b" ip netns exec "$router" nft list chain inet vnet forward 2>/dev/null)" || rules=''
+    groups="$(nsrun "$worker_b" ip netns exec "$router" cat /proc/net/netfilter/nfnetlink_log 2>/dev/null)" || groups=''
+    if grep -Eq "log prefix \"v1:${revision}:[0-9a-f]{32}:allow\" group 17" <<<"$rules" \
+      && awk '$1 == 17 && $2 > 0 { found=1 } END { exit !found }' <<<"$groups"; then
+      return
+    fi
+    sleep .1
+  done
+  echo "node-b decision capture was not ready for revision $revision" >&2
+  printf '%s\n' "$rules" >&2
+  printf '%s\n' "$groups" >&2
+  return 1
+}
 wait_applied a
 start_agent b "$worker_b" "$tmp/b.wg.key" 172.31.0.2 51821 agent_b
 wait_applied b
+initial_b_revision="$(status_json b | python3 -c 'import json,sys; print(json.load(sys.stdin)["lastReport"]["appliedRevision"])')"
+wait_capture "$initial_b_revision"
 
 find_epns() {
   local worker="$1" wanted="$2"
@@ -315,7 +335,6 @@ for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --m
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_a:18080/" >/dev/null
 for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1 && break; sleep .1; done
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
-initial_b_revision="$(status_json b | python3 -c 'import json,sys; print(json.load(sys.stdin)["lastReport"]["appliedRevision"])')"
 wait_decision allow "$initial_b_revision"
 
 # Same-revision route drift must be repaired before the lease gate is renewed.
