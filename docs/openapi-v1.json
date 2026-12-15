@@ -2809,6 +2809,166 @@
           }
         }
       }
+    },
+    "/v1/networks/{name}/subnets": {
+      "get": {
+        "operationId": "listNetworkSubnets",
+        "summary": "List desired subnets",
+        "description": "Reports configured subnet inventory at the returned desired revision.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkSubnetList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks/{name}/gateway": {
+      "get": {
+        "operationId": "getNetworkGateway",
+        "summary": "Read desired gateway",
+        "description": "Reports desired gateway configuration only; it does not claim dataplane application. An unconfigured gateway is returned as state absent and gateway null.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkGateway"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
     }
   },
   "components": {
@@ -4348,6 +4508,74 @@
                 "type": "string"
               }
             }
+          }
+        }
+      },
+      "NetworkSubnetList": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "network",
+          "revision",
+          "state",
+          "items"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "state": {
+            "const": "desired"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubnetSpec"
+            }
+          }
+        }
+      },
+      "NetworkGateway": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "network",
+          "revision",
+          "state",
+          "gateway"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "desired",
+              "absent"
+            ]
+          },
+          "gateway": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GatewaySpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       }

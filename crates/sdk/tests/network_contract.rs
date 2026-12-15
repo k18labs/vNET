@@ -51,6 +51,14 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
     assert_eq!(status.desired_revision, 1);
     assert_eq!(status.observed_revision, 0);
     assert_eq!(status.status, "pending");
+    let subnets = client.network_subnets("blue").await.unwrap();
+    assert_eq!(subnets.revision, 1);
+    assert_eq!(subnets.state, "desired");
+    assert_eq!(subnets.items[0].name, "app");
+    let gateway = client.network_gateway("blue").await.unwrap();
+    assert_eq!(gateway.revision, 1);
+    assert_eq!(gateway.state, "desired");
+    assert!(gateway.gateway.is_some());
     let created = client
         .create_endpoint("blue", "app", "web", current.revision)
         .await
@@ -121,6 +129,24 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
         .unwrap();
     assert_eq!(deleted_network.network, "blue");
     assert_eq!(deleted_network.status, "deleting");
+    server.abort();
+}
+
+#[tokio::test]
+async fn client_decodes_an_unconfigured_gateway_explicitly() {
+    let store = vnet_controller::Store::in_memory().unwrap();
+    let mut config = config();
+    config.gateway = None;
+    store.apply(&config).unwrap();
+    let token = "sdk-gateway-contract-token-0123456789";
+    let app = vnet_api::router(store, vnet_api::ApiToken::new(token).unwrap());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = ApiClient::new(format!("http://{address}"), token).unwrap();
+    let gateway = client.network_gateway("blue").await.unwrap();
+    assert_eq!(gateway.state, "absent");
+    assert!(gateway.gateway.is_none());
     server.abort();
 }
 

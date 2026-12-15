@@ -5,7 +5,7 @@ use reqwest::{Method, Response, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use std::{fmt, net::SocketAddr, time::Duration};
 use thiserror::Error;
-use vnet_core::{ApplyResult, Endpoint, NetworkConfig, PolicySpec};
+use vnet_core::{ApplyResult, Endpoint, GatewaySpec, NetworkConfig, PolicySpec, SubnetSpec};
 
 /// A value returned with the desired-state revision observed by the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,6 +196,30 @@ impl ApiClient {
             )
             .await?;
         self.decode(response).await
+    }
+
+    /// Read desired subnet inventory at the network's current revision.
+    pub async fn network_subnets(&self, name: &str) -> Result<NetworkSubnetList, ApiError> {
+        self.decode(
+            self.send(
+                Method::GET,
+                &format!("/v1/networks/{}/subnets", path_segment(name)),
+            )
+            .await?,
+        )
+        .await
+    }
+
+    /// Read desired gateway configuration. `gateway` is `None` when no gateway is configured.
+    pub async fn network_gateway(&self, name: &str) -> Result<NetworkGateway, ApiError> {
+        self.decode(
+            self.send(
+                Method::GET,
+                &format!("/v1/networks/{}/gateway", path_segment(name)),
+            )
+            .await?,
+        )
+        .await
     }
 
     /// Read configured network policies at the current desired revision.
@@ -1097,6 +1121,29 @@ pub struct NetworkPolicyList {
     pub revision: i64,
     pub state: String,
     pub items: Vec<PolicySpec>,
+}
+
+/// Desired subnet collection returned by `GET /v1/networks/{name}/subnets`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSubnetList {
+    pub api_version: String,
+    pub network: String,
+    pub revision: i64,
+    pub state: String,
+    pub items: Vec<SubnetSpec>,
+}
+
+/// Desired gateway returned by `GET /v1/networks/{name}/gateway`.
+/// A missing gateway is represented explicitly as `None` with state `absent`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkGateway {
+    pub api_version: String,
+    pub network: String,
+    pub revision: i64,
+    pub state: String,
+    pub gateway: Option<GatewaySpec>,
 }
 
 /// One desired route intent row returned by `GET /v1/networks/{name}/routes`.

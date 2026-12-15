@@ -47,6 +47,17 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Create an empty, default-deny network.
+    Create {
+        name: String,
+        #[arg(long)]
+        cidr: ipnet::IpNet,
+    },
+    /// Manage subnets in an existing network.
+    Subnet {
+        #[command(subcommand)]
+        command: SubnetCommand,
+    },
     Validate {
         file: PathBuf,
     },
@@ -919,6 +930,34 @@ enum NetworkCommand {
     Delete { name: String },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SubnetTarget {
+    network: String,
+    subnet: String,
+}
+
+fn parse_subnet_target(value: &str) -> Result<SubnetTarget, String> {
+    let (network, subnet) = value
+        .split_once('/')
+        .ok_or_else(|| "subnet target must be NETWORK/SUBNET".to_owned())?;
+    vnet_core::validate_name(network).map_err(|error| error.to_string())?;
+    vnet_core::validate_name(subnet).map_err(|error| error.to_string())?;
+    Ok(SubnetTarget {
+        network: network.to_owned(),
+        subnet: subnet.to_owned(),
+    })
+}
+
+#[derive(Subcommand)]
+enum SubnetCommand {
+    Create {
+        #[arg(value_parser = parse_subnet_target, value_name = "NETWORK/SUBNET")]
+        target: SubnetTarget,
+        #[arg(long)]
+        cidr: ipnet::IpNet,
+    },
+}
+
 #[derive(Subcommand)]
 enum RoutesCommand {
     List {
@@ -1239,6 +1278,91 @@ fn stored_network(store: &Store, network: &str) -> Result<(i64, NetworkConfig)> 
     store
         .get_network(network)
         .with_context(|| format!("load network `{network}`"))
+}
+
+fn create_network(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    name: &str,
+    cidr: ipnet::IpNet,
+) -> Result<vnet_core::ApplyResult> {
+    let config = NetworkConfig {
+        network: vnet_core::NetworkSpec {
+            name: name.to_owned(),
+            cidr,
+            default_policy: "deny".into(),
+            encryption: "wireguard".into(),
+        },
+        subnets: vec![],
+        policies: vec![],
+        peering_policies: vec![],
+        dns: None,
+        gateway: None,
+    };
+    publisher.mutate_network(store, name, || {
+        audit_local_mutation(
+            store,
+            vnet_controller::LocalAuditOperation::NetworkApply,
+            name,
+            // A missing precondition permits creation only. The transaction
+            // rejects an existing network, including concurrent creation.
+            || Ok(store.apply_if_revision(&config, None)?),
+            |result| Some(result.revision),
+        )
+    })
+}
+
+fn create_subnet(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    target: &SubnetTarget,
+    cidr: ipnet::IpNet,
+) -> Result<vnet_core::ApplyResult> {
+    publisher.mutate_network(store, &target.network, || {
+        audit_local_mutation(
+            store,
+            vnet_controller::LocalAuditOperation::NetworkApply,
+            &target.network,
+            || {
+                let (revision, config) = stored_network(store, &target.network)?;
+                persist_subnet_create(store, config, revision, &target.subnet, cidr)
+            },
+            |result| Some(result.revision),
+        )
+    })
+}
+
+fn persist_subnet_create(
+    store: &Store,
+    mut config: NetworkConfig,
+    revision: i64,
+    name: &str,
+    cidr: ipnet::IpNet,
+) -> Result<vnet_core::ApplyResult> {
+    config.subnets.push(vnet_core::SubnetSpec {
+        name: name.to_owned(),
+        cidr,
+    });
+    Ok(store.apply_if_revision(&config, Some(revision))?)
+}
+
+fn reconcile_applied_network(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    socket: &Path,
+    result: &vnet_core::ApplyResult,
+) -> Result<()> {
+    if publisher.identity.is_none() {
+        reconcile_local_with_helper(
+            store,
+            publisher,
+            socket,
+            &result.network,
+            result.revision,
+            vnet_helper_protocol::ReconcileStatus::Applied,
+        )?;
+    }
+    Ok(())
 }
 
 fn mutate_exposure(
@@ -1626,6 +1750,34 @@ fn main() -> Result<ExitCode> {
     memguard_runtime::initialize()?;
     let identity_db = identity_database(&cli);
     match cli.command {
+        Command::Create { name, cidr } => {
+            require_linux()?;
+            let store = Store::open(&cli.db)?;
+            let publisher = AuthorityPublisher::for_store(
+                &cli.db,
+                &identity_db,
+                &store,
+                cli.publication_lock_gid,
+            )?;
+            let result = create_network(&store, &publisher, &name, cidr)?;
+            reconcile_applied_network(&store, &publisher, &cli.helper_socket, &result)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
+        Command::Subnet {
+            command: SubnetCommand::Create { target, cidr },
+        } => {
+            require_linux()?;
+            let store = Store::open(&cli.db)?;
+            let publisher = AuthorityPublisher::for_store(
+                &cli.db,
+                &identity_db,
+                &store,
+                cli.publication_lock_gid,
+            )?;
+            let result = create_subnet(&store, &publisher, &target, cidr)?;
+            reconcile_applied_network(&store, &publisher, &cli.helper_socket, &result)?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        }
         Command::Validate { file } => {
             let c = read_config(&file)?;
             validate_config(&c)?;
@@ -2402,6 +2554,330 @@ mod tests {
     use vnet_core::{GatewaySpec, NetworkSpec, PolicyAction, PolicySpec, SubnetSpec};
 
     #[test]
+    fn authoring_cli_accepts_ipv4_and_ipv6_network_and_subnet_creation() {
+        for cidr in ["10.100.0.0/16", "fd00:100::/48"] {
+            assert!(Cli::try_parse_from(["vnet", "create", "production", "--cidr", cidr]).is_ok());
+        }
+        for cidr in ["10.100.1.0/24", "fd00:100:0:1::/64"] {
+            assert!(
+                Cli::try_parse_from([
+                    "vnet",
+                    "subnet",
+                    "create",
+                    "production/frontend",
+                    "--cidr",
+                    cidr,
+                ])
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
+    fn authoring_cli_rejects_malformed_subnet_targets_and_cidrs() {
+        for target in [
+            "production",
+            "/frontend",
+            "production/",
+            "production/app/extra",
+            "bad name/app",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "vnet",
+                    "subnet",
+                    "create",
+                    target,
+                    "--cidr",
+                    "10.100.1.0/24",
+                ])
+                .is_err(),
+                "accepted {target}"
+            );
+        }
+        assert!(Cli::try_parse_from(["vnet", "create", "production", "--cidr", "bad"]).is_err());
+    }
+
+    #[test]
+    fn authoring_creates_safe_dual_family_networks_and_rejects_overwrite() {
+        let store = Store::in_memory().unwrap();
+        let publisher = AuthorityPublisher::default();
+        for (name, cidr) in [("four", "10.100.0.0/16"), ("six", "fd00:100::/48")] {
+            let result = create_network(&store, &publisher, name, cidr.parse().unwrap()).unwrap();
+            assert_eq!(result.revision, 1);
+            let (_, config) = store.get_network(name).unwrap();
+            assert_eq!(config.network.cidr.to_string(), cidr);
+            assert_eq!(config.network.default_policy, "deny");
+            assert_eq!(config.network.encryption, "wireguard");
+            assert!(config.subnets.is_empty());
+            assert!(config.policies.is_empty());
+            assert!(config.gateway.is_none());
+            assert!(config.dns.is_none());
+            let original = serde_json::to_value(&config).unwrap();
+            assert!(
+                create_network(&store, &publisher, name, "192.0.2.0/24".parse().unwrap()).is_err()
+            );
+            let (revision, config) = store.get_network(name).unwrap();
+            assert_eq!(revision, 1);
+            assert_eq!(serde_json::to_value(config).unwrap(), original);
+        }
+        for (name, cidr) in [
+            ("bad name", "10.0.0.0/16"),
+            ("hostbits", "10.0.0.1/16"),
+            ("reserved", "169.254.0.0/16"),
+        ] {
+            assert!(create_network(&store, &publisher, name, cidr.parse().unwrap()).is_err());
+            assert!(store.get_network(name).is_err());
+        }
+        let events = store.audit_events(None, 20).unwrap();
+        // The invalid name is also an invalid audit target and is rejected
+        // before inserting a row; the six valid targets are durably audited.
+        assert_eq!(events.len(), 6);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.outcome == Some(vnet_controller::LocalAuditOutcome::Accepted))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn authoring_subnet_validation_preserves_revision_and_supports_ipv6() {
+        let store = Store::in_memory().unwrap();
+        let publisher = AuthorityPublisher::default();
+        for (name, network, subnet) in [
+            ("four", "10.100.0.0/16", "10.100.1.0/24"),
+            ("six", "fd00:100::/48", "fd00:100:0:1::/64"),
+        ] {
+            create_network(&store, &publisher, name, network.parse().unwrap()).unwrap();
+            let target = parse_subnet_target(&format!("{name}/app")).unwrap();
+            let result =
+                create_subnet(&store, &publisher, &target, subnet.parse().unwrap()).unwrap();
+            assert_eq!(result.revision, 2);
+            assert!(create_subnet(&store, &publisher, &target, subnet.parse().unwrap()).is_err());
+            assert_eq!(store.get_network(name).unwrap().0, 2);
+        }
+        for (name, cidr) in [
+            ("overlap", "10.100.1.0/25"),
+            ("outside", "10.101.1.0/24"),
+            ("hostbits", "10.100.2.1/24"),
+            ("wrongfamily", "fd00:100:0:2::/64"),
+            ("bad name", "10.100.2.0/24"),
+        ] {
+            let (_, before) = store.get_network("four").unwrap();
+            assert!(
+                persist_subnet_create(&store, before.clone(), 2, name, cidr.parse().unwrap())
+                    .is_err()
+            );
+            let (revision, after) = store.get_network("four").unwrap();
+            assert_eq!(revision, 2);
+            assert_eq!(
+                serde_json::to_value(after).unwrap(),
+                serde_json::to_value(before).unwrap()
+            );
+        }
+        let missing = parse_subnet_target("missing/app").unwrap();
+        assert!(
+            create_subnet(&store, &publisher, &missing, "10.0.1.0/24".parse().unwrap()).is_err()
+        );
+    }
+
+    #[test]
+    fn authoring_subnet_preserves_unrelated_config_and_rejects_stale_update() {
+        let store = Store::in_memory().unwrap();
+        let publisher = AuthorityPublisher::default();
+        let mut initial = valid_exposure_config("preserved");
+        initial.dns = Some(vnet_core::DnsSpec {
+            enabled: true,
+            domain: "preserved.vnet.internal".into(),
+            forwarding: vec![],
+        });
+        initial.policies.push(PolicySpec {
+            name: "web".into(),
+            source: "app".into(),
+            destination: "app".into(),
+            source_endpoint_id: None,
+            destination_endpoint_id: None,
+            protocol: Protocol::Tcp,
+            ports: vec![8080],
+            action: PolicyAction::Allow,
+        });
+        initial.peering_policies.push(vnet_core::PeeringPolicySpec {
+            name: "peer-web".into(),
+            source_network: "preserved".into(),
+            source_subnet: "app".into(),
+            destination_network: "peer".into(),
+            destination_subnet: "app".into(),
+            source_endpoint_id: None,
+            destination_endpoint_id: None,
+            protocol: Protocol::Tcp,
+            ports: vec![8080],
+            action: PolicyAction::Allow,
+        });
+        store.apply(&initial).unwrap();
+        let endpoint = store.create_endpoint("preserved", "app", "worker").unwrap();
+        let (stale_revision, stale_config) = store.get_network("preserved").unwrap();
+        let result = create_subnet(
+            &store,
+            &publisher,
+            &parse_subnet_target("preserved/backend").unwrap(),
+            "10.0.2.0/24".parse().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result.revision, stale_revision + 1);
+        let (_, saved) = store.get_network("preserved").unwrap();
+        let mut expected = initial;
+        expected.subnets.push(SubnetSpec {
+            name: "backend".into(),
+            cidr: "10.0.2.0/24".parse().unwrap(),
+        });
+        assert_eq!(
+            serde_json::to_value(&saved).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(
+            store.endpoints(Some("preserved")).unwrap()[0].id,
+            endpoint.id
+        );
+        assert!(
+            persist_subnet_create(
+                &store,
+                stale_config,
+                stale_revision,
+                "stale",
+                "10.0.3.0/24".parse().unwrap()
+            )
+            .is_err()
+        );
+        let (revision, after) = store.get_network("preserved").unwrap();
+        assert_eq!(revision, result.revision);
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(&saved).unwrap()
+        );
+        let event = store.audit_events(None, 1).unwrap().remove(0);
+        assert_eq!(event.revision, Some(result.revision));
+        assert_eq!(
+            event.outcome,
+            Some(vnet_controller::LocalAuditOutcome::Accepted)
+        );
+        for (target, cidr) in [
+            ("preserved/overlap", "10.0.1.128/25"),
+            ("preserved/outside", "10.1.0.0/24"),
+            ("preserved/hostbits", "10.0.3.1/24"),
+            ("preserved/backend", "10.0.4.0/24"),
+        ] {
+            assert!(
+                create_subnet(
+                    &store,
+                    &publisher,
+                    &parse_subnet_target(target).unwrap(),
+                    cidr.parse().unwrap(),
+                )
+                .is_err()
+            );
+            let (revision, unchanged) = store.get_network("preserved").unwrap();
+            assert_eq!(revision, result.revision);
+            assert_eq!(
+                serde_json::to_value(unchanged).unwrap(),
+                serde_json::to_value(&saved).unwrap()
+            );
+            assert_eq!(
+                store.endpoints(Some("preserved")).unwrap()[0].id,
+                endpoint.id
+            );
+            let rejected = store.audit_events(None, 1).unwrap().remove(0);
+            assert_eq!(
+                rejected.outcome,
+                Some(vnet_controller::LocalAuditOutcome::Rejected)
+            );
+            assert_eq!(rejected.revision, None);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn authoring_requests_helper_reconciliation_for_each_exact_revision() {
+        use std::os::unix::net::UnixListener;
+        use vnet_helper_protocol::{
+            Operation, Receipt, Request, Response, VERSION, read_frame, write_frame,
+        };
+        let socket = std::env::temp_dir().join(format!(
+            "vnet-author-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        let store = Store::in_memory().unwrap();
+        let peer_store = store.clone();
+        let responder = std::thread::spawn(move || {
+            for revision in [1, 2] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let request: Request =
+                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(
+                    request.operation,
+                    Operation::ReconcileNetwork {
+                        network: "authored".into()
+                    }
+                );
+                assert_eq!(peer_store.get_network("authored").unwrap().0, revision);
+                peer_store
+                    .record_reconciliation(
+                        "authored",
+                        revision,
+                        revision,
+                        Some(revision),
+                        "applied",
+                        None,
+                    )
+                    .unwrap();
+                let response = Response {
+                    version: VERSION,
+                    request_id: request.request_id,
+                    result: Ok(Receipt {
+                        revision,
+                        status: vnet_helper_protocol::ReconcileStatus::Applied,
+                        vm_endpoint: None,
+                    }),
+                };
+                write_frame(&mut stream, &serde_json::to_vec(&response).unwrap()).unwrap();
+            }
+        });
+        let publisher = AuthorityPublisher::default();
+        let result = create_network(
+            &store,
+            &publisher,
+            "authored",
+            "10.100.0.0/16".parse().unwrap(),
+        )
+        .unwrap();
+        reconcile_applied_network(&store, &publisher, &socket, &result).unwrap();
+        let result = create_subnet(
+            &store,
+            &publisher,
+            &parse_subnet_target("authored/app").unwrap(),
+            "10.100.1.0/24".parse().unwrap(),
+        )
+        .unwrap();
+        reconcile_applied_network(&store, &publisher, &socket, &result).unwrap();
+        responder.join().unwrap();
+        fs::remove_file(socket).unwrap();
+        assert_eq!(
+            store
+                .reconciliation_status("authored")
+                .unwrap()
+                .unwrap()
+                .applied_revision,
+            Some(2)
+        );
+    }
+
+    #[test]
     fn missing_decision_audit_database_is_not_created_by_read_path() {
         use std::time::{SystemTime, UNIX_EPOCH};
         let suffix = SystemTime::now()
@@ -3137,7 +3613,16 @@ mod tests {
         let store = Store::open(&database).unwrap();
         let identities = IdentityStore::open(&identity_database).unwrap();
         store.set_authority_controller("controller-a").unwrap();
-        store.apply(&config("remote")).unwrap();
+        let publisher =
+            AuthorityPublisher::for_store(&database, &identity_database, &store, None).unwrap();
+        create_network(&store, &publisher, "remote", "10.0.0.0/16".parse().unwrap()).unwrap();
+        create_subnet(
+            &store,
+            &publisher,
+            &parse_subnet_target("remote/app").unwrap(),
+            "10.0.1.0/24".parse().unwrap(),
+        )
+        .unwrap();
         let token = identities
             .issue_enrollment(
                 "remote",
@@ -3149,6 +3634,33 @@ mod tests {
         identities.enroll(&token.secret, KEY_A, 100).unwrap();
         let publisher =
             AuthorityPublisher::for_store(&database, &identity_database, &store, None).unwrap();
+
+        let authored = create_subnet(
+            &store,
+            &publisher,
+            &parse_subnet_target("remote/backend").unwrap(),
+            "10.0.2.0/24".parse().unwrap(),
+        )
+        .unwrap();
+        let published: serde_json::Value = serde_json::from_str(
+            &store
+                .current_authority("node-a", "remote")
+                .unwrap()
+                .unwrap()
+                .payload,
+        )
+        .unwrap();
+        assert_eq!(published["networkConfig"]["subnets"][1]["name"], "backend");
+        assert_eq!(store.get_network("remote").unwrap().0, authored.revision);
+        // Controller-managed networks publish snapshots without invoking the
+        // local helper, even if its socket is unavailable.
+        reconcile_applied_network(
+            &store,
+            &publisher,
+            Path::new("/missing-authoring-helper.sock"),
+            &authored,
+        )
+        .unwrap();
 
         let mut changed = config("remote");
         changed.policies.push(vnet_core::PolicySpec {

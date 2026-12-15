@@ -568,6 +568,8 @@ fn build_router(
         .route("/v1/networks", get(networks).post(apply_network))
         .route("/v1/networks/{name}", get(network).delete(delete_network))
         .route("/v1/networks/{name}/status", get(network_status))
+        .route("/v1/networks/{name}/subnets", get(network_subnets))
+        .route("/v1/networks/{name}/gateway", get(network_gateway))
         .route("/v1/networks/{name}/policies", get(network_policies))
         .route("/v1/networks/{name}/routes", get(network_routes))
         .route("/v1/networks/{name}/peers", get(network_peerings))
@@ -1250,6 +1252,34 @@ async fn network_status(
             "error": null,
         }),
     }))
+}
+
+async fn network_subnets(
+    State(s): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (revision, config) = s.store.get_network(&name)?;
+    Ok(Json(serde_json::json!({
+        "apiVersion": "v1",
+        "network": name,
+        "revision": revision,
+        "state": "desired",
+        "items": config.subnets,
+    })))
+}
+
+async fn network_gateway(
+    State(s): State<ApiState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (revision, config) = s.store.get_network(&name)?;
+    Ok(Json(serde_json::json!({
+        "apiVersion": "v1",
+        "network": name,
+        "revision": revision,
+        "state": if config.gateway.is_some() { "desired" } else { "absent" },
+        "gateway": config.gateway,
+    })))
 }
 
 async fn network_policies(
@@ -2829,6 +2859,95 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn subnet_and_gateway_reads_are_authenticated_revisioned_desired_state() {
+        let store = Store::in_memory().unwrap();
+        let mut config: vnet_core::NetworkConfig = serde_json::from_str(network_body()).unwrap();
+        config.gateway = Some(vnet_core::GatewaySpec {
+            enabled: false,
+            node_identity: None,
+            nat: false,
+            uplink_interface: None,
+            ingress: vec![],
+            egress: vec![],
+        });
+        store.apply(&config).unwrap();
+        let app = router(store, ApiToken::new(TOKEN).unwrap());
+
+        let subnet = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/networks/production/subnets"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(subnet.status(), StatusCode::OK);
+        let subnet: serde_json::Value =
+            serde_json::from_slice(&to_bytes(subnet.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(subnet["revision"], 1);
+        assert_eq!(subnet["state"], "desired");
+        assert_eq!(subnet["items"][0]["name"], "frontend");
+
+        let gateway = app
+            .clone()
+            .oneshot(
+                authorized(Request::get("/v1/networks/production/gateway"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let gateway: serde_json::Value =
+            serde_json::from_slice(&to_bytes(gateway.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(gateway["revision"], 1);
+        assert_eq!(gateway["state"], "desired");
+        assert_eq!(gateway["gateway"]["enabled"], false);
+
+        let absent_store = Store::in_memory().unwrap();
+        let absent: vnet_core::NetworkConfig = serde_json::from_str(network_body()).unwrap();
+        absent_store.apply(&absent).unwrap();
+        let absent_app = router(absent_store, ApiToken::new(TOKEN).unwrap());
+        let missing_gateway = absent_app
+            .oneshot(
+                authorized(Request::get("/v1/networks/production/gateway"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let missing_gateway: serde_json::Value =
+            serde_json::from_slice(&to_bytes(missing_gateway.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(missing_gateway["state"], "absent");
+        assert!(missing_gateway["gateway"].is_null());
+
+        for path in [
+            "/v1/networks/production/subnets",
+            "/v1/networks/production/gateway",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::get(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        for path in [
+            "/v1/networks/missing/subnets",
+            "/v1/networks/missing/gateway",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(authorized(Request::get(path)).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
     }
 
     #[tokio::test]
