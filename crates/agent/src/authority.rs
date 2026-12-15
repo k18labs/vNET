@@ -16,7 +16,7 @@ use vnet_core::{Endpoint, NetworkConfig, PeeringNetworkSpec};
 use vnet_dataplane::{
     DecisionCaptureConfig, LeaseGateState, RemoteNetworkWriter, router_namespace_name,
 };
-use vnet_decision_audit::{CollectorConfig, DecisionStore};
+use vnet_decision_audit::{CollectorConfig, CollectorStatus, DecisionStore};
 use vnet_overlay::{
     InterfaceName, LinuxBackend, NamespaceName, NodeIdentity, OverlayConfig, OverlayContext,
     PeerConfig, PrivateKey, PublicKey, SocketNamespace,
@@ -496,10 +496,16 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
     ) -> Result<Box<dyn DecisionCollectorHandle>, Error> {
         #[cfg(target_os = "linux")]
         {
-            struct Handle(vnet_decision_audit::DecisionCollector);
+            struct Handle(vnet_decision_audit::AsyncDecisionCollector);
             impl DecisionCollectorHandle for Handle {
+                fn status(&self) -> CollectorStatus {
+                    self.0.status()
+                }
                 fn is_running(&self) -> bool {
                     self.0.is_running()
+                }
+                fn is_ready_for(&self, generation: u64, fingerprint: &str) -> bool {
+                    self.0.is_ready_for(generation, fingerprint)
                 }
                 fn update_context(
                     &self,
@@ -510,15 +516,19 @@ impl RouterWriter for RemoteNetworkWriter<'_> {
                         .update_context(generation, fingerprint)
                         .map_err(|e| e.to_string())
                 }
-                fn stop(&mut self) {
-                    self.0.stop();
+                fn request_stop(&self) {
+                    self.0.request_stop();
+                }
+                fn stop_and_join(&mut self) {
+                    self.0.stop_and_join();
                 }
             }
             let namespace = router_namespace_name(&config.network_id);
-            let collector = vnet_decision_audit::DecisionCollector::start_in_network_namespace(
-                &namespace, store, config,
-            )
-            .map_err(|error| Error::Authority(error.to_string()))?;
+            let collector =
+                vnet_decision_audit::AsyncDecisionCollector::start_in_network_namespace(
+                    &namespace, store, config,
+                )
+                .map_err(|error| Error::Authority(error.to_string()))?;
             Ok(Box::new(Handle(collector)))
         }
         #[cfg(not(target_os = "linux"))]
@@ -598,8 +608,14 @@ fn stop_capture(session: &mut Session) {
 }
 
 fn stop_collector(session: &mut Session) {
+    if let Some(capture) = session.capture.take() {
+        capture.collector.request_stop();
+    }
+}
+
+fn stop_collector_and_join(session: &mut Session) {
     if let Some(mut capture) = session.capture.take() {
-        capture.collector.stop();
+        capture.collector.stop_and_join();
     }
 }
 
@@ -623,6 +639,11 @@ pub(super) fn close_and_shutdown_capture(
     close.and(cleanup)
 }
 
+pub(super) fn join_capture_shutdown(session: &mut Session) {
+    stop_collector_and_join(session);
+    session.capture_policy = None;
+}
+
 pub(super) fn stop_capture_only(session: &mut Session) {
     stop_capture(session);
 }
@@ -636,45 +657,46 @@ fn ensure_capture_listener(
     fingerprint: String,
 ) -> Result<bool, Error> {
     let identity = writer.capture_namespace_identity(&policy.config.network.name)?;
-    let restart = session
-        .capture
-        .as_ref()
-        .is_none_or(|capture| capture.identity != identity || !capture.collector.is_running());
-    if restart {
-        stop_collector(session);
-        let config = CollectorConfig {
-            group: audit.group,
-            host_id: audit.host_id.clone(),
-            network_id: policy.config.network.name.clone(),
-            applied_revision: revision,
-            enforcement_fingerprint: fingerprint.clone(),
-            ..CollectorConfig::default()
-        };
-        let collector = writer.start_decision_collector(audit.store.clone(), config)?;
-        if !collector.is_running() {
-            let mut collector = collector;
-            collector.stop();
-            return Err(Error::Authority(
-                "NFLOG listener exited before remote policy capture could be enabled".into(),
-            ));
+    if let Some(active) = session.capture.as_mut() {
+        match active.collector.status() {
+            CollectorStatus::Starting | CollectorStatus::Running => {
+                if active.identity != identity {
+                    active.collector.request_stop();
+                    return Ok(false);
+                }
+                active
+                    .collector
+                    .update_context(revision, fingerprint.clone())
+                    .map_err(Error::Authority)?;
+                active.generation = revision;
+                active.fingerprint = fingerprint.clone();
+                return Ok(active.collector.is_ready_for(revision, &fingerprint));
+            }
+            CollectorStatus::Stopping => return Ok(false),
+            CollectorStatus::Failed(_) | CollectorStatus::Stopped => {
+                stop_collector(session);
+            }
         }
-        session.capture = Some(ActiveCapture {
-            identity,
-            generation: revision,
-            fingerprint,
-            collector,
-        });
-    } else if let Some(active) = session.capture.as_mut()
-        && (active.generation != revision || active.fingerprint != fingerprint)
-    {
-        active
-            .collector
-            .update_context(revision, fingerprint.clone())
-            .map_err(Error::Authority)?;
-        active.generation = revision;
-        active.fingerprint = fingerprint;
     }
-    Ok(restart)
+    let config = CollectorConfig {
+        group: audit.group,
+        host_id: audit.host_id.clone(),
+        network_id: policy.config.network.name.clone(),
+        applied_revision: revision,
+        enforcement_fingerprint: fingerprint.clone(),
+        ..CollectorConfig::default()
+    };
+    let collector = writer.start_decision_collector(audit.store.clone(), config)?;
+    let ready = collector.is_ready_for(revision, &fingerprint);
+    session.capture = Some(ActiveCapture {
+        identity,
+        generation: revision,
+        fingerprint,
+        collector,
+    });
+    // Startup and namespace setup run on the lifecycle worker. The first
+    // application must not wait for optional NFLOG readiness before arming.
+    Ok(ready)
 }
 
 fn configure_capture(
@@ -685,7 +707,7 @@ fn configure_capture(
     revision: u64,
     fingerprint: String,
 ) -> Result<bool, Error> {
-    if let Err(error) = ensure_capture_listener(
+    let ready = match ensure_capture_listener(
         session,
         writer,
         audit,
@@ -693,10 +715,16 @@ fn configure_capture(
         revision,
         fingerprint.clone(),
     ) {
-        // Collection is optional. A missing listener must not close a
-        // healthy enforcement lease; retry during the next renewal.
-        stop_collector(session);
-        eprintln!("vnet-agent remote decision collector unavailable: {error}");
+        Ok(ready) => ready,
+        Err(error) => {
+            // Collection is optional. A missing listener must not close a
+            // healthy enforcement lease; retry during the next renewal.
+            stop_collector(session);
+            eprintln!("vnet-agent remote decision collector unavailable: {error}");
+            return Ok(false);
+        }
+    };
+    if !ready {
         return Ok(false);
     }
     let Some(identity) = session.capture.as_ref().map(|capture| capture.identity) else {
@@ -895,6 +923,7 @@ pub(super) fn apply(
                         .unwrap_or_default();
                     let tunnel_healthy = writer.tunnel_healthy(&desired, configured_for)?;
                     if let Some(audit) = &cfg.decision_audit {
+                        let enforcement = policy.clone();
                         let policy = CapturePolicy {
                             config: node_network_config.clone(),
                             endpoints: endpoints.to_vec(),
@@ -904,7 +933,7 @@ pub(super) fn apply(
                                 .to_vec(),
                             peers: direct_peers.to_vec(),
                         };
-                        if configure_capture(
+                        configure_capture(
                             session,
                             writer,
                             audit,
@@ -912,19 +941,12 @@ pub(super) fn apply(
                             u64::try_from(response.revision).map_err(|_| {
                                 Error::InvalidSnapshot("invalid policy revision".into())
                             })?,
-                            writer.enforcement_fingerprint(&node_network_config)?,
-                        )? {
-                            let actual = writer.policy_health(&node_network_config)?;
-                            if actual
-                                != *session
-                                    .policy_fingerprint
-                                    .as_ref()
-                                    .expect("fast path has policy fingerprint")
-                            {
-                                return Err(Error::Authority(
-                                    "decision capture changed enforcement policy".into(),
-                                ));
-                            }
+                            enforcement.clone(),
+                        )?;
+                        if writer.policy_health(&node_network_config)? != enforcement {
+                            return Err(Error::Authority(
+                                "decision capture changed enforcement policy".into(),
+                            ));
                         }
                     }
                     arm()?;
@@ -935,6 +957,12 @@ pub(super) fn apply(
                     });
                 }
             }
+            // Retain the old handshake grace only when this session has a
+            // verified applied policy. A failed newer revision clears that
+            // fingerprint, so its retry starts a fresh grace period.
+            let preserve_overlay_clock = !changed
+                && session.policy_fingerprint.is_some()
+                && session.overlay_configured_at.is_some();
             writer.close()?;
             session.policy_fingerprint = None;
             accepted.persist(&cfg.accepted_state)?;
@@ -956,7 +984,7 @@ pub(super) fn apply(
             // A same-revision repair must not restart the first-handshake
             // grace period. Otherwise repeated inspection drift can keep a
             // dead tunnel reporting healthy forever.
-            if changed || session.overlay_configured_at.is_none() {
+            if !preserve_overlay_clock {
                 session.overlay_configured_at = Some(Instant::now());
             }
             let gate = writer.gate()?;
@@ -991,7 +1019,7 @@ pub(super) fn apply(
                 .map(|configured| configured.elapsed())
                 .unwrap_or_default();
             let tunnel_healthy = writer.tunnel_healthy(&desired, configured_for)?;
-            let mut policy = writer.policy_health(&node_network_config)?;
+            let policy = writer.policy_health(&node_network_config)?;
             if let Some(audit) = &cfg.decision_audit {
                 let capture_policy = CapturePolicy {
                     config: node_network_config.clone(),
@@ -1007,9 +1035,13 @@ pub(super) fn apply(
                     audit,
                     &capture_policy,
                     revision,
-                    writer.enforcement_fingerprint(&node_network_config)?,
+                    policy.clone(),
                 )?;
-                policy = writer.policy_health(&node_network_config)?;
+                if writer.policy_health(&node_network_config)? != policy {
+                    return Err(Error::Authority(
+                        "decision capture changed enforcement policy".into(),
+                    ));
+                }
             }
             arm()?;
             session.applied_revision = Some(response.revision);

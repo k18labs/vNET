@@ -37,7 +37,9 @@ mod linux {
     };
     use vnet_core::Endpoint;
     use vnet_dataplane::NetworkWriter;
-    use vnet_decision_audit::{CollectorConfig, DecisionCollector, DecisionStore, Retention};
+    use vnet_decision_audit::{
+        AsyncDecisionCollector, CollectorConfig, CollectorStatus, DecisionStore, Retention,
+    };
     use vnet_helper_protocol::{
         Operation, ProtocolError, Receipt, ReconcileStatus, Request, Response, RunWorkload,
         VERSION, WorkloadError, WorkloadFrame, decode_request, encode_response,
@@ -131,7 +133,9 @@ mod linux {
         identity: (u64, u64),
         revision: u64,
         fingerprint: String,
-        collector: Option<DecisionCollector>,
+        collector: Option<AsyncDecisionCollector>,
+        pending: bool,
+        removed: bool,
         observers_installed: bool,
     }
 
@@ -657,11 +661,11 @@ mod linux {
                 .lock()
                 .expect("helper decision collector map poisoned")
                 .get(&present.name)
-                .filter(|active| active.revision == generation)
+                .filter(|active| !active.removed && active.revision == generation)
                 .map(|active| (active.identity, active.fingerprint.clone()));
             // Check the ordinary enforcement and endpoint health independently of NFLOG.
             // A missing observer or listener alone never requires a policy rewrite.
-            let verified = if let Some(expected) = cached
+            let (verified, replaced) = if let Some(expected) = cached
                 && present.removed_endpoints.is_empty()
                 && self
                     .store
@@ -684,17 +688,39 @@ mod linux {
                 && writer
                     .dns_state_ready(&present.config, &present.endpoints)
                     .unwrap_or(false)
-                && (!present.config.gateway.as_ref().is_some_and(|g| g.enabled)
-                    || writer
-                        .gateway_ready(&present.config, &present.endpoints)
-                        .unwrap_or(false))
+                && writer
+                    .gateway_ready(&present.config, &present.endpoints)
+                    .unwrap_or(false)
             {
-                expected
+                (expected, false)
             } else {
                 reconcile()?;
-                inspect()?
+                (inspect()?, true)
             };
-            let (identity, fingerprint) = &verified;
+            if let Err(error) =
+                self.update_capture(writer, present, audit, generation, &verified, replaced)
+            {
+                eprintln!(
+                    "vnet-helper: decision capture unavailable for {} revision {generation}: {error}",
+                    present.name
+                );
+                if inspect()? != verified {
+                    return Err(ProtocolError::ReconcileFailed);
+                }
+            }
+            Ok(())
+        }
+
+        fn update_capture(
+            &self,
+            writer: &NetworkWriter<'_>,
+            present: &vnet_controller::PresentState,
+            audit: &HelperDecisionAudit,
+            generation: u64,
+            verified: &((u64, u64), String),
+            replaced: bool,
+        ) -> Result<(), String> {
+            let (identity, fingerprint) = verified;
             let mut collectors = self
                 .decision_collectors
                 .lock()
@@ -711,28 +737,43 @@ mod linux {
                         fingerprint: fingerprint.clone(),
                         collector: None,
                         observers_installed: false,
+                        pending: true,
+                        removed: false,
                     });
-            if active.identity != *identity {
+            if active.identity != *identity
+                && let Some(collector) = &active.collector
+            {
+                collector.request_stop();
+            }
+            if replaced || active.identity != *identity {
                 active.observers_installed = false;
             }
-            if active.identity != *identity
-                || active.collector.as_ref().is_some_and(|c| !c.is_running())
-            {
-                active.collector.take();
-            }
-            let context_changed =
-                active.revision != generation || active.fingerprint != *fingerprint;
-            active.revision = generation;
             active.identity = *identity;
+            active.revision = generation;
             active.fingerprint = fingerprint.clone();
-            let result = (|| -> Result<(), String> {
-                if let Some(collector) = &active.collector {
-                    if context_changed {
-                        collector
-                            .update_context(generation, fingerprint.clone())
-                            .map_err(|e| e.to_string())?;
-                    }
-                } else {
+            active.pending = true;
+            active.removed = false;
+            match active
+                .collector
+                .as_ref()
+                .map(AsyncDecisionCollector::status)
+            {
+                Some(CollectorStatus::Failed(error)) => {
+                    eprintln!(
+                        "vnet-helper: decision listener for {} failed: {error}",
+                        present.name
+                    );
+                    active.collector.take();
+                }
+                Some(CollectorStatus::Stopped) => {
+                    active.collector.take();
+                }
+                Some(CollectorStatus::Stopping) => return Ok(()),
+                _ => {}
+            }
+            let collector = match &active.collector {
+                Some(collector) => collector,
+                None => {
                     let config = CollectorConfig {
                         group: audit.group,
                         host_id: "local".into(),
@@ -741,53 +782,167 @@ mod linux {
                         enforcement_fingerprint: fingerprint.clone(),
                         ..CollectorConfig::default()
                     };
-                    let collector = DecisionCollector::start_in_network_namespace(
-                        &vnet_dataplane::router_namespace_name(&present.name),
-                        audit.store.clone(),
-                        config,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    if !collector.is_running() {
-                        return Err(
-                            "NFLOG listener exited before policy capture could be enabled".into(),
-                        );
-                    }
-                    active.collector = Some(collector);
+                    active.collector = Some(
+                        AsyncDecisionCollector::start_in_network_namespace(
+                            &vnet_dataplane::router_namespace_name(&present.name),
+                            audit.store.clone(),
+                            config,
+                        )
+                        .map_err(|e| e.to_string())?,
+                    );
+                    return Ok(());
                 }
-                writer
-                    .update_decision_capture(
-                        &present.config,
-                        &present.endpoints,
-                        &present.endpoints,
-                        &[],
-                        Some(vnet_dataplane::DecisionCaptureConfig {
-                            group: audit.group,
-                            generation,
-                        }),
-                        (fingerprint, *identity),
-                    )
-                    .map_err(|e| e.to_string())
-            })();
-            if let Err(error) = result {
-                eprintln!(
-                    "vnet-helper: decision capture unavailable for {} revision {generation}: {error}",
-                    present.name
-                );
-                active.collector.take();
-                if inspect()? != verified {
-                    return Err(ProtocolError::ReconcileFailed);
-                }
-            } else {
-                active.observers_installed = true;
+            };
+            if let Err(error) = collector.update_context(generation, fingerprint.clone()) {
+                collector.request_stop();
+                return Err(error.to_string());
             }
-            Ok(())
+            if !collector.is_ready_for(generation, fingerprint) {
+                return Ok(());
+            }
+            // The network writer serializes observer transactions for this
+            // router, so we can release the collector map lock while nft runs.
+            // Reserve cleanup before releasing the map in case shutdown begins.
+            let previously_installed = active.observers_installed;
+            active.observers_installed = true;
+            drop(collectors);
+            let result = writer.update_decision_capture(
+                &present.config,
+                &present.endpoints,
+                &present.endpoints,
+                &[],
+                Some(vnet_dataplane::DecisionCaptureConfig {
+                    group: audit.group,
+                    generation,
+                }),
+                (fingerprint, *identity),
+            );
+            let mut collectors = self
+                .decision_collectors
+                .lock()
+                .expect("helper decision collector map poisoned");
+            if let Some(active) = collectors.get_mut(&present.name) {
+                if result.is_ok() {
+                    active.pending = false;
+                } else {
+                    active.observers_installed = previously_installed;
+                    if let Some(collector) = &active.collector {
+                        collector.request_stop();
+                    }
+                }
+            }
+            result.map_err(|error| error.to_string())
+        }
+
+        // A helper request can finish before its listener or new context is ready.
+        // Finish only the observational transaction against the acknowledged snapshot.
+        fn retry_decision_collectors(&self, audit: &HelperDecisionAudit) {
+            let networks = {
+                let mut collectors = self
+                    .decision_collectors
+                    .lock()
+                    .expect("helper decision collector map poisoned");
+                collectors.retain(|_, active| {
+                    !active.removed
+                        || active.collector.as_ref().is_some_and(|collector| {
+                            !matches!(
+                                collector.status(),
+                                CollectorStatus::Failed(_) | CollectorStatus::Stopped
+                            )
+                        })
+                });
+                collectors
+                    .iter()
+                    .filter(|(_, active)| {
+                        !active.removed
+                            && (active.pending
+                                || active
+                                    .collector
+                                    .as_ref()
+                                    .is_some_and(|collector| !collector.is_running()))
+                    })
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>()
+            };
+            for network in networks {
+                if let Err(error) = self.retry_decision_capture(&network, audit) {
+                    eprintln!(
+                        "vnet-helper: could not refresh decision capture for {network}: {error}"
+                    );
+                }
+            }
+        }
+
+        fn retry_decision_capture(
+            &self,
+            network: &str,
+            audit: &HelperDecisionAudit,
+        ) -> Result<(), String> {
+            let writer = NetworkWriter::acquire(network).map_err(|e| e.to_string())?;
+            let _publication = self.publication.acquire().map_err(|e| e.to_string())?;
+            let Some(DesiredState::Present(present)) = self
+                .store
+                .desired_state(network)
+                .map_err(|e| e.to_string())?
+            else {
+                return Ok(());
+            };
+            if present
+                .endpoints
+                .iter()
+                .any(|endpoint| endpoint.attachment == vnet_core::EndpointAttachment::VmTap)
+            {
+                self.require_local_authority()
+                    .map_err(|e| format!("{e:?}"))?;
+            }
+            let Some((generation, verified)) = self
+                .decision_collectors
+                .lock()
+                .expect("helper decision collector map poisoned")
+                .get(network)
+                .filter(|s| !s.removed)
+                .map(|s| (s.revision, (s.identity, s.fingerprint.clone())))
+            else {
+                return Ok(());
+            };
+            if u64::try_from(present.revision) != Ok(generation)
+                || !self
+                    .store
+                    .reconciliation_status(network)
+                    .map_err(|e| e.to_string())?
+                    .is_some_and(|s| {
+                        s.status == "applied" && s.applied_revision == Some(present.revision)
+                    })
+            {
+                return Ok(());
+            }
+            if writer
+                .existing_decision_capture_namespace_identity()
+                .map_err(|e| e.to_string())?
+                != Some(verified.0)
+                || writer
+                    .enforcement_fingerprint(&present.config)
+                    .map_err(|e| e.to_string())?
+                    != verified.1
+            {
+                return Ok(());
+            }
+            self.update_capture(&writer, &present, audit, generation, &verified, false)
         }
 
         fn stop_decision_collector(&self, network: &str) {
-            self.decision_collectors
+            if let Some(active) = self
+                .decision_collectors
                 .lock()
                 .expect("helper decision collector map poisoned")
-                .remove(network);
+                .get_mut(network)
+            {
+                active.removed = true;
+                active.observers_installed = false;
+                if let Some(collector) = &active.collector {
+                    collector.request_stop();
+                }
+            }
         }
 
         fn shutdown_decision_collectors(&self) {
@@ -801,18 +956,16 @@ mod linux {
                 std::mem::take(&mut *collectors)
             };
             for (network, mut active) in active {
-                if !active.observers_installed {
-                    continue;
-                }
-                let cleanup = NetworkWriter::acquire(&network)
-                    .and_then(|writer| writer.clear_decision_capture());
-                if let Err(error) = cleanup {
+                if active.observers_installed
+                    && let Err(error) = NetworkWriter::acquire(&network)
+                        .and_then(|writer| writer.clear_decision_capture())
+                {
                     eprintln!(
                         "vnet-helper: could not remove decision capture rules for `{network}` during shutdown: {error}"
                     );
                 }
                 if let Some(mut collector) = active.collector.take() {
-                    collector.stop();
+                    collector.stop_and_join();
                 }
             }
         }
@@ -1723,6 +1876,14 @@ mod linux {
         // Bound simultaneous requests, including partial initial frames. Each
         // worker remains the Linux parent thread of its trampoline until reap.
         std::thread::scope(|scope| {
+            if let Some(audit) = &service.decision_audit {
+                scope.spawn(|| {
+                    while !shutdown.load(Ordering::Acquire) {
+                        service.retry_decision_collectors(audit);
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                });
+            }
             for _ in 0..CONNECTION_WORKERS {
                 let shutdown = Arc::clone(&shutdown);
                 let service = std::sync::Arc::clone(&service);
@@ -1981,6 +2142,21 @@ automatic_reconcile = true
             );
         }
 
+        fn service_with_decision_audit(store: Store, audit: HelperDecisionAudit) -> Service {
+            Service {
+                store,
+                publication: PublicationLock::default(),
+                identity_store: None,
+                overlays: Vec::new(),
+                decision_audit: Some(audit),
+                decision_collectors: Default::default(),
+                decision_audit_shutting_down: AtomicBool::new(false),
+                retired_overlay_memberships: Default::default(),
+                workload_slots: Default::default(),
+                skip_dataplane_reconcile: false,
+            }
+        }
+
         #[test]
         #[ignore = "requires root, network namespaces, nftables and NFLOG"]
         fn helper_repairs_decision_observers_without_replacing_verified_policy() {
@@ -1999,22 +2175,11 @@ automatic_reconcile = true
                 store: DecisionStore::open_in_memory(Default::default()).unwrap(),
                 group: 21,
             };
-            let service = Service {
-                store,
-                publication: PublicationLock::default(),
-                identity_store: None,
-                overlays: Vec::new(),
-                decision_audit: Some(audit.clone()),
-                decision_collectors: Default::default(),
-                decision_audit_shutting_down: AtomicBool::new(false),
-                retired_overlay_memberships: Default::default(),
-                workload_slots: Default::default(),
-                skip_dataplane_reconcile: false,
-            };
+            let service = service_with_decision_audit(store, audit.clone());
             let router = vnet_dataplane::router_namespace_name(&network);
             let writer = NetworkWriter::acquire(&network).unwrap();
             writer.reconcile(&config, &[]).unwrap();
-            let mut blocker = DecisionCollector::start_in_network_namespace(
+            let mut blocker = vnet_decision_audit::DecisionCollector::start_in_network_namespace(
                 &router,
                 audit.store,
                 CollectorConfig {
@@ -2074,9 +2239,36 @@ automatic_reconcile = true
                     .unwrap()
             };
             assert!(!matches());
+            {
+                let collectors = service.decision_collectors.lock().unwrap();
+                let entry = collectors.get(&network).unwrap();
+                assert!(entry.pending);
+                assert!(!entry.observers_installed);
+            }
+            // The first request has already acknowledged the policy. Its
+            // listener fails independently while this group is occupied.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !matches!(
+                service.decision_collectors.lock().unwrap()[&network]
+                    .collector
+                    .as_ref()
+                    .unwrap()
+                    .status(),
+                CollectorStatus::Failed(_)
+            ) {
+                assert!(
+                    Instant::now() < deadline,
+                    "listener did not report occupied group"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
             blocker.stop();
-            assert_eq!(service.reconcile(&network).unwrap().revision, 1);
-            assert!(matches());
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !matches() {
+                assert!(Instant::now() < deadline, "pending capture did not recover");
+                service.retry_decision_collectors(service.decision_audit.as_ref().unwrap());
+                std::thread::sleep(Duration::from_millis(10));
+            }
             assert_eq!(table_handle(), baseline_table);
             NetworkWriter::acquire(&network)
                 .unwrap()
@@ -2089,6 +2281,71 @@ automatic_reconcile = true
             service.shutdown_decision_collectors();
             assert!(!matches());
             assert_eq!(table_handle(), baseline_table);
+        }
+
+        #[test]
+        #[ignore = "requires root, network namespaces and nftables"]
+        fn helper_repairs_unwanted_endpoint_defaults_on_a_cached_revision() {
+            for disabled in [false, true] {
+                let network = format!("gw-{}-{}", u8::from(disabled), std::process::id());
+                let mut config = network_config(&network);
+                config.subnets.push(vnet_core::SubnetSpec {
+                    name: "clients".into(),
+                    cidr: "10.90.1.0/24".parse().unwrap(),
+                });
+                if disabled {
+                    config.gateway = Some(vnet_core::GatewaySpec {
+                        enabled: false,
+                        node_identity: None,
+                        nat: false,
+                        uplink_interface: None,
+                        egress: Vec::new(),
+                        ingress: Vec::new(),
+                    });
+                }
+                let store = Store::in_memory().unwrap();
+                store.apply(&config).unwrap();
+                let endpoint = store
+                    .create_endpoint(&network, "clients", "client")
+                    .unwrap();
+                struct Cleanup<'a>(&'a str, &'a Endpoint);
+                impl Drop for Cleanup<'_> {
+                    fn drop(&mut self) {
+                        let _ =
+                            vnet_dataplane::remove_network(self.0, std::slice::from_ref(self.1));
+                    }
+                }
+                let _cleanup = Cleanup(&network, &endpoint);
+                let service = service_with_decision_audit(
+                    store,
+                    HelperDecisionAudit {
+                        store: DecisionStore::open_in_memory(Default::default()).unwrap(),
+                        group: 22,
+                    },
+                );
+                let revision = service.reconcile(&network).unwrap().revision;
+                let namespace = vnet_dataplane::endpoint_namespace(&endpoint);
+                let ip = |args: &[&str]| {
+                    let out = std::process::Command::new("ip")
+                        .args(["-n", &namespace])
+                        .args(args)
+                        .output()
+                        .unwrap();
+                    assert!(
+                        out.status.success(),
+                        "{}",
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    out.stdout
+                };
+                for family in ["-4", "-6"] {
+                    ip(&[family, "route", "replace", "default", "dev", "eth0"]);
+                    assert!(!ip(&[family, "route", "show", "default"]).is_empty());
+                    assert_eq!(service.reconcile(&network).unwrap().revision, revision);
+                    assert!(ip(&[family, "route", "show", "default"]).is_empty());
+                }
+                service.shutdown_decision_collectors();
+            }
         }
 
         #[test]

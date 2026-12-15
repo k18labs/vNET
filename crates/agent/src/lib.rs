@@ -10,12 +10,15 @@ use std::{collections::HashMap, fmt, future::Future, sync::Mutex, time::Duration
 use thiserror::Error;
 use vnet_controller::{DesiredState, Store, StoreError};
 use vnet_core::{Endpoint, NetworkConfig};
-use vnet_decision_audit::{CollectorConfig, DecisionStore};
+use vnet_decision_audit::{CollectorConfig, CollectorStatus, DecisionStore};
 
 pub trait DecisionCollectorHandle: Send {
+    fn status(&self) -> CollectorStatus;
     fn is_running(&self) -> bool;
+    fn is_ready_for(&self, generation: u64, fingerprint: &str) -> bool;
     fn update_context(&self, generation: u64, fingerprint: String) -> Result<(), String>;
-    fn stop(&mut self);
+    fn request_stop(&self);
+    fn stop_and_join(&mut self);
 }
 
 #[derive(Clone)]
@@ -204,8 +207,11 @@ impl Dataplane for vnet_dataplane::NetworkWriter<'_> {
     ) -> Result<Box<dyn DecisionCollectorHandle>, String> {
         #[cfg(target_os = "linux")]
         {
-            struct Handle(vnet_decision_audit::collector::DecisionCollector);
+            struct Handle(vnet_decision_audit::AsyncDecisionCollector);
             impl DecisionCollectorHandle for Handle {
+                fn status(&self) -> CollectorStatus {
+                    self.0.status()
+                }
                 fn is_running(&self) -> bool {
                     self.0.is_running()
                 }
@@ -218,13 +224,19 @@ impl Dataplane for vnet_dataplane::NetworkWriter<'_> {
                         .update_context(generation, fingerprint)
                         .map_err(|error| error.to_string())
                 }
-                fn stop(&mut self) {
-                    self.0.stop();
+                fn is_ready_for(&self, generation: u64, fingerprint: &str) -> bool {
+                    self.0.is_ready_for(generation, fingerprint)
+                }
+                fn request_stop(&self) {
+                    self.0.request_stop();
+                }
+                fn stop_and_join(&mut self) {
+                    self.0.stop_and_join();
                 }
             }
             let namespace = vnet_dataplane::router_namespace_name(&config.network_id);
             let collector =
-                vnet_decision_audit::collector::DecisionCollector::start_in_network_namespace(
+                vnet_decision_audit::AsyncDecisionCollector::start_in_network_namespace(
                     &namespace, store, config,
                 )
                 .map_err(|error| error.to_string())?;
@@ -571,6 +583,32 @@ impl<D: Dataplane> Agent<D> {
         let previously_installed = collectors
             .get(&state.name)
             .is_some_and(|entry| entry.identity == identity);
+        let identity_changed = collectors
+            .get(&state.name)
+            .is_some_and(|entry| entry.identity != identity);
+        if identity_changed {
+            let entry = collectors.get_mut(&state.name).expect("identity checked");
+            if let Some(collector) = entry.collector.as_ref() {
+                collector.request_stop();
+                if !matches!(
+                    collector.status(),
+                    CollectorStatus::Stopped | CollectorStatus::Failed(_)
+                ) {
+                    return Ok(());
+                }
+            }
+            collectors.remove(&state.name);
+        }
+        if collectors.get(&state.name).is_some_and(|entry| {
+            entry.collector.as_ref().is_some_and(|collector| {
+                matches!(
+                    collector.status(),
+                    CollectorStatus::Stopped | CollectorStatus::Failed(_)
+                )
+            })
+        }) {
+            collectors.remove(&state.name);
+        }
         let active =
             collectors
                 .entry(state.name.clone())
@@ -580,20 +618,20 @@ impl<D: Dataplane> Agent<D> {
                     fingerprint: fingerprint.clone(),
                     collector: None,
                 });
-        if (active.identity != identity
-            || active.collector.as_ref().is_some_and(|c| !c.is_running()))
-            && let Some(mut stale) = active.collector.take()
-        {
-            stale.stop();
-        }
         let context_changed = active.generation != generation || &active.fingerprint != fingerprint;
         active.identity = identity;
         active.generation = generation;
         active.fingerprint = fingerprint.clone();
         let result = (|| -> Result<(), String> {
             if let Some(collector) = &active.collector {
-                if context_changed {
-                    collector.update_context(generation, fingerprint.clone())?;
+                match collector.status() {
+                    CollectorStatus::Stopping => return Ok(()),
+                    CollectorStatus::Failed(_) | CollectorStatus::Stopped => return Ok(()),
+                    CollectorStatus::Starting | CollectorStatus::Running => {
+                        if context_changed {
+                            collector.update_context(generation, fingerprint.clone())?;
+                        }
+                    }
                 }
             } else {
                 let config = CollectorConfig {
@@ -604,14 +642,15 @@ impl<D: Dataplane> Agent<D> {
                     enforcement_fingerprint: fingerprint.clone(),
                     ..CollectorConfig::default()
                 };
-                let mut collector = writer.start_decision_collector(audit.store.clone(), config)?;
-                if !collector.is_running() {
-                    collector.stop();
-                    return Err(
-                        "NFLOG listener exited before policy capture could be enabled".into(),
-                    );
-                }
+                let collector = writer.start_decision_collector(audit.store.clone(), config)?;
                 active.collector = Some(collector);
+            }
+            if !active
+                .collector
+                .as_ref()
+                .is_some_and(|collector| collector.is_ready_for(generation, fingerprint))
+            {
+                return Ok(());
             }
             writer.update_decision_capture(
                 state,
@@ -627,8 +666,8 @@ impl<D: Dataplane> Agent<D> {
                 "vnet-agent: decision capture unavailable for {} revision {generation}: {error}",
                 state.name
             );
-            if let Some(mut collector) = active.collector.take() {
-                collector.stop();
+            if let Some(collector) = active.collector.as_ref() {
+                collector.request_stop();
             }
             if !previously_installed {
                 collectors.remove(&state.name);
@@ -646,9 +685,9 @@ impl<D: Dataplane> Agent<D> {
             .lock()
             .expect("decision collector map mutex poisoned")
             .remove(network)
-            && let Some(mut collector) = active.collector.take()
+            && let Some(collector) = active.collector.take()
         {
-            collector.stop();
+            collector.request_stop();
         }
     }
 
@@ -667,7 +706,14 @@ impl<D: Dataplane> Agent<D> {
                 })
             });
             result.map_err(|error| error.to_string())?;
-            self.stop_decision_collector(&network);
+            let collector = self
+                .decision_collectors
+                .lock()
+                .expect("decision collector map mutex poisoned")
+                .remove(&network);
+            if let Some(mut collector) = collector.and_then(|mut active| active.collector.take()) {
+                collector.stop_and_join();
+            }
         }
         Ok(())
     }
@@ -774,8 +820,24 @@ mod tests {
     }
 
     impl DecisionCollectorHandle for FakeCollector {
+        fn status(&self) -> CollectorStatus {
+            if self.is_running() {
+                CollectorStatus::Running
+            } else {
+                CollectorStatus::Stopped
+            }
+        }
         fn is_running(&self) -> bool {
             self.running.load(std::sync::atomic::Ordering::Acquire)
+        }
+        fn is_ready_for(&self, generation: u64, fingerprint: &str) -> bool {
+            self.is_running()
+                && self
+                    .contexts
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|(g, f)| *g == generation && f == fingerprint)
         }
         fn update_context(&self, generation: u64, fingerprint: String) -> Result<(), String> {
             if *self.context_failure.lock().unwrap() {
@@ -787,10 +849,13 @@ mod tests {
                 .push((generation, fingerprint));
             Ok(())
         }
-        fn stop(&mut self) {
+        fn request_stop(&self) {
             self.calls.lock().unwrap().push("stop-collector".into());
             self.running
                 .store(false, std::sync::atomic::Ordering::Release);
+        }
+        fn stop_and_join(&mut self) {
+            self.request_stop();
         }
     }
 
@@ -1241,7 +1306,10 @@ mod tests {
         agent.reconcile_once().unwrap();
         dp.calls.lock().unwrap().clear();
         agent.shutdown_decision_audit().unwrap();
-        assert_eq!(dp.calls.lock().unwrap().as_slice(), ["clear-observers"]);
+        assert_eq!(
+            dp.calls.lock().unwrap().as_slice(),
+            ["clear-observers", "stop-collector"]
+        );
         assert!(dp.installed_decision_capture.lock().unwrap().is_none());
     }
 

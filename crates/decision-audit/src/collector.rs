@@ -45,6 +45,8 @@ pub enum CollectorError {
     Initialize(String),
     #[error("NFLOG collector initialization timed out")]
     InitializeTimeout,
+    #[error("NFLOG collector is no longer accepting updates")]
+    Closed,
 }
 
 struct EventContext {
@@ -225,10 +227,18 @@ impl DecisionCollector {
         self.shutdown();
     }
 
-    /// Returns false if the socket reader has exited unexpectedly or shutdown
-    /// has begun. Operators can surface this through collector health.
+    /// Returns false if either worker exited unexpectedly or shutdown began.
     pub fn is_running(&self) -> bool {
-        self.running.load(Ordering::Acquire) && !self.stopping.load(Ordering::Acquire)
+        self.running.load(Ordering::Acquire)
+            && !self.stopping.load(Ordering::Acquire)
+            && self
+                .receiver_thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
+            && self
+                .writer_thread
+                .as_ref()
+                .is_some_and(|thread| !thread.is_finished())
     }
 
     /// Update attribution for a newly installed ruleset generation. Queued
@@ -238,18 +248,7 @@ impl DecisionCollector {
         applied_revision: u64,
         enforcement_fingerprint: String,
     ) -> Result<(), CollectorError> {
-        if applied_revision == 0 {
-            return Err(CollectorError::Config("applied revision must be positive"));
-        }
-        if enforcement_fingerprint.len() != 64
-            || !enforcement_fingerprint
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
-            return Err(CollectorError::Config(
-                "enforcement fingerprint must be lowercase SHA-256 hex",
-            ));
-        }
+        validate_context(applied_revision, &enforcement_fingerprint)?;
         let mut config = self
             .context
             .write()
@@ -277,7 +276,26 @@ impl Drop for DecisionCollector {
     }
 }
 
-fn validate_config(namespace: &str, config: &CollectorConfig) -> Result<(), CollectorError> {
+pub(crate) fn validate_context(revision: u64, fingerprint: &str) -> Result<(), CollectorError> {
+    if revision == 0 {
+        return Err(CollectorError::Config("applied revision must be positive"));
+    }
+    if fingerprint.len() != 64
+        || !fingerprint
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(CollectorError::Config(
+            "enforcement fingerprint must be lowercase SHA-256 hex",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_config(
+    namespace: &str,
+    config: &CollectorConfig,
+) -> Result<(), CollectorError> {
     if namespace.is_empty()
         || namespace.len() > 64
         || !namespace
@@ -289,19 +307,7 @@ fn validate_config(namespace: &str, config: &CollectorConfig) -> Result<(), Coll
     if config.group == 0 || config.group > MAX_NFLOG_GROUP {
         return Err(CollectorError::Config("NFLOG group must be in 1..=32"));
     }
-    if config.applied_revision == 0 {
-        return Err(CollectorError::Config("applied revision must be positive"));
-    }
-    if config.enforcement_fingerprint.len() != 64
-        || !config
-            .enforcement_fingerprint
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-    {
-        return Err(CollectorError::Config(
-            "enforcement fingerprint must be lowercase SHA-256 hex",
-        ));
-    }
+    validate_context(config.applied_revision, &config.enforcement_fingerprint)?;
     if config.host_id.is_empty()
         || config.network_id.is_empty()
         || config.host_id.len() > 256

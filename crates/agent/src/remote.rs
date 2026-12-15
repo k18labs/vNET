@@ -208,7 +208,7 @@ impl RemoteAgent {
             }
             Err(_) => ReportStatus::Degraded,
         };
-        state.last_grant = if status == ReportStatus::Applied {
+        state.last_grant = if Self::grant_remains_armed(&result) {
             Some(LastGrant {
                 start: started,
                 duration,
@@ -261,15 +261,20 @@ impl RemoteAgent {
         // The select has dropped any cancelled poll. Take the agent state lock
         // before the network lock, in the same order as poll_for.
         let mut state = self.state.lock().await;
-        if let Some(writer) = RemoteNetworkWriter::existing_for_close(
+        let cleanup = if let Some(writer) = RemoteNetworkWriter::existing_for_close(
             &self.config.network,
             &self.config.controller_id,
             &self.config.node,
         )? {
-            authority::close_and_shutdown_capture(&mut state.session, &writer)?;
+            authority::close_and_shutdown_capture(&mut state.session, &writer)
         } else {
             authority::stop_capture_only(&mut state.session);
-        }
+            Ok(())
+        };
+        // Collector teardown can wait for buffered audit writes. The network
+        // writer has been released before joining that optional worker.
+        authority::join_capture_shutdown(&mut state.session);
+        cleanup?;
         Ok(())
     }
 
@@ -303,6 +308,10 @@ impl RemoteAgent {
             ));
         }
         Ok(())
+    }
+
+    fn grant_remains_armed(result: &Result<ReportStatus, RemoteAgentError>) -> bool {
+        matches!(result, Ok(ReportStatus::Applied | ReportStatus::Degraded))
     }
 
     fn next_sequence(&self) -> Result<i64, RemoteAgentError> {
@@ -626,6 +635,20 @@ fn validate_config_fields(config: &RemoteAgentConfig) -> Result<(), RemoteAgentE
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degraded_success_retains_the_armed_grant_for_expiry_reporting() {
+        assert!(RemoteAgent::grant_remains_armed(&Ok(ReportStatus::Applied)));
+        assert!(RemoteAgent::grant_remains_armed(&Ok(
+            ReportStatus::Degraded
+        )));
+        assert!(!RemoteAgent::grant_remains_armed(&Ok(
+            ReportStatus::Expired
+        )));
+        assert!(!RemoteAgent::grant_remains_armed(&Err(
+            RemoteAgentError::Authority("policy failed".into())
+        )));
+    }
 
     #[tokio::test]
     #[ignore = "requires root, iproute2, and nftables with timed verdict-map support"]

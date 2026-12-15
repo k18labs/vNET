@@ -645,6 +645,23 @@ fn endpoint_routes_ready(
         && route.prefsrc.as_deref() == Some(source.as_str()))
 }
 
+fn endpoint_defaults_ready(
+    endpoints: &[Endpoint],
+    mut inspect: impl FnMut(&Endpoint, bool) -> Result<bool, DataplaneError>,
+) -> Result<bool, DataplaneError> {
+    for endpoint in endpoints
+        .iter()
+        .filter(|endpoint| endpoint.attachment == EndpointAttachment::Namespace)
+    {
+        for ipv4 in [true, false] {
+            if !inspect(endpoint, ipv4)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 // Compare rule positions within each chain, including rules with no comment.
 // A rule inserted ahead of the gateway drops changes which traffic can pass.
 fn rule_inventory_ready(script: &str, inventory: &serde_json::Value) -> bool {
@@ -694,18 +711,14 @@ pub(super) fn ready(
     {
         return Ok(false);
     }
-    for endpoint in endpoints {
-        if !endpoint_route_ready(
+    if !endpoint_defaults_ready(endpoints, |endpoint, ipv4| {
+        endpoint_route_ready(
             endpoint,
-            true,
-            plan.is_some_and(|plan| plan.endpoint_authorized_family(endpoint, true)),
-        )? || !endpoint_route_ready(
-            endpoint,
-            false,
-            plan.is_some_and(|plan| plan.endpoint_authorized_family(endpoint, false)),
-        )? {
-            return Ok(false);
-        }
+            ipv4,
+            plan.is_some_and(|plan| plan.endpoint_authorized_family(endpoint, ipv4)),
+        )
+    })? {
+        return Ok(false);
     }
     let Some(plan) = plan else {
         return Ok(true);
@@ -1221,6 +1234,32 @@ mod tests {
                 false,
                 br#"[{"dst":"default","gateway":"192.0.2.1","dev":"eth1"}]"#
             )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn disabled_gateway_route_health_checks_only_namespace_attachments() {
+        let (_, mut endpoints) = fixture();
+        endpoints[1].attachment = EndpointAttachment::Docker;
+        let inspected = std::cell::RefCell::new(Vec::new());
+        assert!(
+            endpoint_defaults_ready(&endpoints, |endpoint, ipv4| {
+                inspected.borrow_mut().push((endpoint.name.clone(), ipv4));
+                Ok(true)
+            })
+            .unwrap()
+        );
+        assert_eq!(
+            inspected.into_inner(),
+            [("client".into(), true), ("client".into(), false)]
+        );
+
+        endpoints[0].attachment = EndpointAttachment::VmTap;
+        assert!(
+            endpoint_defaults_ready(&endpoints, |_, _| {
+                panic!("non-namespace endpoints have no managed namespace defaults")
+            })
             .unwrap()
         );
     }

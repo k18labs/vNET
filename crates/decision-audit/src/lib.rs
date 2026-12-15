@@ -7,6 +7,10 @@
 pub mod collector;
 #[cfg(target_os = "linux")]
 pub use collector::DecisionCollector;
+#[cfg(target_os = "linux")]
+mod lifecycle;
+#[cfg(target_os = "linux")]
+pub use lifecycle::{AsyncDecisionCollector, CollectorStatus};
 pub mod nflog;
 
 use rusqlite::{Connection, params, types::Type};

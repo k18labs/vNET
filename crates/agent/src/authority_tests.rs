@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use vnet_decision_audit::CollectorStatus;
 use vnet_overlay::{OverlayConfig, OverlayContext};
 
 const PRIVATE_KEY: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
@@ -87,6 +88,8 @@ struct Router {
     tunnel_health: Cell<Option<bool>>,
     tunnel_configured_for: RefCell<Vec<Duration>>,
     overlay_inspections: RefCell<VecDeque<bool>>,
+    policy_health_calls: Cell<usize>,
+    policy_health_diverges_after: Cell<Option<usize>>,
     dns_state: RefCell<VecDeque<bool>>,
     endpoint_routes: RefCell<VecDeque<bool>>,
     policy_endpoint_ids: RefCell<Vec<String>>,
@@ -101,8 +104,24 @@ struct FakeDecisionCollector {
 }
 
 impl DecisionCollectorHandle for FakeDecisionCollector {
+    fn status(&self) -> CollectorStatus {
+        if self.is_running() {
+            CollectorStatus::Running
+        } else {
+            CollectorStatus::Stopped
+        }
+    }
     fn is_running(&self) -> bool {
         self.running.load(Ordering::Acquire)
+    }
+    fn is_ready_for(&self, generation: u64, fingerprint: &str) -> bool {
+        self.is_running()
+            && self
+                .contexts
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|(current, value)| *current == generation && value == fingerprint)
     }
     fn update_context(&self, generation: u64, fingerprint: String) -> Result<(), String> {
         self.contexts
@@ -111,7 +130,10 @@ impl DecisionCollectorHandle for FakeDecisionCollector {
             .push((generation, fingerprint));
         Ok(())
     }
-    fn stop(&mut self) {
+    fn request_stop(&self) {
+        self.running.store(false, Ordering::Release);
+    }
+    fn stop_and_join(&mut self) {
         self.running.store(false, Ordering::Release);
     }
 }
@@ -378,7 +400,20 @@ impl RouterWriter for Router {
             .unwrap_or(true))
     }
     fn policy_health(&self, _: &NetworkConfig) -> Result<String, RemoteAgentError> {
-        self.step("policy-health").map(|_| "f".repeat(64))
+        self.step("policy-health")?;
+        let call = self.policy_health_calls.get() + 1;
+        self.policy_health_calls.set(call);
+        Ok(
+            if self
+                .policy_health_diverges_after
+                .get()
+                .is_some_and(|threshold| call >= threshold)
+            {
+                "e".repeat(64)
+            } else {
+                "f".repeat(64)
+            },
+        )
     }
     fn owns_dns(&self) -> bool {
         self.owns_dns.get()
@@ -436,6 +471,52 @@ fn tunnel_loss_on_overlay_repair_path_reports_degraded_without_resetting_handsha
     );
     assert!(events.contains(&"tunnel-health"));
     assert!(router.tunnel_configured_for.borrow()[1] >= Duration::from_secs(181));
+}
+
+#[test]
+fn same_revision_retry_after_failed_new_revision_restarts_handshake_grace() {
+    let f = Fixture::new();
+    let router = Router::default();
+    let mut session = Session::default();
+    let old = f.response(5);
+    assert_eq!(
+        router.run(&f, &mut session, &old).unwrap(),
+        ReportStatus::Applied
+    );
+
+    let replacement = f.response(6);
+    router.unhealthy.set(Some("policy-health"));
+    assert!(router.run(&f, &mut session, &replacement).is_err());
+    router.unhealthy.set(None);
+    session.overlay_configured_at = Some(Instant::now() - Duration::from_secs(181));
+
+    assert_eq!(
+        router.run(&f, &mut session, &replacement).unwrap(),
+        ReportStatus::Applied
+    );
+    assert_eq!(session.applied_revision, Some(6));
+    let configured_for = router.tunnel_configured_for.borrow();
+    assert!(configured_for.last().unwrap() < &Duration::from_secs(10));
+}
+
+#[test]
+fn listener_failure_still_revalidates_enforcement_before_arming() {
+    let mut f = Fixture::new();
+    f.cfg.decision_audit = Some(DecisionAuditConfig {
+        store: vnet_decision_audit::DecisionStore::open_in_memory(Default::default()).unwrap(),
+        host_id: "host".into(),
+        group: 16,
+    });
+    let router = Router::default();
+    let mut session = Session::default();
+    let response = f.response(5);
+    router.unhealthy.set(Some("start-collector"));
+    router.policy_health_diverges_after.set(Some(2));
+
+    assert!(router.run(&f, &mut session, &response).is_err());
+    let events = router.events.take();
+    assert!(events.contains(&"close"));
+    assert!(!router.open.get());
 }
 
 #[test]
@@ -518,7 +599,7 @@ fn remote_capture_listener_and_exact_generation_precede_lease_arm() {
     let position = |event| events.iter().position(|seen| *seen == event).unwrap();
     assert!(position("close") < position("policy"));
     assert!(position("policy") < position("overlay"));
-    assert!(position("enforcement-fingerprint") < position("start-collector"));
+    assert!(position("policy-health") < position("start-collector"));
     assert!(position("start-collector") < position("capture-update"));
     assert!(position("capture-update") < position("arm"));
     assert_eq!(
