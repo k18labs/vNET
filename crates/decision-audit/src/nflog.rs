@@ -259,14 +259,12 @@ impl BoundedDecisionQueue {
 mod tests {
     use super::*;
 
-    // Keep this test helper compatible with the declared Rust 1.89 MSRV,
-    // before `usize::is_multiple_of` was stabilized.
     fn attr(kind: u16, payload: &[u8], out: &mut Vec<u8>) {
         let len = 4 + payload.len();
         out.extend_from_slice(&(len as u16).to_ne_bytes());
         out.extend_from_slice(&kind.to_ne_bytes());
         out.extend_from_slice(payload);
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
     }
