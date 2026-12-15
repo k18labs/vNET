@@ -132,6 +132,12 @@ cleanup() {
     for log in "$tmp"/guest-*.serial "$tmp"/guest-*.qemu.log "$tmp"/guest-*.ssh.log "$tmp"/relay.log "$tmp"/relay.stdout "$tmp"/vnetd.log "$tmp"/provision.log; do
       if [[ -f $log ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
     done
+    if [[ -n ${VNET_QEMU_DIAGNOSTICS_DIR:-} ]]; then
+      install -d -m 755 "$VNET_QEMU_DIAGNOSTICS_DIR"
+      for log in "$tmp"/guest-*.serial "$tmp"/guest-*.qemu.log "$tmp"/guest-*.ssh.log; do
+        [[ -f $log ]] && install -m 644 "$log" "$VNET_QEMU_DIAGNOSTICS_DIR/$(basename "$log")"
+      done
+    fi
     echo "Preserving failed QEMU peering fixture data at $tmp" >&2
   else
     rm -rf -- "$tmp"
