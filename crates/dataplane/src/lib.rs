@@ -4574,10 +4574,13 @@ exec "$@""#,
                 assert_eq!(capture::inventory(&router).unwrap(), original);
                 install(first);
                 assert!(matches(first));
+                let ready = writer
+                    .decision_capture_rules_ready(first.group, first.generation)
+                    .unwrap();
                 assert!(
-                    writer
-                        .decision_capture_rules_ready(first.group, first.generation)
-                        .unwrap()
+                    ready,
+                    "decision capture rules were not ready: {:#?}",
+                    capture::inventory(&router).unwrap()
                 );
                 verify();
                 let installed = capture::inventory(&router).unwrap();
