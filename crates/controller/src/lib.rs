@@ -7867,6 +7867,97 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
+    #[test]
+    fn operations_migrate_on_a_populated_database_without_operation_tables() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-controller-operations-migration-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        {
+            let store = Store::open(&path).unwrap();
+            store.apply(&config()).unwrap();
+            store
+                .0
+                .lock()
+                .unwrap()
+                .execute_batch("DROP TABLE operation_targets; DROP TABLE operations;")
+                .unwrap();
+        }
+        {
+            let migrated = Store::open_existing(&path).unwrap();
+            let (revision, existing) = migrated.get_network("production").unwrap();
+            assert_eq!(revision, 1);
+            migrated
+                .apply_if_revision(&existing, Some(revision))
+                .unwrap();
+            let (operations, _) = migrated.operations(Some("production"), None, 10).unwrap();
+            assert_eq!(operations.len(), 1);
+            assert_eq!(operations[0].revision, 2);
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
+
+    #[test]
+    fn a_new_revision_supersedes_only_unresolved_operation_targets() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let original_id = store.operations(Some("production"), None, 10).unwrap().0[0]
+            .id
+            .clone();
+        let changed = config();
+        store.apply_if_revision(&changed, Some(1)).unwrap();
+        let original = store.operation(&original_id).unwrap().unwrap();
+        assert_eq!(original.status, "superseded");
+        assert_eq!(original.targets[0].status, "superseded");
+
+        store
+            .record_reconciliation("production", 1, 1, Some(1), "applied", None)
+            .unwrap();
+        assert_eq!(
+            store.operation(&original_id).unwrap().unwrap().status,
+            "superseded"
+        );
+        let latest = store
+            .operations(Some("production"), None, 1)
+            .unwrap()
+            .0
+            .remove(0);
+        store
+            .record_reconciliation("production", 2, 2, Some(2), "applied", None)
+            .unwrap();
+        assert_eq!(
+            store.operation(&latest.id).unwrap().unwrap().status,
+            "succeeded"
+        );
+    }
+
+    #[test]
+    fn deleted_network_keeps_its_operation_queryable() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let removed = store.request_network_removal("production").unwrap();
+        let deletion_id = store
+            .operation_id_for_revision("production", removed.revision)
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            store.get_network("production"),
+            Err(StoreError::NotFound(_))
+        ));
+        let operation = store.operation(&deletion_id).unwrap().unwrap();
+        assert_eq!(operation.kind, "network.delete");
+        assert_eq!(operation.revision, removed.revision);
+        assert_eq!(operation.status, "pending");
+    }
+
     #[cfg(unix)]
     #[test]
     fn database_and_sidecar_files_are_owner_only() {

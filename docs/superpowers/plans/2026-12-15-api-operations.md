@@ -46,7 +46,9 @@
 - [x] Idempotency replay returns the original operation identity.
 - [x] Agent targets snapshot nodes/generations and bind publication revisions; grant-backed reports update matching targets.
 - [x] Local and remote target statuses yield pending, running, failed, partial success, and success; superseded outcomes are implemented.
-- [ ] Add explicit acceptance for supersession, operations queried after network deletion/name recreation, and network deletion cleanup completion.
+- [x] Verify unresolved targets become superseded on a newer revision without allowing stale reconciliation to rewrite them.
+- [x] Verify an operation remains queryable after the live network is removed; querying after name recreation and cleanup completion remains open.
 - [x] API list/get, bounded pagination, Rust SDK, OpenAPI and API docs are implemented.
-- [ ] Extend acceptance for migration from an older populated database, authorization isolation, retention, and multi-node supersession; verify full workspace CI and privileged integration on the resulting commit.
+- [x] Verify migration of a populated database that predates the operation tables.
+- [ ] Add authorization isolation, bounded-retention, deletion/recreation and cleanup-completion acceptance; verify full workspace CI and privileged integration on the resulting commit.
 - [ ] Push the validated implementation to the existing draft PR.
