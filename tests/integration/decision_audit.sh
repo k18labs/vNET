@@ -164,9 +164,8 @@ ip -n "$client_ns" address add 10.247.1.99/24 dev eth0
 for _ in $(seq 1 3); do
   ip netns exec "$client_ns" python3 - "$server_ip" <<'PY' >/dev/null 2>&1 || true
 import socket, sys
-s=socket.socket(); s.settimeout(.3); s.bind(("10.247.1.99",0))
-try: s.connect((sys.argv[1],18080))
-except OSError: pass
+s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.bind(("10.247.1.99",0))
+s.sendto(b"vnet anti-spoof probe",(sys.argv[1],18080))
 s.close()
 PY
   sleep 0.1
@@ -205,7 +204,9 @@ assert "10.247.1.99" not in json.dumps(events), "event stored the spoofed source
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events), "missing allowed-flow event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing terminal default-deny event"
-assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" and e["direction"].lower()=="ingress" for e in events), "missing IPv4 ingress anti-spoof event"
+if not any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" and e["direction"].lower()=="ingress" for e in events):
+    print("IPv4 decision events:", json.dumps(events, indent=2), file=sys.stderr)
+    raise AssertionError("missing IPv4 ingress anti-spoof event")
 health=json.loads(subprocess.check_output([vnet,"--db",db,"--decision-audit-db",audit,"decision-audit","status"],text=True))["collector"]
 assert health["received"] >= 4, f"collector did not persist all four kernel NFLOG decisions: {health}"
 PY
@@ -301,6 +302,17 @@ if [[ "$allowed6_flow" != true ]]; then
 fi
 
 ip -6 -n "$client6_ns" address add fd10:247:1::99/64 dev eth0
+for _ in $(seq 1 100); do
+  spoof_address6="$(ip -6 -n "$client6_ns" -o address show dev eth0 | grep -F 'fd10:247:1::99/64' || true)"
+  if [[ -n "$spoof_address6" && "$spoof_address6" != *tentative* && "$spoof_address6" != *dadfailed* ]]; then
+    break
+  fi
+  sleep 0.05
+done
+if [[ -z "$spoof_address6" || "$spoof_address6" == *tentative* || "$spoof_address6" == *dadfailed* ]]; then
+  echo "secondary IPv6 anti-spoof source did not become usable: ${spoof_address6:-missing}" >&2
+  exit 1
+fi
 for _ in $(seq 1 5); do
   ip netns exec "$client6_ns" python3 - "$server6_ip" >/dev/null 2>&1 <<'PY' || true
 import socket, sys
@@ -314,9 +326,8 @@ done
 for _ in $(seq 1 3); do
   ip netns exec "$client6_ns" python3 - "$server6_ip" <<'PY' >/dev/null 2>&1 || true
 import socket, sys
-s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM); s.settimeout(.3); s.bind(("fd10:247:1::99",0))
-try: s.connect((sys.argv[1],18083))
-except OSError: pass
+s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM); s.bind(("fd10:247:1::99",0))
+s.sendto(b"vnet anti-spoof probe",(sys.argv[1],18083))
 s.close()
 PY
   sleep 0.1
