@@ -3,7 +3,14 @@ use axum::{
     body::Body,
     http::{Request, StatusCode, header, request::Builder},
 };
-use std::{fs, path::PathBuf, process::Command};
+use std::{
+    fs,
+    path::PathBuf,
+    process::Command,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 use tower::ServiceExt;
 use vnet_api::{ApiToken, PublicationLock, router_with_publication_lock};
 use vnet_controller::Store;
@@ -99,6 +106,35 @@ async fn publication_locks_exclude_other_processes_only_for_the_same_path() {
         StatusCode::ACCEPTED
     );
     drop((first_router, store, identity));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn publication_lock_retry_waits_for_another_instance_to_release() {
+    let dir = directory("retry");
+    let path = dir.join("controller.lock");
+    let holder = PublicationLock::new(path.clone());
+    let contender = PublicationLock::new(path);
+    let (held_tx, held_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let holder_thread = thread::spawn(move || {
+        let guard = holder.acquire().unwrap();
+        held_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        drop(guard);
+    });
+    held_rx.recv().unwrap();
+
+    let release_thread = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(75));
+        release_tx.send(()).unwrap();
+    });
+    let started = Instant::now();
+    let guard = contender.acquire_with_retry().unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(50));
+    drop(guard);
+    release_thread.join().unwrap();
+    holder_thread.join().unwrap();
     fs::remove_dir_all(dir).unwrap();
 }
 

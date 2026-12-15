@@ -12,10 +12,16 @@ tmp="$(mktemp -d)"
 db="$tmp/vnet.db"
 audit_db="$tmp/decisions.db"
 network="audit$$"
+network6="${network}v6"
 agent_pid=""
 server_pid=""
+server6_pid=""
 
 cleanup() {
+  if [[ -n "$server6_pid" ]]; then
+    kill "$server6_pid" 2>/dev/null || true
+    wait "$server6_pid" 2>/dev/null || true
+  fi
   if [[ -n "$server_pid" ]]; then
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
@@ -24,6 +30,7 @@ cleanup() {
     kill "$agent_pid" 2>/dev/null || true
     wait "$agent_pid" 2>/dev/null || true
   fi
+  "$vnet_bin" --db "$db" network delete "$network6" >/dev/null 2>&1 || true
   "$vnet_bin" --db "$db" network delete "$network" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
@@ -101,7 +108,7 @@ PY
 fi
 
 server_ip="$(ip -j -n "$server_ns" address show dev eth0 | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print(next(a["local"] for a in d["addr_info"] if a["family"] == "inet" and not a["local"].startswith("169.254.")))')"
-ip netns exec "$server_ns" python3 -u -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",18080)); s.listen(); c,_=s.accept(); c.close(); s.close()' >/dev/null 2>&1 &
+ip netns exec "$server_ns" python3 -u -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",18080)); s.listen(); [s.accept()[0].close() for _ in range(6)]; s.close()' >/dev/null 2>&1 &
 server_pid=$!
 allowed_flow=false
 for _ in $(seq 1 100); do
@@ -127,22 +134,29 @@ if [[ "$allowed_flow" != true ]]; then
   exit 1
 fi
 
+for _ in $(seq 1 5); do
+  ip netns exec "$client_ns" python3 - "$server_ip" >/dev/null 2>&1 <<'PY' || true
+import socket, sys
+s=socket.create_connection((sys.argv[1],18080),timeout=.5)
+s.close()
+PY
+done
+
 # An allowed SYN and an explicit-deny SYN each generate a first-flow event.
-ip netns exec "$client_ns" python3 - "$server_ip" <<'PY' >/dev/null 2>&1 || true
+# Repeat denied first-flow probes with fresh source ports. NFLOG delivery is
+# asynchronous, so a single dropped probe must not make this acceptance flaky.
+for _ in $(seq 1 5); do
+  for port in 18081 18082; do
+    ip netns exec "$client_ns" python3 - "$server_ip" "$port" <<'PY' >/dev/null 2>&1 || true
 import socket, sys
 s=socket.socket(); s.settimeout(.3)
-try: s.connect((sys.argv[1],18081))
+try: s.connect((sys.argv[1],int(sys.argv[2])))
 except OSError: pass
 s.close()
 PY
-# The default-deny path is also observable on an otherwise unused port.
-ip netns exec "$client_ns" python3 - "$server_ip" <<'PY' >/dev/null 2>&1 || true
-import socket, sys
-s=socket.socket(); s.settimeout(.3)
-try: s.connect((sys.argv[1],18082))
-except OSError: pass
-s.close()
-PY
+    sleep 0.1
+  done
+done
 
 python3 - "$vnet_bin" "$db" "$audit_db" "$network" <<'PY'
 import json, subprocess, sys, time
@@ -175,11 +189,153 @@ health=json.loads(subprocess.check_output([vnet,"--db",db,"--decision-audit-db",
 assert health["received"] >= 3, f"collector did not persist all three kernel NFLOG decisions: {health}"
 PY
 
+# Exercise the same capture lifecycle on a separate IPv6-only network. vNET's
+# network model has one address family per network, so this creates a second
+# network while reusing the resident agent and independent decision store.
+routers_before6="$(ip netns list | awk '/^vnet-r-/ { print $1 }' | sort)"
+cat >"$tmp/network6.toml" <<EOF
+[network]
+name = "$network6"
+cidr = "fd10:247::/32"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "client"
+cidr = "fd10:247:1::/64"
+
+[[subnets]]
+name = "server"
+cidr = "fd10:247:2::/64"
+
+[[policies]]
+name = "allow-audit-probe"
+source = "client"
+destination = "server"
+protocol = "tcp"
+ports = [18083]
+action = "allow"
+
+[[policies]]
+name = "deny-audit-probe"
+source = "client"
+destination = "server"
+protocol = "tcp"
+ports = [18084]
+action = "deny"
+EOF
+
+"$vnet_bin" --db "$db" apply "$tmp/network6.toml" >/dev/null
+"$vnet_bin" --db "$db" endpoint create "$network6" client client6 >/dev/null
+"$vnet_bin" --db "$db" endpoint create "$network6" server server6 >/dev/null
+client6_ns="$("$vnet_bin" --db "$db" endpoint namespace "$network6" client6)"
+server6_ns="$("$vnet_bin" --db "$db" endpoint namespace "$network6" server6)"
+router6_ns="$(comm -13 <(printf '%s\n' "$routers_before6") \
+  <(ip netns list | awk '/^vnet-r-/ { print $1 }' | sort))"
+if [[ -z "$router6_ns" || "$router6_ns" == *$'\n'* ]]; then
+  echo "expected one new IPv6 router namespace, found: $router6_ns" >&2
+  exit 1
+fi
+for _ in $(seq 1 200); do
+  rules6="$(ip netns exec "$router6_ns" nft list chain inet vnet forward 2>/dev/null || true)"
+  if grep -Eq 'log .*group [0-9]+' <<<"$rules6"; then
+    break
+  fi
+  kill -0 "$agent_pid" 2>/dev/null || break
+  sleep 0.1
+done
+if ! grep -Eq 'log .*group [0-9]+' <<<"$rules6"; then
+  cat "$tmp/agent.log" >&2
+  printf '%s\n' "$rules6" >&2
+  echo "agent did not install IPv6 NFLOG policy rules" >&2
+  exit 1
+fi
+
+server6_ip="$(ip -6 -j -n "$server6_ns" address show dev eth0 | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print(next(a["local"] for a in d["addr_info"] if a["family"] == "inet6" and not a["local"].startswith("fe80:")))')"
+ip netns exec "$server6_ns" python3 -u -c 'import socket; s=socket.socket(socket.AF_INET6); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1); s.bind(("::",18083)); s.listen(); [s.accept()[0].close() for _ in range(6)]; s.close()' >/dev/null 2>&1 &
+server6_pid=$!
+allowed6_flow=false
+for _ in $(seq 1 100); do
+  if ip netns exec "$client6_ns" python3 - "$server6_ip" <<'PY' >/dev/null 2>&1
+import socket, sys
+s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM)
+s.settimeout(.5)
+s.connect((sys.argv[1],18083))
+s.close()
+PY
+  then
+    allowed6_flow=true
+    break
+  fi
+  sleep 0.05
+done
+if [[ "$allowed6_flow" != true ]]; then
+  echo "allowed IPv6 flow did not reach the endpoint listener (server=$server6_ip client_ns=$client6_ns server_ns=$server6_ns router_ns=$router6_ns)" >&2
+  ip -6 -n "$client6_ns" address show >&2 || true
+  ip -6 -n "$client6_ns" route show >&2 || true
+  ip -6 -n "$server6_ns" address show >&2 || true
+  ip netns exec "$router6_ns" nft list chain inet vnet forward >&2 || true
+  cat "$tmp/agent.log" >&2
+  exit 1
+fi
+
+for _ in $(seq 1 5); do
+  ip netns exec "$client6_ns" python3 - "$server6_ip" >/dev/null 2>&1 <<'PY' || true
+import socket, sys
+s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM)
+s.settimeout(.5)
+s.connect((sys.argv[1],18083))
+s.close()
+PY
+done
+
+for _ in $(seq 1 5); do
+  for port in 18084 18085; do
+    ip netns exec "$client6_ns" python3 - "$server6_ip" "$port" <<'PY' >/dev/null 2>&1 || true
+import socket, sys
+s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM)
+s.settimeout(.3)
+try: s.connect((sys.argv[1],int(sys.argv[2])))
+except OSError: pass
+s.close()
+PY
+    sleep 0.1
+  done
+done
+
+python3 - "$vnet_bin" "$db" "$audit_db" "$network6" <<'PY'
+import json, sqlite3, subprocess, sys, time
+vnet, db, audit, network = sys.argv[1:]
+with sqlite3.connect(db) as conn:
+    generation = conn.execute("SELECT revision FROM networks WHERE name=?", (network,)).fetchone()[0]
+deadline=time.monotonic()+10
+events=[]
+while time.monotonic()<deadline:
+    raw=subprocess.check_output([vnet,"--db",db,"--decision-audit-db",audit,"decision-audit","events","--limit","100"],text=True)
+    events=[event for event in json.loads(raw)["events"] if event["network_id"] == network]
+    if any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events):
+        break
+    time.sleep(.1)
+assert events, "kernel NFLOG produced no IPv6 SQLite decision events"
+for event in events:
+    assert event["applied_revision"] == generation
+    assert len(event["enforcement_fingerprint"]) == 64
+assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events), "missing IPv6 allowed-flow event"
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing IPv6 explicit-deny event"
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing IPv6 terminal default-deny event"
+PY
+
 kill "$agent_pid"
 wait "$agent_pid" 2>/dev/null || true
 agent_pid=""
 if ip netns exec "$router_ns" nft list chain inet vnet forward | grep -Eq 'log .*group [0-9]+'; then
   echo "orderly agent shutdown left decision capture rules installed" >&2
+  exit 1
+fi
+if ip netns exec "$router6_ns" nft list chain inet vnet forward | grep -Eq 'log .*group [0-9]+'; then
+  echo "orderly agent shutdown left IPv6 decision capture rules installed" >&2
   exit 1
 fi
 echo "privileged decision-audit integration passed (kernel NFLOG, SQLite, applied generation, allow/deny, orderly cleanup)"

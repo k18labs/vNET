@@ -590,7 +590,7 @@ impl AuthorityPublisher {
     ) -> Result<T> {
         let _guard = self
             .lock
-            .acquire()
+            .acquire_with_retry()
             .context("failed to acquire controller publication lock")?;
         let networks = Self::peered_networks(store, &[network.to_owned()])?;
         let mut generations = std::collections::BTreeMap::new();
@@ -627,7 +627,7 @@ impl AuthorityPublisher {
     ) -> Result<T> {
         let _guard = self
             .lock
-            .acquire()
+            .acquire_with_retry()
             .context("failed to acquire controller publication lock")?;
         let networks = Self::peered_networks(store, networks)?;
         let mut generations = std::collections::BTreeMap::new();
@@ -664,7 +664,7 @@ impl AuthorityPublisher {
     ) -> Result<T> {
         let _guard = self
             .lock
-            .acquire()
+            .acquire_with_retry()
             .context("failed to acquire controller publication lock")?;
         let networks = Self::peered_networks(store, &[network.to_owned()])?;
         let result = operation();
@@ -690,7 +690,7 @@ impl AuthorityPublisher {
     ) -> Result<T> {
         let _guard = self
             .lock
-            .acquire()
+            .acquire_with_retry()
             .context("failed to acquire controller publication lock")?;
         let networks = Self::peered_networks(store, &network_lookup()?)?;
         let mut generations = std::collections::BTreeMap::new();
@@ -1164,7 +1164,7 @@ fn reconcile_local_direct(
 ) -> Result<()> {
     // Preserve the global lock order used by helper and writer clients.
     let writer = vnet_dataplane::NetworkWriter::acquire(network)?;
-    let _publication = publisher.lock.acquire()?;
+    let _publication = publisher.lock.acquire_with_retry()?;
     let state = store.desired_state(network)?.ok_or_else(|| {
         anyhow::anyhow!("network `{network}` disappeared before direct reconcile")
     })?;

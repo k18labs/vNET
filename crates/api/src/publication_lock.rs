@@ -3,7 +3,13 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
+    thread,
+    time::{Duration, Instant},
 };
+
+const PUBLICATION_LOCK_RETRY_WINDOW: Duration = Duration::from_secs(5);
+const PUBLICATION_LOCK_RETRY_INITIAL: Duration = Duration::from_millis(5);
+const PUBLICATION_LOCK_RETRY_MAX: Duration = Duration::from_millis(100);
 
 /// Serializes the source-store changes and snapshot publication of one controller.
 #[derive(Clone, Default)]
@@ -74,6 +80,32 @@ impl PublicationLock {
             _file: file,
             _local: local,
         })
+    }
+
+    /// Retry short-lived cross-process contention for synchronous CLI callers.
+    /// API request handlers should use `acquire` so they can return promptly.
+    pub fn acquire_with_retry(&self) -> io::Result<PublicationGuard<'_>> {
+        let deadline = Instant::now() + PUBLICATION_LOCK_RETRY_WINDOW;
+        let mut delay = PUBLICATION_LOCK_RETRY_INITIAL;
+        loop {
+            match self.acquire() {
+                Ok(guard) => return Ok(guard),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(error);
+                    }
+                    thread::sleep(delay.min(remaining));
+                    delay = delay.saturating_mul(2).min(PUBLICATION_LOCK_RETRY_MAX);
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
 }
 
