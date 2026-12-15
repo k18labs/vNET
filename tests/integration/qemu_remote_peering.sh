@@ -129,12 +129,12 @@ cleanup() {
     result=1
   fi
   if (( result != 0 )); then
-    for log in "$tmp"/guest-*.serial "$tmp"/guest-*.qemu.log "$tmp"/guest-*.ssh.log "$tmp"/relay.log "$tmp"/relay.stdout "$tmp"/vnetd.log "$tmp"/provision.log; do
+    for log in "$tmp"/guest-*.serial "$tmp"/guest-*.qemu.log "$tmp"/guest-*.ssh.log "$tmp"/guest-*.suspend-diagnostic.log "$tmp"/relay.log "$tmp"/relay.stdout "$tmp"/vnetd.log "$tmp"/provision.log; do
       if [[ -f $log ]]; then echo "--- $log ---" >&2; tail -n 100 "$log" >&2; fi
     done
     if [[ -n ${VNET_QEMU_DIAGNOSTICS_DIR:-} ]]; then
       install -d -m 755 "$VNET_QEMU_DIAGNOSTICS_DIR"
-      for log in "$tmp"/guest-*.serial "$tmp"/guest-*.qemu.log "$tmp"/guest-*.ssh.log; do
+      for log in "$tmp"/guest-*.serial "$tmp"/guest-*.qemu.log "$tmp"/guest-*.ssh.log "$tmp"/guest-*.suspend-diagnostic.log; do
         [[ -f $log ]] && install -m 644 "$log" "$VNET_QEMU_DIAGNOSTICS_DIR/$(basename "$log")"
       done
     fi
@@ -1117,6 +1117,14 @@ $wake_complete || {
     fi
     sleep .5
   done
+  ssh_guest_diagnostic "$ssh_port_a" 'set +e
+    echo "--- guest clock and uptime ---"; date -Is; cat /proc/uptime
+    echo "--- init process ---"; ps -p 1 -o pid,stat,comm,args; grep -E "^(State|Threads):" /proc/1/status
+    echo "--- system bus sockets ---"; ls -l /run/dbus/system_bus_socket /run/systemd/private
+    echo "--- kernel log ---"; dmesg --ctime | tail -n 100
+    echo "--- system journal ---"; journalctl --no-pager -b -n 100 -u vnet-suspend-guard.service -u systemd-suspend.service -u vnet-agent.service
+    echo "--- syslog tail ---"; tail -n 100 /var/log/syslog 2>/dev/null' \
+    >"$tmp/guest-a.suspend-diagnostic.log" 2>&1 || true
   if [[ -n ${VNET_QEMU_DIAGNOSTICS_DIR:-} ]]; then
     install -d -m 755 "$VNET_QEMU_DIAGNOSTICS_DIR"
     install -m 644 "$tmp/guest-a.suspend.qmp.json" "$VNET_QEMU_DIAGNOSTICS_DIR/guest-a-suspend-qmp.json"
