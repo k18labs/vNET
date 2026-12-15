@@ -2747,6 +2747,58 @@
           }
         }
       }
+    },
+    "/v1/agent/decision-events": {
+      "post": {
+        "operationId": "exportAgentDecisionEvents",
+        "summary": "Export bounded privacy-limited policy decisions",
+        "description": "Available only on the mutual-TLS agent listener. The certificate scopes the node and network; retries with the same source event IDs are idempotent. Export is opt-in and disabled by default.",
+        "tags": [
+          "Remote agent"
+        ],
+        "security": [
+          {
+            "agentMtls": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Decision batch accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentStatusResponse"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AgentStorageExhausted"
+          },
+          "default": {
+            "description": "Certificate-scoped agent error; the response does not include the administrator request-ID header.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionEventExportRequest"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -3737,6 +3789,145 @@
               "degraded",
               "expired",
               "withdrawn"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "DecisionEventExportRequest": {
+        "type": "object",
+        "required": [
+          "network",
+          "events"
+        ],
+        "properties": {
+          "network": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "events": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/ExportedDecisionEventRequest"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExportedDecisionEventRequest": {
+        "type": "object",
+        "required": [
+          "sourceEventId",
+          "event"
+        ],
+        "properties": {
+          "sourceEventId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "event": {
+            "$ref": "#/components/schemas/PolicyDecisionEvent"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PolicyDecisionEvent": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "timestamp_micros",
+          "host_id",
+          "network_id",
+          "endpoint_id",
+          "direction",
+          "protocol",
+          "verdict",
+          "reason",
+          "policy_id",
+          "applied_revision",
+          "enforcement_fingerprint",
+          "attribution"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "timestamp_micros": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "host_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "network_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "endpoint_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "direction": {
+            "enum": [
+              "Ingress",
+              "Egress",
+              "Forward"
+            ]
+          },
+          "protocol": {
+            "enum": [
+              "Tcp",
+              "Udp",
+              "Icmp",
+              "Icmpv6",
+              "Other"
+            ]
+          },
+          "verdict": {
+            "enum": [
+              "Allow",
+              "Deny"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "Policy",
+              "DefaultDeny",
+              "AntiSpoof",
+              "ReplyDenied"
+            ]
+          },
+          "policy_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "applied_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "enforcement_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "attribution": {
+            "enum": [
+              "Known",
+              "Unknown"
             ]
           }
         },
