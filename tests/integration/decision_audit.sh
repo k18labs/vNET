@@ -118,6 +118,7 @@ PY
 fi
 
 server_ip="$(ip -j -n "$server_ns" address show dev eth0 | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print(next(a["local"] for a in d["addr_info"] if a["family"] == "inet" and not a["local"].startswith("169.254.")))')"
+client_ip="$(ip -j -n "$client_ns" address show dev eth0 | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print(next(a["local"] for a in d["addr_info"] if a["family"] == "inet" and a["local"].startswith("10.247.1.")))')"
 ip netns exec "$server_ns" python3 -u -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",18080)); s.listen(); [s.accept()[0].close() for _ in range(6)]; s.close()' >/dev/null 2>&1 &
 server_pid=$!
 allowed_flow=false
@@ -183,12 +184,17 @@ done
 
 # Keep an allowed TCP flow established while an explicit deny is applied.
 # The response packet must still be dropped and sampled as reply_denied.
+kill "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
+server_pid=""
 reply_ready="$tmp/reply-ready"
+reply_listening="$tmp/reply-listening"
 reply_send="$tmp/reply-send"
-ip netns exec "$server_ns" python3 -u - "$reply_ready" "$reply_send" <<'PY' >/dev/null 2>&1 &
+ip netns exec "$server_ns" python3 -u - "$reply_listening" "$reply_ready" "$reply_send" <<'PY' >/dev/null 2>&1 &
 import pathlib, socket, sys, time
-ready, send = map(pathlib.Path, sys.argv[1:])
+listening, ready, send = map(pathlib.Path, sys.argv[1:])
 s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",18080)); s.listen(1)
+listening.write_text("ready")
 c,_=s.accept(); c.sendall(b"open")
 ready.write_text("ready")
 deadline=time.monotonic()+10
@@ -199,10 +205,19 @@ if send.exists():
 c.close(); s.close()
 PY
 reply_server_pid=$!
-ip netns exec "$client_ns" python3 -u - "$server_ip" "$tmp/reply-client-ready" "$reply_send" <<'PY' >/dev/null 2>&1 &
+for _ in $(seq 1 100); do
+  [[ -f "$reply_listening" ]] && break
+  sleep 0.05
+done
+if [[ ! -f "$reply_listening" ]]; then
+  echo "reply-deny server did not start listening" >&2
+  exit 1
+fi
+ip netns exec "$client_ns" python3 -u - "$server_ip" "$client_ip" "$tmp/reply-client-ready" "$reply_send" <<'PY' >/dev/null 2>&1 &
 import pathlib, socket, sys, time
-server, ready, send = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
-s=socket.create_connection((server,18080),timeout=2); s.settimeout(2)
+server, client_ip = sys.argv[1], sys.argv[2]
+ready, send = pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
+s=socket.socket(); s.settimeout(2); s.bind((client_ip,0)); s.connect((server,18080))
 assert s.recv(4)==b"open"
 ready.write_text("ready")
 deadline=time.monotonic()+8
