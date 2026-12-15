@@ -697,6 +697,21 @@ dump_qemu_network_diagnostics() {
     ssh_guest "$port" 'set +e
       echo "[agent service]"; systemctl status vnet-agent.service --no-pager
       echo "[agent journal]"; journalctl -u vnet-agent.service --no-pager -n 100
+      agent_pid=$(systemctl show -p MainPID --value vnet-agent.service)
+      if [[ $agent_pid =~ ^[1-9][0-9]*$ ]] && [[ -d /proc/$agent_pid ]]; then
+        echo "[agent process tree]"; ps -o pid,ppid,stat,wchan:32,etime,args --forest -p "$agent_pid"
+        for child_pid in $(pgrep -P "$agent_pid"); do
+          ps -o pid,ppid,stat,wchan:32,etime,args --forest -p "$child_pid"
+        done
+        echo "[agent wait channel]"; cat "/proc/$agent_pid/wchan"; echo
+        echo "[agent kernel stack]"; cat "/proc/$agent_pid/stack"
+        for task in /proc/$agent_pid/task/*; do
+          [[ -d $task ]] || continue
+          echo "[agent task ${task##*/}]"; cat "$task/wchan"; echo
+        done
+      else
+        echo "[agent process] unavailable (MainPID=$agent_pid)"
+      fi
       router=$(ip netns list | awk '\''$1 ~ /^vnet-r-/ {print $1; exit}'\'')
       if [[ -n "$router" ]]; then
         echo "[router namespace] $router"
