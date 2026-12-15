@@ -301,12 +301,27 @@ pub(super) fn exercise(left: &OverlayConfig, other_ns: &str, assert_traffic: imp
         assert_eq!(saved.get("object").is_some(), stage == "after-receipt");
         if stage == "before-create" {
             // Retain a foreign link occupying the name even when no WG exists.
-            ip(&["link", "add", "dev", "wg-left", "type", "dummy"]);
+            ip(&[
+                "link",
+                "add",
+                "dev",
+                "wg-left",
+                "address",
+                "02:00:00:00:00:01",
+                "type",
+                "dummy",
+            ]);
             let snapshot = ip(&["-j", "-d", "link", "show", "dev", "wg-left"]);
+            let object = fs::metadata("/sys/class/net/wg-left").unwrap().ino();
             assert!(reconcile(&mut backend, left).is_err());
             assert_eq!(
                 snapshot,
                 ip(&["-j", "-d", "link", "show", "dev", "wg-left"])
+            );
+            assert_eq!(
+                object,
+                fs::metadata("/sys/class/net/wg-left").unwrap().ino(),
+                "failed reconciliation replaced the foreign interface"
             );
             assert_eq!(record(), saved);
             ip(&["link", "del", "wg-left"]);
