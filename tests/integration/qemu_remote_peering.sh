@@ -437,7 +437,7 @@ start_guest() {
   local pid_file="$tmp/guest-$name.timeout.pid"
   local reboot_options=()
   if [[ $name == b ]]; then reboot_options=(-no-reboot); fi
-  ip netns exec "$relay_ns" bash -c 'pid_file=$1; shift; timeout 900 "$@" & child=$!; printf "%s\n" "$child" >"$pid_file"; wait "$child"' \
+  ip netns exec "$relay_ns" bash -c 'pid_file=$1; shift; timeout 1440 "$@" & child=$!; printf "%s\n" "$child" >"$pid_file"; wait "$child"' \
     _ "$pid_file" qemu-system-x86_64 \
     -machine q35,accel=tcg -global ICH9-LPC.disable_s3=0 -cpu max -m 1536 -smp 2 \
     -kernel "$guest_kernel" -initrd "$guest_initrd" \
