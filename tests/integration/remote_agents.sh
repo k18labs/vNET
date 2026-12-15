@@ -287,6 +287,13 @@ wait_decision() {
     nsrun "$worker_b" ip netns exec "$router" nft -a list table inet vnet >&2 || true
     echo "--- node-b router Netlink sockets ---" >&2
     nsrun "$worker_b" ip netns exec "$router" cat /proc/net/netlink >&2 || true
+    echo "--- node-b NFLOG groups ---" >&2
+    nsrun "$worker_b" ip netns exec "$router" cat /proc/net/netfilter/nfnetlink_log >&2 || true
+    echo "node-b agent PID: $agent_b" >&2
+    if [[ -r "/proc/$agent_b/cmdline" ]]; then
+      tr '\0' ' ' <"/proc/$agent_b/cmdline" >&2 || true
+      echo >&2
+    fi
   fi
   return 1
 }
