@@ -45,11 +45,13 @@ async fn client_manages_bilateral_peering_with_idempotent_writes() {
     assert!(first.approved_by_network);
     assert!(!first.approved_by_peer);
 
-    let second = client
-        .approve_network_peering("green", "blue")
+    let (second, metadata) = client
+        .approve_network_peering_with_operation("green", "blue")
         .await
         .unwrap();
     assert!(second.active);
+    assert_eq!(metadata.revision, Some(3));
+    assert_eq!(metadata.peer_revision, Some(3));
     let blue = client.network_peerings("blue").await.unwrap();
     let green = client.network_peerings("green").await.unwrap();
     assert_eq!(blue.items.len(), 1);
