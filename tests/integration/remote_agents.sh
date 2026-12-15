@@ -220,7 +220,7 @@ start_agent() {
   local node="$1" worker="$2" key="$3" tunnel="$4" port="$5" pidvar="$6"
   local args=(--interval-ms 1500 --remote-controller-url https://198.18.77.254:18787 --remote-controller-id emulated --remote-node "node-$node" --remote-network "$net" --remote-ca-certificate "$tmp/ca.crt" --remote-client-certificate "$tmp/node-$node.crt" --remote-client-private-key "$tmp/node-$node.key" --remote-wireguard-private-key "$key" --remote-tunnel-address "$tunnel/32" --remote-listen-port "$port" --remote-accepted-state "$tmp/$node.accepted" --remote-max-lease-seconds 12)
   if [[ "$node" == b ]]; then
-    args+=(--decision-audit-db "$tmp/decision-b.db" --decision-audit-group 17)
+    args+=(--decision-audit-db "$tmp/decision-b.db" --decision-audit-group 17 --decision-audit-export)
   fi
   # Keep the agent in the root network namespace as required by WireGuard,
   # while giving each emulated host its own mount view of router state.
@@ -297,6 +297,36 @@ wait_decision() {
   fi
   return 1
 }
+wait_exported_decision() {
+  local verdict="$1" revision="$2"
+  for _ in $(seq 1 100); do
+    if python3 - "$tmp/control.db" "$net" "$verdict" "$revision" <<'PY' 2>/dev/null
+import json, sqlite3, sys
+db, network, verdict, revision = sys.argv[1:]
+rows = sqlite3.connect(db).execute(
+    "SELECT node,network,event_json FROM exported_decision_events ORDER BY id"
+).fetchall()
+for node, scope, raw in rows:
+    event = json.loads(raw)
+    if (node == "node-b" and scope == network and event.get("verdict", "").lower() == verdict
+        and event.get("reason", "").lower() in ("policy", "defaultdeny")
+        and event.get("direction", "").lower() == "forward"
+        and event.get("applied_revision") == int(revision)):
+        assert event.get("endpoint_id") is None
+        assert not any(key in event for key in ("source_ip", "destination_ip", "source_port", "destination_port", "packet"))
+        sys.exit(0)
+sys.exit(1)
+PY
+    then return; fi
+    sleep .1
+  done
+  echo "controller did not receive privacy-limited $verdict event for revision $revision" >&2
+  python3 - "$tmp/control.db" <<'PY' >&2 || true
+import sqlite3,sys
+print(*sqlite3.connect(sys.argv[1]).execute("SELECT node,network,event_json FROM exported_decision_events ORDER BY id"), sep="\n")
+PY
+  return 1
+}
 wait_capture() {
   local revision="$1" router rules groups
   router="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
@@ -336,6 +366,7 @@ nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_a
 for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1 && break; sleep .1; done
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
 wait_decision allow "$initial_b_revision"
+wait_exported_decision allow "$initial_b_revision"
 
 # Same-revision route drift must be repaired before the lease gate is renewed.
 router_b="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
@@ -575,6 +606,7 @@ for round in 1 2 3; do
       if [[ "$round" == 1 ]]; then
         revision_b="${expected_revisions##* }"
         wait_decision deny "$revision_b"
+        wait_exported_decision deny "$revision_b"
       fi
       if [[ "$round" == 2 ]]; then
         nsrun "$worker_b" ip netns exec "$router_b" nft create table inet vnet_test_restart_window

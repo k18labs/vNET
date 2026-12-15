@@ -383,7 +383,11 @@ fn expected_rules(
             }
             continue;
         }
-        let anchor = enforcement.get(index).ok_or_else(invalid)?;
+        let anchor = enforcement.get(index).ok_or_else(|| {
+            DataplaneError::Authority(format!(
+                "decision observer script has extra enforcement rule at index {index}"
+            ))
+        })?;
         let comment = line
             .rsplit_once(" comment ")
             .map(|(_, text)| serde_json::from_str::<String>(text))
@@ -393,12 +397,20 @@ fn expected_rules(
             || anchor["table"] != "vnet"
             || comment.as_deref() != anchor["comment"].as_str()
         {
-            return Err(invalid());
+            return Err(DataplaneError::Authority(format!(
+                "decision observer rule mismatch at index {index}"
+            )));
         }
         if let Some(prefix) = pending.take() {
-            let (decision, mut expr) = anchor_selector(chain, anchor).ok_or_else(invalid)?;
+            let (decision, mut expr) = anchor_selector(chain, anchor).ok_or_else(|| {
+                DataplaneError::Authority(format!(
+                    "cannot classify installed decision rule at index {index}"
+                ))
+            })?;
             if !prefix.ends_with(decision) {
-                return Err(invalid());
+                return Err(DataplaneError::Authority(format!(
+                    "decision observer tag mismatch at index {index}"
+                )));
             }
             if decision == "reply_denied" {
                 expr.push(json!({"limit":{"rate":10,"burst":50,"per":"second"}}));
