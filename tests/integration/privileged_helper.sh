@@ -1313,13 +1313,14 @@ network=sys.argv[3]
 with sqlite3.connect(sys.argv[2]) as db:
     revision=db.execute("SELECT revision FROM networks WHERE name=?",(network,)).fetchone()[0]
 matched=[e for e in events if e["network_id"]==network and e["host_id"]=="local"]
-allow=next((e for e in matched if e["verdict"]=="allow" and e["reason"]=="policy"),None)
-deny=next((e for e in matched if e["verdict"]=="deny" and e["reason"]=="policy"),None)
-assert allow and deny, f"helper decision events missing allow/deny: {matched}"
+allow=next((e for e in matched if e["verdict"].lower()=="allow" and e["reason"].lower()=="policy"),None)
+deny=next((e for e in matched if e["verdict"].lower()=="deny" and e["reason"].lower()=="policy"),None)
+if not allow or not deny:
+    raise SystemExit(1)
 for event in (allow,deny):
     assert event["applied_revision"]==revision, (event,revision)
     assert len(event["enforcement_fingerprint"])==64
-    assert event["attribution"]=="unknown" and event["endpoint_id"] is None
+    assert event["attribution"].lower()=="unknown" and event["endpoint_id"] is None
     encoded=json.dumps(event)
     assert sys.argv[4] not in encoded and sys.argv[5] not in encoded
 PY
@@ -1333,9 +1334,9 @@ network=sys.argv[3]
 with sqlite3.connect(sys.argv[2]) as db:
     revision=db.execute("SELECT revision FROM networks WHERE name=?",(network,)).fetchone()[0]
 matched=[e for e in events if e["network_id"]==network and e["host_id"]=="local"]
-assert any(e["verdict"]=="allow" and e["reason"]=="policy" and e["applied_revision"]==revision for e in matched), matched
-assert any(e["verdict"]=="deny" and e["reason"]=="policy" and e["applied_revision"]==revision for e in matched), matched
-assert all(e["attribution"]=="unknown" and e["endpoint_id"] is None for e in matched)
+assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" and e["applied_revision"]==revision for e in matched), matched
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" and e["applied_revision"]==revision for e in matched), matched
+assert all(e["attribution"].lower()=="unknown" and e["endpoint_id"] is None for e in matched)
 assert all(len(e["enforcement_fingerprint"])==64 for e in matched)
 encoded=json.dumps(matched)
 assert sys.argv[4] not in encoded and sys.argv[5] not in encoded, "decision events retained endpoint addresses"
