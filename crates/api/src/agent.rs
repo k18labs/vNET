@@ -20,10 +20,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use vnet_controller::{AgentStatusReport, MAX_AUTHORITY_LEASE_SECONDS, Store, StoreError};
+use vnet_controller::{ExportedDecisionEvent, MAX_EXPORTED_DECISION_EVENTS};
+use vnet_decision_audit::PolicyDecisionEvent;
 use vnet_identity::{AgentCredential, IdentityError, IdentityStore};
 
-const MAX_AGENT_REQUEST_BYTES: usize = 8 * 1024;
+const MAX_DECISION_EXPORT_BYTES: usize = 64 * 1024;
 const REQUEST_LIMIT_PER_MINUTE: u32 = 120;
+const DECISION_EXPORT_REQUEST_LIMIT_PER_MINUTE: u32 = 30;
 const RATE_LIMIT_MAX_BUCKETS: usize = 4096;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
 
@@ -113,12 +116,27 @@ pub struct AgentStatusResponse {
     pub accepted: bool,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DecisionEventExportRequest {
+    pub network: String,
+    pub events: Vec<ExportedDecisionEventRequest>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportedDecisionEventRequest {
+    pub source_event_id: u64,
+    pub event: PolicyDecisionEvent,
+}
+
 #[derive(Clone)]
 struct AgentState {
     store: Store,
     identity: IdentityStore,
     config: AgentApiConfig,
     limiter: AgentRateLimiter,
+    decision_export_limiter: AgentRateLimiter,
 }
 
 #[derive(Clone)]
@@ -140,7 +158,7 @@ impl AgentRateLimiter {
         Self(Arc::new(Mutex::new(HashMap::new())))
     }
 
-    fn check(&self, fingerprint: &str) -> Result<(), AgentRateLimitError> {
+    fn check(&self, fingerprint: &str, limit: u32) -> Result<(), AgentRateLimitError> {
         let now = Instant::now();
         let mut buckets = self.0.lock().expect("agent rate limiter poisoned");
         buckets.retain(|_, bucket| now.saturating_duration_since(bucket.started) < RATE_WINDOW);
@@ -155,7 +173,7 @@ impl AgentRateLimiter {
             bucket.started = now;
             bucket.used = 0;
         }
-        if bucket.used >= REQUEST_LIMIT_PER_MINUTE {
+        if bucket.used >= limit {
             return Err(AgentRateLimitError::Limited);
         }
         bucket.used += 1;
@@ -171,15 +189,17 @@ pub fn router(store: Store, identity: IdentityStore, config: AgentApiConfig) -> 
         identity,
         config,
         limiter: AgentRateLimiter::new(),
+        decision_export_limiter: AgentRateLimiter::new(),
     };
     Router::new()
         .route("/v1/agent/pull", post(pull))
         .route("/v1/agent/status", post(report_status))
+        .route("/v1/agent/decision-events", post(export_decision_events))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             authenticate_and_limit,
         ))
-        .layer(DefaultBodyLimit::max(MAX_AGENT_REQUEST_BYTES))
+        .layer(DefaultBodyLimit::max(MAX_DECISION_EXPORT_BYTES))
         .with_state(state)
 }
 
@@ -198,7 +218,15 @@ async fn authenticate_and_limit(
     if let Err(response) = credential_from_lookup(state.identity.agent_credential(&fingerprint.0)) {
         return response;
     }
-    match state.limiter.check(&fingerprint.0) {
+    let (limiter, limit) = if request.uri().path() == "/v1/agent/decision-events" {
+        (
+            &state.decision_export_limiter,
+            DECISION_EXPORT_REQUEST_LIMIT_PER_MINUTE,
+        )
+    } else {
+        (&state.limiter, REQUEST_LIMIT_PER_MINUTE)
+    };
+    match limiter.check(&fingerprint.0, limit) {
         Ok(()) => {}
         Err(AgentRateLimitError::Limited) => {
             return agent_error(StatusCode::TOO_MANY_REQUESTS, "agent_rate_limited");
@@ -312,6 +340,75 @@ async fn report_status(
                 report.node, report.network
             );
             agent_error(StatusCode::CONFLICT, "agent_status_rejected")
+        })?;
+    Ok(Json(AgentStatusResponse { accepted: true }))
+}
+
+async fn export_decision_events(
+    State(state): State<AgentState>,
+    identity: Option<Extension<AgentCertificateFingerprint>>,
+    Json(request): Json<DecisionEventExportRequest>,
+) -> Result<Json<AgentStatusResponse>, Response> {
+    let principal = resolve_principal(&state, identity)?;
+    if request.network != principal.network
+        || request.events.is_empty()
+        || request.events.len() > MAX_EXPORTED_DECISION_EVENTS
+    {
+        return Err(agent_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_decision_batch",
+        ));
+    }
+    let received_at = unix_time_seconds()
+        .map_err(|_| agent_error(StatusCode::SERVICE_UNAVAILABLE, "agent_control_unavailable"))?;
+    let mut events = Vec::with_capacity(request.events.len());
+    let mut source_ids = std::collections::HashSet::with_capacity(request.events.len());
+    for item in request.events {
+        if item.source_event_id == 0
+            || item.source_event_id > i64::MAX as u64
+            || !source_ids.insert(item.source_event_id)
+            || item.event.network_id != principal.network
+            || item.event.host_id != principal.identity
+            || item.event.timestamp_micros
+                > received_at
+                    .saturating_mul(1_000_000)
+                    .saturating_add(300_000_000)
+        {
+            return Err(agent_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_decision_event",
+            ));
+        }
+        let event_json = serde_json::to_string(&item.event)
+            .map_err(|_| agent_error(StatusCode::BAD_REQUEST, "invalid_decision_event"))?;
+        // Reuse the authoritative schema validator without persisting to local storage.
+        if item.event.validate().is_err() {
+            return Err(agent_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_decision_event",
+            ));
+        }
+        events.push(ExportedDecisionEvent {
+            node: principal.identity.clone(),
+            network: principal.network.clone(),
+            source_event_id: item.source_event_id as i64,
+            timestamp_micros: item.event.timestamp_micros,
+            event_json,
+            received_at,
+        });
+    }
+    state
+        .store
+        .record_exported_decisions(&events)
+        .map_err(|error| {
+            if matches!(error, StoreError::StorageExhausted { .. }) {
+                agent_storage_exhausted()
+            } else {
+                agent_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "decision_export_unavailable",
+                )
+            }
         })?;
     Ok(Json(AgentStatusResponse { accepted: true }))
 }
@@ -668,5 +765,133 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(malformed.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
+
+    fn decision_event(host: &str, network: &str) -> PolicyDecisionEvent {
+        PolicyDecisionEvent {
+            schema_version: 1,
+            timestamp_micros: unix_time_seconds().unwrap() * 1_000_000,
+            host_id: host.into(),
+            network_id: network.into(),
+            endpoint_id: None,
+            direction: vnet_decision_audit::Direction::Forward,
+            protocol: vnet_decision_audit::Protocol::Tcp,
+            verdict: vnet_decision_audit::Verdict::Deny,
+            reason: vnet_decision_audit::DecisionReason::Policy,
+            policy_id: vnet_decision_audit::PolicyId::new("0123456789abcdef0123456789abcdef")
+                .unwrap(),
+            applied_revision: Some(1),
+            enforcement_fingerprint: Some("a".repeat(64)),
+            attribution: vnet_decision_audit::Attribution::Unknown,
+        }
+    }
+
+    fn export_body(items: Vec<(u64, PolicyDecisionEvent)>) -> String {
+        serde_json::json!({
+            "network": "blue",
+            "events": items.into_iter().map(|(source_event_id, event)| {
+                serde_json::json!({"sourceEventId":source_event_id,"event":event})
+            }).collect::<Vec<_>>()
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn decision_export_is_certificate_scoped_bounded_and_idempotent() {
+        let (app, store, _) = configured_router();
+        let event = decision_event("node-a", "blue");
+        let body = export_body(vec![(1, event.clone()), (2, event.clone())]);
+        let unauthorized = app
+            .clone()
+            .oneshot(request("POST", "/v1/agent/decision-events", &body, None))
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+
+        let accepted = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/agent/decision-events",
+                &body,
+                Some(CERT),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        assert_eq!(store.exported_decision_event_count().unwrap(), 2);
+
+        let retry = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v1/agent/decision-events",
+                &body,
+                Some(CERT),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(retry.status(), StatusCode::OK);
+        assert_eq!(store.exported_decision_event_count().unwrap(), 2);
+
+        let invalid = [
+            export_body(vec![]),
+            export_body(vec![(0, event.clone())]),
+            export_body(vec![(3, event.clone()), (3, event.clone())]),
+            export_body(vec![(4, decision_event("node-b", "blue"))]),
+            export_body(vec![(5, decision_event("node-a", "green"))]),
+        ];
+        for body in invalid {
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "POST",
+                    "/v1/agent/decision-events",
+                    &body,
+                    Some(CERT),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(store.exported_decision_event_count().unwrap(), 2);
+
+        let too_many = (1..=MAX_EXPORTED_DECISION_EVENTS + 1)
+            .map(|id| (id as u64, event.clone()))
+            .collect();
+        let response = app
+            .oneshot(request(
+                "POST",
+                "/v1/agent/decision-events",
+                &export_body(too_many),
+                Some(CERT),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn decision_export_budget_is_separate_from_authority_requests() {
+        let control = AgentRateLimiter::new();
+        let export = AgentRateLimiter::new();
+        for _ in 0..REQUEST_LIMIT_PER_MINUTE {
+            control
+                .check(CERT, REQUEST_LIMIT_PER_MINUTE)
+                .expect("control request budget");
+        }
+        assert_eq!(
+            control.check(CERT, REQUEST_LIMIT_PER_MINUTE),
+            Err(AgentRateLimitError::Limited)
+        );
+        for _ in 0..DECISION_EXPORT_REQUEST_LIMIT_PER_MINUTE {
+            export
+                .check(CERT, DECISION_EXPORT_REQUEST_LIMIT_PER_MINUTE)
+                .expect("independent export request budget");
+        }
+        assert_eq!(
+            export.check(CERT, DECISION_EXPORT_REQUEST_LIMIT_PER_MINUTE),
+            Err(AgentRateLimitError::Limited)
+        );
     }
 }

@@ -13,7 +13,7 @@ mod lifecycle;
 pub use lifecycle::{AsyncDecisionCollector, CollectorStatus};
 pub mod nflog;
 
-use rusqlite::{Connection, params, types::Type};
+use rusqlite::{Connection, OptionalExtension, params, types::Type};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -221,7 +221,7 @@ pub struct PolicyDecisionEvent {
     pub attribution: Attribution,
 }
 impl PolicyDecisionEvent {
-    fn validate(&self) -> Result<(), DecisionStoreError> {
+    pub fn validate(&self) -> Result<(), DecisionStoreError> {
         if self.schema_version != 1 {
             return Err(DecisionStoreError::InvalidEvent(
                 "unsupported schema version",
@@ -332,6 +332,8 @@ impl DecisionStore {
               direction TEXT NOT NULL, protocol TEXT NOT NULL, verdict TEXT NOT NULL, reason TEXT NOT NULL,
               policy_id TEXT NOT NULL, applied_revision INTEGER, enforcement_fingerprint TEXT, attribution TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS decision_events_time ON decision_events(timestamp_micros DESC,id DESC);
+            CREATE TABLE IF NOT EXISTS decision_export_cursors(
+              export_key TEXT PRIMARY KEY, last_event_id INTEGER NOT NULL CHECK(last_event_id >= 0));
             CREATE TABLE IF NOT EXISTS collector_health(singleton INTEGER PRIMARY KEY CHECK(singleton=1), received INTEGER NOT NULL, suppressed INTEGER NOT NULL, dropped INTEGER NOT NULL);
             INSERT OR IGNORE INTO collector_health VALUES(1,0,0,0);")?;
         trim(&conn, retention, now_micros())?;
@@ -384,6 +386,116 @@ impl DecisionStore {
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
+    /// Return the next ascending page for an exporter without changing local
+    /// retention or exposing packet tuple data.
+    pub fn page_after(
+        &self,
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<StoredDecision>, DecisionStoreError> {
+        if after_id < 0 || limit == 0 || limit > MAX_PAGE_SIZE {
+            return Err(DecisionStoreError::InvalidLimits);
+        }
+        let conn = self.conn.lock().expect("decision store mutex poisoned");
+        let mut statement = conn.prepare("SELECT id,schema_version,timestamp_micros,host_id,network_id,endpoint_id,direction,protocol,verdict,reason,policy_id,applied_revision,enforcement_fingerprint,attribution FROM decision_events WHERE id>?1 ORDER BY id ASC LIMIT ?2")?;
+        let rows = statement.query_map(params![after_id, limit as i64], |row| {
+            Ok(StoredDecision {
+                id: row.get(0)?,
+                schema_version: row.get(1)?,
+                timestamp_micros: row.get(2)?,
+                host_id: row.get(3)?,
+                network_id: row.get(4)?,
+                endpoint_id: row.get(5)?,
+                direction: parse_direction(row.get(6)?, 6)?,
+                protocol: parse_protocol(row.get(7)?, 7)?,
+                verdict: parse_verdict(row.get(8)?, 8)?,
+                reason: parse_reason(row.get(9)?, 9)?,
+                policy_id: PolicyId(row.get(10)?),
+                applied_revision: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+                enforcement_fingerprint: row.get(12)?,
+                attribution: parse_attribution(row.get(13)?, 13)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+    /// Return an export page restricted to one locally configured host/network.
+    /// This prevents a shared host-local store from exporting another node's
+    /// or network's events under the caller's mTLS identity.
+    pub fn page_after_scope(
+        &self,
+        after_id: i64,
+        host_id: &str,
+        network_id: &str,
+        limit: usize,
+    ) -> Result<Vec<StoredDecision>, DecisionStoreError> {
+        if after_id < 0
+            || host_id.is_empty()
+            || network_id.is_empty()
+            || limit == 0
+            || limit > MAX_PAGE_SIZE
+        {
+            return Err(DecisionStoreError::InvalidLimits);
+        }
+        let conn = self.conn.lock().expect("decision store mutex poisoned");
+        let mut statement = conn.prepare("SELECT id,schema_version,timestamp_micros,host_id,network_id,endpoint_id,direction,protocol,verdict,reason,policy_id,applied_revision,enforcement_fingerprint,attribution FROM decision_events WHERE id>?1 AND host_id=?2 AND network_id=?3 ORDER BY id ASC LIMIT ?4")?;
+        let rows = statement.query_map(
+            params![after_id, host_id, network_id, limit as i64],
+            |row| {
+                Ok(StoredDecision {
+                    id: row.get(0)?,
+                    schema_version: row.get(1)?,
+                    timestamp_micros: row.get(2)?,
+                    host_id: row.get(3)?,
+                    network_id: row.get(4)?,
+                    endpoint_id: row.get(5)?,
+                    direction: parse_direction(row.get(6)?, 6)?,
+                    protocol: parse_protocol(row.get(7)?, 7)?,
+                    verdict: parse_verdict(row.get(8)?, 8)?,
+                    reason: parse_reason(row.get(9)?, 9)?,
+                    policy_id: PolicyId(row.get(10)?),
+                    applied_revision: row.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+                    enforcement_fingerprint: row.get(12)?,
+                    attribution: parse_attribution(row.get(13)?, 13)?,
+                })
+            },
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+    /// Return the last locally acknowledged event ID for one export stream.
+    pub fn export_cursor(&self, export_key: &str) -> Result<i64, DecisionStoreError> {
+        validate_export_key(export_key)?;
+        let conn = self.conn.lock().expect("decision store mutex poisoned");
+        Ok(conn
+            .query_row(
+                "SELECT last_event_id FROM decision_export_cursors WHERE export_key=?1",
+                [export_key],
+                |row| row.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+    }
+    /// Advance a stream cursor only after its remote batch is acknowledged.
+    /// The SQL update is monotonic so concurrent export attempts cannot rewind it.
+    pub fn advance_export_cursor(
+        &self,
+        export_key: &str,
+        event_id: i64,
+    ) -> Result<(), DecisionStoreError> {
+        validate_export_key(export_key)?;
+        if event_id <= 0 {
+            return Err(DecisionStoreError::InvalidEvent(
+                "export cursor must be positive",
+            ));
+        }
+        self.conn
+            .lock()
+            .expect("decision store mutex poisoned")
+            .execute(
+                "INSERT INTO decision_export_cursors(export_key,last_event_id) VALUES(?1,?2) ON CONFLICT(export_key) DO UPDATE SET last_event_id=MAX(last_event_id,excluded.last_event_id)",
+                params![export_key, event_id],
+            )?;
+        Ok(())
+    }
     pub fn note_suppressed(&self, count: u64) -> Result<(), DecisionStoreError> {
         self.add_health("suppressed", count)
     }
@@ -419,6 +531,19 @@ impl DecisionStore {
             dropped: dropped as u64,
         })
     }
+}
+
+fn validate_export_key(export_key: &str) -> Result<(), DecisionStoreError> {
+    if export_key.len() != 64
+        || !export_key
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    {
+        return Err(DecisionStoreError::InvalidEvent(
+            "export stream key must be 64 lowercase hexadecimal characters",
+        ));
+    }
+    Ok(())
 }
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StoredDecision {
@@ -591,12 +716,22 @@ mod tests {
         )
         .unwrap();
         let id = s.record(&event(now_micros())).unwrap();
+        let export_key = "b".repeat(64);
+        assert_eq!(s.export_cursor(&export_key).unwrap(), 0);
+        s.advance_export_cursor(&export_key, id).unwrap();
         s.note_suppressed(3).unwrap();
         s.note_dropped(2).unwrap();
         drop(s);
         let s = DecisionStore::open(&dir, Retention::default()).unwrap();
         let page = s.page(None, 10).unwrap();
         assert_eq!(page[0].id, id);
+        assert!(s.page_after(0, 10).unwrap().iter().any(|row| row.id == id));
+        assert!(s.page_after(id, 10).unwrap().is_empty());
+        assert_eq!(s.export_cursor(&export_key).unwrap(), id);
+        s.advance_export_cursor(&export_key, id.saturating_add(1))
+            .unwrap();
+        s.advance_export_cursor(&export_key, id).unwrap();
+        assert_eq!(s.export_cursor(&export_key).unwrap(), id.saturating_add(1));
         assert_eq!(
             page[0].policy_id.as_str(),
             "0123456789abcdef0123456789abcdef"
@@ -611,6 +746,33 @@ mod tests {
             }
         );
         let _ = std::fs::remove_file(dir);
+    }
+
+    #[test]
+    fn export_cursor_is_validated_monotonic_and_paged_oldest_first() {
+        let s = DecisionStore::open_in_memory(Retention::default()).unwrap();
+        let first = s.record(&event(now_micros())).unwrap();
+        let mut other_scope = event(now_micros());
+        other_scope.host_id = "host-b".into();
+        other_scope.network_id = "net-b".into();
+        let other_id = s.record(&other_scope).unwrap();
+        let second = s.record(&event(now_micros())).unwrap();
+        let key = "a".repeat(64);
+        assert!(s.export_cursor("bad").is_err());
+        assert!(s.advance_export_cursor(&key, 0).is_err());
+        let page = s.page_after(0, 10).unwrap();
+        assert_eq!(
+            page.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [first, other_id, second]
+        );
+        let scoped = s.page_after_scope(0, "host-a", "net-a", 10).unwrap();
+        assert_eq!(
+            scoped.iter().map(|row| row.id).collect::<Vec<_>>(),
+            [first, second]
+        );
+        s.advance_export_cursor(&key, second).unwrap();
+        s.advance_export_cursor(&key, first).unwrap();
+        assert_eq!(s.export_cursor(&key).unwrap(), second);
     }
     #[test]
     fn trims_by_count_and_age() {

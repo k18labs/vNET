@@ -43,6 +43,7 @@ impl Fixture {
                 accepted_state: dir.join("state"),
                 max_lease_seconds: 6,
                 decision_audit: None,
+                decision_audit_export: false,
             },
             dir,
         }

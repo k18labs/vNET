@@ -33,6 +33,9 @@ struct Args {
     /// NFLOG group used by the local decision audit reader (1-32).
     #[arg(long, env = "VNET_DECISION_AUDIT_GROUP", default_value_t = 1, value_parser = clap::value_parser!(u16).range(1..=32))]
     decision_audit_group: u16,
+    /// Export privacy-limited decision events to the remote controller over mTLS.
+    #[arg(long, env = "VNET_DECISION_AUDIT_EXPORT")]
+    decision_audit_export: bool,
     /// Verify that no vNET remote lease gate is open before system sleep.
     #[arg(long, hide = true)]
     verify_suspend_fence: bool,
@@ -90,6 +93,9 @@ async fn main() -> Result<()> {
         bail!("system sleep fence inspection requires Linux networking support");
     }
     ensure_decision_audit_supported(args.decision_audit_db.is_some())?;
+    if args.decision_audit_export && args.decision_audit_db.is_none() {
+        bail!("decision event export requires --decision-audit-db");
+    }
     let remote_values = [
         args.remote_controller_url.is_some(),
         args.remote_controller_id.is_some(),
@@ -103,6 +109,7 @@ async fn main() -> Result<()> {
         args.remote_listen_port.is_some(),
         args.remote_accepted_state.is_some(),
         args.remote_max_lease_seconds.is_some(),
+        args.decision_audit_export,
     ];
     #[cfg(target_os = "linux")]
     if remote_values.iter().any(|value| *value) {
@@ -141,6 +148,7 @@ async fn main() -> Result<()> {
             accepted_state: args.remote_accepted_state.unwrap(),
             max_lease_seconds: args.remote_max_lease_seconds.unwrap(),
             decision_audit,
+            decision_audit_export: args.decision_audit_export,
         })
         .context("failed to configure remote agent")?;
         if args.once {

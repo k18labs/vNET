@@ -309,6 +309,20 @@ pub struct AgentStatusReport {
     pub received_at: i64,
 }
 
+/// Agent-authenticated policy decision event received for bounded remote retention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExportedDecisionEvent {
+    pub node: String,
+    pub network: String,
+    pub source_event_id: i64,
+    pub timestamp_micros: i64,
+    pub event_json: String,
+    pub received_at: i64,
+}
+
+pub const MAX_EXPORTED_DECISION_EVENTS: usize = 100;
+pub const MAX_RETAINED_EXPORTED_DECISION_EVENTS: i64 = 100_000;
+
 #[derive(Debug)]
 pub struct NodeAuthorityStatus {
     pub desired_revision: Option<i64>,
@@ -794,6 +808,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0), PRIMARY KEY(node,network));
             CREATE TABLE IF NOT EXISTS authority_snapshots(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, controller TEXT NOT NULL, payload TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(node,network,revision));
             CREATE TABLE IF NOT EXISTS authority_grants(grant_id INTEGER PRIMARY KEY, challenge TEXT NOT NULL, node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER NOT NULL, duration_seconds INTEGER NOT NULL, issued_at INTEGER NOT NULL, UNIQUE(node,network,challenge), FOREIGN KEY(node,network,revision) REFERENCES authority_snapshots(node,network,revision));
+            CREATE TABLE IF NOT EXISTS exported_decision_events(id INTEGER PRIMARY KEY AUTOINCREMENT,node TEXT NOT NULL,network TEXT NOT NULL,source_event_id INTEGER NOT NULL CHECK(source_event_id>0),timestamp_micros INTEGER NOT NULL CHECK(timestamp_micros>=0),event_json TEXT NOT NULL,received_at INTEGER NOT NULL,UNIQUE(node,network,source_event_id));
+            CREATE INDEX IF NOT EXISTS exported_decisions_scope ON exported_decision_events(network,node,id DESC);
             CREATE TABLE IF NOT EXISTS agent_endpoint_assignments(network TEXT NOT NULL, node TEXT NOT NULL, endpoint_id TEXT NOT NULL UNIQUE REFERENCES endpoints(id) ON DELETE CASCADE, PRIMARY KEY(network,node,endpoint_id), FOREIGN KEY(node,network) REFERENCES authority_assignments(node,network) ON DELETE CASCADE);")?;
         migrate_audit_events(&tx)?;
         tx.execute_batch(CREATE_RUN_SESSIONS)?;
@@ -1937,6 +1953,35 @@ impl Store {
         compact_acknowledged_endpoint_tombstones(&tx, &report.network)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Insert a decision batch atomically. Repeated source IDs are harmless retries.
+    pub fn record_exported_decisions(
+        &self,
+        events: &[ExportedDecisionEvent],
+    ) -> Result<(), StoreError> {
+        if events.len() > MAX_EXPORTED_DECISION_EVENTS {
+            return Err(StoreError::Stored(
+                "decision batch exceeds event limit".into(),
+            ));
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.unchecked_transaction()?;
+        for event in events {
+            tx.execute("INSERT OR IGNORE INTO exported_decision_events(node,network,source_event_id,timestamp_micros,event_json,received_at) VALUES(?1,?2,?3,?4,?5,?6)", params![event.node,event.network,event.source_event_id,event.timestamp_micros,event.event_json,event.received_at])?;
+        }
+        tx.execute("DELETE FROM exported_decision_events WHERE id NOT IN (SELECT id FROM exported_decision_events ORDER BY id DESC LIMIT ?1)", [MAX_RETAINED_EXPORTED_DECISION_EVENTS])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn exported_decision_event_count(&self) -> Result<i64, StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        Ok(
+            guard.query_row("SELECT COUNT(*) FROM exported_decision_events", [], |row| {
+                row.get(0)
+            })?,
+        )
     }
 
     pub fn agent_status(

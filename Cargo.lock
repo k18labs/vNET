@@ -2036,6 +2036,7 @@ dependencies = [
  "tower",
  "vnet-controller",
  "vnet-core",
+ "vnet-decision-audit",
  "vnet-identity",
 ]
 
@@ -2083,6 +2084,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "vnet-core",
+ "vnet-decision-audit",
 ]
 
 [[package]]

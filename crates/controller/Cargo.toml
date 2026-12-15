@@ -14,3 +14,4 @@ serde_json.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 vnet-core = { path = "../core" }
+vnet-decision-audit = { path = "../decision-audit" }

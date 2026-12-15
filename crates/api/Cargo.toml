@@ -16,6 +16,7 @@ subtle = "2"
 tokio.workspace = true
 vnet-core = { path = "../core" }
 vnet-controller = { path = "../controller" }
+vnet-decision-audit = { path = "../decision-audit" }
 vnet-identity = { path = "../identity" }
 
 [target.'cfg(unix)'.dependencies]

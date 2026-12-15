@@ -42,6 +42,9 @@ pub struct RemoteAgentConfig {
     pub max_lease_seconds: u32,
     /// Optional privacy-limited policy decision capture for this remote router.
     pub decision_audit: Option<DecisionAuditConfig>,
+    /// Export captured decisions to the controller over the existing mTLS client.
+    /// Requires decision capture and remains disabled by default.
+    pub decision_audit_export: bool,
 }
 
 #[derive(Debug, Error)]
@@ -237,6 +240,32 @@ impl RemoteAgent {
                 "poll interval must be greater than zero",
             ));
         }
+        if self.config.decision_audit_export && self.config.decision_audit.is_none() {
+            return Err(RemoteAgentError::Config(
+                "decision event export requires decision audit capture",
+            ));
+        }
+        #[cfg(target_os = "linux")]
+        let (export_shutdown, export_task) = if self.config.decision_audit_export {
+            let audit = self
+                .config
+                .decision_audit
+                .as_ref()
+                .expect("validated above");
+            let exporter = super::decision_export::DecisionExporter::new(
+                self.client.clone(),
+                self.config.controller_url.clone(),
+                &self.config.controller_id,
+                self.config.node.clone(),
+                self.config.network.clone(),
+                audit.store.clone(),
+            );
+            let (sender, receiver) = tokio::sync::watch::channel(false);
+            let task = tokio::spawn(async move { exporter.run_until_shutdown(receiver).await });
+            (Some(sender), Some(task))
+        } else {
+            (None, None)
+        };
         tokio::pin!(shutdown);
         loop {
             tokio::select! {
@@ -252,6 +281,13 @@ impl RemoteAgent {
                 biased;
                 _ = &mut shutdown => break,
                 _ = tokio::time::sleep(interval) => {}
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(sender) = export_shutdown {
+            let _ = sender.send(true);
+            if let Some(task) = export_task {
+                let _ = task.await;
             }
         }
         self.close_gate_on_shutdown().await
@@ -695,6 +731,7 @@ mod tests {
                 accepted_state: PathBuf::new(),
                 max_lease_seconds: 60,
                 decision_audit: None,
+                decision_audit_export: false,
             },
             client: Client::new(),
             sequence: AtomicI64::new(0),
@@ -803,6 +840,7 @@ mod tests {
             accepted_state: "state".into(),
             max_lease_seconds: 60,
             decision_audit: None,
+            decision_audit_export: false,
         };
         assert!(matches!(
             validate_config_fields(&cfg),
@@ -827,6 +865,7 @@ mod tests {
             accepted_state: "state".into(),
             max_lease_seconds: 60,
             decision_audit: None,
+            decision_audit_export: false,
         };
         assert!(matches!(
             validate_config_fields(&cfg),
