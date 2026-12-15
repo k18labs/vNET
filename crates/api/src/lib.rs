@@ -38,6 +38,7 @@ pub const PRECONDITION_FAILED: StatusCode = StatusCode::PRECONDITION_FAILED;
 
 static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 static X_OPERATION_ID: HeaderName = HeaderName::from_static("x-vnet-operation-id");
+static X_PEER_ETAG: HeaderName = HeaderName::from_static("x-vnet-peer-etag");
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 const MIN_TOKEN_BYTES: usize = 32;
@@ -1392,7 +1393,7 @@ async fn approve_network_peering(
     State(s): State<ApiState>,
     Path((name, peer)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let (peering, operation_id, revision) =
+    let (peering, operation_id, revision, peer_revision) =
         mutate_networks_authority(&s, &[name.clone(), peer.clone()], || {
             s.store.approve_network_peering_with_operation(&name, &peer)
         })?;
@@ -1406,6 +1407,7 @@ async fn approve_network_peering(
         [
             (X_OPERATION_ID.clone(), operation_id),
             (header::ETAG, etag(revision)),
+            (X_PEER_ETAG.clone(), etag(peer_revision)),
         ],
         Json(serde_json::json!({"apiVersion":"v1","peering":peering})),
     )
@@ -1416,7 +1418,7 @@ async fn revoke_network_peering(
     State(s): State<ApiState>,
     Path((name, peer)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let (operation_id, revision) =
+    let (operation_id, revision, peer_revision) =
         mutate_networks_authority(&s, &[name.clone(), peer.clone()], || {
             s.store.revoke_network_peering_with_operation(&name, &peer)
         })?;
@@ -1426,6 +1428,7 @@ async fn revoke_network_peering(
         [
             (X_OPERATION_ID.clone(), operation_id),
             (header::ETAG, etag(revision)),
+            (X_PEER_ETAG.clone(), etag(peer_revision)),
         ],
     )
         .into_response())
@@ -3103,6 +3106,7 @@ mod tests {
         assert_eq!(pending.status(), StatusCode::ACCEPTED);
         let pending_operation_id = pending.headers().get(&X_OPERATION_ID).unwrap().clone();
         assert_eq!(pending.headers().get(header::ETAG).unwrap(), "\"2\"");
+        assert_eq!(pending.headers().get(&X_PEER_ETAG).unwrap(), "\"2\"");
         let pending_id = pending_operation_id.to_str().unwrap().to_owned();
         let pending: serde_json::Value =
             serde_json::from_slice(&to_bytes(pending.into_body(), 4096).await.unwrap()).unwrap();
@@ -3120,6 +3124,7 @@ mod tests {
         assert_eq!(active.status(), StatusCode::OK);
         let active_operation_id = active.headers().get(&X_OPERATION_ID).unwrap().clone();
         assert_eq!(active.headers().get(header::ETAG).unwrap(), "\"3\"");
+        assert_eq!(active.headers().get(&X_PEER_ETAG).unwrap(), "\"3\"");
         let active_id = active_operation_id.to_str().unwrap().to_owned();
         let active: serde_json::Value =
             serde_json::from_slice(&to_bytes(active.into_body(), 4096).await.unwrap()).unwrap();
@@ -3168,6 +3173,7 @@ mod tests {
         assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
         assert!(revoked.headers().contains_key(&X_OPERATION_ID));
         assert_eq!(revoked.headers().get(header::ETAG).unwrap(), "\"4\"");
+        assert_eq!(revoked.headers().get(&X_PEER_ETAG).unwrap(), "\"4\"");
     }
 
     #[tokio::test]

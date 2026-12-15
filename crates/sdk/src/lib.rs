@@ -19,6 +19,7 @@ pub struct Revisioned<T> {
 pub struct MutationMetadata {
     pub operation_id: Option<String>,
     pub revision: Option<i64>,
+    pub peer_revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -1580,6 +1581,12 @@ fn response_mutation_metadata(response: &Response) -> MutationMetadata {
     MutationMetadata {
         operation_id: response_operation_id(response),
         revision: response_revision(response).ok(),
+        peer_revision: response
+            .headers()
+            .get("x-vnet-peer-etag")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().strip_prefix('"')?.strip_suffix('"'))
+            .and_then(|value| value.parse::<i64>().ok()),
     }
 }
 

@@ -2183,14 +2183,14 @@ impl Store {
         peer: &str,
     ) -> Result<NetworkPeering, StoreError> {
         self.approve_network_peering_with_operation(network, peer)
-            .map(|(peering, _, _)| peering)
+            .map(|(peering, _, _, _)| peering)
     }
 
     pub fn approve_network_peering_with_operation(
         &self,
         network: &str,
         peer: &str,
-    ) -> Result<(NetworkPeering, String, i64), StoreError> {
+    ) -> Result<(NetworkPeering, String, i64, i64), StoreError> {
         if network == peer {
             return Err(StoreError::SelfPeering);
         }
@@ -2223,9 +2223,10 @@ impl Store {
             [network],
             |row| row.get(0),
         )?;
-        tx.execute(
-            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
+        let peer_revision: i64 = tx.query_row(
+            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1 RETURNING revision",
             [peer],
+            |row| row.get(0),
         )?;
         let operation_id = create_operation_tx_for_targets(
             &tx,
@@ -2255,6 +2256,7 @@ impl Store {
             },
             public_operation_id,
             local_revision,
+            peer_revision,
         ))
     }
 
@@ -2296,7 +2298,7 @@ impl Store {
         &self,
         network: &str,
         peer: &str,
-    ) -> Result<(String, i64), StoreError> {
+    ) -> Result<(String, i64, i64), StoreError> {
         let (a, b, _) = ordered_pair(network, peer);
         let mut guard = self.0.lock().expect("database mutex poisoned");
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2305,9 +2307,10 @@ impl Store {
             [network],
             |row| row.get(0),
         )?;
-        tx.execute(
-            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
+        let peer_revision: i64 = tx.query_row(
+            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1 RETURNING revision",
             [peer],
+            |row| row.get(0),
         )?;
         let exists: bool = tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM network_peerings WHERE network_a=?1 AND network_b=?2)",
@@ -2337,7 +2340,7 @@ impl Store {
             params![a, b],
         )?;
         tx.commit()?;
-        Ok((public_operation_id, local_revision))
+        Ok((public_operation_id, local_revision, peer_revision))
     }
 
     pub fn create_endpoint(

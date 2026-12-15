@@ -996,6 +996,13 @@
                   "type": "string",
                   "pattern": "^\\\"[0-9]+\\\"$"
                 }
+          },
+          "X-VNET-Peer-ETag": {
+            "description": "Current revision of the affected peer network.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\\"[0-9]+\\\"$"
+            }
               }
             }
           },
@@ -1028,6 +1035,13 @@
                   "type": "string",
                   "pattern": "^\\\"[0-9]+\\\"$"
                 }
+          },
+          "X-VNET-Peer-ETag": {
+            "description": "Current revision of the affected peer network.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\\"[0-9]+\\\"$"
+            }
               }
             }
           },
@@ -1133,6 +1147,13 @@
                   "type": "string",
                   "pattern": "^\\\"[0-9]+\\\"$"
                 }
+          },
+          "X-VNET-Peer-ETag": {
+            "description": "Current revision of the affected peer network.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\\"[0-9]+\\\"$"
+            }
               }
             }
           },

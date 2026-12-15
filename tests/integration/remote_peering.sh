@@ -358,7 +358,9 @@ for _ in $(seq 1 60); do nsrun "$worker_b" ip netns exec "$epns_b" curl -fsS --m
 for _ in $(seq 1 60); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_a:18082/" >/dev/null 2>&1 && break; sleep .1; done
 
 # One approval is only pending; both snapshots must remain without peer routes.
-"${admin[@]}" -fsS -X POST "https://198.18.78.254:18788/v1/networks/$net_a/peers/$net_b" >/dev/null
+"${admin[@]}" -fsS -D "$tmp/peering-a-approval.h" -o /dev/null -X POST "https://198.18.78.254:18788/v1/networks/$net_a/peers/$net_b"
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-a-approval.h" | tail -1)"
+rev_b="$(awk 'tolower($1)=="x-vnet-peer-etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-a-approval.h" | tail -1)"
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
 if nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show | grep -q 'proto 243.*metric 4243'; then
   echo "pending peering installed a workload route" >&2; exit 1
@@ -369,7 +371,9 @@ fi
 
 # The second side approves. Each endpoint receives the direct remote subnet
 # route, and each router applies its own copy of the matching policy.
-"${admin[@]}" -fsS -X POST "https://198.18.78.254:18788/v1/networks/$net_b/peers/$net_a" >/dev/null
+"${admin[@]}" -fsS -D "$tmp/peering-b-approval.h" -o /dev/null -X POST "https://198.18.78.254:18788/v1/networks/$net_b/peers/$net_a"
+rev_b="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-b-approval.h" | tail -1)"
+rev_a="$(awk 'tolower($1)=="x-vnet-peer-etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-b-approval.h" | tail -1)"
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
 if ! nsrun "$worker_a" ip netns exec "$epns_a" ip -4 route show | grep -q '10.91.1.0/24.*proto 243.*metric 4243'; then
   echo "approved peering did not install the workload route; actual routes:" >&2
@@ -741,7 +745,9 @@ done
   echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
 }
 
-"${admin[@]}" -fsS -X DELETE "https://198.18.78.254:18788/v1/networks/$net_a/peers/$net_b" >/dev/null
+"${admin[@]}" -fsS -D "$tmp/peering-revoke.h" -o /dev/null -X DELETE "https://198.18.78.254:18788/v1/networks/$net_a/peers/$net_b"
+rev_a="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-revoke.h" | tail -1)"
+rev_b="$(awk 'tolower($1)=="x-vnet-peer-etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-revoke.h" | tail -1)"
 wait_peer_applied peer-a "$net_a"; wait_peer_applied peer-b "$net_b"
 withdrawal_ack_time="$(python3 -c 'import time; print(f"{time.monotonic():.6f}")')"
 sleep .75
