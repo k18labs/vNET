@@ -855,6 +855,16 @@ mod linux {
                 .identity_store
                 .as_ref()
                 .ok_or(ProtocolError::OverlayNotConfigured)?;
+            let writer =
+                vnet_dataplane::NetworkWriter::acquire(network).map_err(map_writer_error)?;
+            let _publication = self
+                .publication
+                .acquire()
+                .map_err(|_| ProtocolError::Internal)?;
+            // Authorization reads and dataplane mutations share the network
+            // writer -> publication lock order. This denial-only precheck is
+            // deliberately inside both locks so concurrent enrollment cannot
+            // produce a stale rejection.
             reject_manual_unenrolled_overlay(
                 &self.store,
                 identity_store,
@@ -862,12 +872,6 @@ mod linux {
                 &profile.identity,
                 retire_stale_key,
             )?;
-            let writer =
-                vnet_dataplane::NetworkWriter::acquire(network).map_err(map_writer_error)?;
-            let _publication = self
-                .publication
-                .acquire()
-                .map_err(|_| ProtocolError::Internal)?;
             let namespace = NamespaceName::new(vnet_dataplane::router_namespace_name(network))
                 .map_err(|_| ProtocolError::InvalidDesiredState)?;
             let context = OverlayContext::new(
@@ -1679,10 +1683,15 @@ automatic_reconcile = true
                 ),
                 Ok(())
             );
-            let key_path = std::env::temp_dir()
-                .join(format!("vnet-helper-unenrolled-key-{}", std::process::id()));
-            fs::write(&key_path, "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\n").unwrap();
-            fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        #[test]
+        #[ignore = "requires root-owned /run/vnet-writers; covered by privileged helper integration"]
+        fn manual_overlay_service_rejects_unenrolled_identity_under_locks() {
+            let network = format!("manual-unenrolled-service-{}", std::process::id());
+            let store = Store::in_memory().unwrap();
+            store.apply(&network_config(&network)).unwrap();
+            let identity_store = IdentityStore::in_memory().unwrap();
             let service = Service {
                 store,
                 publication: PublicationLock::default(),
@@ -1690,7 +1699,7 @@ automatic_reconcile = true
                 overlays: vec![OverlayProfile {
                     network: network.clone(),
                     identity: "not-enrolled".into(),
-                    private_key_file: key_path.clone(),
+                    private_key_file: PathBuf::from("/unused/until-authorized"),
                     addresses: vec![],
                     listen_port: 51820,
                     mtu: 1420,
@@ -1701,11 +1710,12 @@ automatic_reconcile = true
                 workload_slots: Default::default(),
                 skip_dataplane_reconcile: true,
             };
-            let error = service
-                .reconcile_overlay_with_change(&network, &mut || Ok(()), false)
-                .unwrap_err();
-            let _ = fs::remove_file(key_path);
-            assert_eq!(error, ProtocolError::InvalidDesiredState);
+            assert_eq!(
+                service
+                    .reconcile_overlay_with_change(&network, &mut || Ok(()), false)
+                    .unwrap_err(),
+                ProtocolError::InvalidDesiredState
+            );
         }
 
         #[test]

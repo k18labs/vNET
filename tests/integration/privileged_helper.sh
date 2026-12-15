@@ -1265,32 +1265,16 @@ ip netns exec "$router_ns" wg show vnet-wg0 public-key | grep -Fx "$rotated_over
   echo "watcher did not reinstall the overlay after identity reactivation" >&2
   exit 1
 }
-# Stop the watcher before changing this profile to manual mode. Wait for the
-# process to exit before the next helper binds its socket.
-kill "$helper_pid"
-wait "$helper_pid" 2>/dev/null || true
-helper_pid=""
-# Start the helper with this profile explicitly manual so its watcher cannot
-# contend with the network-deletion request. The already-installed receipt and
-# interface remain live across helper restart, exercising teardown ownership.
-cat >"$overlay_config" <<EOF
-[[overlays]]
-network = "$network"
-identity = "watcher-node"
-private_key_file = "$rotated_overlay_key"
-addresses = ["10.249.0.1/32"]
-listen_port = 51999
-automatic_reconcile = false
-EOF
-chown root:root "$overlay_config"
-chmod 644 "$overlay_config"
-start_helper
-ip netns exec "$router_ns" wg show vnet-wg0 public-key | grep -Fx "$rotated_overlay_public_key" >/dev/null || {
-  echo "helper restart did not preserve the live owned overlay before network deletion" >&2
-  exit 1
-}
-phase="delete network and retire its receipt-owned overlay before router teardown"
+phase="delete network while automatic overlay watcher remains active"
+watcher_failures_before="$(grep -Fc "automatic overlay reconciliation failed" "$tmp/helper.log" || true)"
 delete_network_with_publication_lock_retry "$network" >/dev/null
+sleep 0.5
+watcher_failures_after="$(grep -Fc "automatic overlay reconciliation failed" "$tmp/helper.log" || true)"
+if (( watcher_failures_after > watcher_failures_before )); then
+  echo "automatic watcher failed while the network was being deleted" >&2
+  cat "$tmp/helper.log" >&2
+  exit 1
+fi
 if netns_reference_exists "$router_ns"; then
   echo "network deletion left the router namespace and overlay interface behind" >&2
   exit 1
