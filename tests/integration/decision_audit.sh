@@ -16,8 +16,18 @@ network6="${network}v6"
 agent_pid=""
 server_pid=""
 server6_pid=""
+reply_server_pid=""
+reply_client_pid=""
 
 cleanup() {
+  if [[ -n "$reply_client_pid" ]]; then
+    kill "$reply_client_pid" 2>/dev/null || true
+    wait "$reply_client_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$reply_server_pid" ]]; then
+    kill "$reply_server_pid" 2>/dev/null || true
+    wait "$reply_server_pid" 2>/dev/null || true
+  fi
   if [[ -n "$server6_pid" ]]; then
     kill "$server6_pid" 2>/dev/null || true
     wait "$server6_pid" 2>/dev/null || true
@@ -171,6 +181,81 @@ PY
   sleep 0.1
 done
 
+# Keep an allowed TCP flow established while an explicit deny is applied.
+# The response packet must still be dropped and sampled as reply_denied.
+reply_ready="$tmp/reply-ready"
+reply_send="$tmp/reply-send"
+ip netns exec "$server_ns" python3 -u - "$reply_ready" "$reply_send" <<'PY' >/dev/null 2>&1 &
+import pathlib, socket, sys, time
+ready, send = map(pathlib.Path, sys.argv[1:])
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",18080)); s.listen(1)
+c,_=s.accept(); c.sendall(b"open")
+ready.write_text("ready")
+deadline=time.monotonic()+10
+while not send.exists() and time.monotonic()<deadline: time.sleep(.01)
+if send.exists():
+    try: c.sendall(b"revoked")
+    except OSError: pass
+c.close(); s.close()
+PY
+reply_server_pid=$!
+ip netns exec "$client_ns" python3 -u - "$server_ip" "$tmp/reply-client-ready" "$reply_send" <<'PY' >/dev/null 2>&1 &
+import pathlib, socket, sys, time
+server, ready, send = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+s=socket.create_connection((server,18080),timeout=2); s.settimeout(2)
+assert s.recv(4)==b"open"
+ready.write_text("ready")
+deadline=time.monotonic()+8
+while not send.exists() and time.monotonic()<deadline: time.sleep(.01)
+try:
+    s.recv(7)
+except (TimeoutError, OSError):
+    pass
+s.close()
+PY
+reply_client_pid=$!
+for _ in $(seq 1 100); do
+  [[ -f "$reply_ready" && -f "$tmp/reply-client-ready" ]] && break
+  sleep 0.05
+done
+if [[ ! -f "$reply_ready" || ! -f "$tmp/reply-client-ready" ]]; then
+  echo "could not establish the flow used for reply-deny acceptance" >&2
+  cat "$tmp/agent.log" >&2
+  exit 1
+fi
+cp "$tmp/network.toml" "$tmp/network-revoked.toml"
+cat >>"$tmp/network-revoked.toml" <<EOF
+
+[[policies]]
+name = "deny-established-audit-probe"
+source = "client"
+destination = "server"
+protocol = "tcp"
+ports = [18080]
+action = "deny"
+EOF
+"$vnet_bin" --db "$db" apply "$tmp/network-revoked.toml" >/dev/null
+for _ in $(seq 1 200); do
+  if ip netns exec "$router_ns" nft list chain inet vnet forward 2>/dev/null \
+    | grep 'reply_denied' >/dev/null; then
+    break
+  fi
+  sleep 0.05
+done
+if ! ip netns exec "$router_ns" nft list chain inet vnet forward 2>/dev/null \
+  | grep 'reply_denied' >/dev/null; then
+  echo "agent did not install the rate-limited reply-deny observer" >&2
+  ip netns exec "$router_ns" nft list chain inet vnet forward >&2 || true
+  "$vnet_bin" --db "$db" status >&2 || true
+  cat "$tmp/agent.log" >&2
+  exit 1
+fi
+touch "$reply_send"
+wait "$reply_client_pid"
+reply_client_pid=""
+wait "$reply_server_pid"
+reply_server_pid=""
+
 python3 - "$vnet_bin" "$db" "$audit_db" "$network" <<'PY'
 import json, subprocess, sys, time
 vnet, db, audit, network = sys.argv[1:]
@@ -182,7 +267,8 @@ while time.monotonic()<deadline:
     if any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events) \
-       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" for e in events):
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="replydenied" for e in events):
         break
     time.sleep(.1)
 if not events:
@@ -204,11 +290,12 @@ assert "10.247.1.99" not in json.dumps(events), "event stored the spoofed source
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events), "missing allowed-flow event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing terminal default-deny event"
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="replydenied" for e in events), "missing established-flow reply-deny event"
 if not any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" and e["direction"].lower()=="ingress" for e in events):
     print("IPv4 decision events:", json.dumps(events, indent=2), file=sys.stderr)
     raise AssertionError("missing IPv4 ingress anti-spoof event")
 health=json.loads(subprocess.check_output([vnet,"--db",db,"--decision-audit-db",audit,"decision-audit","status"],text=True))["collector"]
-assert health["received"] >= 4, f"collector did not persist all four kernel NFLOG decisions: {health}"
+assert health["received"] >= 5, f"collector did not persist all five kernel NFLOG decisions: {health}"
 PY
 
 # Exercise the same capture lifecycle on a separate IPv6-only network. vNET's
@@ -385,4 +472,4 @@ if ip netns exec "$router6_ns" nft list chain inet vnet forward | grep -Eq 'log 
   echo "orderly agent shutdown left IPv6 decision capture rules installed" >&2
   exit 1
 fi
-echo "privileged decision-audit integration passed (kernel NFLOG, IPv4/IPv6 allow/deny/anti-spoof, privacy, applied generation, orderly cleanup)"
+echo "privileged decision-audit integration passed (kernel NFLOG, IPv4/IPv6 allow/deny/anti-spoof, IPv4 reply-deny, privacy, applied generation, orderly cleanup)"

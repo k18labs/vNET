@@ -2206,6 +2206,37 @@ mod linux {
                     reply.push_str(&format!(" {proto_match}"));
                 }
                 append_policy_ports(&mut reply, "sport", &policy.ports);
+                if let Some(capture) = capture {
+                    let identity = format!(
+                        "local|{}|{}|{}|{}|{}|{}|{}|reply_denied",
+                        config.network.name,
+                        policy.source,
+                        policy.destination,
+                        policy.source_endpoint_id.as_deref().unwrap_or("*"),
+                        policy.destination_endpoint_id.as_deref().unwrap_or("*"),
+                        match policy.protocol {
+                            Protocol::Any => "any",
+                            Protocol::Tcp => "tcp",
+                            Protocol::Udp => "udp",
+                            Protocol::Icmp => "icmp",
+                        },
+                        policy
+                            .ports
+                            .iter()
+                            .map(u16::to_string)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    );
+                    // Reply-deny matches every packet in an established flow.
+                    // Sample it in-kernel so audit capture cannot flood NFLOG.
+                    let sampled_reply = format!("{reply} limit rate 10/second burst 50 packets");
+                    rules.push(capture.log_rule(
+                        "forward",
+                        &sampled_reply,
+                        &stable_policy_id(&identity),
+                        "reply_denied",
+                    ));
+                }
                 rules.push(format!(
                     "add rule inet vnet forward {reply} counter drop comment {}",
                     nft_quote(&format!("policy:{}:reply-deny", policy.name))
@@ -2506,6 +2537,37 @@ mod linux {
                         reply.push_str(&format!(" {proto}"));
                     }
                     append_policy_ports(&mut reply, "sport", &policy.ports);
+                    if let Some(capture) = capture {
+                        let sampled_reply =
+                            format!("{reply} limit rate 10/second burst 50 packets");
+                        let reply_identity = format!(
+                            "peering|{}|{}|{}|{}|{}|{}|{}|{}|deny|reply_denied",
+                            policy.source_network,
+                            policy.source_subnet,
+                            policy.destination_network,
+                            policy.destination_subnet,
+                            policy.source_endpoint_id.as_deref().unwrap_or("*"),
+                            policy.destination_endpoint_id.as_deref().unwrap_or("*"),
+                            match policy.protocol {
+                                Protocol::Any => "any",
+                                Protocol::Tcp => "tcp",
+                                Protocol::Udp => "udp",
+                                Protocol::Icmp => "icmp",
+                            },
+                            policy
+                                .ports
+                                .iter()
+                                .map(u16::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        );
+                        rules.push(capture.log_rule(
+                            "forward",
+                            &sampled_reply,
+                            &stable_policy_id(&reply_identity),
+                            "reply_denied",
+                        ));
+                    }
                     rules.push(format!(
                         "add rule inet vnet forward {reply} counter drop comment {}",
                         nft_quote(&format!("{name}:reply-deny"))
@@ -4333,6 +4395,46 @@ exec "$@""#,
         }
 
         #[test]
+        fn decision_capture_samples_explicit_reply_denies_before_dropping() {
+            let (mut config, _) = fixture("reply-deny-audit".into());
+            config.policies = vec![PolicySpec {
+                name: "blocked-service".into(),
+                source: "workload".into(),
+                destination: "workload".into(),
+                source_endpoint_id: None,
+                destination_endpoint_id: None,
+                protocol: Protocol::Tcp,
+                ports: vec![443],
+                action: PolicyAction::Deny,
+            }];
+            let script = firewall_script_with_decision_capture(
+                &config,
+                &[],
+                &[],
+                None,
+                &[],
+                Some(PolicyDecisionCapture {
+                    group: 42,
+                    generation: 19,
+                }),
+            )
+            .unwrap();
+            let base = "ct state established ct direction reply ct original ip saddr 10.211.1.0/24 ct original ip daddr 10.211.1.0/24 ct original protocol tcp tcp sport { 443 }";
+            let log_at = script
+                .find(&format!(
+                    "{base} limit rate 10/second burst 50 packets log group 42 prefix \"v1:19:"
+                ))
+                .expect("reply-deny NFLOG rule");
+            let drop_at = script
+                .find(&format!(
+                    "{base} counter drop comment \"policy:blocked-service:reply-deny\""
+                ))
+                .expect("reply-deny verdict");
+            assert!(log_at < drop_at, "NFLOG must run before the deny");
+            assert!(script[log_at..drop_at].contains(":reply_denied\" snaplen 0"));
+        }
+
+        #[test]
         #[ignore = "requires root, iproute2, conntrack and nftables with NFLOG"]
         fn decision_capture_edits_preserve_live_enforcement() {
             for ipv6 in [false, true] {
@@ -4783,7 +4885,8 @@ exec "$@""#,
             deny.name = "database-deny".into();
             deny.action = PolicyAction::Deny;
             peer_deny.policies.push(deny);
-            let script = firewall_script(&local, &[], None, &[peer_deny]).unwrap();
+            let script =
+                firewall_script(&local, &[], None, std::slice::from_ref(&peer_deny)).unwrap();
             assert!(script.contains(
                 "tcp dport { 5432 } counter drop comment \"peering:green:frontend-to-database\""
             ));
@@ -4791,6 +4894,23 @@ exec "$@""#,
             assert!(!script.contains(
                 "tcp dport { 5432 } counter accept comment \"peering:green:frontend-to-database\""
             ));
+            let audited = firewall_script_with_decision_capture(
+                &local,
+                &[],
+                &[],
+                None,
+                std::slice::from_ref(&peer_deny),
+                Some(PolicyDecisionCapture {
+                    group: 42,
+                    generation: 19,
+                }),
+            )
+            .unwrap();
+            assert!(
+                audited
+                    .contains("limit rate 10/second burst 50 packets log group 42 prefix \"v1:19:")
+            );
+            assert!(audited.contains(":reply_denied\" snaplen 0 queue-threshold 1"));
             let mut any_deny = peer.clone();
             let mut deny_any = peer.policies[0].clone();
             deny_any.name = "deny-any-reply".into();

@@ -148,6 +148,11 @@ pub fn parse_nflog_v1(datagram: &[u8]) -> Result<ParsedDecision, ParseError> {
         .map_err(|_| ParseError::InvalidPrefix)?;
     let (verdict, reason, direction) = match fields.next() {
         Some("allow") => (Verdict::Allow, DecisionReason::Policy, Direction::Forward),
+        Some("reply_denied") if policy_id.as_str() != DEFAULT_DENY_ID => (
+            Verdict::Deny,
+            DecisionReason::ReplyDenied,
+            Direction::Forward,
+        ),
         Some("deny") if policy_id.as_str() == DEFAULT_DENY_ID => (
             Verdict::Deny,
             DecisionReason::DefaultDeny,
@@ -341,6 +346,26 @@ mod tests {
         assert_eq!(parsed.reason, DecisionReason::AntiSpoof);
         assert_eq!(parsed.verdict, Verdict::Deny);
         assert_eq!(parsed.direction, crate::Direction::Ingress);
+    }
+
+    #[test]
+    fn parses_explicit_reply_denies_with_policy_identity() {
+        for (ether_type, family) in [(0x0800, AddressFamily::Ipv4), (0x86dd, AddressFamily::Ipv6)] {
+            let parsed = parse_nflog_v1(&datagram(
+                "v1:9:0123456789abcdef0123456789abcdef:reply_denied",
+                ether_type,
+                &[],
+            ))
+            .unwrap();
+            assert_eq!(
+                parsed.policy_id.as_str(),
+                "0123456789abcdef0123456789abcdef"
+            );
+            assert_eq!(parsed.reason, DecisionReason::ReplyDenied);
+            assert_eq!(parsed.verdict, Verdict::Deny);
+            assert_eq!(parsed.direction, Direction::Forward);
+            assert_eq!(parsed.family, family);
+        }
     }
 
     #[test]

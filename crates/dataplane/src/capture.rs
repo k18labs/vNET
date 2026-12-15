@@ -96,6 +96,68 @@ fn policy_selector(matches: &[Value]) -> bool {
                         .is_some_and(|ports| ports.iter().all(Value::is_u64)))))
 }
 
+fn reply_deny_selector(matches: &[Value], sampled: bool) -> bool {
+    let matches = if sampled {
+        let Some((limit, selectors)) = matches.split_last() else {
+            return false;
+        };
+        if *limit != json!({"limit":{"rate":10,"burst":50,"per":"second"}}) {
+            return false;
+        }
+        selectors
+    } else {
+        matches
+    };
+    let [state, direction, source, destination, rest @ ..] = matches else {
+        return false;
+    };
+    if *state != json!({"match":{"op":"in","left":{"ct":{"key":"state"}},"right":"established"}})
+        || *direction
+            != json!({"match":{"op":"==","left":{"ct":{"key":"direction"}},"right":"reply"}})
+    {
+        return false;
+    }
+    let family = ["ip", "ip6"].into_iter().find(|family| {
+        [source, destination]
+            .iter()
+            .zip(["saddr", "daddr"])
+            .all(|(expr, field)| {
+                let m = &expr["match"];
+                let addr = m["right"]
+                    .as_str()
+                    .or_else(|| m["right"]["prefix"]["addr"].as_str());
+                m["op"] == "=="
+                    && m["left"]
+                        == json!({"ct":{"key":format!("{family} {field}"),"dir":"original"}})
+                    && addr
+                        .and_then(|value| value.parse::<IpAddr>().ok())
+                        .is_some_and(|ip| ip.is_ipv4() == (*family == "ip"))
+            })
+    });
+    if family.is_none() || rest.len() > 2 {
+        return false;
+    }
+    rest.iter().all(|expr| {
+        let m = &expr["match"];
+        let left = &m["left"];
+        let right = &m["right"];
+        let payload_port = matches!(left["payload"]["protocol"].as_str(), Some("tcp" | "udp"))
+            && left["payload"]["field"] == "sport"
+            && (right.is_u64()
+                || right["set"]
+                    .as_array()
+                    .is_some_and(|ports| ports.iter().all(Value::is_u64)));
+        m["op"] == "=="
+            && (left == &json!({"ct":{"key":"protocol"}})
+                && matches!(right.as_str(), Some("tcp" | "udp" | "icmp" | "ipv6-icmp"))
+                || left == &json!({"payload":{"protocol":"ip","field":"protocol"}})
+                    && right == "icmp"
+                || left == &json!({"meta":{"key":"l4proto"}})
+                    && matches!(right.as_str(), Some("tcp" | "udp" | "ipv6-icmp"))
+                || payload_port)
+    })
+}
+
 fn ingress_selector(matches: &[Value]) -> bool {
     let [iface, source, transit, rest @ ..] = matches else {
         return false;
@@ -142,10 +204,11 @@ pub(super) fn observer(rule: &Value) -> Option<DecisionCaptureConfig> {
         || id.len() != 32
         || !id.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
         || last != &log_statement(group, prefix)
-        || !matches.iter().all(|m| {
-            m.as_object()
-                .is_some_and(|obj| obj.len() == 1 && obj.contains_key("match"))
-        })
+        || (decision != "reply_denied"
+            && !matches.iter().all(|m| {
+                m.as_object()
+                    .is_some_and(|obj| obj.len() == 1 && obj.contains_key("match"))
+            }))
     {
         return None;
     }
@@ -154,6 +217,9 @@ pub(super) fn observer(rule: &Value) -> Option<DecisionCaptureConfig> {
         ("forward", "deny", [state]) => id == ZERO_ID && *state == new_flow(),
         ("forward", "allow" | "deny", [state, selector @ ..]) => {
             id != ZERO_ID && *state == new_flow() && policy_selector(selector)
+        }
+        ("forward", "reply_denied", selector) => {
+            id != ZERO_ID && reply_deny_selector(selector, true)
         }
         _ => false,
     };
@@ -218,6 +284,9 @@ fn anchor_selector(chain: &str, rule: &Value) -> Option<(&'static str, Vec<Value
         let mut expr = vec![new_flow()];
         expr.extend_from_slice(selectors);
         return Some(("deny", expr));
+    }
+    if drop && reply_deny_selector(selectors, false) {
+        return Some(("reply_denied", selectors.to_vec()));
     }
     let (state, policy) = selectors.split_first()?;
     (*verdict == json!({"accept":null}) && *state == new_flow() && policy_selector(policy))
@@ -321,6 +390,9 @@ fn expected_rules(
             let (decision, mut expr) = anchor_selector(chain, anchor).ok_or_else(invalid)?;
             if !prefix.ends_with(decision) {
                 return Err(invalid());
+            }
+            if decision == "reply_denied" {
+                expr.push(json!({"limit":{"rate":10,"burst":50,"per":"second"}}));
             }
             expr.push(log_statement(capture.group, prefix));
             rules.push((
@@ -473,6 +545,60 @@ mod tests {
         assert_eq!(normalized.len(), rows.len() - 1);
         rows[0]["rule"]["handle"] = Value::Null;
         assert!(edits(&rows, None).is_err());
+    }
+
+    #[test]
+    fn recognizes_only_rate_limited_reply_deny_observers() {
+        let selector = vec![
+            json!({"match":{"op":"in","left":{"ct":{"key":"state"}},"right":"established"}}),
+            json!({"match":{"op":"==","left":{"ct":{"key":"direction"}},"right":"reply"}}),
+            json!({"match":{"op":"==","left":{"ct":{"key":"ip saddr","dir":"original"}},"right":{"prefix":{"addr":"10.1.0.0","len":16}}}}),
+            json!({"match":{"op":"==","left":{"ct":{"key":"ip daddr","dir":"original"}},"right":{"prefix":{"addr":"10.2.0.0","len":16}}}}),
+            json!({"match":{"op":"==","left":{"ct":{"key":"protocol"}},"right":"tcp"}}),
+            json!({"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"sport"}},"right":{"set":[443,8443]}}}),
+        ];
+        let mut expr = selector.clone();
+        expr.push(json!({"limit":{"rate":10,"burst":50,"per":"second"}}));
+        expr.push(log_statement(
+            7,
+            "v1:3:0123456789abcdef0123456789abcdef:reply_denied",
+        ));
+        let rule =
+            json!({"family":"inet","table":"vnet","chain":"forward","handle":13,"expr":expr});
+        assert_eq!(observer(&rule), Some(CAPTURE));
+
+        let ipv6 = json!({"family":"inet","table":"vnet","chain":"forward","expr":[
+            {"match":{"op":"in","left":{"ct":{"key":"state"}},"right":"established"}},
+            {"match":{"op":"==","left":{"ct":{"key":"direction"}},"right":"reply"}},
+            {"match":{"op":"==","left":{"ct":{"key":"ip6 saddr","dir":"original"}},"right":{"prefix":{"addr":"fd10:1::","len":64}}}},
+            {"match":{"op":"==","left":{"ct":{"key":"ip6 daddr","dir":"original"}},"right":{"prefix":{"addr":"fd10:2::","len":64}}}},
+            {"match":{"op":"==","left":{"ct":{"key":"protocol"}},"right":"tcp"}},
+            {"match":{"op":"==","left":{"payload":{"protocol":"tcp","field":"sport"}},"right":8443}},
+            {"limit":{"rate":10,"burst":50,"per":"second"}},
+            {"log":{"prefix":"v1:3:fedcba9876543210fedcba9876543210:reply_denied","group":7,"snaplen":0,"queue-threshold":1}}
+        ]});
+        assert_eq!(observer(&ipv6), Some(CAPTURE));
+
+        let mut anchor = selector;
+        anchor.push(json!({"counter":null}));
+        anchor.push(json!({"drop":null}));
+        assert_eq!(
+            anchor_selector(
+                "forward",
+                &json!({"family":"inet","table":"vnet","chain":"forward","expr":anchor})
+            ),
+            Some((
+                "reply_denied",
+                rule["expr"].as_array().unwrap()[..6].to_vec()
+            ))
+        );
+
+        let mut unbounded = rule.clone();
+        unbounded["expr"][6]["limit"]["rate"] = json!(1000);
+        assert_eq!(observer(&unbounded), None);
+        let mut invalid_direction = rule;
+        invalid_direction["expr"][1]["match"]["right"] = json!("original");
+        assert_eq!(observer(&invalid_direction), None);
     }
 
     #[test]
