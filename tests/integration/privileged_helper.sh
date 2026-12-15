@@ -812,7 +812,47 @@ assert count == 1, f"converged helper restart should not add a repair audit, fou
 PY
 
 phase="repair owned local overlay link drift on a periodic watcher pass"
+# Interrupt the real watcher after RTM_NEWLINK succeeds, before it can set
+# the alias. Only the helper uses this root-owned utility wrapper.
+real_ip=$(command -v ip)
+cat >"$tmp/bin/ip" <<EOF
+#!/usr/bin/env bash
+set -eu
+if [[ \$* == "link add dev vnet-wg0 index "* ]]; then
+  "$real_ip" "\$@"
+  kill -KILL "$helper_pid"
+  exit 0
+fi
+exec "$real_ip" "\$@"
+EOF
+chmod 755 "$tmp/bin/ip"
 ip netns exec "$router_ns" ip link del dev vnet-wg0
+for _ in $(seq 1 160); do
+  kill -0 "$helper_pid" 2>/dev/null || break
+  sleep 0.25
+done
+wait_status=0
+if ! kill -0 "$helper_pid" 2>/dev/null; then
+  wait "$helper_pid" || wait_status=$?
+else
+  echo "watcher did not reach WireGuard creation" >&2
+  exit 1
+fi
+[[ "$wait_status" == 137 ]]
+helper_pid=""
+rm "$tmp/bin/ip"
+python3 - "/run/vnet-overlay-owners/ns-$router_ns.membership" <<'PY'
+import json, subprocess, sys
+with open(sys.argv[1]) as journal:
+    intent = json.load(journal)
+assert set(intent) == {"state", "interface", "owner", "target", "socket", "index", "group", "alias"}
+assert intent["state"] == "creating"
+row, = json.loads(subprocess.check_output(["ip", "-N", "-j", "-d", "link", "show", "dev", "vnet-wg0"]))
+assert row["ifindex"] == intent["index"] and int(row["group"]) == intent["group"]
+assert row["linkinfo"]["info_kind"] == "wireguard" and "ifalias" not in row
+assert "UP" not in row["flags"]
+PY
+start_helper
 for _ in $(seq 1 140); do
   if ip netns exec "$router_ns" ip -o -4 address show dev vnet-wg0 2>/dev/null | grep -Fq '10.249.0.1/32'; then
     break

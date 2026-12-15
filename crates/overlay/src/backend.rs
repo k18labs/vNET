@@ -186,13 +186,28 @@ impl LinuxBackend {
             Err(command_error(output))
         }
     }
+    fn delete_link(
+        context: &OverlayContext,
+        namespace: Option<&str>,
+        interface: &str,
+    ) -> io::Result<()> {
+        let mut del = Self::command_in(namespace, "ip");
+        del.args(["link", "del", "dev", interface]);
+        ownership::run_mutation(context, del)
+    }
+
     /// Remove only a recorded interface created for this membership, including
     /// when the caller supplies a different interface name on revocation.
     pub fn retire_member(&mut self, context: &OverlayContext) -> io::Result<()> {
         let mut target = context.clone();
         if let Some(record) = ownership::read(context)? {
+            let intent = ownership::intent(&record)?;
             if record["target"] != ownership::namespace_id(context.namespace())? {
-                return Ok(());
+                return if intent.is_some() {
+                    Err(invalid("WireGuard creation intent scope mismatch"))
+                } else {
+                    Ok(())
+                };
             }
             if record["owner"] != serde_json::json!(context.owner().map(ToString::to_string)) {
                 return Err(invalid("interface ownership belongs to another identity"));
@@ -205,12 +220,13 @@ impl LinuxBackend {
                 )
                 .map_err(|_| invalid("invalid interface ownership record"))?,
             );
+            if let Some(intent) = intent {
+                return intent.retire(&target);
+            }
         }
         if Self::interface_is_up(target.namespace(), target.interface().as_str())?.is_some() {
             ownership::verify_link(&target)?;
-            let mut del = Self::command(&target, "ip");
-            del.args(["link", "del", "dev", target.interface().as_str()]);
-            Self::checked(del)?;
+            Self::delete_link(&target, target.namespace(), target.interface().as_str())?;
         }
         Ok(())
     }
@@ -226,8 +242,13 @@ impl LinuxBackend {
             }
             return Ok(false);
         };
+        let intent = ownership::intent(&record)?;
         if record["target"] != ownership::namespace_id(context.namespace())? {
-            return Ok(false);
+            return if intent.is_some() {
+                Err(invalid("WireGuard creation intent scope mismatch"))
+            } else {
+                Ok(false)
+            };
         }
         if record["owner"] != serde_json::json!(context.owner().map(ToString::to_string)) {
             return Err(invalid("interface ownership belongs to another identity"));
@@ -240,6 +261,9 @@ impl LinuxBackend {
             InterfaceName::new(interface)
                 .map_err(|_| invalid("invalid interface ownership record"))?,
         );
+        if let Some(intent) = intent {
+            return Ok(intent.locate(&target)? != ownership::Location::Missing);
+        }
         if Self::interface_is_up(target.namespace(), target.interface().as_str())?.is_some() {
             ownership::verify_link(&target)?;
             Ok(true)
@@ -248,23 +272,25 @@ impl LinuxBackend {
         }
     }
     fn set_key_and_port(
-        namespace: Option<&str>,
-        interface: &str,
+        context: &OverlayContext,
         key: &PrivateKey,
         port: Option<u16>,
     ) -> io::Result<()> {
-        let mut command = Self::command_in(namespace, "wg");
+        let mut command = Self::command(context, "wg");
         command.args([
             "set",
-            interface,
+            context.interface().as_str(),
             "private-key",
             "/dev/stdin",
             "listen-port",
             &port.unwrap_or(0).to_string(),
         ]);
+        // wg set consumes its key on stdin and produces no stdout. Its stdout
+        // inherits the read-only journal descriptor: it holds the lock through
+        // exec and cannot write any bytes to the journal.
         command
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(ownership::mutation_guard(context)?)
             .stderr(Stdio::piped());
         let mut child = command.spawn()?;
         let write_result = child
@@ -365,7 +391,17 @@ impl Backend for LinuxBackend {
         ownership::verify_root(context)?;
         let mut state = BackendState::default();
         let mut receipt = None;
-        if let Some(up) = Self::interface_is_up(context.namespace(), context.interface().as_str())?
+        // An interrupted creation has no configured state. Validate its live
+        // identity here, leaving the move and receipt publication to configure.
+        let pending = ownership::read(context)?
+            .as_ref()
+            .map(ownership::intent)
+            .transpose()?
+            .flatten();
+        if let Some(intent) = pending {
+            intent.locate(context)?;
+        } else if let Some(up) =
+            Self::interface_is_up(context.namespace(), context.interface().as_str())?
         {
             receipt = Some(ownership::verify(context)?);
             let mut addresses = Self::command(context, "ip");
@@ -433,70 +469,57 @@ impl Backend for LinuxBackend {
         port: Option<u16>,
         mtu: u32,
     ) -> io::Result<()> {
-        let socket_namespace = Self::socket_namespace(context);
-        let target_namespace = context.namespace();
+        let record = ownership::read(context)?;
+        let mut pending = record
+            .as_ref()
+            .map(ownership::intent)
+            .transpose()?
+            .flatten();
+        if let Some(intent) = &pending
+            && intent.locate(context)? == ownership::Location::Missing
+        {
+            ownership::clear(context)?;
+            pending = None;
+        }
         let interface = context.interface().as_str();
-        let target_exists = Self::interface_is_up(target_namespace, interface)?.is_some();
-        if target_exists {
-            ownership::verify(context)?;
-            Self::set_key_and_port(target_namespace, interface, key, port)?;
-        } else {
+        let mut created = false;
+        if pending.is_none() && Self::interface_is_up(context.namespace(), interface)?.is_none() {
             ownership::check_other_interface(context)?;
-            if socket_namespace != target_namespace
-                && Self::interface_is_up(socket_namespace, interface)?.is_some()
+            let socket = Self::socket_namespace(context);
+            if socket != context.namespace() && Self::interface_is_up(socket, interface)?.is_some()
             {
-                let namespace = socket_namespace.unwrap_or("root");
+                let namespace = socket.unwrap_or("root");
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     format!("interface {interface} already exists in the {namespace} namespace"),
                 ));
             }
-            let mut receipt = ownership::new_record(context)?;
-            let mut add = Self::command_in(socket_namespace, "ip");
-            add.args(["link", "add", "dev", interface, "type", "wireguard"]);
-            Self::checked(add)?;
-            let mut location = socket_namespace;
-            let setup = (|| {
-                let mut mark = Self::command_in(location, "ip");
-                mark.args([
-                    "link",
-                    "set",
-                    "dev",
-                    interface,
-                    "alias",
-                    receipt["alias"]
-                        .as_str()
-                        .expect("generated interface alias"),
-                ]);
-                Self::checked(mark)?;
-                Self::set_key_and_port(location, interface, key, port)?;
-                if location != target_namespace {
-                    let mut mov = Self::command_in(location, "ip");
-                    mov.args([
-                        "link",
-                        "set",
-                        "dev",
-                        interface,
-                        "netns",
-                        target_namespace.unwrap_or("1"),
-                    ]);
-                    Self::checked(mov)?;
-                    location = target_namespace;
-                }
-                receipt["object"] = ownership::link_object(context)?.into();
-                ownership::write(context, &receipt)
-            })();
-            if let Err(error) = setup {
-                let mut del = Self::command_in(location, "ip");
-                del.args(["link", "del", "dev", interface]);
-                if let Err(rollback) = Self::checked(del) {
-                    return Err(io::Error::new(
-                        error.kind(),
-                        format!("{error}; cleanup of new interface {interface} failed: {rollback}"),
-                    ));
-                }
-                return Err(error);
+            let intent = ownership::CreationIntent::new(context)?;
+            intent.create(context)?;
+            pending = Some(intent);
+            created = true;
+        }
+        let setup = (|| {
+            if let Some(intent) = &pending {
+                intent.finish(context)?;
             }
+            ownership::verify(context)?;
+            Self::set_key_and_port(context, key, port)
+        })();
+        if let Err(error) = setup {
+            // Preserve synchronous rollback only for the device we just added.
+            // Retirement re-reads the durable intent or receipt and verifies
+            // the live device before deleting it.
+            if created
+                && let Some(intent) = pending
+                && let Err(cleanup) = intent.rollback(context)
+            {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("{error}; verified rollback failed: {cleanup}"),
+                ));
+            }
+            return Err(error);
         }
         let mut up = Self::command(context, "ip");
         up.args([
@@ -508,7 +531,7 @@ impl Backend for LinuxBackend {
             &mtu.to_string(),
             "up",
         ]);
-        Self::checked(up)?;
+        ownership::run_mutation(context, up)?;
         // A tunnel created after the router namespace enables global IPv6
         // forwarding inherits `conf.default.forwarding`, which may be off.
         // Set forwarding only on this managed tunnel so routed IPv6 traffic
@@ -523,7 +546,7 @@ impl Backend for LinuxBackend {
                     context.interface().as_str()
                 ),
             ]);
-            Self::checked(forwarding)?;
+            ownership::run_mutation(context, forwarding)?;
         }
         Ok(())
     }
@@ -537,7 +560,7 @@ impl Backend for LinuxBackend {
             "dev",
             context.interface().as_str(),
         ]);
-        Self::checked(c)
+        ownership::run_mutation(context, c)
     }
     fn remove_address(&mut self, context: &OverlayContext, address: IpNet) -> io::Result<()> {
         ownership::verify(context)?;
@@ -549,7 +572,7 @@ impl Backend for LinuxBackend {
             "dev",
             context.interface().as_str(),
         ]);
-        Self::checked(c)
+        ownership::run_mutation(context, c)
     }
     fn upsert_peer(&mut self, context: &OverlayContext, peer: &PeerState) -> io::Result<()> {
         ownership::verify(context)?;
@@ -575,7 +598,7 @@ impl Backend for LinuxBackend {
             "persistent-keepalive",
             &peer.persistent_keepalive.unwrap_or(0).to_string(),
         ]);
-        Self::checked(c)
+        ownership::run_mutation(context, c)
     }
     fn remove_peer(&mut self, context: &OverlayContext, key: &PublicKey) -> io::Result<()> {
         ownership::verify(context)?;
@@ -587,7 +610,7 @@ impl Backend for LinuxBackend {
             key.as_str(),
             "remove",
         ]);
-        Self::checked(c)
+        ownership::run_mutation(context, c)
     }
     fn upsert_route(&mut self, context: &OverlayContext, route: &RouteState) -> io::Result<()> {
         ownership::verify(context)?;
@@ -605,7 +628,7 @@ impl Backend for LinuxBackend {
             "table",
             &context.route_table().to_string(),
         ]);
-        Self::checked(c).map_err(|error| {
+        ownership::run_mutation(context, c).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
@@ -681,7 +704,7 @@ impl Backend for LinuxBackend {
         }
         // iproute2 omits universe scope in its compact JSON output.
         c.args(["scope", route.scope.as_deref().unwrap_or("global")]);
-        Self::checked(c)?;
+        ownership::run_mutation(context, c)?;
         receipt.forget_route(context, route)
     }
 }

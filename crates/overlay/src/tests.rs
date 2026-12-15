@@ -1,3 +1,6 @@
+#[cfg(target_os = "linux")]
+mod crash_recovery;
+
 use crate::*;
 use ipnet::IpNet;
 use std::{collections::BTreeSet, net::SocketAddr};
@@ -1178,31 +1181,35 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
     // Re-reading kernel state must leave both configs unchanged.
     reconcile(&mut backend, &left).unwrap();
     reconcile(&mut backend, &right).unwrap();
-    let output = Command::new("ip")
-        .args([
-            "netns",
-            "exec",
-            &left_ns,
-            "ping",
-            "-c",
-            "1",
-            "-W",
-            "3",
-            "-M",
-            "do",
-            "-s",
-            "1352",
-            "-I",
-            "10.254.0.1",
-            "10.254.0.2",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "encrypted overlay ping failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let assert_traffic = || {
+        let output = Command::new("ip")
+            .args([
+                "netns",
+                "exec",
+                &left_ns,
+                "ping",
+                "-c",
+                "1",
+                "-W",
+                "3",
+                "-M",
+                "do",
+                "-s",
+                "1352",
+                "-I",
+                "10.254.0.1",
+                "10.254.0.2",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "encrypted overlay ping failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    assert_traffic();
+    crash_recovery::exercise(&left, &right_ns, assert_traffic);
     drop(cleanup);
 }
 
