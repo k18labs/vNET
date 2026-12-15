@@ -1007,6 +1007,21 @@ phase="remove local overlay membership and retire its owned interface and routes
 kill "$helper_pid"
 wait "$helper_pid" 2>/dev/null || true
 helper_pid=""
+# Recreate an ambiguous duplicate owned-route selector before revocation. The
+# watcher must retire only the receipt-owned interface; the kernel removes
+# both route rows attached to that verified link.
+ip netns exec "$router_ns" ip -4 route append 10.250.0.0/24 \
+  dev vnet-wg0 proto 242 metric 4242 src 10.249.0.1
+membership_applied_before="$(python3 - "$db" "$network" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print(db.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+        "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+        (sys.argv[2],),
+    ).fetchone()[0])
+PY
+)"
 python3 - "$identity_db" "$network" <<'PY'
 import sqlite3, sys
 path, network = sys.argv[1:]
@@ -1020,15 +1035,33 @@ assert changed == 1, f"expected one local membership removal, changed {changed}"
 PY
 start_helper
 for _ in $(seq 1 100); do
-  if ! ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
-    break
-  fi
+  if ! ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then break; fi
   sleep 0.1
 done
 if ip netns exec "$router_ns" ip link show dev vnet-wg0 >/dev/null 2>&1; then
-  echo "automatic watcher did not retire the membership-revoked owned interface" >&2
+  echo "automatic watcher did not retire the membership-revoked owned interface with ambiguous routes" >&2
   exit 1
 fi
+python3 - "$db" "$network" "$membership_applied_before" <<'PY'
+import sqlite3, sys, time
+path, network, baseline = sys.argv[1:]
+baseline = int(baseline)
+deadline = time.monotonic() + 10
+while time.monotonic() < deadline:
+    with sqlite3.connect(path) as db:
+        count = db.execute(
+            "SELECT COUNT(*) FROM audit_events WHERE source='helper' "
+            "AND operation='overlay.automatic_reconcile' AND outcome='applied' AND target=?",
+            (network,),
+        ).fetchone()[0]
+    if count > baseline:
+        break
+    time.sleep(0.05)
+else:
+    raise SystemExit(
+        f"watcher did not audit ambiguous-route membership retirement; baseline={baseline}, count={count}"
+    )
+PY
 python3 - "$router_ns" <<'PY'
 import json, subprocess, sys
 router = sys.argv[1]
