@@ -1366,7 +1366,11 @@ grep -F 'tcp dport 18081' "$tmp/shutdown-forward-rules.txt" >/dev/null || {
 }
 start_helper
 run_operator endpoint create "$network" workloads audit-shutdown-restart >/dev/null
-ip netns exec "$router_ns" nft list table inet vnet >"$tmp/restarted-helper-rules.txt"
+for _ in $(seq 1 50); do
+  ip netns exec "$router_ns" nft list table inet vnet >"$tmp/restarted-helper-rules.txt"
+  if grep -Eq 'log .*group 16' "$tmp/restarted-helper-rules.txt"; then break; fi
+  sleep 0.1
+done
 grep -Eq 'log .*group 16' "$tmp/restarted-helper-rules.txt" || {
   echo "helper restart did not restore opt-in decision capture" >&2
   cat "$tmp/restarted-helper-rules.txt" >&2

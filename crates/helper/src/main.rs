@@ -1620,7 +1620,10 @@ mod linux {
         (delay * 2).min(OVERLAY_RETRY_MAX)
     }
 
-    fn start_overlay_watcher(service: std::sync::Arc<Service>) -> io::Result<()> {
+    fn start_overlay_watcher(
+        service: std::sync::Arc<Service>,
+        shutdown: std::sync::Arc<AtomicBool>,
+    ) -> io::Result<Option<std::thread::JoinHandle<()>>> {
         let networks: Vec<String> = service
             .overlays
             .iter()
@@ -1628,9 +1631,9 @@ mod linux {
             .map(|profile| profile.network.clone())
             .collect();
         if networks.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        std::thread::Builder::new()
+        let watcher = std::thread::Builder::new()
             .name("vnet-overlay-watch".into())
             .spawn(move || {
                 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1641,8 +1644,14 @@ mod linux {
                     .map(|network| (network, now, OVERLAY_RETRY_INITIAL))
                     .collect();
                 loop {
+                    if shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
                     let now = Instant::now();
                     for (network, next_attempt, retry_delay) in &mut schedules {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
                         if now < *next_attempt {
                             continue;
                         }
@@ -1662,10 +1671,15 @@ mod linux {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(250));
+                    for _ in 0..10 {
+                        if shutdown.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                 }
             })?;
-        Ok(())
+        Ok(Some(watcher))
     }
 
     fn prepare_identity_database(
@@ -1842,7 +1856,6 @@ mod linux {
             skip_dataplane_reconcile: false,
         });
         service.recover_runs()?;
-        start_overlay_watcher(std::sync::Arc::clone(&service))?;
         let listener = prepare_socket(&args.socket, args.socket_gid)?;
         if let Some(path) = &args.docker_socket {
             let docker_listener = docker::prepare_docker_socket(path)?;
@@ -1872,6 +1885,8 @@ mod linux {
         let shutdown = Arc::new(AtomicBool::new(false));
         signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&shutdown))?;
         signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown))?;
+        let overlay_watcher =
+            start_overlay_watcher(std::sync::Arc::clone(&service), Arc::clone(&shutdown))?;
         listener.set_nonblocking(true)?;
         // Bound simultaneous requests, including partial initial frames. Each
         // worker remains the Linux parent thread of its trampoline until reap.
@@ -1911,6 +1926,12 @@ mod linux {
                 });
             }
         });
+        shutdown.store(true, Ordering::Release);
+        if let Some(watcher) = overlay_watcher {
+            watcher
+                .join()
+                .map_err(|_| io::Error::other("automatic overlay watcher panicked"))?;
+        }
         service.shutdown_decision_collectors();
         Ok(())
     }
