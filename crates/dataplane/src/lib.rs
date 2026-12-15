@@ -189,6 +189,29 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
+    /// Return a capture namespace identity only when the namespace already
+    /// exists. Unlike `decision_capture_namespace_identity`, this does not
+    /// create an absent namespace or install the remote lease guard.
+    pub fn existing_decision_capture_namespace_identity(
+        &self,
+    ) -> Result<Option<(u64, u64)>, DataplaneError> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let path =
+                std::path::Path::new("/run/netns").join(linux::router_namespace_name(self.network));
+            match std::fs::metadata(path) {
+                Ok(metadata) => Ok(Some((metadata.dev(), metadata.ino()))),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(DataplaneError::Unsupported)
+        }
+    }
+
     /// Confirm that the router still has decision-capture rules for the
     /// expected collector group and applied generation. Helper-driven policy
     /// updates can atomically replace these observational rules without

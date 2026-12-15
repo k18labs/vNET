@@ -630,17 +630,14 @@ mod linux {
             };
             let generation =
                 u64::try_from(present.revision).map_err(|_| ProtocolError::InvalidDesiredState)?;
-            writer
-                .ensure_decision_capture_namespace()
-                .map_err(|error| {
-                    eprintln!("vnet-helper: could not prepare decision capture: {error}");
-                    ProtocolError::ReconcileFailed
-                })?;
-            let identity = writer
-                .decision_capture_namespace_identity()
+            // Do not create a missing namespace through the agent capture
+            // helper here: that path installs a closed remote lease guard.
+            // Local reconciliation must create the ordinary local router first.
+            let existing_identity = writer
+                .existing_decision_capture_namespace_identity()
                 .map_err(|_| ProtocolError::ReconcileFailed)?;
 
-            let capture_is_current = {
+            let capture_is_current = if let Some(identity) = existing_identity {
                 let collectors = self
                     .decision_collectors
                     .lock()
@@ -653,6 +650,8 @@ mod linux {
                             .decision_capture_rules_ready(audit.group, generation)
                             .unwrap_or(false)
                 })
+            } else {
+                false
             };
             if capture_is_current {
                 return writer

@@ -19,7 +19,9 @@ for binary in "$cli_bin" "$helper_bin"; do
   [[ -x "$binary" ]] || { echo "binary is missing or not executable: $binary" >&2; exit 2; }
 done
 
-tag="$$"
+# PID 1 is reused by containerized test runners, so combine it with random
+# entropy to keep dataplane ownership markers unique across container runs.
+tag="$(od -An -N4 -tu4 /dev/urandom | tr -d ' ')"
 operator_group="vnetit${tag}g"
 operator_user="vnetit${tag}u"
 denied_user="vnetit${tag}x"
@@ -376,6 +378,14 @@ if [[ "$cli_run_status" != 23 ]]; then
   cat "$tmp/cli-run.stdout" >&2
   echo "CLI stderr:" >&2
   cat "$tmp/cli-run.stderr" >&2
+  python3 - "$db" <<'PY' >&2 || true
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    try:
+        print("stored authority:", db.execute("SELECT controller FROM authority_meta WHERE singleton=1").fetchone())
+    except sqlite3.Error as error:
+        print("authority diagnostic unavailable:", error)
+PY
   exit 1
 fi
 grep -Fx "stdout:ok:$tmp/cli-run-cwd" "$tmp/cli-run.stdout" >/dev/null
