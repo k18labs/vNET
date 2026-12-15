@@ -808,7 +808,9 @@ for _ in $(seq 1 60); do
 done
 
 # One-sided approval is explicitly pending, with no workload route or packet.
-peering_pending=$(admin_curl -fsS -X POST "https://$host_ctrl_ip:$controller_port/v1/networks/$net_a/peers/$net_b")
+peering_pending=$(admin_curl -fsS -D "$tmp/peering-a-approval.h" -X POST "https://$host_ctrl_ip:$controller_port/v1/networks/$net_a/peers/$net_b")
+rev_a=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-a-approval.h" | tail -1)
+rev_b=$(awk 'tolower($1)=="x-vnet-peer-etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-a-approval.h" | tail -1)
 python3 -c 'import json,sys; assert json.load(sys.stdin)["peering"]["active"] is False' <<<"$peering_pending"
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
@@ -827,7 +829,9 @@ fi
 # Bilateral approval installs the direct remote subnet route and allows only
 # the selected frontend endpoint to initiate traffic to the selected database
 # endpoint on the policy's TCP port.
-peering_active=$(admin_curl -fsS -X POST "https://$host_ctrl_ip:$controller_port/v1/networks/$net_b/peers/$net_a")
+peering_active=$(admin_curl -fsS -D "$tmp/peering-b-approval.h" -X POST "https://$host_ctrl_ip:$controller_port/v1/networks/$net_b/peers/$net_a")
+rev_b=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-b-approval.h" | tail -1)
+rev_a=$(awk 'tolower($1)=="x-vnet-peer-etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-b-approval.h" | tail -1)
 python3 -c 'import json,sys; assert json.load(sys.stdin)["peering"]["active"] is True' <<<"$peering_active"
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
@@ -1336,7 +1340,9 @@ done
   echo "active echo flow was absent from a peer router conntrack table before revoke" >&2
   echo "router A: $rows_a" >&2; echo "router B: $rows_b" >&2; exit 1
 }
-admin_curl -fsS -X DELETE "https://$host_ctrl_ip:$controller_port/v1/networks/$net_a/peers/$net_b" >/dev/null
+admin_curl -fsS -D "$tmp/peering-revoke.h" -o /dev/null -X DELETE "https://$host_ctrl_ip:$controller_port/v1/networks/$net_a/peers/$net_b"
+rev_a=$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-revoke.h" | tail -1)
+rev_b=$(awk 'tolower($1)=="x-vnet-peer-etag:" {gsub("\r", "", $2); print $2}' "$tmp/peering-revoke.h" | tail -1)
 wait_peer_applied peer-a "$net_a"
 wait_peer_applied peer-b "$net_b"
 revoke_cut_a=$(guest_boottime "$ssh_port_a")
