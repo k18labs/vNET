@@ -8,6 +8,7 @@ fi
 
 vnet_bin="${1:-target/debug/vnet}"
 agent_bin="${2:-target/debug/vnet-agent}"
+audit_group="${3:-1}"
 tmp="$(mktemp -d)"
 db="$tmp/vnet.db"
 audit_db="$tmp/decisions.db"
@@ -83,7 +84,7 @@ EOF
 "$vnet_bin" --db "$db" endpoint create "$network" server server >/dev/null
 client_ns="$("$vnet_bin" --db "$db" endpoint namespace "$network" client)"
 server_ns="$("$vnet_bin" --db "$db" endpoint namespace "$network" server)"
-"$agent_bin" --db "$db" --decision-audit-db "$audit_db" --interval-ms 100 >"$tmp/agent.log" 2>&1 &
+"$agent_bin" --db "$db" --decision-audit-db "$audit_db" --decision-audit-group "$audit_group" --interval-ms 100 >"$tmp/agent.log" 2>&1 &
 agent_pid=$!
 router_ns=""
 for _ in $(seq 1 200); do

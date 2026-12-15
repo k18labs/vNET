@@ -135,7 +135,7 @@ jobs:
       - name: Build controller and remote agent
         run: cargo build --locked -p vnet-cli -p vnet-agent
       - name: Exercise local policy decision auditing
-        run: sudo bash tests/integration/decision_audit.sh target/debug/vnet target/debug/vnet-agent
+        run: sudo bash tests/integration/decision_audit.sh target/debug/vnet target/debug/vnet-agent 17
       - name: Exercise local same-revision drift repair
         run: sudo bash tests/integration/local_drift.sh target/debug/vnet target/debug/vnet-agent
       - name: Exercise two-agent remote authority and lease recovery
