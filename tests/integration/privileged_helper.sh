@@ -1502,6 +1502,29 @@ marker_path=""
 
 phase="delete networks through helper"
 run_operator network delete "$remote_network" >/dev/null
+python3 - "$db" "$remote_network" <<'PY'
+import sqlite3, sys
+
+database, network = sys.argv[1:]
+with sqlite3.connect(database) as store:
+    operation = store.execute(
+        "SELECT id,revision,status FROM operations WHERE network=? AND kind='network.delete' ORDER BY id DESC LIMIT 1",
+        (network,),
+    ).fetchone()
+    assert operation is not None, f"missing deletion operation for {network}"
+    operation_id, revision, status = operation
+    assert status == "succeeded", f"deletion operation for {network} stayed {status}"
+    targets = store.execute(
+        "SELECT kind,status,observed_revision,applied_revision FROM operation_targets WHERE operation_id=?",
+        (operation_id,),
+    ).fetchall()
+assert targets, f"deletion operation for {network} has no cleanup targets"
+assert any(
+    kind == "local" and target_status == "succeeded"
+    and observed == revision and applied == revision
+    for kind, target_status, observed, applied in targets
+), f"local privileged cleanup did not complete at revision {revision}: {targets}"
+PY
 phase="restore authorized overlay before network deletion"
 kill "$helper_pid"
 wait "$helper_pid" 2>/dev/null || true

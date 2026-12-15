@@ -53,5 +53,6 @@
 - [x] Verify bounded operation retention removes the oldest parent rows and cascades their targets.
 - [x] Verify global read credentials can list operations while write-only credentials cannot list or fetch them.
 - [x] Verify the deletion operation remains unchanged after cleanup acknowledgment and same-name network recreation.
-- [ ] Verify privileged deletion cleanup completion and run full GitHub CI on the resulting commit.
+- [x] Verify privileged deletion cleanup completion: the helper reports `removed` with the exact applied revision, and the operation target completes successfully.
+- [ ] Run full GitHub CI on the resulting commit.
 - [ ] Push the validated implementation to the existing draft PR.

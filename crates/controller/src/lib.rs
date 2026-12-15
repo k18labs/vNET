@@ -3485,7 +3485,9 @@ impl Store {
             "INSERT INTO reconciliation_status(network,desired_revision,observed_revision,applied_revision,status,error) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(network) DO UPDATE SET desired_revision=excluded.desired_revision,observed_revision=excluded.observed_revision,applied_revision=excluded.applied_revision,status=excluded.status,error=excluded.error,updated_at=CURRENT_TIMESTAMP",
             params![network, desired_revision, observed_revision, applied_revision, status, error],
         )?;
-        let target_status = if status == "applied" && applied_revision == Some(desired_revision) {
+        let target_status = if matches!(status, "applied" | "removed")
+            && applied_revision == Some(desired_revision)
+        {
             "succeeded"
         } else if error.is_some() || matches!(status, "error" | "failed" | "degraded") {
             "failed"
@@ -7960,6 +7962,24 @@ mod tests {
         assert_eq!(operation.revision, removed.revision);
         assert_eq!(operation.status, "pending");
         store
+            .record_reconciliation(
+                "production",
+                removed.revision,
+                removed.revision,
+                Some(removed.revision),
+                "removed",
+                None,
+            )
+            .unwrap();
+        let completed = store.operation(&deletion_id).unwrap().unwrap();
+        assert_eq!(completed.status, "succeeded");
+        assert_eq!(completed.targets.len(), 1);
+        assert_eq!(completed.targets[0].status, "succeeded");
+        assert_eq!(
+            completed.targets[0].applied_revision,
+            Some(removed.revision)
+        );
+        store
             .acknowledge_removed("production", removed.revision)
             .unwrap();
         store.apply(&config()).unwrap();
@@ -7973,7 +7993,7 @@ mod tests {
         let preserved_deletion = store.operation(&deletion_id).unwrap().unwrap();
         assert_eq!(preserved_deletion.kind, "network.delete");
         assert_eq!(preserved_deletion.revision, removed.revision);
-        assert_eq!(preserved_deletion.status, "pending");
+        assert_eq!(preserved_deletion.status, "succeeded");
     }
 
     #[test]
