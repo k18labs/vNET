@@ -49,6 +49,8 @@ denied_created=false
 marker_path=""
 remote_marker_dir_created=false
 vnet_dir_created=false
+prelaunch_probe_pid=""
+prelaunch_sysctl_release=""
 router_cleanup_allowed=false
 remote_router_cleanup_allowed=false
 phase="initializing"
@@ -91,6 +93,16 @@ cleanup() {
     for _ in $(seq 1 50); do kill -0 "$race_pid" 2>/dev/null || break; sleep 0.1; done
     kill "$race_pid" 2>/dev/null || true
     wait "$race_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$prelaunch_probe_pid" ]]; then
+    [[ -z "$prelaunch_sysctl_release" ]] || touch "$prelaunch_sysctl_release" 2>/dev/null || true
+    if [[ -n "$helper_pid" ]]; then
+      kill -KILL -- "-$helper_pid" 2>/dev/null || true
+      wait "$helper_pid" 2>/dev/null || true
+      helper_pid=""
+    fi
+    kill "$prelaunch_probe_pid" 2>/dev/null || true
+    wait "$prelaunch_probe_pid" 2>/dev/null || true
   fi
   if [[ -n "$recovery_ns" ]] && netns_reference_exists "$recovery_ns"; then ip netns del "$recovery_ns" || true; fi
   if [[ -n "$helper_pid" ]]; then
@@ -233,7 +245,8 @@ phase="start privileged helper"
 install -o root -g root -m 755 "$helper_bin" "$tmp/vnet-helper"
 helper_bin="$tmp/vnet-helper"
 install -d -m 755 "$tmp/bin"
-install -o root -g root -m 755 "$(command -v sysctl)" "$tmp/bin/sysctl"
+real_sysctl="$(command -v sysctl)"
+install -o root -g root -m 755 "$real_sysctl" "$tmp/bin/sysctl"
 start_helper() {
 ( umask 0002; export PATH="$tmp/bin:$PATH"; exec setsid "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --decision-audit-db "$decision_audit_db" --decision-audit-group 16 --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >>"$tmp/helper.log" 2>&1 &
 helper_pid=$!
@@ -518,36 +531,46 @@ run_probe invalid-state
 run_probe remote-authority
 
 phase="recover after helper death during first reconcile, before trampoline creation"
-# Gate reconciliation's first namespace-local forwarding change at open_exec.
-# The allocation and childless cleanup intent are already visible in one commit.
-python3 - "$tmp/bin/sysctl" "$tmp/lease-ready" "$helper_pid" "$db" <<'PY' &
-import fcntl, os, pathlib, signal, sqlite3, sys, time
-image, ready, helper, database = sys.argv[1:]
+# Gate the first namespace-local sysctl command with an explicit barrier. The
+# run intent must be durable when the wrapper reports that reconcile reached it;
+# this avoids treating an unrelated open_exec SIGIO as the barrier.
+prelaunch_sysctl_started="$tmp/prelaunch-sysctl-started"
+prelaunch_sysctl_release="$tmp/prelaunch-sysctl-release"
+cat >"$tmp/bin/sysctl" <<EOF
+#!/bin/sh
+: >"$prelaunch_sysctl_started"
+while [ ! -e "$prelaunch_sysctl_release" ]; do /bin/sleep 0.01; done
+exec "$real_sysctl" "\$@"
+EOF
+chmod 755 "$tmp/bin/sysctl"
+run_probe prelaunch-crash &
+prelaunch_probe_pid=$!
+python3 - "$prelaunch_sysctl_started" "$helper_pid" "$db" <<'PY'
+import os, pathlib, signal, sqlite3, sys, time
+started, helper, database = sys.argv[1:]
 helper = int(helper)
 assert os.getpgid(helper) == helper
-signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGIO})
-with open(image, "rb") as fd:
-    fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
-    pathlib.Path(ready).touch()
-    assert signal.sigtimedwait({signal.SIGIO}, 20)
-    deadline = time.monotonic() + 3
-    rows = []
-    while time.monotonic() < deadline:
-        with sqlite3.connect(database, timeout=0.1) as db:
-            rows = db.execute("SELECT r.child_pid,r.child_start_time,r.boot_id,e.name "
-                              "FROM run_sessions r JOIN endpoints e ON e.id=r.endpoint_id").fetchall()
-        if rows == [(None, None, None, "supervised-worker")]:
-            break
-        time.sleep(0.01)
-    assert rows == [(None, None, None, "supervised-worker")], rows
-    os.killpg(helper, signal.SIGKILL)
+deadline = time.monotonic() + 20
+while not pathlib.Path(started).exists() and time.monotonic() < deadline:
+    time.sleep(0.01)
+assert pathlib.Path(started).exists(), "reconcile did not reach the gated sysctl command"
+deadline = time.monotonic() + 20
+rows = []
+while time.monotonic() < deadline:
+    with sqlite3.connect(database, timeout=0.1) as db:
+        rows = db.execute("SELECT r.child_pid,r.child_start_time,r.boot_id,e.name "
+                          "FROM run_sessions r JOIN endpoints e ON e.id=r.endpoint_id").fetchall()
+    if rows == [(None, None, None, "supervised-worker")]:
+        break
+    time.sleep(0.01)
+assert rows == [(None, None, None, "supervised-worker")], rows
+os.killpg(helper, signal.SIGKILL)
 PY
-lease_pid=$!
-for _ in $(seq 1 100); do [[ ! -e "$tmp/lease-ready" ]] || break; sleep 0.05; done
-[[ -e "$tmp/lease-ready" ]]
-run_probe prelaunch-crash
-wait "$lease_pid"
+wait "$prelaunch_probe_pid"
+prelaunch_probe_pid=""
 wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+install -o root -g root -m 755 "$real_sysctl" "$tmp/bin/sysctl"
 start_helper
 python3 - "$db" <<'PY'
 import sqlite3, sys
