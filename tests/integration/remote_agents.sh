@@ -219,6 +219,9 @@ rev="$(awk 'tolower($1)=="etag:" {gsub("\r", "", $2); print $2}' "$headers" | ta
 start_agent() {
   local node="$1" worker="$2" key="$3" tunnel="$4" port="$5" pidvar="$6"
   local args=(--interval-ms 1500 --remote-controller-url https://198.18.77.254:18787 --remote-controller-id emulated --remote-node "node-$node" --remote-network "$net" --remote-ca-certificate "$tmp/ca.crt" --remote-client-certificate "$tmp/node-$node.crt" --remote-client-private-key "$tmp/node-$node.key" --remote-wireguard-private-key "$key" --remote-tunnel-address "$tunnel/32" --remote-listen-port "$port" --remote-accepted-state "$tmp/$node.accepted" --remote-max-lease-seconds 12)
+  if [[ "$node" == b ]]; then
+    args+=(--decision-audit-db "$tmp/decision-b.db" --decision-audit-group 17)
+  fi
   # Keep the agent in the root network namespace as required by WireGuard,
   # while giving each emulated host its own mount view of router state.
   nsenter -t "$worker" -m -- "${target_bin_dir}/vnet-agent" \
@@ -265,6 +268,19 @@ PY
   printf 'Timed out waiting for applied revisions (A, B): %s\nnode-a: %s\nnode-b: %s\n' "$expected" "$status_a" "$status_b" >&2
   return 1
 }
+wait_decision() {
+  local verdict="$1" revision="$2"
+  for _ in $(seq 1 100); do
+    if "${target_bin_dir}/vnet" --decision-audit-db "$tmp/decision-b.db" decision-audit events --limit 100 |
+      python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(e["host_id"]=="node-b" and e["network_id"]==sys.argv[1] and e["verdict"].lower()==sys.argv[2] and e["reason"].lower() in ("policy", "defaultdeny") and e["direction"].lower()=="forward" and e["applied_revision"]==int(sys.argv[3]) and len(e["enforcement_fingerprint"] or "")==64 and e["attribution"].lower()=="unknown" and e["endpoint_id"] is None for e in d["events"]) else 1)' "$net" "$verdict" "$revision" 2>/dev/null; then
+      return
+    fi
+    sleep .1
+  done
+  echo "node-b decision audit did not record $verdict for applied revision $revision" >&2
+  "${target_bin_dir}/vnet" --decision-audit-db "$tmp/decision-b.db" decision-audit events --limit 100 >&2 || true
+  return 1
+}
 wait_applied a
 start_agent b "$worker_b" "$tmp/b.wg.key" 172.31.0.2 51821 agent_b
 wait_applied b
@@ -283,6 +299,8 @@ for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --m
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 2 "http://$addr_a:18080/" >/dev/null
 for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1 && break; sleep .1; done
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
+initial_b_revision="$(status_json b | python3 -c 'import json,sys; print(json.load(sys.stdin)["lastReport"]["appliedRevision"])')"
+wait_decision allow "$initial_b_revision"
 
 # Same-revision route drift must be repaired before the lease gate is renewed.
 router_b="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
@@ -519,6 +537,10 @@ for round in 1 2 3; do
     if [[ "$action" == deny ]]; then
       expect_http_denied A-to-B "$worker_a" "$epns_a" "$addr_b"
       expect_http_denied B-to-A "$worker_b" "$epns_b" "$addr_a"
+      if [[ "$round" == 1 ]]; then
+        revision_b="${expected_revisions##* }"
+        wait_decision deny "$revision_b"
+      fi
       if [[ "$round" == 2 ]]; then
         nsrun "$worker_b" ip netns exec "$router_b" nft create table inet vnet_test_restart_window
         kill -KILL "$agent_b"
@@ -665,4 +687,4 @@ for _ in $(seq 1 80); do
 done
 if nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 1 "http://$addr_b:18080/" >/dev/null 2>&1; then echo "revoked agent remained able to pass traffic" >&2; exit 1; fi
 
-echo "remote agent emulation passed (initial apply, cross-host HTTP, policy propagation, tunnel loss and recovery, controller outage, SIGKILL/restart from accepted state without stale gate reopen, fresh-authority recovery, agent expiry/recovery, credential revocation)"
+echo "remote agent emulation passed (initial apply, remote NFLOG decision capture, cross-host HTTP, policy propagation, tunnel loss and recovery, controller outage, SIGKILL/restart from accepted state without stale gate reopen, fresh-authority recovery, agent expiry/recovery, credential revocation)"
