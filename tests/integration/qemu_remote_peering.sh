@@ -500,6 +500,14 @@ ssh_guest() {
     -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null \
     "root@$relay_ctrl_ip" "$@"
 }
+ssh_guest_diagnostic() {
+  local port="$1"; shift
+  ssh -i "$tmp/ssh_key" -p "$port" \
+    -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=no \
+    -o ServerAliveInterval=5 -o ServerAliveCountMax=6 \
+    -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null \
+    "root@$relay_ctrl_ip" "$@"
+}
 scp_guest() {
   local port="$1" source="$2" destination="$3"
   scp -q -i "$tmp/ssh_key" -P "$port" \
@@ -694,7 +702,8 @@ dump_qemu_network_diagnostics() {
   for entry in "peer-a:$ssh_port_a" "peer-b:$ssh_port_b"; do
     IFS=: read -r node port <<<"$entry"
     echo "--- $node agent and router state ---" >&2
-    ssh_guest "$port" 'set +e
+    ssh_guest_diagnostic "$port" 'set +e
+      echo "[guest time and uptime]"; date -u +%s.%N; cat /proc/uptime
       echo "[agent service]"; systemctl status vnet-agent.service --no-pager
       echo "[agent journal]"; journalctl -u vnet-agent.service --no-pager -n 100
       agent_pid=$(systemctl show -p MainPID --value vnet-agent.service)
@@ -716,6 +725,7 @@ dump_qemu_network_diagnostics() {
       if [[ -n "$router" ]]; then
         echo "[router namespace] $router"
         echo "[router WireGuard]"; ip netns exec "$router" wg show vnet-wg0
+        echo "[router WireGuard dump]"; ip netns exec "$router" wg show vnet-wg0 dump
         echo "[router routes]"; ip -n "$router" -4 route show table all; ip -n "$router" -6 route show table all
         echo "[router rules]"; ip -n "$router" -4 rule show; ip -n "$router" -6 rule show
         echo "[router nftables]"; ip netns exec "$router" nft list table inet vnet
