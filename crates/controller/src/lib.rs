@@ -2581,7 +2581,7 @@ impl Store {
             [network],
             |row| row.get(0),
         )?;
-        create_operation_tx(&tx, network, revision, "endpoint.create")?;
+        create_operation_tx(tx, network, revision, "endpoint.create")?;
         Ok((
             Endpoint {
                 id,

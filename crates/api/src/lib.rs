@@ -1244,14 +1244,11 @@ async fn operation(
     State(s): State<ApiState>,
     Path(operation_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let item = s
-        .store
-        .operation(&operation_id)?
-        .ok_or_else(|| ProtocolError {
-            status: StatusCode::NOT_FOUND,
-            code: "operation_not_found",
-            message: "operation was not found or has expired",
-        })?;
+    let item = s.store.operation(&operation_id)?.ok_or(ProtocolError {
+        status: StatusCode::NOT_FOUND,
+        code: "operation_not_found",
+        message: "operation was not found or has expired",
+    })?;
     Ok(Json(serde_json::json!({"operation":item})))
 }
 
