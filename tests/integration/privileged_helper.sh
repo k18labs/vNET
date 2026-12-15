@@ -197,7 +197,7 @@ identity = "not-enrolled"
 private_key_file = "$overlay_key"
 addresses = ["10.249.0.1/32"]
 listen_port = 51999
-automatic_reconcile = true
+automatic_reconcile = false
 EOF
 chown root:root "$overlay_config"
 chmod 644 "$overlay_config"
@@ -647,6 +647,21 @@ grep -q 'InvalidDesiredState' "$tmp/overlay-output.txt" || {
 # independently of manual CLI requests. This profile intentionally has no
 # enrolled identity, so the expected outcome is a durable, redacted failure.
 phase="record automatic overlay watcher failure for an unenrolled identity"
+kill "$helper_pid"
+wait "$helper_pid" 2>/dev/null || true
+helper_pid=""
+cat >"$overlay_config" <<EOF
+[[overlays]]
+network = "$network"
+identity = "not-enrolled"
+private_key_file = "$overlay_key"
+addresses = ["10.249.0.1/32"]
+listen_port = 51999
+automatic_reconcile = true
+EOF
+chown root:root "$overlay_config"
+chmod 644 "$overlay_config"
+start_helper
 python3 - "$db" "$network" <<'PY'
 import sqlite3, sys, time
 path, network = sys.argv[1:]
