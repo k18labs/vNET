@@ -915,6 +915,7 @@ mod tests {
             overlays: Vec::new(),
             decision_audit: None,
             decision_collectors: Default::default(),
+            decision_audit_shutting_down: std::sync::atomic::AtomicBool::new(false),
             retired_overlay_memberships: Default::default(),
             workload_slots: Default::default(),
             skip_dataplane_reconcile: true,

@@ -2148,6 +2148,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "signal-hook",
  "tokio",
  "toml",
  "tower",

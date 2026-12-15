@@ -28,6 +28,7 @@ mod linux {
             net::{UnixListener, UnixStream},
         },
         path::{Path, PathBuf},
+        sync::atomic::{AtomicBool, Ordering},
         time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
     use vnet_api::PublicationLock;
@@ -113,6 +114,7 @@ mod linux {
         overlays: Vec<OverlayProfile>,
         decision_audit: Option<HelperDecisionAudit>,
         decision_collectors: std::sync::Mutex<HashMap<String, HelperDecisionCollector>>,
+        decision_audit_shutting_down: AtomicBool,
         retired_overlay_memberships: std::sync::Mutex<HashSet<(String, String)>>,
         workload_slots: [std::sync::Mutex<()>; CONNECTION_WORKERS - 1],
         #[cfg(test)]
@@ -628,6 +630,15 @@ mod linux {
                     )
                     .map_err(|_| ProtocolError::ReconcileFailed);
             };
+            if self.decision_audit_shutting_down.load(Ordering::Acquire) {
+                return writer
+                    .reconcile_with_removals(
+                        &present.config,
+                        &present.endpoints,
+                        &present.removed_endpoints,
+                    )
+                    .map_err(|_| ProtocolError::ReconcileFailed);
+            }
             let generation =
                 u64::try_from(present.revision).map_err(|_| ProtocolError::InvalidDesiredState)?;
             // Do not create a missing namespace through the agent capture
@@ -689,6 +700,9 @@ mod linux {
                 .decision_collectors
                 .lock()
                 .expect("helper decision collector map poisoned");
+            if self.decision_audit_shutting_down.load(Ordering::Acquire) {
+                return Ok(());
+            }
             let mut previous_context = None;
             let mut newly_started = false;
             let replace = collectors.get(&present.name).is_some_and(|active| {
@@ -778,6 +792,46 @@ mod linux {
                 .expect("helper decision collector map poisoned")
                 .remove(network)
             {
+                active.collector.stop();
+            }
+        }
+
+        fn shutdown_decision_collectors(&self) {
+            let active = {
+                let mut collectors = self
+                    .decision_collectors
+                    .lock()
+                    .expect("helper decision collector map poisoned");
+                self.decision_audit_shutting_down
+                    .store(true, Ordering::Release);
+                std::mem::take(&mut *collectors)
+            };
+            for (network, mut active) in active {
+                let cleanup = (|| {
+                    let writer = NetworkWriter::acquire(&network)
+                        .map_err(|error| io::Error::other(error.to_string()))?;
+                    match self
+                        .store
+                        .desired_state(&network)
+                        .map_err(|error| io::Error::other(error.to_string()))?
+                    {
+                        Some(DesiredState::Present(present)) => writer.reconcile_with_removals(
+                            &present.config,
+                            &present.endpoints,
+                            &present.removed_endpoints,
+                        ),
+                        Some(DesiredState::Removed(removed)) => {
+                            writer.remove_network(&removed.endpoints)
+                        }
+                        None => writer.remove_network(&[]),
+                    }
+                    .map_err(|error| io::Error::other(error.to_string()))
+                })();
+                if let Err(error) = cleanup {
+                    eprintln!(
+                        "vnet-helper: could not remove decision capture rules for `{network}` during shutdown: {error}"
+                    );
+                }
                 active.collector.stop();
             }
         }
@@ -1647,6 +1701,7 @@ mod linux {
             overlays,
             decision_audit,
             decision_collectors: std::sync::Mutex::new(HashMap::new()),
+            decision_audit_shutting_down: AtomicBool::new(false),
             retired_overlay_memberships: Default::default(),
             workload_slots: Default::default(),
             #[cfg(test)]
@@ -1679,25 +1734,42 @@ mod linux {
                     }
                 })?;
         }
+        use std::sync::Arc;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&shutdown))?;
+        signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&shutdown))?;
+        listener.set_nonblocking(true)?;
         // Bound simultaneous requests, including partial initial frames. Each
         // worker remains the Linux parent thread of its trampoline until reap.
         std::thread::scope(|scope| {
             for _ in 0..CONNECTION_WORKERS {
-                scope.spawn(|| {
-                    for connection in listener.incoming() {
-                        match connection {
-                            Ok(mut stream) => {
-                                if let Err(error) = service.handle(&mut stream, &args.allowed_uids)
-                                {
-                                    eprintln!("vnet-helper: connection failed: {error}");
-                                }
+                let shutdown = Arc::clone(&shutdown);
+                let service = std::sync::Arc::clone(&service);
+                let allowed_uids = &args.allowed_uids;
+                let listener = &listener;
+                scope.spawn(move || {
+                    while !shutdown.load(Ordering::Relaxed) {
+                        let (mut stream, _) = match listener.accept() {
+                            Ok(connection) => connection,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(20));
+                                continue;
                             }
-                            Err(error) => eprintln!("vnet-helper: socket accept failed: {error}"),
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(error) => {
+                                eprintln!("vnet-helper: socket accept failed: {error}");
+                                std::thread::sleep(Duration::from_millis(50));
+                                continue;
+                            }
+                        };
+                        if let Err(error) = service.handle(&mut stream, allowed_uids) {
+                            eprintln!("vnet-helper: connection failed: {error}");
                         }
                     }
                 });
             }
         });
+        service.shutdown_decision_collectors();
         Ok(())
     }
 
@@ -1915,6 +1987,7 @@ automatic_reconcile = true
                 }],
                 decision_audit: None,
                 decision_collectors: Default::default(),
+                decision_audit_shutting_down: AtomicBool::new(false),
                 retired_overlay_memberships: Default::default(),
                 workload_slots: Default::default(),
                 skip_dataplane_reconcile: true,
@@ -1938,6 +2011,7 @@ automatic_reconcile = true
                 overlays: Vec::new(),
                 decision_audit: None,
                 decision_collectors: Default::default(),
+                decision_audit_shutting_down: AtomicBool::new(false),
                 retired_overlay_memberships: Default::default(),
                 workload_slots: Default::default(),
                 skip_dataplane_reconcile: true,
@@ -1982,6 +2056,7 @@ automatic_reconcile = true
                 overlays: Vec::new(),
                 decision_audit: None,
                 decision_collectors: Default::default(),
+                decision_audit_shutting_down: AtomicBool::new(false),
                 retired_overlay_memberships: Default::default(),
                 workload_slots: Default::default(),
                 #[cfg(test)]

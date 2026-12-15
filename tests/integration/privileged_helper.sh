@@ -1347,6 +1347,34 @@ decision_audit_server_pid=""
 run_operator endpoint delete "$network" audit-client >/dev/null
 run_operator endpoint delete "$network" audit-server >/dev/null
 
+phase="remove helper decision capture on graceful shutdown"
+kill -TERM "$helper_pid"
+wait "$helper_pid"
+helper_pid=""
+ip netns exec "$router_ns" nft list chain inet vnet forward >"$tmp/shutdown-forward-rules.txt"
+if grep -Eq 'log .*group 16' "$tmp/shutdown-forward-rules.txt"; then
+  echo "graceful helper shutdown left decision capture rules installed" >&2
+  exit 1
+fi
+grep -F 'tcp dport 18080' "$tmp/shutdown-forward-rules.txt" >/dev/null || {
+  echo "graceful helper shutdown removed the explicit allow policy" >&2
+  exit 1
+}
+grep -F 'tcp dport 18081' "$tmp/shutdown-forward-rules.txt" >/dev/null || {
+  echo "graceful helper shutdown removed the explicit deny policy" >&2
+  exit 1
+}
+start_helper
+run_operator endpoint create "$network" workloads audit-shutdown-restart >/dev/null
+ip netns exec "$router_ns" nft list table inet vnet >"$tmp/restarted-helper-rules.txt"
+grep -Eq 'log .*group 16' "$tmp/restarted-helper-rules.txt" || {
+  echo "helper restart did not restore opt-in decision capture" >&2
+  cat "$tmp/restarted-helper-rules.txt" >&2
+  cat "$tmp/helper.log" >&2
+  exit 1
+}
+run_operator endpoint delete "$network" audit-shutdown-restart >/dev/null
+
 phase="delete endpoint through helper as allowlisted unprivileged operator"
 run_operator endpoint delete "$network" helper-endpoint >/dev/null
 [[ ! -e "/run/netns/$endpoint_namespace" ]] || { echo "helper did not remove endpoint namespace $endpoint_namespace" >&2; exit 1; }
