@@ -278,7 +278,16 @@ wait_decision() {
     sleep .1
   done
   echo "node-b decision audit did not record $verdict for applied revision $revision" >&2
+  "${target_bin_dir}/vnet" --decision-audit-db "$tmp/decision-b.db" decision-audit status >&2 || true
   "${target_bin_dir}/vnet" --decision-audit-db "$tmp/decision-b.db" decision-audit events --limit 100 >&2 || true
+  local router
+  router="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"
+  if [[ -n "$router" ]]; then
+    echo "--- node-b router audit rules ($router) ---" >&2
+    nsrun "$worker_b" ip netns exec "$router" nft -a list table inet vnet >&2 || true
+    echo "--- node-b router Netlink sockets ---" >&2
+    nsenter -t "$worker_b" -m -n -- cat /proc/net/netlink >&2 || true
+  fi
   return 1
 }
 wait_applied a
