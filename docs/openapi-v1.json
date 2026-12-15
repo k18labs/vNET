@@ -3826,7 +3826,8 @@
         "properties": {
           "sourceEventId": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "maximum": 9223372036854775807
           },
           "event": {
             "$ref": "#/components/schemas/PolicyDecisionEvent"
@@ -3874,7 +3875,8 @@
             "type": [
               "string",
               "null"
-            ]
+            ],
+            "maxLength": 256
           },
           "direction": {
             "enum": [
@@ -3915,7 +3917,8 @@
               "integer",
               "null"
             ],
-            "minimum": 1
+            "minimum": 1,
+            "maximum": 9223372036854775807
           },
           "enforcement_fingerprint": {
             "type": [
