@@ -655,6 +655,30 @@ fn secure_database_path(path: &Path) -> Result<(), DecisionStoreError> {
     for suffix in ["-wal", "-shm", "-journal"] {
         let sidecar = PathBuf::from(format!("{}{}", path.to_string_lossy(), suffix));
         match fs::symlink_metadata(&sidecar) {
+            Ok(meta) if suffix == "-journal" => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(DecisionStoreError::UnsafePath(format!(
+                        "rollback journal must be a regular non-symlink file: {}",
+                        sidecar.display()
+                    )));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    let euid = unsafe { libc::geteuid() };
+                    if meta.uid() != euid || meta.mode() & 0o777 != 0o600 {
+                        return Err(DecisionStoreError::UnsafePath(format!(
+                            "rollback journal must be owned by the service user with mode 0600: {}",
+                            sidecar.display()
+                        )));
+                    }
+                }
+                #[cfg(not(unix))]
+                return Err(DecisionStoreError::UnsafePath(format!(
+                    "unexpected sidecar {}",
+                    sidecar.display()
+                )));
+            }
             Ok(_) => {
                 return Err(DecisionStoreError::UnsafePath(format!(
                     "unexpected sidecar {}",
@@ -843,6 +867,52 @@ mod tests {
         let _ = std::fs::remove_file(dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn disk_store_recovers_a_hot_rollback_journal_after_writer_crash() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-decision-crash-{}-{}.db",
+            std::process::id(),
+            now_micros()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-journal", path.display()));
+        drop(DecisionStore::open(&path, Retention::default()).unwrap());
+
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::decision_store_crash_child",
+                "--nocapture",
+            ])
+            .env("VNET_DECISION_AUDIT_CRASH_DB", &path)
+            .status()
+            .unwrap();
+        assert!(child.success(), "crash fixture exited with {child}");
+        assert!(PathBuf::from(format!("{}-journal", path.display())).exists());
+
+        let recovered = DecisionStore::open(&path, Retention::default()).unwrap();
+        assert_eq!(recovered.health().unwrap().received, 0);
+        drop(recovered);
+        let _ = std::fs::remove_file(format!("{}-journal", path.display()));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn decision_store_crash_child() {
+        let Ok(path) = std::env::var("VNET_DECISION_AUDIT_CRASH_DB") else {
+            return;
+        };
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "BEGIN EXCLUSIVE;
+             UPDATE collector_health SET received=received+1 WHERE singleton=1;",
+        )
+        .unwrap();
+        // Model SIGKILL: SQLite cannot roll back the open transaction itself.
+        std::process::exit(0);
+    }
+
     #[test]
     fn export_cursor_is_validated_monotonic_and_paged_oldest_first() {
         let s = DecisionStore::open_in_memory(Retention::default()).unwrap();
@@ -945,6 +1015,10 @@ mod tests {
         symlink(&dir, &alias).unwrap();
         assert!(DecisionStore::open(&alias, Retention::default()).is_err());
         let _ = std::fs::remove_file(alias);
+        let journal = PathBuf::from(format!("{}-journal", dir.display()));
+        symlink(&dir, &journal).unwrap();
+        assert!(DecisionStore::open(&dir, Retention::default()).is_err());
+        let _ = std::fs::remove_file(journal);
         let _ = std::fs::remove_file(dir);
     }
 }
