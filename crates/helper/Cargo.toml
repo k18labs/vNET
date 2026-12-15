@@ -19,6 +19,7 @@ vnet-api = { path = "../api" }
 vnet-core = { path = "../core" }
 vnet-identity = { path = "../identity" }
 vnet-overlay = { path = "../overlay" }
+vnet-decision-audit = { path = "../decision-audit" }
 serde_json.workspace = true
 serde.workspace = true
 toml.workspace = true

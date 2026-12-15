@@ -913,6 +913,8 @@ mod tests {
             publication: vnet_api::PublicationLock::default(),
             identity_store: None,
             overlays: Vec::new(),
+            decision_audit: None,
+            decision_collectors: Default::default(),
             retired_overlay_memberships: Default::default(),
             workload_slots: Default::default(),
             skip_dataplane_reconcile: true,

@@ -29,12 +29,14 @@ tmp="$(mktemp -d /var/tmp/vnet-helper-integration.XXXXXX)"
 db_dir="$tmp/state"
 db="$db_dir/vnet.db"
 identity_db="$db_dir/vnet.identity.db"
+decision_audit_db="$db_dir/vnet.decisions.db"
 overlay_key="$tmp/overlay.key"
 overlay_config="$tmp/overlays.toml"
 socket_dir="/run/vnet-helper-it-$tag"
 socket="$socket_dir/helper.sock"
 socket_dir_created=false
 helper_pid=""
+decision_audit_server_pid=""
 sentinel_pid=""
 recovery_ns=""
 race_pid=""
@@ -81,6 +83,7 @@ cleanup() {
   fi
   if [[ -n "$marker_path" ]]; then rm -f -- "$marker_path"; fi
   if [[ -n "$sentinel_pid" ]]; then kill "$sentinel_pid" 2>/dev/null || true; wait "$sentinel_pid" 2>/dev/null || true; fi
+  if [[ -n "$decision_audit_server_pid" ]]; then kill "$decision_audit_server_pid" 2>/dev/null || true; wait "$decision_audit_server_pid" 2>/dev/null || true; fi
   if [[ -n "$race_pid" ]]; then
     [[ -z "$race_release" ]] || touch "$race_release" 2>/dev/null || true
     for _ in $(seq 1 50); do kill -0 "$race_pid" 2>/dev/null || break; sleep 0.1; done
@@ -181,6 +184,7 @@ denied_created=true
 install -d -o root -g "$operator_gid" -m 2770 "$db_dir"
 install -o "$operator_user" -g "$operator_gid" -m 600 /dev/null "$db"
 install -o "$operator_user" -g "$operator_gid" -m 600 /dev/null "$identity_db"
+install -o root -g root -m 600 /dev/null "$decision_audit_db"
 printf '%s\n' 'AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=' >"$overlay_key"
 chown root:root "$overlay_key"
 chmod 600 "$overlay_key"
@@ -229,7 +233,7 @@ helper_bin="$tmp/vnet-helper"
 install -d -m 755 "$tmp/bin"
 install -o root -g root -m 755 "$(command -v sysctl)" "$tmp/bin/sysctl"
 start_helper() {
-( umask 0002; export PATH="$tmp/bin:$PATH"; exec setsid "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >>"$tmp/helper.log" 2>&1 &
+( umask 0002; export PATH="$tmp/bin:$PATH"; exec setsid "$helper_bin" --database "$db" --identity-database "$identity_db" --overlay-config "$overlay_config" --decision-audit-db "$decision_audit_db" --decision-audit-group 16 --socket "$socket" --socket-gid "$operator_gid" --allow-uid "$operator_uid" ) >>"$tmp/helper.log" 2>&1 &
 helper_pid=$!
 for _ in $(seq 1 100); do
   if [[ -S "$socket" && -e "$db.publication.lock" ]] && ss -xlH | grep -F -- "$socket" >/dev/null; then break; fi
@@ -254,6 +258,22 @@ encryption = "wireguard"
 [[subnets]]
 name = "workloads"
 cidr = "10.249.1.0/24"
+
+[[policies]]
+name = "audit-allow"
+source = "workloads"
+destination = "workloads"
+protocol = "tcp"
+ports = [18080]
+action = "allow"
+
+[[policies]]
+name = "audit-deny"
+source = "workloads"
+destination = "workloads"
+protocol = "tcp"
+ports = [18081]
+action = "deny"
 EOF
 chmod 644 "$tmp/allowed.toml"
 operator_uid="$(id -u "$operator_user")"
@@ -1229,6 +1249,93 @@ run_operator endpoint list --network "$network" | python3 -c '
 import json, sys
 assert any(endpoint["name"] == "helper-endpoint" for endpoint in json.load(sys.stdin))
 '
+
+phase="capture helper-managed allow and deny decisions"
+run_operator endpoint create "$network" workloads audit-client >/dev/null
+run_operator endpoint create "$network" workloads audit-server >/dev/null
+audit_client_ns="$(run_operator endpoint namespace "$network" audit-client)"
+audit_server_ns="$(run_operator endpoint namespace "$network" audit-server)"
+audit_client_ip="$(ip -j -n "$audit_client_ns" address show dev eth0 | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print(next(a["local"] for a in d["addr_info"] if a["family"] == "inet" and not a["local"].startswith("169.254.")))')"
+audit_server_ip="$(ip -j -n "$audit_server_ns" address show dev eth0 | python3 -c 'import json,sys; d=json.load(sys.stdin)[0]; print(next(a["local"] for a in d["addr_info"] if a["family"] == "inet" and not a["local"].startswith("169.254.")))')"
+cat >"$tmp/audit-server.py" <<'PY'
+import socket, time
+s=socket.socket()
+s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+s.bind(("0.0.0.0",18080))
+s.listen()
+s.settimeout(0.5)
+end=time.monotonic()+20
+while time.monotonic()<end:
+    try:
+        c,_=s.accept()
+        c.close()
+    except TimeoutError:
+        pass
+PY
+ip netns exec "$audit_server_ns" python3 "$tmp/audit-server.py" >/dev/null 2>&1 &
+decision_audit_server_pid=$!
+sleep 0.3
+ip netns exec "$audit_client_ns" python3 - "$audit_server_ip" <<'PY'
+import socket, sys
+s=socket.create_connection((sys.argv[1],18080),timeout=2)
+s.close()
+PY
+if ip netns exec "$audit_client_ns" python3 - "$audit_server_ip" <<'PY'
+import socket, sys
+try:
+    socket.create_connection((sys.argv[1],18081),timeout=1)
+except OSError:
+    raise SystemExit(0)
+raise SystemExit("policy-denied connection unexpectedly succeeded")
+PY
+then
+  :
+else
+  echo "unexpected client probe error for explicit deny" >&2
+  exit 1
+fi
+for _ in $(seq 1 30); do
+  if "$cli_bin" --db "$db" --decision-audit-db "$decision_audit_db" decision-audit events --limit 100 >"$tmp/helper-decisions.json" \
+    && python3 - "$tmp/helper-decisions.json" "$db" "$network" "$audit_client_ip" "$audit_server_ip" <<'PY'
+import json, sqlite3, sys
+events=json.load(open(sys.argv[1]))["events"]
+network=sys.argv[3]
+with sqlite3.connect(sys.argv[2]) as db:
+    revision=db.execute("SELECT revision FROM networks WHERE name=?",(network,)).fetchone()[0]
+matched=[e for e in events if e["network_id"]==network and e["host_id"]=="local"]
+allow=next((e for e in matched if e["verdict"]=="allow" and e["reason"]=="policy"),None)
+deny=next((e for e in matched if e["verdict"]=="deny" and e["reason"]=="policy"),None)
+assert allow and deny, f"helper decision events missing allow/deny: {matched}"
+for event in (allow,deny):
+    assert event["applied_revision"]==revision, (event,revision)
+    assert len(event["enforcement_fingerprint"])==64
+    assert event["attribution"]=="unknown" and event["endpoint_id"] is None
+    encoded=json.dumps(event)
+    assert sys.argv[4] not in encoded and sys.argv[5] not in encoded
+PY
+  then break; fi
+  sleep 0.1
+done
+python3 - "$tmp/helper-decisions.json" "$db" "$network" "$audit_client_ip" "$audit_server_ip" <<'PY'
+import json, sqlite3, sys
+events=json.load(open(sys.argv[1]))["events"]
+network=sys.argv[3]
+with sqlite3.connect(sys.argv[2]) as db:
+    revision=db.execute("SELECT revision FROM networks WHERE name=?",(network,)).fetchone()[0]
+matched=[e for e in events if e["network_id"]==network and e["host_id"]=="local"]
+assert any(e["verdict"]=="allow" and e["reason"]=="policy" and e["applied_revision"]==revision for e in matched), matched
+assert any(e["verdict"]=="deny" and e["reason"]=="policy" and e["applied_revision"]==revision for e in matched), matched
+assert all(e["attribution"]=="unknown" and e["endpoint_id"] is None for e in matched)
+assert all(len(e["enforcement_fingerprint"])==64 for e in matched)
+encoded=json.dumps(matched)
+assert sys.argv[4] not in encoded and sys.argv[5] not in encoded, "decision events retained endpoint addresses"
+PY
+kill "$decision_audit_server_pid" 2>/dev/null || true
+wait "$decision_audit_server_pid" 2>/dev/null || true
+decision_audit_server_pid=""
+run_operator endpoint delete "$network" audit-client >/dev/null
+run_operator endpoint delete "$network" audit-server >/dev/null
+
 phase="delete endpoint through helper as allowlisted unprivileged operator"
 run_operator endpoint delete "$network" helper-endpoint >/dev/null
 [[ ! -e "/run/netns/$endpoint_namespace" ]] || { echo "helper did not remove endpoint namespace $endpoint_namespace" >&2; exit 1; }

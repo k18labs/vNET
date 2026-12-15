@@ -21,7 +21,7 @@ mod linux {
     use ipnet::IpNet;
     use serde::Deserialize;
     use std::{
-        collections::HashSet,
+        collections::{HashMap, HashSet},
         fs, io,
         os::unix::{
             fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -36,6 +36,7 @@ mod linux {
     };
     use vnet_core::Endpoint;
     use vnet_dataplane::NetworkWriter;
+    use vnet_decision_audit::{CollectorConfig, DecisionCollector, DecisionStore, Retention};
     use vnet_helper_protocol::{
         Operation, ProtocolError, Receipt, ReconcileStatus, Request, Response, RunWorkload,
         VERSION, WorkloadError, WorkloadFrame, decode_request, encode_response,
@@ -61,6 +62,12 @@ mod linux {
         identity_database: Option<PathBuf>,
         #[arg(long, env = "VNET_HELPER_OVERLAY_CONFIG")]
         overlay_config: Option<PathBuf>,
+        /// Root-owned, mode-0600 local policy decision database. Capture is disabled without it.
+        #[arg(long, env = "VNET_HELPER_DECISION_AUDIT_DB")]
+        decision_audit_db: Option<PathBuf>,
+        /// NFLOG group used by helper-managed local router decision capture.
+        #[arg(long, env = "VNET_HELPER_DECISION_AUDIT_GROUP", default_value_t = 16)]
+        decision_audit_group: u16,
         #[arg(long)]
         socket_gid: u32,
         #[arg(long = "allow-uid", required = true)]
@@ -104,10 +111,25 @@ mod linux {
         publication: PublicationLock,
         identity_store: Option<IdentityStore>,
         overlays: Vec<OverlayProfile>,
+        decision_audit: Option<HelperDecisionAudit>,
+        decision_collectors: std::sync::Mutex<HashMap<String, HelperDecisionCollector>>,
         retired_overlay_memberships: std::sync::Mutex<HashSet<(String, String)>>,
         workload_slots: [std::sync::Mutex<()>; CONNECTION_WORKERS - 1],
         #[cfg(test)]
         skip_dataplane_reconcile: bool,
+    }
+
+    #[derive(Clone)]
+    struct HelperDecisionAudit {
+        store: DecisionStore,
+        group: u16,
+    }
+
+    struct HelperDecisionCollector {
+        identity: (u64, u64),
+        revision: u64,
+        fingerprint: String,
+        collector: DecisionCollector,
     }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -549,22 +571,21 @@ mod linux {
             let (status, operation) = match &state {
                 DesiredState::Present(present) => (
                     ReconcileStatus::Applied,
-                    writer.reconcile_with_removals(
-                        &present.config,
-                        &present.endpoints,
-                        &present.removed_endpoints,
-                    ),
+                    self.reconcile_present_locked(present, writer),
                 ),
                 DesiredState::Removed(removed) => {
                     self.retire_overlay_locked(network)?;
-                    (
-                        ReconcileStatus::Removed,
-                        writer.remove_network(&removed.endpoints),
-                    )
+                    let result = writer
+                        .remove_network(&removed.endpoints)
+                        .map_err(|_| ProtocolError::ReconcileFailed);
+                    if result.is_ok() {
+                        self.stop_decision_collector(network);
+                    }
+                    (ReconcileStatus::Removed, result)
                 }
             };
             if let Err(error) = operation {
-                eprintln!("vnet-helper: local reconciliation of `{network}` failed: {error}");
+                eprintln!("vnet-helper: local reconciliation of `{network}` failed: {error:?}");
                 return Err(ProtocolError::ReconcileFailed);
             }
             let status_label = match status {
@@ -591,6 +612,175 @@ mod linux {
                 status,
                 vm_endpoint: None,
             })
+        }
+
+        fn reconcile_present_locked(
+            &self,
+            present: &vnet_controller::PresentState,
+            writer: &NetworkWriter<'_>,
+        ) -> Result<(), ProtocolError> {
+            let Some(audit) = &self.decision_audit else {
+                return writer
+                    .reconcile_with_removals(
+                        &present.config,
+                        &present.endpoints,
+                        &present.removed_endpoints,
+                    )
+                    .map_err(|_| ProtocolError::ReconcileFailed);
+            };
+            let generation =
+                u64::try_from(present.revision).map_err(|_| ProtocolError::InvalidDesiredState)?;
+            writer
+                .ensure_decision_capture_namespace()
+                .map_err(|error| {
+                    eprintln!("vnet-helper: could not prepare decision capture: {error}");
+                    ProtocolError::ReconcileFailed
+                })?;
+            let identity = writer
+                .decision_capture_namespace_identity()
+                .map_err(|_| ProtocolError::ReconcileFailed)?;
+
+            let capture_is_current = {
+                let collectors = self
+                    .decision_collectors
+                    .lock()
+                    .expect("helper decision collector map poisoned");
+                collectors.get(&present.name).is_some_and(|active| {
+                    active.identity == identity
+                        && active.revision == generation
+                        && active.collector.is_running()
+                        && writer
+                            .decision_capture_rules_ready(audit.group, generation)
+                            .unwrap_or(false)
+                })
+            };
+            if capture_is_current {
+                return writer
+                    .reconcile_with_decision_capture(
+                        &present.config,
+                        &present.endpoints,
+                        &present.endpoints,
+                        &present.removed_endpoints,
+                        &[],
+                        Some(vnet_dataplane::DecisionCaptureConfig {
+                            group: audit.group,
+                            generation,
+                        }),
+                    )
+                    .map_err(|_| ProtocolError::ReconcileFailed);
+            }
+
+            // Install the full policy without capture first. The collector must
+            // be live and know the installed fingerprint before NFLOG rules are
+            // enabled for this revision.
+            writer
+                .reconcile_with_removals(
+                    &present.config,
+                    &present.endpoints,
+                    &present.removed_endpoints,
+                )
+                .map_err(|_| ProtocolError::ReconcileFailed)?;
+            let fingerprint = writer
+                .enforcement_fingerprint(&present.config)
+                .map_err(|_| ProtocolError::ReconcileFailed)?;
+            let identity = writer
+                .decision_capture_namespace_identity()
+                .map_err(|_| ProtocolError::ReconcileFailed)?;
+            let mut collectors = self
+                .decision_collectors
+                .lock()
+                .expect("helper decision collector map poisoned");
+            let mut previous_context = None;
+            let mut newly_started = false;
+            let replace = collectors.get(&present.name).is_some_and(|active| {
+                active.identity != identity || !active.collector.is_running()
+            });
+            if replace && let Some(mut old) = collectors.remove(&present.name) {
+                old.collector.stop();
+            }
+            if let Some(active) = collectors.get_mut(&present.name) {
+                previous_context = Some((active.revision, active.fingerprint.clone()));
+                active
+                    .collector
+                    .update_context(generation, fingerprint.clone())
+                    .map_err(|_| ProtocolError::ReconcileFailed)?;
+                active.revision = generation;
+                active.fingerprint = fingerprint.clone();
+            } else {
+                let config = CollectorConfig {
+                    group: audit.group,
+                    host_id: "local".into(),
+                    network_id: present.name.clone(),
+                    applied_revision: generation,
+                    enforcement_fingerprint: fingerprint.clone(),
+                    ..CollectorConfig::default()
+                };
+                let collector = DecisionCollector::start_in_network_namespace(
+                    &vnet_dataplane::router_namespace_name(&present.name),
+                    audit.store.clone(),
+                    config,
+                )
+                .map_err(|error| {
+                    eprintln!("vnet-helper: decision collector start failed: {error}");
+                    ProtocolError::ReconcileFailed
+                })?;
+                if !collector.is_running() {
+                    return Err(ProtocolError::ReconcileFailed);
+                }
+                collectors.insert(
+                    present.name.clone(),
+                    HelperDecisionCollector {
+                        identity,
+                        revision: generation,
+                        fingerprint: fingerprint.clone(),
+                        collector,
+                    },
+                );
+                newly_started = true;
+            }
+
+            let result = writer.reconcile_with_decision_capture(
+                &present.config,
+                &present.endpoints,
+                &present.endpoints,
+                &present.removed_endpoints,
+                &[],
+                Some(vnet_dataplane::DecisionCaptureConfig {
+                    group: audit.group,
+                    generation,
+                }),
+            );
+            if let Err(error) = result {
+                eprintln!(
+                    "vnet-helper: decision capture apply failed for revision {generation}: {error}"
+                );
+                if newly_started {
+                    if let Some(mut active) = collectors.remove(&present.name) {
+                        active.collector.stop();
+                    }
+                } else if let (Some((old_revision, old_fingerprint)), Some(active)) =
+                    (previous_context, collectors.get_mut(&present.name))
+                {
+                    let _ = active
+                        .collector
+                        .update_context(old_revision, old_fingerprint.clone());
+                    active.revision = old_revision;
+                    active.fingerprint = old_fingerprint;
+                }
+                return Err(ProtocolError::ReconcileFailed);
+            }
+            Ok(())
+        }
+
+        fn stop_decision_collector(&self, network: &str) {
+            if let Some(mut active) = self
+                .decision_collectors
+                .lock()
+                .expect("helper decision collector map poisoned")
+                .remove(network)
+            {
+                active.collector.stop();
+            }
         }
 
         fn require_local(&self) -> Result<(), WorkloadError> {
@@ -1431,6 +1621,22 @@ mod linux {
             }
             _ => None,
         };
+        let decision_audit = match args.decision_audit_db {
+            Some(path) => {
+                if !(1..=32).contains(&args.decision_audit_group) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "decision-audit group must be in 1..=32",
+                    ));
+                }
+                Some(HelperDecisionAudit {
+                    store: DecisionStore::open(path, Retention::default())
+                        .map_err(|error| io::Error::other(error.to_string()))?,
+                    group: args.decision_audit_group,
+                })
+            }
+            None => None,
+        };
         let publication = PublicationLock::for_database_in_group(&database, args.socket_gid)?;
         // Create and validate the shared sidecar before unprivileged CLI writers
         // can attempt their first mutation. Keep the lock file persistent.
@@ -1440,6 +1646,8 @@ mod linux {
             publication,
             identity_store,
             overlays,
+            decision_audit,
+            decision_collectors: std::sync::Mutex::new(HashMap::new()),
             retired_overlay_memberships: Default::default(),
             workload_slots: Default::default(),
             #[cfg(test)]
@@ -1706,6 +1914,8 @@ automatic_reconcile = true
                     interface: "vnet-wg0".into(),
                     automatic_reconcile: false,
                 }],
+                decision_audit: None,
+                decision_collectors: Default::default(),
                 retired_overlay_memberships: Default::default(),
                 workload_slots: Default::default(),
                 skip_dataplane_reconcile: true,
@@ -1727,6 +1937,8 @@ automatic_reconcile = true
                 publication: PublicationLock::default(),
                 identity_store: None,
                 overlays: Vec::new(),
+                decision_audit: None,
+                decision_collectors: Default::default(),
                 retired_overlay_memberships: Default::default(),
                 workload_slots: Default::default(),
                 skip_dataplane_reconcile: true,
@@ -1769,6 +1981,8 @@ automatic_reconcile = true
                 publication: PublicationLock::default(),
                 identity_store: None,
                 overlays: Vec::new(),
+                decision_audit: None,
+                decision_collectors: Default::default(),
                 retired_overlay_memberships: Default::default(),
                 workload_slots: Default::default(),
                 #[cfg(test)]
