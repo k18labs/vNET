@@ -12,6 +12,13 @@ use vnet_core::{ApplyResult, Endpoint, GatewaySpec, NetworkConfig, PolicySpec, S
 pub struct Revisioned<T> {
     pub value: T,
     pub revision: i64,
+    pub operation_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MutationMetadata {
+    pub operation_id: Option<String>,
+    pub revision: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
@@ -82,6 +89,47 @@ pub struct AuditEvent {
 pub struct AuditPage {
     pub items: Vec<AuditEvent>,
     pub next_cursor: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationPage {
+    pub items: Vec<Operation>,
+    pub next_cursor: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Operation {
+    pub id: String,
+    pub network: String,
+    pub revision: i64,
+    pub kind: String,
+    pub status: String,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+    pub targets: Vec<OperationTarget>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationTarget {
+    pub kind: String,
+    pub network: String,
+    pub revision: i64,
+    pub node: Option<String>,
+    pub authority_generation: Option<i64>,
+    pub authority_revision: Option<i64>,
+    pub observed_revision: Option<i64>,
+    pub applied_revision: Option<i64>,
+    pub status: String,
+    pub error: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Deserialize)]
+struct OperationPayload {
+    operation: Operation,
 }
 
 /// Authenticated v1 management API client. Requests are never retried automatically.
@@ -161,6 +209,44 @@ impl ApiClient {
         self.decode(response).await
     }
 
+    /// List durable reconciliation operations, newest first.
+    pub async fn operations(
+        &self,
+        network: Option<&str>,
+        before_id: Option<i64>,
+        limit: Option<u16>,
+    ) -> Result<OperationPage, ApiError> {
+        let limit = limit.unwrap_or(50);
+        if !(1..=200).contains(&limit) || before_id.is_some_and(|id| id <= 0) {
+            return Err(ApiError::invalid_client(
+                "operation limit must be 1-200 and before_id must be positive",
+            ));
+        }
+        let mut path = format!("/v1/operations?limit={limit}");
+        if let Some(network) = network {
+            path.push_str("&network=");
+            path.push_str(&path_segment(network));
+        }
+        if let Some(before_id) = before_id {
+            path.push_str(&format!("&before_id={before_id}"));
+        }
+        self.decode(self.send(Method::GET, &path).await?).await
+    }
+
+    /// Fetch one durable operation by its opaque public ID.
+    pub async fn operation(&self, operation_id: &str) -> Result<Operation, ApiError> {
+        let payload: OperationPayload = self
+            .decode(
+                self.send(
+                    Method::GET,
+                    &format!("/v1/operations/{}", path_segment(operation_id)),
+                )
+                .await?,
+            )
+            .await?;
+        Ok(payload.operation)
+    }
+
     /// Fetch a desired network and its current revision.
     pub async fn get_network(&self, name: &str) -> Result<Revisioned<NetworkConfig>, ApiError> {
         let response = self
@@ -170,6 +256,7 @@ impl ApiClient {
         Ok(Revisioned {
             value: payload.config,
             revision: payload.revision,
+            operation_id: None,
         })
     }
 
@@ -183,6 +270,7 @@ impl ApiClient {
             .map(|item| Revisioned {
                 value: item.config,
                 revision: item.revision,
+                operation_id: None,
             })
             .collect())
     }
@@ -267,6 +355,7 @@ impl ApiClient {
     ) -> Result<NetworkPeering, ApiError> {
         self.approve_network_peering_inner(network, peer, None)
             .await
+            .map(|(peering, _)| peering)
     }
 
     /// Approve direct peering with a caller-supplied idempotency key.
@@ -278,6 +367,26 @@ impl ApiClient {
     ) -> Result<NetworkPeering, ApiError> {
         self.approve_network_peering_inner(network, peer, Some(idempotency_key))
             .await
+            .map(|(peering, _)| peering)
+    }
+
+    pub async fn approve_network_peering_with_operation(
+        &self,
+        network: &str,
+        peer: &str,
+    ) -> Result<(NetworkPeering, MutationMetadata), ApiError> {
+        self.approve_network_peering_inner(network, peer, None)
+            .await
+    }
+
+    pub async fn approve_network_peering_idempotent_with_operation(
+        &self,
+        network: &str,
+        peer: &str,
+        idempotency_key: &str,
+    ) -> Result<(NetworkPeering, MutationMetadata), ApiError> {
+        self.approve_network_peering_inner(network, peer, Some(idempotency_key))
+            .await
     }
 
     async fn approve_network_peering_inner(
@@ -285,7 +394,7 @@ impl ApiClient {
         network: &str,
         peer: &str,
         idempotency_key: Option<&str>,
-    ) -> Result<NetworkPeering, ApiError> {
+    ) -> Result<(NetworkPeering, MutationMetadata), ApiError> {
         let response = self
             .client
             .request(
@@ -306,13 +415,17 @@ impl ApiClient {
         .send()
         .await
         .map_err(ApiError::transport)?;
+        let response = self.ensure_success(response).await?;
+        let metadata = response_mutation_metadata(&response);
         let result: NetworkPeeringMutation = self.decode(response).await?;
-        Ok(result.peering)
+        Ok((result.peering, metadata))
     }
 
     /// Revoke direct peering approval from one network's side.
     pub async fn revoke_network_peering(&self, network: &str, peer: &str) -> Result<(), ApiError> {
-        self.revoke_network_peering_inner(network, peer, None).await
+        self.revoke_network_peering_inner(network, peer, None)
+            .await
+            .map(|_| ())
     }
 
     /// Revoke direct peering with a caller-supplied idempotency key.
@@ -324,6 +437,25 @@ impl ApiClient {
     ) -> Result<(), ApiError> {
         self.revoke_network_peering_inner(network, peer, Some(idempotency_key))
             .await
+            .map(|_| ())
+    }
+
+    pub async fn revoke_network_peering_with_operation(
+        &self,
+        network: &str,
+        peer: &str,
+    ) -> Result<MutationMetadata, ApiError> {
+        self.revoke_network_peering_inner(network, peer, None).await
+    }
+
+    pub async fn revoke_network_peering_idempotent_with_operation(
+        &self,
+        network: &str,
+        peer: &str,
+        idempotency_key: &str,
+    ) -> Result<MutationMetadata, ApiError> {
+        self.revoke_network_peering_inner(network, peer, Some(idempotency_key))
+            .await
     }
 
     async fn revoke_network_peering_inner(
@@ -331,17 +463,25 @@ impl ApiClient {
         network: &str,
         peer: &str,
         idempotency_key: Option<&str>,
-    ) -> Result<(), ApiError> {
-        self.empty_request_with_key(
-            Method::DELETE,
-            &format!(
-                "/v1/networks/{}/peers/{}",
-                path_segment(network),
-                path_segment(peer)
-            ),
-            idempotency_key,
-        )
-        .await
+    ) -> Result<MutationMetadata, ApiError> {
+        let mut request = self
+            .client
+            .request(
+                Method::DELETE,
+                format!(
+                    "{}/v1/networks/{}/peers/{}",
+                    self.base_url,
+                    path_segment(network),
+                    path_segment(peer)
+                ),
+            )
+            .bearer_auth(&self.token);
+        if let Some(key) = idempotency_key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let response = request.send().await.map_err(ApiError::transport)?;
+        let response = self.ensure_success(response).await?;
+        Ok(response_mutation_metadata(&response))
     }
 
     /// Create or update a network definition. Supply its current revision when updating.
@@ -387,10 +527,12 @@ impl ApiClient {
         let response = request.send().await.map_err(ApiError::transport)?;
         let response = self.ensure_success(response).await?;
         let revision = response_revision(&response)?;
+        let operation_id = response_operation_id(&response);
         let result = self.decode(response).await?;
         Ok(Revisioned {
             value: result,
             revision,
+            operation_id,
         })
     }
 
@@ -454,10 +596,12 @@ impl ApiClient {
         let response = request.send().await.map_err(ApiError::transport)?;
         let response = self.ensure_success(response).await?;
         let revision = response_revision(&response)?;
+        let operation_id = response_operation_id(&response);
         let endpoint = self.decode(response).await?;
         Ok(Revisioned {
             value: endpoint,
             revision,
+            operation_id,
         })
     }
 
@@ -532,8 +676,13 @@ impl ApiClient {
         let response = request.send().await.map_err(ApiError::transport)?;
         let response = self.ensure_success(response).await?;
         let revision = response_revision(&response)?;
+        let operation_id = response_operation_id(&response);
         let value = self.decode(response).await?;
-        Ok(Revisioned { value, revision })
+        Ok(Revisioned {
+            value,
+            revision,
+            operation_id,
+        })
     }
 
     /// Request network deletion using optimistic concurrency via `If-Match`.
@@ -575,7 +724,11 @@ impl ApiClient {
             request = request.header("Idempotency-Key", key);
         }
         let response = request.send().await.map_err(ApiError::transport)?;
-        self.decode(response).await
+        let response = self.ensure_success(response).await?;
+        let operation_id = response_operation_id(&response);
+        let mut result: DeletedNetwork = self.decode(response).await?;
+        result.operation_id = operation_id;
+        Ok(result)
     }
 
     /// Issue a one-time enrollment token bound to a network, identity, and prefixes.
@@ -1205,6 +1358,8 @@ pub struct DeletedEndpoint {
 pub struct DeletedNetwork {
     pub network: String,
     pub status: String,
+    #[serde(skip)]
+    pub operation_id: Option<String>,
 }
 
 /// One-time enrollment secret and its network binding.
@@ -1411,6 +1566,21 @@ fn response_revision(response: &Response) -> Result<i64, ApiError> {
         .and_then(|value| value.to_str().ok())
         .and_then(parse_etag)
         .ok_or_else(|| ApiError::protocol("response is missing a valid revision ETag"))
+}
+
+fn response_operation_id(response: &Response) -> Option<String> {
+    response
+        .headers()
+        .get("x-vnet-operation-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned)
+}
+
+fn response_mutation_metadata(response: &Response) -> MutationMetadata {
+    MutationMetadata {
+        operation_id: response_operation_id(response),
+        revision: response_revision(response).ok(),
+    }
 }
 
 fn path_segment(value: &str) -> String {

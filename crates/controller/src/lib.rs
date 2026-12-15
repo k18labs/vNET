@@ -1,6 +1,7 @@
 //! Durable desired-state store and transactional endpoint address allocation.
 
 use ipnet::IpNet;
+use rand::{RngCore, rngs::OsRng};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,6 +20,8 @@ pub const MAX_CONTROLLER_DATABASE_BYTES: u64 = 1_073_741_824;
 pub enum StoreError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("secure random operation ID generation failed: {0}")]
+    Random(#[from] rand::Error),
     #[error(transparent)]
     Sql(rusqlite::Error),
     #[error(
@@ -240,6 +243,37 @@ pub struct ReconciliationStatus {
     pub status: String,
     pub error: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperationTarget {
+    pub kind: String,
+    pub network: String,
+    pub revision: i64,
+    pub node: Option<String>,
+    pub authority_generation: Option<i64>,
+    pub authority_revision: Option<i64>,
+    pub observed_revision: Option<i64>,
+    pub applied_revision: Option<i64>,
+    pub status: String,
+    pub error: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Operation {
+    pub id: String,
+    pub network: String,
+    pub revision: i64,
+    pub kind: String,
+    pub status: String,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+    pub targets: Vec<OperationTarget>,
+}
+
+pub const MAX_RETAINED_OPERATIONS: i64 = 10_000;
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -832,6 +866,11 @@ impl Store {
             CREATE TABLE IF NOT EXISTS removed_endpoints(network TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, endpoint TEXT NOT NULL, PRIMARY KEY(network,id));
             CREATE TABLE IF NOT EXISTS removed_networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL, endpoints TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
             CREATE TABLE IF NOT EXISTS reconciliation_status(network TEXT PRIMARY KEY, desired_revision INTEGER NOT NULL, observed_revision INTEGER NOT NULL, applied_revision INTEGER, status TEXT NOT NULL, error TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS operations(id INTEGER PRIMARY KEY AUTOINCREMENT, public_id TEXT NOT NULL UNIQUE, network TEXT NOT NULL, revision INTEGER NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, completed_at TEXT);
+            CREATE INDEX IF NOT EXISTS operations_network_id ON operations(network,id DESC);
+            CREATE TABLE IF NOT EXISTS operation_targets(operation_id INTEGER NOT NULL REFERENCES operations(id) ON DELETE CASCADE, target_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('local','agent')), network TEXT NOT NULL, revision INTEGER NOT NULL, node TEXT, authority_generation INTEGER, authority_revision INTEGER, observed_revision INTEGER, applied_revision INTEGER, status TEXT NOT NULL DEFAULT 'pending', error TEXT, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(operation_id,target_id), CHECK((kind='local' AND node IS NULL) OR (kind='agent' AND node IS NOT NULL)));
+            CREATE INDEX IF NOT EXISTS operation_targets_local_revision ON operation_targets(network,revision,kind,status);
+            CREATE INDEX IF NOT EXISTS operation_targets_agent_authority ON operation_targets(network,node,authority_revision,status);
             CREATE TABLE IF NOT EXISTS network_peerings(network_a TEXT NOT NULL, network_b TEXT NOT NULL, approved_a INTEGER NOT NULL DEFAULT 0 CHECK(approved_a IN(0,1)), approved_b INTEGER NOT NULL DEFAULT 0 CHECK(approved_b IN(0,1)), PRIMARY KEY(network_a,network_b), CHECK(network_a < network_b));
             CREATE TABLE IF NOT EXISTS authority_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), controller TEXT NOT NULL, next_revision INTEGER NOT NULL DEFAULT 1, next_grant_id INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS authority_assignments(node TEXT NOT NULL, network TEXT NOT NULL, revision INTEGER, dirty INTEGER NOT NULL CHECK(dirty IN(0,1)), generation INTEGER NOT NULL DEFAULT 0 CHECK(generation>=0), PRIMARY KEY(node,network));
@@ -1098,6 +1137,7 @@ impl Store {
         }
         let revision = old.unwrap_or(0) + 1;
         tx.execute("INSERT INTO networks(name,revision,config) VALUES(?1,?2,?3) ON CONFLICT(name) DO UPDATE SET revision=excluded.revision,config=excluded.config,updated_at=CURRENT_TIMESTAMP", params![config.network.name, revision, encoded])?;
+        create_operation_tx(&tx, &config.network.name, revision, "network.apply")?;
         tx.commit()?;
         Ok(ApplyResult {
             network: config.network.name.clone(),
@@ -1251,6 +1291,7 @@ impl Store {
                     node: node.into(), network: network.into(), expected: expected_generation, current: generation,
                 });
             }
+            bind_operation_authority_revision(&tx, node, network, expected_generation, revision)?;
             prune_unreferenced_authority_snapshots(&tx, node, network)?;
             let snapshot = AuthoritySnapshot { controller, node: node.into(), network: network.into(), revision, payload: encoded, digest };
             tx.commit()?;
@@ -1277,6 +1318,7 @@ impl Store {
                 current: generation,
             });
         }
+        bind_operation_authority_revision(&tx, node, network, expected_generation, revision)?;
         prune_unreferenced_authority_snapshots(&tx, node, network)?;
         tx.commit()?;
         Ok(AuthoritySnapshot {
@@ -1979,6 +2021,28 @@ impl Store {
             "INSERT INTO authority_status(node,network,grant_id,report_sequence,observed_revision,applied_revision,status,received_at,grant_expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(node,network) DO UPDATE SET grant_id=excluded.grant_id,report_sequence=excluded.report_sequence,observed_revision=excluded.observed_revision,applied_revision=excluded.applied_revision,status=excluded.status,received_at=excluded.received_at,grant_expires_at=excluded.grant_expires_at",
             params![report.node,report.network,report.grant_id,report.report_sequence,report.observed_revision,report.applied_revision,report.status,received_at,grant_expires_at],
         )?;
+        let target_status = match report.status.as_str() {
+            "applied" if report.applied_revision == Some(report.observed_revision) => "succeeded",
+            "degraded" | "expired" | "withdrawn" => "failed",
+            _ => "running",
+        };
+        let mut stmt = tx.prepare(
+            "SELECT t.operation_id FROM operation_targets t WHERE t.network=?1 AND t.kind='agent' AND t.node=?2 AND t.authority_revision=?3 AND t.status IN ('pending','running','failed')",
+        )?;
+        let operation_ids = stmt
+            .query_map(
+                params![report.network, report.node, report.observed_revision],
+                |row| row.get::<_, i64>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        tx.execute(
+            "UPDATE operation_targets SET observed_revision=?4,applied_revision=?5,status=?6,error=?7,updated_at=CURRENT_TIMESTAMP WHERE kind='agent' AND network=?1 AND node=?2 AND authority_revision=?3 AND status IN ('pending','running','failed')",
+            params![report.network, report.node, report.observed_revision, report.observed_revision, report.applied_revision, target_status, (target_status == "failed").then_some(report.status.as_str())],
+        )?;
+        for operation_id in operation_ids {
+            refresh_operation_status(&tx, operation_id)?;
+        }
         compact_acknowledged_endpoint_tombstones(&tx, &report.network)?;
         tx.commit()?;
         Ok(())
@@ -2118,6 +2182,15 @@ impl Store {
         network: &str,
         peer: &str,
     ) -> Result<NetworkPeering, StoreError> {
+        self.approve_network_peering_with_operation(network, peer)
+            .map(|(peering, _, _)| peering)
+    }
+
+    pub fn approve_network_peering_with_operation(
+        &self,
+        network: &str,
+        peer: &str,
+    ) -> Result<(NetworkPeering, String, i64), StoreError> {
         if network == peer {
             return Err(StoreError::SelfPeering);
         }
@@ -2145,19 +2218,44 @@ impl Store {
             "INSERT INTO network_peerings(network_a,network_b,approved_a,approved_b) VALUES(?1,?2,?3,?4) ON CONFLICT(network_a,network_b) DO UPDATE SET approved_a=CASE WHEN ?5 THEN 1 ELSE network_peerings.approved_a END, approved_b=CASE WHEN ?5 THEN network_peerings.approved_b ELSE 1 END",
             params![a, b, local_is_a, !local_is_a, local_is_a],
         )?;
+        let local_revision: i64 = tx.query_row(
+            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1 RETURNING revision",
+            [network],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
+            [peer],
+        )?;
+        let operation_id = create_operation_tx_for_targets(
+            &tx,
+            network,
+            local_revision,
+            "peering.approve",
+            &[network.to_owned(), peer.to_owned()],
+        )?;
+        let public_operation_id: String = tx.query_row(
+            "SELECT public_id FROM operations WHERE id=?1",
+            [operation_id],
+            |row| row.get(0),
+        )?;
         let (approved_a, approved_b): (bool, bool) = tx.query_row(
             "SELECT approved_a,approved_b FROM network_peerings WHERE network_a=?1 AND network_b=?2",
             params![a,b],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
         tx.commit()?;
-        Ok(NetworkPeering {
-            network: network.into(),
-            peer: peer.into(),
-            approved_by_network: if local_is_a { approved_a } else { approved_b },
-            approved_by_peer: if local_is_a { approved_b } else { approved_a },
-            active: approved_a && approved_b,
-        })
+        Ok((
+            NetworkPeering {
+                network: network.into(),
+                peer: peer.into(),
+                approved_by_network: if local_is_a { approved_a } else { approved_b },
+                approved_by_peer: if local_is_a { approved_b } else { approved_a },
+                active: approved_a && approved_b,
+            },
+            public_operation_id,
+            local_revision,
+        ))
     }
 
     pub fn network_peerings(&self, network: &str) -> Result<Vec<NetworkPeering>, StoreError> {
@@ -2190,19 +2288,56 @@ impl Store {
 
     /// Either network can revoke the whole peering relationship immediately.
     pub fn revoke_network_peering(&self, network: &str, peer: &str) -> Result<(), StoreError> {
+        self.revoke_network_peering_with_operation(network, peer)
+            .map(|_| ())
+    }
+
+    pub fn revoke_network_peering_with_operation(
+        &self,
+        network: &str,
+        peer: &str,
+    ) -> Result<(String, i64), StoreError> {
         let (a, b, _) = ordered_pair(network, peer);
-        let guard = self.0.lock().expect("database mutex poisoned");
-        let changed = guard.execute(
-            "DELETE FROM network_peerings WHERE network_a=?1 AND network_b=?2",
-            params![a, b],
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let local_revision: i64 = tx.query_row(
+            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1 RETURNING revision",
+            [network],
+            |row| row.get(0),
         )?;
-        if changed == 0 {
+        tx.execute(
+            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
+            [peer],
+        )?;
+        let exists: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM network_peerings WHERE network_a=?1 AND network_b=?2)",
+            params![a, b],
+            |row| row.get(0),
+        )?;
+        if !exists {
             return Err(StoreError::PeeringNotFound {
                 network: network.into(),
                 peer: peer.into(),
             });
         }
-        Ok(())
+        let operation_id = create_operation_tx_for_targets(
+            &tx,
+            network,
+            local_revision,
+            "peering.revoke",
+            &[network.to_owned(), peer.to_owned()],
+        )?;
+        let public_operation_id: String = tx.query_row(
+            "SELECT public_id FROM operations WHERE id=?1",
+            [operation_id],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "DELETE FROM network_peerings WHERE network_a=?1 AND network_b=?2",
+            params![a, b],
+        )?;
+        tx.commit()?;
+        Ok((public_operation_id, local_revision))
     }
 
     pub fn create_endpoint(
@@ -2441,10 +2576,12 @@ impl Store {
              VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
             params![id, network, subnet_name, name, address.to_string(), stored_attachment, mac, domain_uuid, requested_address.is_some()],
         )?;
-        tx.execute(
-            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
+        let revision: i64 = tx.query_row(
+            "UPDATE networks SET revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE name=?1 RETURNING revision",
             [network],
+            |row| row.get(0),
         )?;
+        create_operation_tx(&tx, network, revision, "endpoint.create")?;
         Ok((
             Endpoint {
                 id,
@@ -2873,6 +3010,7 @@ impl Store {
             "UPDATE networks SET revision=?2,updated_at=CURRENT_TIMESTAMP WHERE name=?1",
             params![network, revision + 1],
         )?;
+        create_operation_tx(&tx, &network, revision + 1, "endpoint.create")?;
         tx.commit()?;
         Ok(Endpoint {
             id,
@@ -3138,6 +3276,7 @@ impl Store {
             [network],
             |row| row.get(0),
         )?;
+        create_operation_tx(tx, network, revision, "endpoint.delete")?;
         let encoded =
             serde_json::to_string(&endpoint).map_err(|e| StoreError::Stored(e.to_string()))?;
         tx.execute(
@@ -3244,6 +3383,7 @@ impl Store {
             "INSERT INTO removed_networks(name,revision,endpoints) VALUES(?1,?2,?3) ON CONFLICT(name) DO UPDATE SET revision=excluded.revision,endpoints=excluded.endpoints,updated_at=CURRENT_TIMESTAMP",
             params![network, revision, encoded],
         )?;
+        create_operation_tx(&tx, network, revision, "network.delete")?;
         tx.execute(
             "DELETE FROM network_peerings WHERE network_a=?1 OR network_b=?1",
             [network],
@@ -3288,8 +3428,9 @@ impl Store {
     /// Record a lock acquisition failure against the revision still pending at
     /// the time of the write. An already-acknowledged deletion has no row.
     pub fn record_writer_failure(&self, network: &str, error: &str) -> Result<(), StoreError> {
-        let guard = self.0.lock().expect("database mutex poisoned");
-        guard.execute(
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO reconciliation_status(network,desired_revision,observed_revision,status,error)
              SELECT name,revision,revision,'error',?2 FROM (
                 SELECT name,revision FROM networks WHERE name=?1 UNION ALL
@@ -3299,6 +3440,30 @@ impl Store {
                 status=excluded.status, error=excluded.error, updated_at=CURRENT_TIMESTAMP",
             params![network,error],
         )?;
+        let revision: Option<i64> = tx
+            .query_row(
+                "SELECT revision FROM networks WHERE name=?1 UNION ALL SELECT revision FROM removed_networks WHERE name=?1 LIMIT 1",
+                [network],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(revision) = revision {
+            let mut stmt = tx.prepare(
+                "SELECT operation_id FROM operation_targets WHERE kind='local' AND network=?1 AND revision=?2 AND status IN ('pending','running','failed')",
+            )?;
+            let operation_ids = stmt
+                .query_map(params![network, revision], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            tx.execute(
+                "UPDATE operation_targets SET observed_revision=?3,status='failed',error=?4,updated_at=CURRENT_TIMESTAMP WHERE kind='local' AND network=?1 AND revision=?2 AND status IN ('pending','running','failed')",
+                params![network, revision, revision, error],
+            )?;
+            for operation_id in operation_ids {
+                refresh_operation_status(&tx, operation_id)?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3311,11 +3476,36 @@ impl Store {
         status: &str,
         error: Option<&str>,
     ) -> Result<(), StoreError> {
-        let guard = self.0.lock().expect("database mutex poisoned");
-        guard.execute(
+        let mut guard = self.0.lock().expect("database mutex poisoned");
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO reconciliation_status(network,desired_revision,observed_revision,applied_revision,status,error) VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(network) DO UPDATE SET desired_revision=excluded.desired_revision,observed_revision=excluded.observed_revision,applied_revision=excluded.applied_revision,status=excluded.status,error=excluded.error,updated_at=CURRENT_TIMESTAMP",
             params![network, desired_revision, observed_revision, applied_revision, status, error],
         )?;
+        let target_status = if status == "applied" && applied_revision == Some(desired_revision) {
+            "succeeded"
+        } else if error.is_some() || matches!(status, "error" | "failed" | "degraded") {
+            "failed"
+        } else {
+            "running"
+        };
+        let mut stmt = tx.prepare(
+            "SELECT t.operation_id FROM operation_targets t WHERE t.network=?1 AND t.revision=?2 AND t.kind='local' AND t.status IN ('pending','running','failed')",
+        )?;
+        let operation_ids = stmt
+            .query_map(params![network, desired_revision], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        tx.execute(
+            "UPDATE operation_targets SET observed_revision=?3,applied_revision=?4,status=?5,error=?6,updated_at=CURRENT_TIMESTAMP WHERE kind='local' AND network=?1 AND revision=?2 AND status IN ('pending','running','failed')",
+            params![network, desired_revision, observed_revision, applied_revision, target_status, error],
+        )?;
+        for operation_id in operation_ids {
+            refresh_operation_status(&tx, operation_id)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3343,6 +3533,87 @@ impl Store {
             .map_err(StoreError::from)
     }
 
+    /// Read the durable operation log newest-first. `before_id` is the opaque
+    /// database cursor returned by the preceding page, not a public operation ID.
+    pub fn operations(
+        &self,
+        network: Option<&str>,
+        before_id: Option<i64>,
+        limit: u16,
+    ) -> Result<(Vec<Operation>, Option<i64>), StoreError> {
+        if !(1..=200).contains(&limit) || before_id.is_some_and(|id| id <= 0) {
+            return Err(StoreError::Stored("invalid operation pagination".into()));
+        }
+        if let Some(network) = network {
+            validate_authority_text(network, "network")?;
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let mut stmt = guard.prepare(
+            "SELECT id FROM operations WHERE (?1 IS NULL OR network=?1) AND (?2 IS NULL OR id<?2) ORDER BY id DESC LIMIT ?3",
+        )?;
+        let ids = stmt
+            .query_map(params![network, before_id, i64::from(limit) + 1], |row| {
+                row.get::<_, i64>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_more = ids.len() > usize::from(limit);
+        let ids = ids.into_iter().take(usize::from(limit)).collect::<Vec<_>>();
+        let next_cursor = if has_more { ids.last().copied() } else { None };
+        let mut operations = Vec::with_capacity(ids.len());
+        for id in ids {
+            operations.push(read_operation(&guard, id)?);
+        }
+        Ok((operations, next_cursor))
+    }
+
+    pub fn operation(&self, public_id: &str) -> Result<Option<Operation>, StoreError> {
+        if public_id.len() != 67
+            || !public_id.starts_with("op_")
+            || !public_id[3..].bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Ok(None);
+        }
+        let guard = self.0.lock().expect("database mutex poisoned");
+        let id = guard
+            .query_row(
+                "SELECT id FROM operations WHERE public_id=?1",
+                [public_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        id.map(|id| read_operation(&guard, id)).transpose()
+    }
+
+    pub fn operation_id_for_revision(
+        &self,
+        network: &str,
+        revision: i64,
+    ) -> Result<Option<String>, StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        Ok(guard
+            .query_row(
+                "SELECT public_id FROM operations WHERE network=?1 AND revision=?2 ORDER BY id DESC LIMIT 1",
+                params![network, revision],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn latest_operation_id(
+        &self,
+        network: &str,
+        kind: &str,
+    ) -> Result<Option<String>, StoreError> {
+        let guard = self.0.lock().expect("database mutex poisoned");
+        Ok(guard
+            .query_row(
+                "SELECT public_id FROM operations WHERE network=?1 AND kind=?2 ORDER BY id DESC LIMIT 1",
+                params![network, kind],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn acknowledge_present(&self, network: &str, revision: i64) -> Result<(), StoreError> {
         let guard = self.0.lock().expect("database mutex poisoned");
         guard.execute(
@@ -3360,6 +3631,232 @@ impl Store {
         )?;
         Ok(())
     }
+}
+
+fn create_operation_tx(
+    tx: &Transaction<'_>,
+    network: &str,
+    revision: i64,
+    kind: &str,
+) -> Result<i64, StoreError> {
+    create_operation_tx_with_targets(tx, network, revision, kind, None)
+}
+
+fn create_operation_tx_for_targets(
+    tx: &Transaction<'_>,
+    network: &str,
+    revision: i64,
+    kind: &str,
+    targets: &[String],
+) -> Result<i64, StoreError> {
+    create_operation_tx_with_targets(tx, network, revision, kind, Some(targets))
+}
+
+fn create_operation_tx_with_targets(
+    tx: &Transaction<'_>,
+    network: &str,
+    revision: i64,
+    kind: &str,
+    explicit_targets: Option<&[String]>,
+) -> Result<i64, StoreError> {
+    let mut random = [0u8; 32];
+    OsRng.try_fill_bytes(&mut random)?;
+    let public_id = format!(
+        "op_{}",
+        random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    tx.execute(
+        "INSERT INTO operations(public_id,network,revision,kind) VALUES(?1,?2,?3,?4)",
+        params![public_id, network, revision, kind],
+    )?;
+    let id = tx.last_insert_rowid();
+    let mut affected_networks = std::collections::BTreeSet::from([network.to_owned()]);
+    if let Some(explicit_targets) = explicit_targets {
+        affected_networks.extend(explicit_targets.iter().cloned());
+    } else {
+        let mut stmt = tx.prepare(
+            "SELECT CASE WHEN network_a=?1 THEN network_b ELSE network_a END FROM network_peerings WHERE (network_a=?1 OR network_b=?1) AND approved_a=1 AND approved_b=1",
+        )?;
+        for peer in stmt.query_map([network], |row| row.get::<_, String>(0))? {
+            affected_networks.insert(peer?);
+        }
+    }
+    for target_network in affected_networks {
+        let target_revision = if target_network == network {
+            revision
+        } else {
+            tx.query_row(
+                "SELECT revision FROM networks WHERE name=?1",
+                [&target_network],
+                |row| row.get::<_, i64>(0),
+            )?
+        };
+        tx.execute(
+            "INSERT INTO operation_targets(operation_id,target_id,kind,network,revision,status) VALUES(?1,?2,'local',?3,?4,'pending')",
+            params![id, format!("local:{target_network}"), target_network, target_revision],
+        )?;
+        supersede_older_operation_targets_tx(
+            tx,
+            id,
+            &target_network,
+            target_revision,
+            "local",
+            None,
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT node,generation FROM authority_assignments WHERE network=?1 ORDER BY node",
+        )?;
+        let assignments = stmt
+            .query_map([&target_network], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for (node, generation) in assignments {
+            tx.execute(
+                "INSERT INTO operation_targets(operation_id,target_id,kind,network,revision,node,authority_generation,status) VALUES(?1,?2,'agent',?3,?4,?5,?6,'pending')",
+                params![id, format!("agent:{target_network}:{node}"), target_network, target_revision, node, generation],
+            )?;
+            supersede_older_operation_targets_tx(
+                tx,
+                id,
+                &target_network,
+                target_revision,
+                "agent",
+                Some(&node),
+            )?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM operations WHERE id NOT IN (SELECT id FROM operations ORDER BY id DESC LIMIT ?1)",
+        [MAX_RETAINED_OPERATIONS],
+    )?;
+    Ok(id)
+}
+
+fn supersede_older_operation_targets_tx(
+    tx: &Transaction<'_>,
+    current_operation: i64,
+    network: &str,
+    revision: i64,
+    kind: &str,
+    node: Option<&str>,
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT operation_id FROM operation_targets WHERE operation_id<>?1 AND network=?2 AND revision<?3 AND kind=?4 AND node IS ?5 AND status IN ('pending','running')",
+    )?;
+    let operation_ids = stmt
+        .query_map(
+            params![current_operation, network, revision, kind, node],
+            |row| row.get::<_, i64>(0),
+        )?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    tx.execute(
+        "UPDATE operation_targets SET status='superseded',error=NULL,updated_at=CURRENT_TIMESTAMP WHERE operation_id<>?1 AND network=?2 AND revision<?3 AND kind=?4 AND node IS ?5 AND status IN ('pending','running')",
+        params![current_operation, network, revision, kind, node],
+    )?;
+    for operation_id in operation_ids {
+        refresh_operation_status(tx, operation_id)?;
+    }
+    Ok(())
+}
+
+fn bind_operation_authority_revision(
+    tx: &Transaction<'_>,
+    node: &str,
+    network: &str,
+    generation: i64,
+    revision: i64,
+) -> Result<(), StoreError> {
+    let mut stmt = tx.prepare(
+        "SELECT t.operation_id FROM operation_targets t WHERE t.network=?1 AND t.kind='agent' AND t.node=?2 AND t.authority_generation=?3 AND t.authority_revision IS NULL",
+    )?;
+    let operation_ids = stmt
+        .query_map(params![network, node, generation], |row| {
+            row.get::<_, i64>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+    tx.execute(
+        "UPDATE operation_targets SET authority_revision=?4,updated_at=CURRENT_TIMESTAMP WHERE kind='agent' AND network=?1 AND node=?2 AND authority_generation=?3 AND authority_revision IS NULL",
+        params![network, node, generation, revision],
+    )?;
+    for operation_id in operation_ids {
+        refresh_operation_status(tx, operation_id)?;
+    }
+    Ok(())
+}
+
+fn read_operation(conn: &Connection, id: i64) -> Result<Operation, StoreError> {
+    let mut operation = conn.query_row(
+        "SELECT public_id,network,revision,kind,status,strftime('%Y-%m-%dT%H:%M:%SZ',created_at),strftime('%Y-%m-%dT%H:%M:%SZ',completed_at) FROM operations WHERE id=?1",
+        [id],
+        |row| {
+            Ok(Operation {
+                id: row.get(0)?,
+                network: row.get(1)?,
+                revision: row.get(2)?,
+                kind: row.get(3)?,
+                status: row.get(4)?,
+                created_at: row.get(5)?,
+                completed_at: row.get(6)?,
+                targets: Vec::new(),
+            })
+        },
+    )?;
+    let mut stmt = conn.prepare(
+        "SELECT kind,network,revision,node,authority_generation,authority_revision,observed_revision,applied_revision,status,error,strftime('%Y-%m-%dT%H:%M:%SZ',updated_at) FROM operation_targets WHERE operation_id=?1 ORDER BY kind,network,node",
+    )?;
+    operation.targets = stmt
+        .query_map([id], |row| {
+            Ok(OperationTarget {
+                kind: row.get(0)?,
+                network: row.get(1)?,
+                revision: row.get(2)?,
+                node: row.get(3)?,
+                authority_generation: row.get(4)?,
+                authority_revision: row.get(5)?,
+                observed_revision: row.get(6)?,
+                applied_revision: row.get(7)?,
+                status: row.get(8)?,
+                error: row.get(9)?,
+                updated_at: row.get(10)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(operation)
+}
+
+fn refresh_operation_status(tx: &Transaction<'_>, operation_id: i64) -> Result<(), StoreError> {
+    let (total, succeeded, failed, superseded, active): (i64, i64, i64, i64, i64) = tx.query_row(
+        "SELECT COUNT(*),SUM(status='succeeded'),SUM(status='failed'),SUM(status='superseded'),SUM(status IN ('pending','running')) FROM operation_targets WHERE operation_id=?1",
+        [operation_id],
+        |row| Ok((row.get(0)?, row.get::<_, Option<i64>>(1)?.unwrap_or(0), row.get::<_, Option<i64>>(2)?.unwrap_or(0), row.get::<_, Option<i64>>(3)?.unwrap_or(0), row.get::<_, Option<i64>>(4)?.unwrap_or(0))),
+    )?;
+    let status = if total > 0 && succeeded == total {
+        "succeeded"
+    } else if active > 0 {
+        if succeeded > 0 || failed > 0 {
+            "running"
+        } else {
+            "pending"
+        }
+    } else if active == 0 && superseded > 0 && failed == 0 {
+        "superseded"
+    } else if succeeded > 0 && failed > 0 {
+        "partially_succeeded"
+    } else {
+        "failed"
+    };
+    tx.execute(
+        "UPDATE operations SET status=?2,completed_at=CASE WHEN ?2 IN ('succeeded','partially_succeeded','failed','superseded') THEN CASE WHEN status<>?2 THEN CURRENT_TIMESTAMP ELSE COALESCE(completed_at,CURRENT_TIMESTAMP) END ELSE NULL END WHERE id=?1",
+        params![operation_id, status],
+    )?;
+    Ok(())
 }
 
 fn validate_authority_text(value: &str, field: &str) -> Result<(), StoreError> {
@@ -5815,11 +6312,11 @@ mod tests {
             .unwrap();
         let mut changed = second_config("production", "10.0.0.0/8", "10.201.1.0/24");
         assert!(matches!(
-            store.apply_if_revision(&changed, Some(1)),
+            store.apply_if_revision(&changed, Some(3)),
             Err(StoreError::PeerPrefixOverlap)
         ));
         changed.subnets[0].cidr = "10.100.1.0/24".parse().unwrap();
-        assert!(store.apply_if_revision(&changed, Some(1)).is_ok());
+        assert!(store.apply_if_revision(&changed, Some(3)).is_ok());
     }
 
     #[test]
@@ -5889,19 +6386,19 @@ mod tests {
 
         production.peering_policies[0].source_endpoint_id = Some("f".repeat(32));
         assert!(matches!(
-            store.apply_if_revision(&production, Some(3)),
+            store.apply_if_revision(&production, Some(4)),
             Err(StoreError::PeerEndpointNotFound { .. })
         ));
 
         production.peering_policies[0].source_endpoint_id = Some(local_endpoint.id);
         production.peering_policies[0].destination_endpoint_id = Some("0".repeat(32));
         assert!(matches!(
-            store.apply_if_revision(&production, Some(3)),
+            store.apply_if_revision(&production, Some(4)),
             Err(StoreError::PeerEndpointNotFound { .. })
         ));
 
         production.peering_policies[0].destination_endpoint_id = Some(endpoint.id);
-        assert!(store.apply_if_revision(&production, Some(3)).is_ok());
+        assert!(store.apply_if_revision(&production, Some(4)).is_ok());
     }
 
     #[test]
@@ -7205,6 +7702,169 @@ mod tests {
         assert_eq!(applied.applied_revision, Some(1));
         assert_eq!(applied.status, "applied");
         assert_eq!(applied.error, None);
+    }
+
+    #[test]
+    fn operations_are_durable_revision_scoped_and_follow_local_reconciliation() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        let (mut page, cursor) = store.operations(Some("production"), None, 10).unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(cursor, None);
+        let id = page.remove(0).id;
+        assert_eq!(
+            store.operation(&id).unwrap().as_ref().unwrap().status,
+            "pending"
+        );
+
+        store
+            .record_reconciliation("production", 1, 1, None, "error", Some("dataplane failed"))
+            .unwrap();
+        assert_eq!(store.operation(&id).unwrap().unwrap().status, "failed");
+        store
+            .record_reconciliation("production", 1, 1, Some(1), "applied", None)
+            .unwrap();
+        assert_eq!(store.operation(&id).unwrap().unwrap().status, "succeeded");
+
+        store
+            .create_endpoint("production", "frontend", "worker")
+            .unwrap();
+        let (items, _) = store.operations(Some("production"), None, 10).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].kind, "endpoint.create");
+        assert_eq!(items[0].revision, 2);
+        assert_ne!(items[0].id, items[1].id);
+
+        drop(store);
+    }
+
+    #[test]
+    fn operation_tracks_generation_bound_partial_remote_deployment() {
+        let store = Store::in_memory().unwrap();
+        store.apply(&config()).unwrap();
+        store.set_authority_controller("controller-a").unwrap();
+        for node in ["node-a", "node-b"] {
+            store.set_agent_endpoints(node, "production", &[]).unwrap();
+        }
+        let (revision, updated) = store.get_network("production").unwrap();
+        store.apply_if_revision(&updated, Some(revision)).unwrap();
+        let (items, _) = store.operations(Some("production"), None, 10).unwrap();
+        let operation = items
+            .iter()
+            .find(|operation| operation.revision == 2)
+            .unwrap();
+        let operation_id = operation.id.clone();
+        let mut grants = Vec::new();
+        for node in ["node-a", "node-b"] {
+            let generation = store
+                .authority_assignment(node, "production")
+                .unwrap()
+                .unwrap()
+                .generation;
+            let snapshot = store
+                .publish_authority(
+                    node,
+                    "production",
+                    generation,
+                    &serde_json::json!({"revision": 2, "node": node}),
+                )
+                .unwrap();
+            let target = store.operation(&operation_id).unwrap().unwrap();
+            let target = target
+                .targets
+                .iter()
+                .find(|target| target.kind == "agent" && target.node.as_deref() == Some(node))
+                .unwrap();
+            assert_eq!(target.authority_generation, Some(generation));
+            assert_eq!(target.authority_revision, Some(snapshot.revision));
+            grants.push((
+                node,
+                store
+                    .issue_lease(node, "production", &format!("challenge-{node}"), 30, 10)
+                    .unwrap(),
+            ));
+        }
+        for (sequence, (node, grant)) in grants.into_iter().enumerate() {
+            let (status, applied_revision) = if node == "node-a" {
+                ("applied", Some(grant.snapshot.revision))
+            } else {
+                ("degraded", None)
+            };
+            store
+                .record_agent_status(
+                    &AgentStatusReport {
+                        controller: "controller-a".into(),
+                        node: node.into(),
+                        network: "production".into(),
+                        grant_id: grant.grant_id,
+                        report_sequence: 1,
+                        observed_revision: grant.snapshot.revision,
+                        applied_revision,
+                        status: status.into(),
+                        received_at: 20 + sequence as i64,
+                    },
+                    30 + sequence as i64,
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.operation(&operation_id).unwrap().unwrap().status,
+            "running"
+        );
+        let operation = store.operation(&operation_id).unwrap().unwrap();
+        assert_eq!(
+            operation
+                .targets
+                .iter()
+                .filter(|t| t.status == "succeeded")
+                .count(),
+            1
+        );
+        assert_eq!(
+            operation
+                .targets
+                .iter()
+                .filter(|t| t.status == "failed")
+                .count(),
+            1
+        );
+        store
+            .record_reconciliation("production", 2, 2, Some(2), "applied", None)
+            .unwrap();
+        assert_eq!(
+            store.operation(&operation_id).unwrap().unwrap().status,
+            "partially_succeeded"
+        );
+    }
+
+    #[test]
+    fn operation_survives_controller_database_reopen() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "vnet-controller-operations-{}-{suffix}.sqlite",
+            std::process::id()
+        ));
+        let id = {
+            let store = Store::open(&path).unwrap();
+            store.apply(&config()).unwrap();
+            store.operations(Some("production"), None, 10).unwrap().0[0]
+                .id
+                .clone()
+        };
+        {
+            let reopened = Store::open_existing(&path).unwrap();
+            let operation = reopened.operation(&id).unwrap().unwrap();
+            assert_eq!(operation.kind, "network.apply");
+            assert_eq!(operation.status, "pending");
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
 
     #[cfg(unix)]

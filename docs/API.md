@@ -110,6 +110,12 @@ Every administrator and liveness response carries an `X-Request-ID`. Clients may
 
 The machine-readable [OpenAPI 3.1 contract](openapi-v1.json) lists every route and method in the administrator and agent routers, including liveness and metrics, and records each operation's authentication and required administrator scope.
 
+## Reconciliation operations
+
+Successful network apply, endpoint create/delete, network delete, and peering approval/revocation responses include `X-VNET-Operation-ID`. The value is an opaque durable identifier; keyed successful replay returns the same identifier. Peering writes also return the updated network revision in `ETag`. Read an operation with `GET /v1/operations/{operation_id}`, or list newest-first with `GET /v1/operations?network=production&limit=50&before_id=123`. Pagination uses `nextCursor` as the next `before_id`.
+
+Operations record the accepted network revision and local/remote deployment targets. `pending` means targets have not all started or reported; `running` means some targets succeeded while others remain active. Terminal states distinguish complete success, partial success, failure, or supersession. A persisted desired-state revision is not deployment success. Remote targets are bound to the assigned node generation and authority snapshot revision; the report must be authenticated and grant-backed. Operations are retained in a bounded 10,000-entry history and may expire after retention.
+
 Authenticated mutations may include an `Idempotency-Key` containing 1–128 ASCII letters, digits, or `-`, `_`, `.`, and `~`. The key is scoped to the bearer credential and request method, target, query, `If-Match`, content type, and exact body bytes. A matching successful request replays its original status, headers, and body for five minutes; the replay receives a fresh `X-Request-ID` and does not consume another rate-limit slot. Reusing a key for a different request returns `409 idempotency_key_reused`. Validation and other non-success responses are not cached, so a corrected request may reuse that key. Keys on reads are rejected with `400`.
 
 The Rust SDK exposes keyed variants for network and endpoint create/delete, peering approval/revocation, and identity enrollment, key rotation, credential, revocation, and endpoint-assignment writes. These methods send the supplied key and do not retry automatically; retry with the same key, request body, and `If-Match` value.

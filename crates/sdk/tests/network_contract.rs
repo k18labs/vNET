@@ -65,6 +65,11 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
         .unwrap();
     assert_eq!(created.value.network, "blue");
     assert_eq!(created.revision, 2);
+    let create_operation_id = created.operation_id.clone().unwrap();
+    let create_operation = client.operation(&create_operation_id).await.unwrap();
+    assert_eq!(create_operation.kind, "endpoint.create");
+    assert_eq!(create_operation.revision, 2);
+    assert_eq!(create_operation.status, "pending");
     let endpoints = client.list_endpoints("blue").await.unwrap();
     assert_eq!(endpoints.items, vec![created.value.clone()]);
     let updated = client
@@ -73,6 +78,21 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
         .unwrap();
     assert_eq!(updated.value.network, "blue");
     assert_eq!(updated.revision, 3);
+    assert!(updated.operation_id.is_some());
+    let operation_page = client
+        .operations(Some("blue"), None, Some(2))
+        .await
+        .unwrap();
+    assert_eq!(operation_page.items.len(), 2);
+    assert_eq!(operation_page.items[0].revision, 3);
+    assert_eq!(operation_page.items[1].revision, 2);
+    assert!(operation_page.next_cursor.is_some());
+    let earlier_operations = client
+        .operations(Some("blue"), operation_page.next_cursor, Some(2))
+        .await
+        .unwrap();
+    assert_eq!(earlier_operations.items.len(), 1);
+    assert_eq!(earlier_operations.items[0].revision, 1);
     let audit = client.audit_events(None, Some(1)).await.unwrap();
     assert_eq!(audit.items.len(), 1);
     assert_eq!(audit.items[0].method.as_deref(), Some("POST"));
@@ -107,6 +127,7 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
         .unwrap();
     assert_eq!(removed_endpoint.value.status, "deleting");
     assert_eq!(removed_endpoint.value.endpoint, created.value);
+    assert!(removed_endpoint.operation_id.is_some());
     assert!(
         client
             .list_endpoints("blue")
@@ -129,6 +150,11 @@ async fn client_preserves_revisions_and_decodes_stale_write_errors() {
         .unwrap();
     assert_eq!(deleted_network.network, "blue");
     assert_eq!(deleted_network.status, "deleting");
+    let delete_operation = client
+        .operation(deleted_network.operation_id.as_deref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(delete_operation.kind, "network.delete");
     server.abort();
 }
 

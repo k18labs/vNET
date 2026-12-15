@@ -37,6 +37,7 @@ pub const PRECONDITION_REQUIRED: StatusCode = StatusCode::PRECONDITION_REQUIRED;
 pub const PRECONDITION_FAILED: StatusCode = StatusCode::PRECONDITION_FAILED;
 
 static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+static X_OPERATION_ID: HeaderName = HeaderName::from_static("x-vnet-operation-id");
 static REQUEST_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
 const MIN_TOKEN_BYTES: usize = 32;
@@ -565,6 +566,8 @@ fn build_router(
     let mut api = Router::new()
         .route("/metrics", get(metrics))
         .route("/v1/audit", get(audit_events))
+        .route("/v1/operations", get(operations))
+        .route("/v1/operations/{operation_id}", get(operation))
         .route("/v1/networks", get(networks).post(apply_network))
         .route("/v1/networks/{name}", get(network).delete(delete_network))
         .route("/v1/networks/{name}/status", get(network_status))
@@ -1209,6 +1212,49 @@ async fn audit_events(
     ))
 }
 
+#[derive(Deserialize)]
+struct OperationsQuery {
+    network: Option<String>,
+    before_id: Option<i64>,
+    limit: Option<u16>,
+}
+
+async fn operations(
+    State(s): State<ApiState>,
+    Query(query): Query<OperationsQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) || query.before_id.is_some_and(|id| id <= 0) {
+        return Err(ProtocolError {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_pagination",
+            message: "limit must be 1-200 and before_id must be positive",
+        }
+        .into());
+    }
+    let (items, next_cursor) =
+        s.store
+            .operations(query.network.as_deref(), query.before_id, limit)?;
+    Ok(Json(
+        serde_json::json!({"items":items,"nextCursor":next_cursor}),
+    ))
+}
+
+async fn operation(
+    State(s): State<ApiState>,
+    Path(operation_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let item = s
+        .store
+        .operation(&operation_id)?
+        .ok_or_else(|| ProtocolError {
+            status: StatusCode::NOT_FOUND,
+            code: "operation_not_found",
+            message: "operation was not found or has expired",
+        })?;
+    Ok(Json(serde_json::json!({"operation":item})))
+}
+
 fn prometheus_escape_label(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -1348,28 +1394,44 @@ async fn network_peerings(
 async fn approve_network_peering(
     State(s): State<ApiState>,
     Path((name, peer)): Path<(String, String)>,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let peering = mutate_networks_authority(&s, &[name.clone(), peer.clone()], || {
-        s.store.approve_network_peering(&name, &peer)
-    })?;
+) -> Result<Response, ApiError> {
+    let (peering, operation_id, revision) =
+        mutate_networks_authority(&s, &[name.clone(), peer.clone()], || {
+            s.store.approve_network_peering_with_operation(&name, &peer)
+        })?;
+    let operation_id = operation_id_value(&operation_id)?;
     Ok((
         if peering.active {
             StatusCode::OK
         } else {
             StatusCode::ACCEPTED
         },
+        [
+            (X_OPERATION_ID.clone(), operation_id),
+            (header::ETAG, etag(revision)),
+        ],
         Json(serde_json::json!({"apiVersion":"v1","peering":peering})),
-    ))
+    )
+        .into_response())
 }
 
 async fn revoke_network_peering(
     State(s): State<ApiState>,
     Path((name, peer)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
-    mutate_networks_authority(&s, &[name.clone(), peer.clone()], || {
-        s.store.revoke_network_peering(&name, &peer)
-    })?;
-    Ok(StatusCode::NO_CONTENT)
+) -> Result<Response, ApiError> {
+    let (operation_id, revision) =
+        mutate_networks_authority(&s, &[name.clone(), peer.clone()], || {
+            s.store.revoke_network_peering_with_operation(&name, &peer)
+        })?;
+    let operation_id = operation_id_value(&operation_id)?;
+    Ok((
+        StatusCode::NO_CONTENT,
+        [
+            (X_OPERATION_ID.clone(), operation_id),
+            (header::ETAG, etag(revision)),
+        ],
+    )
+        .into_response())
 }
 
 async fn apply_network(
@@ -1382,9 +1444,13 @@ async fn apply_network(
     let result = mutate_network_authority(&s, &network, || {
         s.store.apply_if_revision(&config, expected)
     })?;
+    let operation_id = operation_id_header(&s.store, &network, result.revision)?;
     Ok((
         StatusCode::ACCEPTED,
-        [(header::ETAG, etag(result.revision))],
+        [
+            (header::ETAG, etag(result.revision)),
+            (X_OPERATION_ID.clone(), operation_id),
+        ],
         Json(serde_json::to_value(result).expect("serializable result")),
     )
         .into_response())
@@ -1408,9 +1474,13 @@ async fn create_endpoint(
         s.store
             .create_endpoint_if_revision(&network, &body.subnet, &body.name, expected)
     })?;
+    let operation_id = operation_id_header(&s.store, &network, expected + 1)?;
     Ok((
         StatusCode::CREATED,
-        [(header::ETAG, etag(expected + 1))],
+        [
+            (header::ETAG, etag(expected + 1)),
+            (X_OPERATION_ID.clone(), operation_id),
+        ],
         Json(endpoint),
     )
         .into_response())
@@ -1426,9 +1496,13 @@ async fn delete_endpoint(
         s.store
             .remove_endpoint_if_revision(&network, &endpoint, expected)
     })?;
+    let operation_id = operation_id_header(&s.store, &network, expected + 1)?;
     Ok((
         StatusCode::ACCEPTED,
-        [(header::ETAG, etag(expected + 1))],
+        [
+            (header::ETAG, etag(expected + 1)),
+            (X_OPERATION_ID.clone(), operation_id),
+        ],
         Json(serde_json::json!({"status":"deleting","endpoint":removed})),
     )
         .into_response())
@@ -1438,15 +1512,18 @@ async fn delete_network(
     State(s): State<ApiState>,
     Path(name): Path<String>,
     headers: HeaderMap,
-) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+) -> Result<Response, ApiError> {
     let expected = required_if_match(&headers, &name)?;
     publish_after_store_mutation(&s, &name, || {
         s.store.remove_network_if_revision(&name, expected)
     })?;
+    let operation_id = operation_id_header(&s.store, &name, expected + 1)?;
     Ok((
         StatusCode::ACCEPTED,
+        [(X_OPERATION_ID.clone(), operation_id)],
         Json(serde_json::json!({"network":name,"status":"deleting"})),
-    ))
+    )
+        .into_response())
 }
 
 async fn endpoints(
@@ -2280,6 +2357,25 @@ fn etag(revision: i64) -> HeaderValue {
     HeaderValue::from_str(&format!("\"{revision}\"")).expect("revision ETag is valid")
 }
 
+fn operation_id_header(
+    store: &Store,
+    network: &str,
+    revision: i64,
+) -> Result<HeaderValue, ApiError> {
+    let id = store
+        .operation_id_for_revision(network, revision)?
+        .ok_or_else(|| StoreError::Stored("accepted mutation has no durable operation".into()))?;
+    HeaderValue::from_str(&id).map_err(|_| {
+        StoreError::Stored("operation ID is not a valid HTTP header value".into()).into()
+    })
+}
+
+fn operation_id_value(id: &str) -> Result<HeaderValue, ApiError> {
+    HeaderValue::from_str(id).map_err(|_| {
+        StoreError::Stored("operation ID is not a valid HTTP header value".into()).into()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2972,6 +3068,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pending.status(), StatusCode::ACCEPTED);
+        let pending_operation_id = pending.headers().get(&X_OPERATION_ID).unwrap().clone();
+        assert_eq!(pending.headers().get(header::ETAG).unwrap(), "\"2\"");
+        let pending_id = pending_operation_id.to_str().unwrap().to_owned();
         let pending: serde_json::Value =
             serde_json::from_slice(&to_bytes(pending.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(pending["peering"]["active"], false);
@@ -2986,9 +3085,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(active.status(), StatusCode::OK);
+        let active_operation_id = active.headers().get(&X_OPERATION_ID).unwrap().clone();
+        assert_eq!(active.headers().get(header::ETAG).unwrap(), "\"3\"");
+        let active_id = active_operation_id.to_str().unwrap().to_owned();
         let active: serde_json::Value =
             serde_json::from_slice(&to_bytes(active.into_body(), 4096).await.unwrap()).unwrap();
         assert_eq!(active["peering"]["active"], true);
+        let active_operation = app
+            .clone()
+            .oneshot(
+                authorized(Request::get(format!("/v1/operations/{active_id}")))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let active_operation: serde_json::Value =
+            serde_json::from_slice(&to_bytes(active_operation.into_body(), 8192).await.unwrap())
+                .unwrap();
+        assert_eq!(active_operation["operation"]["kind"], "peering.approve");
+        assert_eq!(active_operation["operation"]["network"], "analytics");
+        assert_eq!(active_operation["operation"]["revision"], 3);
+        assert!(
+            active_operation["operation"]["targets"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|target| target["network"] == "production")
+        );
+        let pending_operation = app
+            .clone()
+            .oneshot(
+                authorized(Request::get(format!("/v1/operations/{pending_id}")))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pending_operation.status(), StatusCode::OK);
 
         let revoked = app
             .oneshot(
@@ -2999,6 +3133,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+        assert!(revoked.headers().contains_key(&X_OPERATION_ID));
+        assert_eq!(revoked.headers().get(header::ETAG).unwrap(), "\"4\"");
     }
 
     #[tokio::test]
@@ -3480,6 +3616,7 @@ mod tests {
             .unwrap();
         assert_eq!(created.status(), StatusCode::ACCEPTED);
         let original_etag = created.headers().get(header::ETAG).unwrap().clone();
+        let original_operation_id = created.headers().get(&X_OPERATION_ID).unwrap().clone();
         let original_request_id = created.headers().get(&X_REQUEST_ID).unwrap().clone();
         let original_body = to_bytes(created.into_body(), 4096).await.unwrap();
 
@@ -3495,6 +3632,10 @@ mod tests {
             .unwrap();
         assert_eq!(replay.status(), StatusCode::ACCEPTED);
         assert_eq!(replay.headers().get(header::ETAG).unwrap(), &original_etag);
+        assert_eq!(
+            replay.headers().get(&X_OPERATION_ID).unwrap(),
+            &original_operation_id
+        );
         assert_ne!(
             replay.headers().get(&X_REQUEST_ID).unwrap(),
             &original_request_id
@@ -3543,6 +3684,10 @@ mod tests {
         assert_eq!(
             first.headers().get(header::ETAG).unwrap(),
             second.headers().get(header::ETAG).unwrap()
+        );
+        assert_eq!(
+            first.headers().get(&X_OPERATION_ID).unwrap(),
+            second.headers().get(&X_OPERATION_ID).unwrap()
         );
         assert_eq!(store.networks().unwrap().len(), 1);
         assert_eq!(store.networks().unwrap()[0].1, 1);
@@ -3946,6 +4091,63 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(read.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn accepted_network_mutation_returns_durable_operation_resource() {
+        let app = test_router();
+        let created = app
+            .clone()
+            .oneshot(
+                authorized(Request::post("/v1/networks"))
+                    .body(Body::from(network_body()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::ACCEPTED);
+        let operation_id = created
+            .headers()
+            .get("x-vnet-operation-id")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(operation_id.len(), 67);
+        assert!(operation_id.starts_with("op_"));
+
+        let detail = app
+            .clone()
+            .oneshot(
+                authorized(Request::get(format!("/v1/operations/{operation_id}")))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        let payload: serde_json::Value =
+            serde_json::from_slice(&to_bytes(detail.into_body(), 16 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(payload["operation"]["id"], operation_id);
+        assert_eq!(payload["operation"]["network"], "production");
+        assert_eq!(payload["operation"]["kind"], "network.apply");
+        assert_eq!(payload["operation"]["status"], "pending");
+        assert_eq!(payload["operation"]["targets"][0]["kind"], "local");
+
+        let page = app
+            .oneshot(
+                authorized(Request::get("/v1/operations?network=production&limit=5"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.status(), StatusCode::OK);
+        let page: serde_json::Value =
+            serde_json::from_slice(&to_bytes(page.into_body(), 16 * 1024).await.unwrap()).unwrap();
+        assert_eq!(page["items"].as_array().unwrap().len(), 1);
+        assert_eq!(page["items"][0]["id"], operation_id);
     }
 
     #[tokio::test]

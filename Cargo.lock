@@ -2078,6 +2078,7 @@ name = "vnet-controller"
 version = "0.1.0"
 dependencies = [
  "ipnet",
+ "rand 0.8.8",
  "rusqlite",
  "serde",
  "serde_json",

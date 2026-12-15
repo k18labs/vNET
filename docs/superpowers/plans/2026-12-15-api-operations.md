@@ -41,11 +41,12 @@
 
 ## Acceptance checklist
 
-- [ ] Operations and targets migrate durably on existing databases.
-- [ ] Accepted mutations and operation records commit atomically at the same desired revision.
-- [ ] Rejected writes create no operation; replay returns the original operation identity.
-- [ ] Agent target sets are immutable snapshots and reports bind by node, generation, and authority revision.
-- [ ] Local and remote target statuses yield correct aggregate states, including partial deployment.
-- [ ] Operations survive controller restart, network deletion, and later name recreation.
-- [ ] API scope filtering, pagination, SDK, OpenAPI, and user docs are aligned.
-- [ ] Focused and full validation passes; PR branch is current on GitHub.
+- [x] Operations and targets migrate durably on existing databases; reopen tests preserve pending operations.
+- [x] Accepted network, endpoint, deletion, and peering mutations commit operation records with their desired revision; rejected writes do not.
+- [x] Idempotency replay returns the original operation identity.
+- [x] Agent targets snapshot nodes/generations and bind publication revisions; grant-backed reports update matching targets.
+- [x] Local and remote target statuses yield pending, running, failed, partial success, and success; superseded outcomes are implemented.
+- [ ] Add explicit acceptance for supersession, operations queried after network deletion/name recreation, and network deletion cleanup completion.
+- [x] API list/get, bounded pagination, Rust SDK, OpenAPI and API docs are implemented.
+- [ ] Extend acceptance for migration from an older populated database, authorization isolation, retention, and multi-node supersession; verify full workspace CI and privileged integration on the resulting commit.
+- [ ] Push the validated implementation to the existing draft PR.

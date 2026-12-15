@@ -360,6 +360,13 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
               }
             }
           },
@@ -546,6 +553,13 @@
                 "description": "Request correlation identifier, generated when the request does not provide one.",
                 "schema": {
                   "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
                 }
               }
             }
@@ -968,6 +982,20 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              },
+              "ETag": {
+                "description": "Current revision of the network whose peering approval changed.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\\\"[0-9]+\\\"$"
+                }
               }
             }
           },
@@ -985,6 +1013,20 @@
                 "description": "Request correlation identifier, generated when the request does not provide one.",
                 "schema": {
                   "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              },
+              "ETag": {
+                "description": "Current revision of the network whose peering approval changed.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\\\"[0-9]+\\\"$"
                 }
               }
             }
@@ -1076,6 +1118,20 @@
                 "description": "Request correlation identifier, generated when the request does not provide one.",
                 "schema": {
                   "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              },
+              "ETag": {
+                "description": "Current revision of the network whose peering was revoked.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\\\"[0-9]+\\\"$"
                 }
               }
             }
@@ -1262,6 +1318,13 @@
                 "schema": {
                   "type": "string"
                 }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
               }
             }
           },
@@ -1379,6 +1442,13 @@
                 "description": "Request correlation identifier, generated when the request does not provide one.",
                 "schema": {
                   "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
                 }
               }
             }
@@ -2968,6 +3038,206 @@
             }
           }
         ]
+      }
+    },
+    "/v1/operations": {
+      "get": {
+        "operationId": "listOperations",
+        "summary": "List reconciliation operations",
+        "description": "Newest-first durable operations and per-target deployment status.",
+        "tags": [
+          "Operations"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "query",
+            "required": false,
+            "description": "Filter operations for one network.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before_id",
+            "in": "query",
+            "required": false,
+            "description": "Return operations before this positive page cursor.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Number of operations (1-200); defaults to 50.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationPage"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response with stable code/message and X-Request-Id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/operations/{operation_id}": {
+      "get": {
+        "operationId": "getOperation",
+        "summary": "Read reconciliation operation",
+        "description": "Read durable operation and its local and remote target states by opaque operation ID.",
+        "tags": [
+          "Operations"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "description": "Opaque public operation ID.",
+            "schema": {
+              "type": "string",
+              "pattern": "^op_[0-9a-f]{64}$"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Operation is unknown or expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response with stable code/message and X-Request-Id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
       }
     }
   },
@@ -4576,6 +4846,177 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "OperationTarget": {
+        "type": "object",
+        "required": [
+          "kind",
+          "network",
+          "revision",
+          "node",
+          "authorityGeneration",
+          "authorityRevision",
+          "observedRevision",
+          "appliedRevision",
+          "status",
+          "error",
+          "updatedAt"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "local",
+              "agent"
+            ]
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authorityGeneration": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "authorityRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "appliedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "failed",
+              "superseded"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Operation": {
+        "type": "object",
+        "required": [
+          "id",
+          "network",
+          "revision",
+          "kind",
+          "status",
+          "createdAt",
+          "completedAt",
+          "targets"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^op_[0-9a-f]{64}$"
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "kind": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "partially_succeeded",
+              "failed",
+              "superseded"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "completedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperationTarget"
+            }
+          }
+        }
+      },
+      "OperationPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Operation"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      },
+      "OperationResponse": {
+        "type": "object",
+        "required": [
+          "operation"
+        ],
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/Operation"
           }
         }
       }
