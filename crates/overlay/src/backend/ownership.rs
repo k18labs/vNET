@@ -451,9 +451,12 @@ impl CreationIntent {
                 &self.interface,
                 "netns",
                 context.namespace().unwrap_or("1"),
-                "index",
-                &self.index.to_string(),
             ]);
+            // iproute2 releases shipped with Ubuntu 22.04 reject `index` on
+            // `link set`, even though newer releases accept it for namespace
+            // moves. Linux preserves the existing ifindex when it is free in
+            // the destination namespace; locate() verifies that the kernel
+            // retained the requested identity before publishing a receipt.
             run_mutation(context, mov)?;
             #[cfg(test)]
             creation_checkpoint("after-move");
