@@ -192,10 +192,25 @@ pub(super) fn observer(rule: &Value) -> Option<DecisionCaptureConfig> {
     let (last, matches) = rule["expr"].as_array()?.split_last()?;
     let log = &last["log"];
     let prefix = log["prefix"].as_str()?;
-    let mut fields = prefix.strip_prefix("v1:")?.split(':');
+    let (version, body) = prefix.split_once(':')?;
+    if !matches!(version, "v1" | "v2") {
+        return None;
+    }
+    let mut fields = body.split(':');
     let generation = fields.next()?.parse().ok()?;
     let id = fields.next()?;
     let decision = fields.next()?;
+    if version == "v2" {
+        let endpoint_id = fields.next()?;
+        if decision != "anti_spoof"
+            || endpoint_id.len() != 32
+            || !endpoint_id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+    }
     let group = u16::try_from(log["group"].as_u64()?).ok()?;
     let config = DecisionCaptureConfig { group, generation }
         .validate()
@@ -262,9 +277,9 @@ pub(crate) fn ready(network: &str, capture: DecisionCaptureConfig) -> Result<boo
                         Some(actual)
                     };
                     if !actual.is_some_and(|actual| actual == selector)
-                        || !log["log"]["prefix"]
+                        || log["log"]["prefix"]
                             .as_str()
-                            .is_some_and(|tag| tag.ends_with(decision))
+                            .is_none_or(|tag| tag.split(':').nth(3) != Some(decision))
                     {
                         return Ok(false);
                     }
@@ -407,7 +422,7 @@ fn expected_rules(
                     "cannot classify installed decision rule at index {index}"
                 ))
             })?;
-            if !prefix.ends_with(decision) {
+            if prefix.split(':').nth(3) != Some(decision) {
                 return Err(DataplaneError::Authority(format!(
                     "decision observer tag mismatch at index {index}"
                 )));
@@ -517,6 +532,40 @@ mod tests {
     fn terminal() -> Value {
         json!({"family":"inet","table":"vnet","chain":"forward","handle":13,
             "expr":[new_flow(),log_statement(7, &format!("v1:3:{ZERO_ID}:deny"))]})
+    }
+
+    #[test]
+    fn exact_endpoint_prefix_is_only_observer_metadata_on_anti_spoof_rules() {
+        let mut rule = json!({"family":"inet","table":"vnet","chain":"ingress","handle":17,
+            "expr":[
+                {"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"r0123456789ab"}},
+                {"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"10.0.1.2"}},
+                {"match":{"op":"!=","left":{"payload":{"protocol":"ip","field":"saddr"}},"right":"169.254.1.2"}},
+                log_statement(7, &format!("v2:3:{ZERO_ID}:anti_spoof:0123456789abcdef0123456789abcdef"))]});
+        assert_eq!(observer(&rule), Some(CAPTURE));
+        let selectors = rule["expr"].as_array().unwrap();
+        let mut anchor = rule.clone();
+        anchor["expr"] = json!([
+            selectors[0].clone(), selectors[1].clone(), selectors[2].clone(), {"drop":null}
+        ]);
+        anchor["comment"] = json!("vnet anti-spoof");
+        let prefix = format!("v2:3:{ZERO_ID}:anti_spoof:0123456789abcdef0123456789abcdef");
+        let script = format!(
+            "add rule inet vnet ingress iifname r0123456789ab log group 7 prefix \"{prefix}\" snaplen 0 queue-threshold 1\nadd rule inet vnet ingress iifname r0123456789ab drop comment \"vnet anti-spoof\"\n"
+        );
+        let expected = expected_rules("ingress", &[&anchor], &script, CAPTURE).unwrap();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(observer(&expected[0].1), Some(CAPTURE));
+        for prefix in [
+            format!("v2:3:{ZERO_ID}:anti_spoof:unsafe-endpoint"),
+            format!("v2:3:{ZERO_ID}:anti_spoof"),
+            format!("v2:3:{ZERO_ID}:anti_spoof:0123456789abcdef0123456789abcdef:extra"),
+            format!("v1:3:{ZERO_ID}:anti_spoof:0123456789abcdef0123456789abcdef"),
+            "v2:3:0123456789abcdef0123456789abcdef:allow:0123456789abcdef0123456789abcdef".into(),
+        ] {
+            rule["expr"][3] = log_statement(7, &prefix);
+            assert_eq!(observer(&rule), None);
+        }
     }
 
     #[test]

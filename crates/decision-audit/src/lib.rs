@@ -257,6 +257,16 @@ impl PolicyDecisionEvent {
                 "endpoint id must be present exactly when attribution is known",
             ));
         }
+        if self.endpoint_id.as_ref().is_some_and(|id| {
+            id.len() != 32
+                || !id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        }) {
+            return Err(DecisionStoreError::InvalidEvent(
+                "endpoint id must be 32 lowercase hexadecimal characters",
+            ));
+        }
         if self.applied_revision.is_some_and(|revision| revision == 0) {
             return Err(DecisionStoreError::InvalidEvent(
                 "revision must be positive",
@@ -747,7 +757,7 @@ mod tests {
             timestamp_micros: ts,
             host_id: "host-a".into(),
             network_id: "net-a".into(),
-            endpoint_id: Some("ep-1".into()),
+            endpoint_id: Some("0123456789abcdef0123456789abcdef".into()),
             direction: Direction::Forward,
             protocol: Protocol::Tcp,
             verdict: Verdict::Allow,
@@ -975,6 +985,12 @@ mod tests {
         let s = DecisionStore::open_in_memory(Retention::default()).unwrap();
         let mut e = event(1);
         e.attribution = Attribution::Unknown;
+        assert!(s.record(&e).is_err());
+        let mut e = event(1);
+        e.endpoint_id = Some("10.247.1.2".into());
+        assert!(s.record(&e).is_err());
+        let mut e = event(1);
+        e.endpoint_id = Some("ABCDEF0123456789abcdef0123456789".into());
         assert!(s.record(&e).is_err());
         assert!(PolicyId::new("policy:web").is_err());
         assert!(s.page(None, MAX_PAGE_SIZE + 1).is_err());

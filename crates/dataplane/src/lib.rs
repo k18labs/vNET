@@ -2674,6 +2674,31 @@ mod linux {
                 nft_quote(&format!("v1:{}:{policy_id}:{decision}", self.generation))
             )
         }
+
+        fn endpoint_anti_spoof_log_rule(&self, selector: &str, endpoint_id: &str) -> String {
+            // Legacy or malformed endpoint identities must never become
+            // user-supplied NFLOG prefix text or claimed attribution.
+            if endpoint_id.len() != 32
+                || !endpoint_id
+                    .bytes()
+                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            {
+                return self.log_rule(
+                    "ingress",
+                    selector,
+                    "00000000000000000000000000000000",
+                    "anti_spoof",
+                );
+            }
+            format!(
+                "add rule inet vnet ingress {selector} log group {} prefix {} snaplen 0 queue-threshold 1",
+                self.group,
+                nft_quote(&format!(
+                    "v2:{}:00000000000000000000000000000000:anti_spoof:{endpoint_id}",
+                    self.generation
+                ))
+            )
+        }
     }
 
     fn stable_policy_id(selector: &str) -> String {
@@ -2730,14 +2755,12 @@ mod linux {
             } else if endpoint.address.is_ipv4() {
                 let (_, transit, _) = transit_pair(endpoint)?;
                 if let Some(capture) = &capture {
-                    script.push_str(&capture.log_rule(
-                        "ingress",
+                    script.push_str(&capture.endpoint_anti_spoof_log_rule(
                         &format!(
                             "iifname {rif} ip saddr != {} ip saddr != {transit}",
                             endpoint.address
                         ),
-                        "00000000000000000000000000000000",
-                        "anti_spoof",
+                        &endpoint.id,
                     ));
                     script.push('\n');
                 }
@@ -2745,14 +2768,12 @@ mod linux {
             } else {
                 let (_, transit, _) = transit_pair(endpoint)?;
                 if let Some(capture) = &capture {
-                    script.push_str(&capture.log_rule(
-                        "ingress",
+                    script.push_str(&capture.endpoint_anti_spoof_log_rule(
                         &format!(
                             "iifname {rif} ip6 saddr != {} ip6 saddr != {transit} ip6 saddr != fe80::/10 ip6 saddr != ::",
                             endpoint.address
                         ),
-                        "00000000000000000000000000000000",
-                        "anti_spoof",
+                        &endpoint.id,
                     ));
                     script.push('\n');
                 }
@@ -4679,7 +4700,8 @@ exec "$@""#,
 
         #[test]
         fn decision_capture_logs_endpoint_anti_spoof_drops_before_the_drop() {
-            let (config, endpoint) = fixture("decision-anti-spoof".into());
+            let (config, mut endpoint) = fixture("decision-anti-spoof".into());
+            endpoint.id = "0123456789abcdef0123456789abcdef".into();
             let script = firewall_script_with_decision_capture(
                 &config,
                 std::slice::from_ref(&endpoint),
@@ -4695,7 +4717,7 @@ exec "$@""#,
             let log = script
                 .lines()
                 .position(|line| {
-                    line.contains("prefix \"v1:19:00000000000000000000000000000000:anti_spoof\"")
+                    line.contains("prefix \"v2:19:00000000000000000000000000000000:anti_spoof:0123456789abcdef0123456789abcdef\"")
                 })
                 .expect("anti-spoof log rule is present");
             let drop = script
@@ -4718,6 +4740,7 @@ exec "$@""#,
         #[test]
         fn decision_capture_logs_ipv6_endpoint_anti_spoof_drops() {
             let (config, mut endpoint) = fixture("decision-anti-spoof-v6".into());
+            endpoint.id = "0123456789abcdef0123456789abcdef".into();
             endpoint.address = "fd00:211:1::2".parse().unwrap();
             let script = firewall_script_with_decision_capture(
                 &config,
@@ -4733,9 +4756,53 @@ exec "$@""#,
             .unwrap();
             let (_, transit, _) = transit_pair(&endpoint).unwrap();
             assert!(script.contains(&format!(
-                "ip6 saddr != {} ip6 saddr != {transit} ip6 saddr != fe80::/10 ip6 saddr != :: log group 42 prefix \"v1:20:00000000000000000000000000000000:anti_spoof\" snaplen 0 queue-threshold 1",
+                "ip6 saddr != {} ip6 saddr != {transit} ip6 saddr != fe80::/10 ip6 saddr != :: log group 42 prefix \"v2:20:00000000000000000000000000000000:anti_spoof:0123456789abcdef0123456789abcdef\" snaplen 0 queue-threshold 1",
                 endpoint.address
             )));
+        }
+
+        #[test]
+        fn anti_spoof_capture_uses_replacement_incarnation_and_opaque_ids_only() {
+            let (config, mut endpoint) = fixture("decision-replacement".into());
+            let capture = Some(PolicyDecisionCapture {
+                group: 16,
+                generation: 21,
+            });
+            endpoint.id = "0123456789abcdef0123456789abcdef".into();
+            let original = firewall_script_with_decision_capture(
+                &config,
+                std::slice::from_ref(&endpoint),
+                &[],
+                None,
+                &[],
+                capture,
+            )
+            .unwrap();
+            endpoint.id = "fedcba9876543210fedcba9876543210".into();
+            let replacement = firewall_script_with_decision_capture(
+                &config,
+                std::slice::from_ref(&endpoint),
+                &[],
+                None,
+                &[],
+                capture,
+            )
+            .unwrap();
+            assert!(original.contains(":anti_spoof:0123456789abcdef0123456789abcdef"));
+            assert!(replacement.contains(":anti_spoof:fedcba9876543210fedcba9876543210"));
+            assert!(!replacement.contains("0123456789abcdef0123456789abcdef"));
+            endpoint.id = "unsafe:endpoint-name".into();
+            let legacy = firewall_script_with_decision_capture(
+                &config,
+                std::slice::from_ref(&endpoint),
+                &[],
+                None,
+                &[],
+                capture,
+            )
+            .unwrap();
+            assert!(legacy.contains("v1:21:00000000000000000000000000000000:anti_spoof\""));
+            assert!(!legacy.contains("unsafe:endpoint-name"));
         }
 
         #[test]

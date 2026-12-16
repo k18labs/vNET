@@ -283,8 +283,10 @@ wait "$reply_server_pid"
 reply_server_pid=""
 
 python3 - "$vnet_bin" "$db" "$audit_db" "$network" <<'PY'
-import json, subprocess, sys, time
+import json, sqlite3, subprocess, sys, time
 vnet, db, audit, network = sys.argv[1:]
+with sqlite3.connect(db) as conn:
+    client_id = conn.execute("SELECT id FROM endpoints WHERE network=? AND name='client'", (network,)).fetchone()[0]
 deadline=time.monotonic()+10
 events=[]
 while time.monotonic()<deadline:
@@ -309,9 +311,12 @@ for event in events:
     assert len(event["enforcement_fingerprint"]) == 64
     if event["reason"].lower() == "antispoof":
         assert event["direction"].lower() == "ingress"
-        assert event["endpoint_id"] is None
+        assert event["endpoint_id"] == client_id
+        assert event["attribution"].lower() == "known"
     else:
         assert event["direction"].lower() == "forward"
+        assert event["endpoint_id"] is None
+        assert event["attribution"].lower() == "unknown"
 assert "10.247.1.99" not in json.dumps(events), "event stored the spoofed source address"
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events), "missing allowed-flow event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing explicit-deny event"
@@ -573,6 +578,7 @@ vnet, db, audit, network = sys.argv[1:5]
 initial_generation, reply_generation = map(int, sys.argv[5:7])
 with sqlite3.connect(db) as conn:
     generation = conn.execute("SELECT revision FROM networks WHERE name=?", (network,)).fetchone()[0]
+    client_id = conn.execute("SELECT id FROM endpoints WHERE network=? AND name='client6'", (network,)).fetchone()[0]
 assert generation == reply_generation, f"unexpected final IPv6 policy revision: {generation} != {reply_generation}"
 assert reply_generation > initial_generation, "IPv6 reply-deny revision did not advance"
 deadline=time.monotonic()+10
@@ -591,6 +597,12 @@ assert events, "kernel NFLOG produced no IPv6 SQLite decision events"
 for event in events:
     assert event["applied_revision"] in (initial_generation, reply_generation)
     assert len(event["enforcement_fingerprint"]) == 64
+    if event["reason"].lower() == "antispoof":
+        assert event["endpoint_id"] == client_id
+        assert event["attribution"].lower() == "known"
+    else:
+        assert event["endpoint_id"] is None
+        assert event["attribution"].lower() == "unknown"
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" and e["applied_revision"]==initial_generation for e in events), "missing IPv6 allowed-flow event at the initial generation"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing IPv6 explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing IPv6 terminal default-deny event"

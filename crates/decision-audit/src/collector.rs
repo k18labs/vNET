@@ -364,12 +364,25 @@ fn event_from_decision(
             // Never attribute it to a generation we cannot verify.
             (None, None)
         };
+    let endpoint_id = if applied_revision.is_some()
+        && decision.reason == crate::DecisionReason::AntiSpoof
+        && decision.direction == crate::Direction::Ingress
+    {
+        decision.endpoint_id.clone()
+    } else {
+        None
+    };
+    let attribution = if endpoint_id.is_some() {
+        Attribution::Known
+    } else {
+        Attribution::Unknown
+    };
     PolicyDecisionEvent {
         schema_version: 1,
         timestamp_micros: now_micros(),
         host_id: config.host_id.clone(),
         network_id: config.network_id.clone(),
-        endpoint_id: None,
+        endpoint_id,
         direction: decision.direction.clone(),
         protocol: decision.protocol.clone(),
         verdict: decision.verdict.clone(),
@@ -377,7 +390,7 @@ fn event_from_decision(
         policy_id: decision.policy_id.clone(),
         applied_revision,
         enforcement_fingerprint,
-        attribution: Attribution::Unknown,
+        attribution,
     }
 }
 
@@ -818,6 +831,7 @@ mod tests {
     fn generation_event_mapping_never_guesses_revision() {
         let config = config();
         let decision = nflog::ParsedDecision {
+            endpoint_id: Some("0123456789abcdef0123456789abcdef".into()),
             group: config.group,
             generation: config.applied_revision + 1,
             direction: Direction::Ingress,
@@ -838,6 +852,7 @@ mod tests {
     fn exact_generation_keeps_its_revision_and_fingerprint() {
         let config = config();
         let decision = nflog::ParsedDecision {
+            endpoint_id: None,
             group: config.group,
             generation: config.applied_revision,
             direction: Direction::Forward,
@@ -854,5 +869,45 @@ mod tests {
             Some(config.enforcement_fingerprint.as_str())
         );
         assert_eq!(event.attribution, Attribution::Unknown);
+    }
+
+    #[test]
+    fn exact_anti_spoof_identity_tracks_replacement_and_rejects_queued_old_generation() {
+        let mut config = config();
+        let mut decision = nflog::ParsedDecision {
+            endpoint_id: Some("0123456789abcdef0123456789abcdef".into()),
+            group: config.group,
+            generation: config.applied_revision,
+            direction: Direction::Ingress,
+            verdict: Verdict::Deny,
+            reason: DecisionReason::AntiSpoof,
+            policy_id: PolicyId::new("00000000000000000000000000000000").unwrap(),
+            family: nflog::AddressFamily::Ipv4,
+            protocol: Protocol::Other,
+        };
+        let exact = event_from_decision(&decision, &config);
+        assert_eq!(exact.endpoint_id, decision.endpoint_id);
+        assert_eq!(exact.attribution, Attribution::Known);
+        exact.validate().unwrap();
+
+        config.applied_revision += 1;
+        let stale = event_from_decision(&decision, &config);
+        assert_eq!(stale.endpoint_id, None);
+        assert_eq!(stale.attribution, Attribution::Unknown);
+        assert_eq!(stale.applied_revision, None);
+
+        decision.generation = config.applied_revision;
+        decision.endpoint_id = Some("fedcba9876543210fedcba9876543210".into());
+        let replacement = event_from_decision(&decision, &config);
+        assert_eq!(replacement.endpoint_id, decision.endpoint_id);
+        assert_ne!(replacement.endpoint_id, exact.endpoint_id);
+        assert_eq!(replacement.attribution, Attribution::Known);
+        replacement.validate().unwrap();
+
+        decision.reason = DecisionReason::Policy;
+        decision.direction = Direction::Forward;
+        let ordinary = event_from_decision(&decision, &config);
+        assert_eq!(ordinary.endpoint_id, None);
+        assert_eq!(ordinary.attribution, Attribution::Unknown);
     }
 }

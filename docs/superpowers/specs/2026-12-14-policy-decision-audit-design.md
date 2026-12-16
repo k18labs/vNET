@@ -29,6 +29,16 @@ Decision events use a separate local SQLite store/table with configurable event 
 
 ## Security and operational constraints
 
+Exact endpoint attribution currently covers ingress anti-spoof rules for veth-backed endpoints. The installed rule binds one router interface to the persistent
+endpoint incarnation and emits a bounded `v2` prefix containing only its opaque
+endpoint ID, generation, policy ID and decision. The collector marks that ID
+known only when the queued event generation matches its verified applied context;
+older generations remain unknown. Existing `v1` records remain compatible and
+ordinary-flow, TAP and interface/address-based attribution remain unknown. No
+packet addresses, ports, payload or interface indexes are persisted. Broader
+flow attribution needs a generation-bound interface inventory with explicit
+invalidation for link replacement and interface-index reuse.
+
 - NFLOG prefixes contain no human policy name, endpoint name, network name, address, port, or other user-supplied text. They carry only versioned opaque IDs and generation data.
 - The collector validates message lengths, attributes, family, protocol, group, and identifier encoding; malformed messages are dropped and counted.
 - The collector uses a bounded receive buffer, queue, batch size, rate, storage limit, and retention age. Dataplane verdict execution never waits for SQLite or a remote API.

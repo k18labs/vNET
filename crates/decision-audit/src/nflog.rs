@@ -36,6 +36,9 @@ pub struct ParsedDecision {
     pub reason: DecisionReason,
     pub family: AddressFamily,
     pub protocol: Protocol,
+    /// Exact endpoint incarnation from an endpoint-specific installed rule.
+    /// Packet addresses and interface indexes are never used to infer it.
+    pub endpoint_id: Option<String>,
 }
 
 #[derive(Debug, Error, Eq, PartialEq)]
@@ -91,7 +94,7 @@ pub fn parse_nflog_v1(datagram: &[u8]) -> Result<ParsedDecision, ParseError> {
         let payload = &datagram[cursor + 4..cursor + attr_len];
         match attr_type {
             NFULA_PREFIX => {
-                if prefix.is_some() || payload.is_empty() || payload.len() > 96 {
+                if prefix.is_some() || payload.is_empty() || payload.len() > 128 {
                     return Err(ParseError::Malformed);
                 }
                 let nul = payload
@@ -133,7 +136,8 @@ pub fn parse_nflog_v1(datagram: &[u8]) -> Result<ParsedDecision, ParseError> {
     let prefix = prefix.ok_or(ParseError::InvalidPrefix)?;
     let prefix = std::str::from_utf8(prefix).map_err(|_| ParseError::InvalidPrefix)?;
     let mut fields = prefix.split(':');
-    if fields.next() != Some("v1") {
+    let version = fields.next().ok_or(ParseError::InvalidPrefix)?;
+    if !matches!(version, "v1" | "v2") {
         return Err(ParseError::InvalidPrefix);
     }
     let generation = fields
@@ -164,6 +168,20 @@ pub fn parse_nflog_v1(datagram: &[u8]) -> Result<ParsedDecision, ParseError> {
         }
         _ => return Err(ParseError::InvalidPrefix),
     };
+    let endpoint_id = if version == "v2" {
+        let id = fields.next().ok_or(ParseError::InvalidPrefix)?;
+        if reason != DecisionReason::AntiSpoof
+            || id.len() != 32
+            || !id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(ParseError::InvalidPrefix);
+        }
+        Some(id.to_owned())
+    } else {
+        None
+    };
     if fields.next().is_some() {
         return Err(ParseError::InvalidPrefix);
     }
@@ -176,6 +194,7 @@ pub fn parse_nflog_v1(datagram: &[u8]) -> Result<ParsedDecision, ParseError> {
         reason,
         family,
         protocol,
+        endpoint_id,
     })
 }
 
@@ -346,6 +365,42 @@ mod tests {
         assert_eq!(parsed.reason, DecisionReason::AntiSpoof);
         assert_eq!(parsed.verdict, Verdict::Deny);
         assert_eq!(parsed.direction, crate::Direction::Ingress);
+    }
+
+    #[test]
+    fn parses_versioned_exact_endpoint_anti_spoof_identity() {
+        for ether_type in [0x0800, 0x86dd] {
+            let parsed = parse_nflog_v1(&datagram(
+                "v2:9:00000000000000000000000000000000:anti_spoof:0123456789abcdef0123456789abcdef",
+                ether_type,
+                &[],
+            ));
+            let parsed = parsed.unwrap();
+            assert_eq!(
+                parsed.endpoint_id.as_deref(),
+                Some("0123456789abcdef0123456789abcdef")
+            );
+            assert_eq!(parsed.reason, DecisionReason::AntiSpoof);
+            assert_eq!(parsed.direction, Direction::Ingress);
+        }
+    }
+
+    #[test]
+    fn endpoint_prefix_rejects_nonopaque_or_ambiguous_identity() {
+        for prefix in [
+            "v2:9:00000000000000000000000000000000:anti_spoof",
+            "v2:9:00000000000000000000000000000000:anti_spoof:10.0.0.2",
+            "v2:9:00000000000000000000000000000000:anti_spoof:ABCDEF0123456789abcdef0123456789ab",
+            "v2:9:00000000000000000000000000000000:anti_spoof:0123456789abcdef0123456789abcdef:extra",
+            "v1:9:00000000000000000000000000000000:anti_spoof:0123456789abcdef0123456789abcdef",
+            "v2:9:0123456789abcdef0123456789abcdef:allow:0123456789abcdef0123456789abcdef",
+        ] {
+            assert_eq!(
+                parse_nflog_v1(&datagram(prefix, 0x0800, &[])),
+                Err(ParseError::InvalidPrefix),
+                "{prefix}"
+            );
+        }
     }
 
     #[test]
