@@ -509,10 +509,8 @@ fn group_matches(group: &[&Value], decision: &str, selector: &[Value]) -> bool {
     let mut previous = "";
     let mut ids = std::collections::HashSet::new();
     let mut addresses = std::collections::HashSet::new();
-    for (pair, exclusion) in pairs.chunks_exact(2).zip(interfaces) {
-        let [(exact, tag), (other, unknown)] = pair else {
-            return false;
-        };
+    let (pairs, _) = pairs.as_chunks::<2>();
+    for ([(exact, tag), (other, unknown)], exclusion) in pairs.iter().zip(interfaces) {
         let [iface, addr] = *exact else { return false };
         let Some(name) = iface_name(iface, "==") else {
             return false;
