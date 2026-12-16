@@ -431,7 +431,7 @@ fn read_boot_id() -> Option<[u8; 16]> {
         return None;
     }
     let mut result = [0u8; 16];
-    for (i, pair) in compact.chunks_exact(2).enumerate() {
+    for (i, pair) in compact.as_chunks::<2>().0.iter().enumerate() {
         result[i] = (hex(pair[0])? << 4) | hex(pair[1])?;
     }
     Some(result)
