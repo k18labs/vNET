@@ -148,7 +148,18 @@ zone = "example.net"
 upstreams = ["192.0.2.53:53", "[2001:db8::53]:53"]
 ```
 
-Queries inside the private domain are answered locally and never sent upstream. Queries outside it are forwarded only when they match a configured suffix; other external names are refused. If rules overlap, the most specific suffix applies. Upstreams are tried in listed order, with a one second timeout per upstream. The router namespace must have a route and firewall policy permitting DNS traffic to each upstream. Forwarded UDP replies are limited to the client's advertised EDNS size and 1,232 bytes (512 bytes without EDNS); oversized replies are truncated. TCP and upstream DNS frames are limited to 4,096 bytes. Forwarded answers are not cached, and no resolver is selected implicitly.
+Queries inside the private domain are answered locally and never sent upstream. Queries outside it are forwarded only when they match a configured suffix; other external names are refused. If rules overlap, the most specific suffix applies. Upstreams are tried in listed order, with a one second timeout per upstream. The router namespace must have a route and firewall policy permitting DNS traffic to each upstream. Forwarded UDP replies are limited to the client's advertised EDNS size and 1,232 bytes (512 bytes without EDNS); oversized replies are truncated. TCP and upstream DNS frames are limited to 4,096 bytes. Forwarded answers are not cached by default, and no resolver is selected implicitly.
+
+DNSSEC validation is opt-in per forwarding rule:
+
+```toml
+[[dns.forwarding]]
+zone = "example.net"
+upstreams = ["192.0.2.53:53"]
+validate_dnssec = true
+```
+
+With validation enabled, vNET uses Hickory 0.26.4 and its bundled root trust anchor. It uses only that rule's configured upstreams for DNSKEY/DS chain lookups, clears upstream AD claims, and sets AD only when the local validator reports a secure proof. Authenticated insecure data is returned with AD clear; bogus or indeterminate validation, timeout, or missing chain data fails with SERVFAIL. The validation transaction is limited to five seconds, request depth 8, 256 cached validation entries, and NSEC3 iteration limits of 50 soft / 100 hard. DO queries receive DNSSEC records; when the client did not request DO, DNSSEC-only records are stripped after validation. CD requests bypass local validation and retain CD with AD clear. The private authoritative zone remains unsigned and is not forwarded. DNSSEC validation is opt-in; deterministic signed-chain fixtures and end-to-end adversarial acceptance remain in progress.
 
 ## Policy selectors
 
