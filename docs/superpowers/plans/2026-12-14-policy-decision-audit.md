@@ -22,7 +22,8 @@ The bounded local store, local paginated CLI reads, NFLOG parser and collector, 
 - Subscribe to the configured NFLOG group and parse a strict allowlist of netlink attributes.
 - Enforce bounded receive buffer, queue, batch, rate limits, and suppressed-event counters.
 - Drop packet payload and raw tuple fields before event construction.
-- Verify collector failure and storage saturation cannot alter firewall verdicts.
+- [x] Verify collector failure and storage saturation cannot alter firewall verdicts.
+- [x] Add privileged production-path pressure acceptance: hold SQLite's writer lock while flooding real NFLOG events, confirm allowed/denied traffic and policy reconciliation continue, then verify the bounded 4,096-item queue drains and dropped/suppressed health recovers after release.
 
 ## Task 4: Runtime integration and local reads
 
@@ -34,4 +35,5 @@ The bounded local store, local paginated CLI reads, NFLOG parser and collector, 
 
 - [x] Add separately configured, authenticated, bounded batch export; default it off. The sender persists acknowledgment cursors and the mTLS receiver binds storage to the certificate's node/network identity.
 - [x] Add privileged acceptance for live remote decision export, applied revision, and privacy assertions; local acceptance covers rate limits, retention, collector restart/outage, and IPv4/IPv6 behavior.
+- [x] Run `tests/integration/decision_audit_pressure.py` in CI and in privileged WSL2/Docker. The independent local run held SQLite for 61.1 seconds, recovered a 4,097-event backlog (queue plus one in-flight event), recorded 2,185 drops and 68,784 suppressions, kept allowed/denied probes and reconciliation live, then persisted a fresh allow event after release.
 - [x] Run the full CI matrix and update `docs/IMPLEMENTATION_STATUS.md` with measured scope and remaining gaps.
