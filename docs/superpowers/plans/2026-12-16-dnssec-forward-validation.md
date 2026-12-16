@@ -40,7 +40,8 @@
 - [x] A deterministic stalled-future regression verifies the production validation-deadline wrapper returns failure within its bound.
 - [x] Mock-upstream signed traffic passes through the response cache, preserves AD on a hit, and misses after the registry generation changes.
 - [x] An ignored WSL acceptance passed against `1.1.1.1:53`, validating `example.com` through the production adapter with Hickory's bundled root anchor. It is excluded from deterministic CI because it depends on public DNS.
-- [ ] Privileged router-namespace DNSSEC acceptance and end-to-end timeout/NSEC3 computational stress remain to be tested.
+- [x] Manual privileged WSL acceptance passed through actual vNET router/workload namespaces for IPv4 and IPv6 DNS clients over UDP/TCP. It validates through the bundled root anchor, observes DNSKEY chain fetches, and checks CD clears AD; its public DNS relay keeps it out of deterministic CI.
+- [ ] End-to-end timeout/NSEC3 computational stress remains to be tested.
 - [x] Local `cargo audit --deny warnings`, the pinned `cargo-about` license report, DNS crate tests, Clippy, formatting, and workspace tests passed.
 - [ ] Verify hosted CI on the latest commit.
 - [ ] Keep DNSSEC marked opt-in until remaining acceptance passes; commit and push the adapter acceptance updates, then verify hosted checks.
