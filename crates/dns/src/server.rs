@@ -1409,17 +1409,48 @@ mod tests {
         let server = AuthoritativeServer::bind("127.0.0.1:0".parse().unwrap(), registry(), "blue")
             .await
             .unwrap();
+        let query = Query::query(
+            Name::from_ascii("api.svc.internal.").unwrap(),
+            RecordType::A,
+        );
+        for (id, class) in [
+            (42, hickory_proto::rr::DNSClass::CH),
+            (43, hickory_proto::rr::DNSClass::Unknown(65000)),
+        ] {
+            let mut query = query.clone();
+            query.set_query_class(class);
+            let mut request = Message::new(id, MessageType::Query, OpCode::Query);
+            request.add_query(query);
+
+            let response = exchange(&server, &request.to_vec().unwrap()).await;
+            assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+            assert!(response.answers.is_empty());
+        }
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn private_authority_answers_any_class_queries_with_in_records() {
+        let server = AuthoritativeServer::bind("127.0.0.1:0".parse().unwrap(), registry(), "red")
+            .await
+            .unwrap();
         let mut query = Query::query(
             Name::from_ascii("api.svc.internal.").unwrap(),
             RecordType::A,
         );
-        query.set_query_class(hickory_proto::rr::DNSClass::CH);
-        let mut request = Message::new(42, MessageType::Query, OpCode::Query);
+        query.set_query_class(hickory_proto::rr::DNSClass::ANY);
+        let mut request = Message::new(44, MessageType::Query, OpCode::Query);
         request.add_query(query);
 
         let response = exchange(&server, &request.to_vec().unwrap()).await;
-        assert_eq!(response.metadata.response_code, ResponseCode::Refused);
-        assert!(response.answers.is_empty());
+        assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+        assert!(!response.answers.is_empty());
+        assert!(
+            response
+                .answers
+                .iter()
+                .all(|record| record.dns_class == hickory_proto::rr::DNSClass::IN)
+        );
         server.shutdown().await;
     }
 
