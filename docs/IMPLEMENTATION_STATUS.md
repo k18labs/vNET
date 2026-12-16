@@ -6,6 +6,7 @@
 - Debian packages and versioned release archives include the full vNET Apache-2.0 license plus generated third-party crate license notices. `cargo-about` 0.9.3 resolves the locked workspace for Linux amd64 and arm64 targets; package verification checks the notice report is present.
 - Debian package CI builds and verifies artifacts on Ubuntu 24.04 and Debian 12 Bookworm. The Bookworm job checks ELF glibc symbol requirements and launches `vnet`, `vnetd`, `vnet-agent`, and `vnet-helper` natively without loader warnings.
 - GitHub artifact attestations provide build provenance for the archive. Releases remain manually published, and cross-platform reproducibility is not yet covered. See [release artifact instructions](../README.md#release-artifacts).
+- The tag workflow also signs the archive and checksum with keyless Sigstore Cosign bundles, verifies both using a repository/workflow/tag-scoped GitHub OIDC identity, then includes them in its workflow artifact. A live tag run is required to verify external Fulcio/Rekor availability end to end; releases remain manually published.
 
 This file tracks the implementation against [`DESIGN.md`](../DESIGN.md). A checked item means code and verification exist for the stated scope; it does not claim that later roadmap releases are complete.
 

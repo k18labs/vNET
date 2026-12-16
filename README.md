@@ -100,7 +100,24 @@ Linux systemd deployment templates and setup guidance are in [deploy](deploy/REA
 
 ### Release artifacts
 
-Pushing a `vMAJOR.MINOR.PATCH` tag runs the pinned Ubuntu 24.04 release build. It builds the Linux `x86_64` archive twice in separate Cargo target directories, requires byte-for-byte identical archives, and publishes the archive and SHA-256 file as workflow artifacts. GitHub generates a build provenance attestation for the archive. Releases are not published automatically. Verify a downloaded artifact with `sha256sum -c vnet-VERSION-linux-x86_64.tar.gz.sha256` and `gh attestation verify vnet-VERSION-linux-x86_64.tar.gz -R k18labs/vNET`. Reproducibility is currently checked only for this Linux `x86_64` artifact on the pinned runner image.
+Pushing a `vMAJOR.MINOR.PATCH` tag runs the pinned Ubuntu 24.04 release build. It builds the Linux `x86_64` archive twice in separate Cargo target directories, requires byte-for-byte identical archives, and publishes the archive, SHA-256 file, and Cosign Sigstore bundles as workflow artifacts. GitHub also generates a build provenance attestation for the archive. Releases are not published automatically.
+
+Install Cosign, then verify the archive and checksum signatures before using them. The certificate identity is restricted to this repository's release workflow on a version tag, and the issuer is GitHub Actions OIDC:
+
+```sh
+cosign verify-blob --bundle vnet-VERSION-linux-x86_64.tar.gz.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/k18labs/vNET/\.github/workflows/release\.yml@refs/tags/v[^/]+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  vnet-VERSION-linux-x86_64.tar.gz
+cosign verify-blob --bundle vnet-VERSION-linux-x86_64.tar.gz.sha256.sigstore.json \
+  --certificate-identity-regexp '^https://github\.com/k18labs/vNET/\.github/workflows/release\.yml@refs/tags/v[^/]+$' \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  vnet-VERSION-linux-x86_64.tar.gz.sha256
+sha256sum -c vnet-VERSION-linux-x86_64.tar.gz.sha256
+gh attestation verify vnet-VERSION-linux-x86_64.tar.gz -R k18labs/vNET
+```
+
+Reproducibility is currently checked only for this Linux `x86_64` artifact on the pinned runner image. The tag workflow signs and verifies bundles; validate a real tag run before relying on the published signatures.
 
 ## Security
 

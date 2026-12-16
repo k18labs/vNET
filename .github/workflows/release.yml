@@ -32,6 +32,22 @@ jobs:
           cmp "$RUNNER_TEMP/artifact-one/vnet-${GITHUB_REF_NAME}-linux-x86_64.tar.gz.sha256" "$RUNNER_TEMP/artifact-two/vnet-${GITHUB_REF_NAME}-linux-x86_64.tar.gz.sha256"
           mkdir -p dist
           cp "$RUNNER_TEMP/artifact-one/"* dist/
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.5
+      - name: Sign and verify release blobs
+        env:
+          ARCHIVE: dist/vnet-${{ github.ref_name }}-linux-x86_64.tar.gz
+          CHECKSUM: dist/vnet-${{ github.ref_name }}-linux-x86_64.tar.gz.sha256
+          IDENTITY: '^https://github\.com/k18labs/vNET/\.github/workflows/release\.yml@refs/tags/v[^/]+$'
+          ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          set -euo pipefail
+          cosign sign-blob --yes --bundle "$ARCHIVE.sigstore.json" "$ARCHIVE"
+          cosign sign-blob --yes --bundle "$CHECKSUM.sigstore.json" "$CHECKSUM"
+          cosign verify-blob --bundle "$ARCHIVE.sigstore.json" --certificate-identity-regexp "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$ARCHIVE"
+          cosign verify-blob --bundle "$CHECKSUM.sigstore.json" --certificate-identity-regexp "$IDENTITY" --certificate-oidc-issuer "$ISSUER" "$CHECKSUM"
       - uses: actions/upload-artifact@v4
         with:
           name: vnet-${{ github.ref_name }}-linux-x86_64
