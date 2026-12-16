@@ -44,5 +44,5 @@
 - [x] A four-thread DNSSEC stress regression runs 256 no-cache validations against signed child-zone NSEC3 negative proofs at the 50-iteration soft limit; all complete within a 10-second test budget.
 - [x] The production five-second deadline is exercised through the configured UDP forwarding adapter: a signed A answer succeeds through a fourth upstream after three blackholes, then DNSKEY chain fallback stalls and validation fails closed in 5.03 seconds.
 - [x] Local `cargo audit --deny warnings`, the pinned `cargo-about` license report, DNS crate tests, Clippy, formatting, and workspace tests passed.
-- [ ] Verify hosted CI on the latest commit.
-- [ ] Keep DNSSEC marked opt-in until remaining acceptance passes; commit and push the adapter acceptance updates, then verify hosted checks.
+- [ ] Verify the complete hosted CI matrix on the latest commit; DNSSEC focused and workspace checks passed, and the exact-head hosted matrix is tracked in [run 49847444509](https://github.com/k18labs/vNET/actions/runs/49847444509).
+- [x] Keep DNSSEC opt-in per forwarding suffix and commit/push the adapter acceptance updates; the changes are included in the current PR head.
