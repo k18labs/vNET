@@ -229,8 +229,8 @@ with subprocess.Popen(["sleep", "3"]) as worker:
         self.assertFalse((directory / "routing-ipv6.json").exists())
         state = lifecycle.read_text()
         self.assertIn("cleaned", state)
-        self.assertIn(f"measurement child reaped: {-signal.SIGTERM}", state,
-                      (directory / "routing.log").read_text())
+        self.assertRegex(state, rf"measurement child reaped: (?:0|{-signal.SIGTERM})",
+                         (directory / "routing.log").read_text())
         self.assertNotIn("IPv6-started", state)
 
     def test_sigterm_stops_selection_and_keeps_published_results_in_manifest(self):

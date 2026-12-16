@@ -22,7 +22,7 @@ Automatically repair explicitly configured local WireGuard overlays after helper
 - Repair missing or drifted owned devices, peer state, routes, MTU and addresses. On membership or key revocation, retire only the interface whose ownership receipt proves the configured identity.
 - Coordinate network deletion with overlay retirement so the helper does not strand a live owned tunnel or route.
 - Do not write an audit record for a successful no-op poll. Record automatic repair and failure attempts with a service actor and a typed operation, without recording keys, endpoints, or other secrets.
-- Keep the worker scoped to the helper process lifecycle and log bounded, safe diagnostics. The helper currently has no graceful shutdown path; process termination ends the worker.
+- Keep the worker scoped to the helper process lifecycle, stop and join it on SIGTERM/SIGINT, and log bounded, safe diagnostics. Graceful shutdown leaves the receipt-owned tunnel installed; it does not retire desired overlay state.
 
 ## Non-goals
 
