@@ -783,7 +783,8 @@ async fn validate_forwarded(
     let response = validator.send(DnsRequest::new(query, options));
     futures_util::pin_mut!(response);
     let mut message = response.next().await?.ok()?.into_message();
-    match validation_proof_status(&message) {
+    let requested_type = request.queries.first().map(|query| query.query_type());
+    match validation_proof_status(&message, requested_type) {
         ValidationProofStatus::Secure => {
             message.metadata.authentic_data = true;
         }
@@ -834,15 +835,23 @@ enum ValidationProofStatus {
     BogusOrIndeterminate,
 }
 
-fn validation_proof_status(message: &Message) -> ValidationProofStatus {
+fn validation_proof_status(
+    message: &Message,
+    requested_type: Option<RecordType>,
+) -> ValidationProofStatus {
     let answers = message
         .answers
         .iter()
         .filter(|record| {
-            !matches!(
-                record.record_type(),
-                RecordType::OPT | RecordType::RRSIG | RecordType::DNSKEY | RecordType::DS
-            )
+            record.record_type() != RecordType::OPT
+                && (!matches!(
+                    record.record_type(),
+                    RecordType::RRSIG
+                        | RecordType::DNSKEY
+                        | RecordType::DS
+                        | RecordType::NSEC
+                        | RecordType::NSEC3
+                ) || requested_type == Some(record.record_type()))
         })
         .collect::<Vec<_>>();
     let denial = message
@@ -856,7 +865,18 @@ fn validation_proof_status(message: &Message) -> ValidationProofStatus {
         })
         .collect::<Vec<_>>();
     let has_denial = message.metadata.response_code == ResponseCode::NXDomain
-        || (message.metadata.response_code == ResponseCode::NoError && answers.is_empty());
+        || (message.metadata.response_code == ResponseCode::NoError
+            && answers.is_empty()
+            && !matches!(
+                requested_type,
+                Some(
+                    RecordType::RRSIG
+                        | RecordType::DNSKEY
+                        | RecordType::DS
+                        | RecordType::NSEC
+                        | RecordType::NSEC3
+                )
+            ));
     let relevant: Vec<_> = if has_denial {
         answers
             .iter()
@@ -1570,7 +1590,10 @@ mod tests {
         );
         nsec.proof = Proof::Secure;
         nx.add_authority(nsec);
-        assert_eq!(validation_proof_status(&nx), ValidationProofStatus::Secure);
+        assert_eq!(
+            validation_proof_status(&nx, Some(RecordType::A)),
+            ValidationProofStatus::Secure
+        );
 
         let mut nodata = Message::response(2, OpCode::Query);
         nodata.add_query(Query::query(absent, RecordType::AAAA));
@@ -1581,7 +1604,7 @@ mod tests {
         nodata_nsec.proof = Proof::Secure;
         nodata.add_authority(nodata_nsec);
         assert_eq!(
-            validation_proof_status(&nodata),
+            validation_proof_status(&nodata, Some(RecordType::AAAA)),
             ValidationProofStatus::Secure
         );
 
@@ -1595,9 +1618,71 @@ mod tests {
         unsigned_soa.proof = Proof::Insecure;
         insecure.add_authority(unsigned_soa);
         assert_eq!(
-            validation_proof_status(&insecure),
+            validation_proof_status(&insecure, Some(RecordType::A)),
             ValidationProofStatus::Insecure
         );
+    }
+
+    #[test]
+    fn explicit_dnssec_rr_queries_use_the_answer_rrset_proof() {
+        for record_type in [
+            RecordType::DNSKEY,
+            RecordType::DS,
+            RecordType::NSEC,
+            RecordType::NSEC3,
+        ] {
+            let mut answer = Message::response(9, OpCode::Query);
+            answer.add_query(Query::query(
+                Name::from_ascii("example.net.").unwrap(),
+                record_type,
+            ));
+            let data = match record_type {
+                RecordType::DNSKEY => RData::DNSSEC(DNSSECRData::DNSKEY(
+                    hickory_proto::dnssec::rdata::DNSKEY::new(
+                        false,
+                        false,
+                        false,
+                        hickory_proto::dnssec::PublicKeyBuf::new(
+                            vec![],
+                            hickory_proto::dnssec::Algorithm::RSASHA256,
+                        ),
+                    ),
+                )),
+                RecordType::DS => {
+                    RData::DNSSEC(DNSSECRData::DS(hickory_proto::dnssec::rdata::DS::new(
+                        0,
+                        hickory_proto::dnssec::Algorithm::RSASHA256,
+                        hickory_proto::dnssec::DigestType::SHA256,
+                        vec![],
+                    )))
+                }
+                RecordType::NSEC => RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                    Name::from_ascii("z.example.net.").unwrap(),
+                    [RecordType::SOA],
+                ))),
+                RecordType::NSEC3 => RData::DNSSEC(DNSSECRData::NSEC3(
+                    hickory_proto::dnssec::rdata::NSEC3::try_new(
+                        hickory_proto::dnssec::Nsec3HashAlgorithm::SHA1,
+                        false,
+                        0,
+                        vec![],
+                        vec![],
+                        [RecordType::SOA],
+                    )
+                    .unwrap(),
+                )),
+                _ => unreachable!(),
+            };
+            let mut record =
+                Record::from_rdata(Name::from_ascii("example.net.").unwrap(), 30, data);
+            record.proof = Proof::Secure;
+            answer.add_answer(record);
+            assert_eq!(
+                validation_proof_status(&answer, Some(record_type)),
+                ValidationProofStatus::Secure,
+                "{record_type:?}"
+            );
+        }
     }
 
     #[tokio::test]
