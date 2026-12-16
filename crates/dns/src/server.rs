@@ -3,7 +3,8 @@
 use crate::{DnsError, Fqdn, Registry};
 use futures_util::{Stream, StreamExt, stream};
 use hickory_net::{
-    NetError, dnssec::DnssecDnsHandle, runtime::TokioRuntimeProvider, xfer::DnsHandle,
+    DnsError as HickoryDnsError, NetError, dnssec::DnssecDnsHandle, runtime::TokioRuntimeProvider,
+    xfer::DnsHandle,
 };
 use hickory_proto::{
     dnssec::Proof,
@@ -794,9 +795,35 @@ where
     options.edns_payload_len = MAX_UDP_RESPONSE as u16;
     let response = validator.send(DnsRequest::new(query, options));
     futures_util::pin_mut!(response);
-    let mut message = response.next().await?.ok()?.into_message();
+    let result = response.next().await?;
+    let mut denial_proof = None;
+    let mut message = match result {
+        Ok(response) => response.into_message(),
+        Err(NetError::Dns(HickoryDnsError::Nsec {
+            response, proof, ..
+        })) => match proof {
+            Proof::Secure | Proof::Insecure => {
+                denial_proof = Some(proof);
+                (*response).into_message()
+            }
+            Proof::Bogus | Proof::Indeterminate => {
+                let mut failed = response_shell(request);
+                failed.metadata.authoritative = false;
+                failed.metadata.response_code = ResponseCode::ServFail;
+                return Some(failed);
+            }
+        },
+        Err(_) => return None,
+    };
     let requested_type = request.queries.first().map(|query| query.query_type());
-    match validation_proof_status(&message, requested_type) {
+    let proof_status = match denial_proof {
+        Some(Proof::Secure) => ValidationProofStatus::Secure,
+        Some(Proof::Insecure) => ValidationProofStatus::Insecure,
+        Some(Proof::Bogus | Proof::Indeterminate) | None => {
+            validation_proof_status(&message, requested_type)
+        }
+    };
+    match proof_status {
         ValidationProofStatus::Secure => {
             message.metadata.authentic_data = true;
         }
@@ -1825,7 +1852,7 @@ mod tests {
             dnssec::{
                 DnssecSigner, SigningKey, TrustAnchors,
                 crypto::Ed25519SigningKey,
-                rdata::{DNSKEY, DNSSECRData, RRSIG},
+                rdata::{DNSKEY, DNSSECRData, NSEC3, RRSIG},
             },
             op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, Query},
             rr::{
@@ -2095,11 +2122,11 @@ mod tests {
                 }
             }
 
-            fn handle(self) -> DnssecDnsHandle<MockHandle> {
+            fn handle(&self) -> DnssecDnsHandle<MockHandle> {
                 let trust_anchor = self.trust_anchor();
                 DnssecDnsHandle::with_trust_anchor(
                     MockHandle {
-                        responses: Arc::new(self.responses),
+                        responses: Arc::new(self.responses.clone()),
                     },
                     trust_anchor,
                 )
@@ -2127,6 +2154,31 @@ mod tests {
             fn remove_root_dnskey(&mut self) {
                 self.responses
                     .remove(&(LowerName::from(Name::root()), RecordType::DNSKEY));
+            }
+
+            fn add_nxdomain_with_nsec3_iterations(&mut self, iterations: u16) {
+                let queried = Name::from_ascii("missing.example.net.").unwrap();
+                let proof = Record::from_rdata(
+                    Name::from_ascii("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.").unwrap(),
+                    TTL,
+                    RData::DNSSEC(DNSSECRData::NSEC3(
+                        NSEC3::try_new(
+                            hickory_proto::dnssec::Nsec3HashAlgorithm::SHA1,
+                            false,
+                            iterations,
+                            vec![],
+                            vec![0; 20],
+                            [RecordType::NSEC3],
+                        )
+                        .unwrap(),
+                    )),
+                );
+                let mut negative = Message::response(0, OpCode::Query);
+                negative.metadata.response_code = ResponseCode::NXDomain;
+                negative.add_authorities(sign([soa_record()], &self.signer));
+                negative.add_authorities(sign([proof], &self.signer));
+                self.responses
+                    .insert((LowerName::from(queried), RecordType::A), negative);
             }
 
             fn add_insecure_child(&mut self) {
@@ -2345,7 +2397,8 @@ mod tests {
 
         #[tokio::test]
         async fn validates_signed_nxdomain_and_nodata_proofs() {
-            let handle = Fixture::new().handle();
+            let fixture = Fixture::new();
+            let handle = fixture.handle();
             for (name, kind, expected_code) in [
                 ("absent.", RecordType::A, ResponseCode::NXDomain),
                 ("www.example.net.", RecordType::AAAA, ResponseCode::NoError),
@@ -2370,6 +2423,18 @@ mod tests {
                     validation_proof_status(&response.clone().into_message(), Some(kind)),
                     ValidationProofStatus::Secure
                 );
+            }
+
+            for (name, kind, expected_code) in [
+                ("absent.", RecordType::A, ResponseCode::NXDomain),
+                ("www.example.net.", RecordType::AAAA, ResponseCode::NoError),
+            ] {
+                let request = Message::from_vec(&query(name, kind)).unwrap();
+                let response = validate_with_handle(&request, fixture.handle())
+                    .await
+                    .expect("secure denial proof remains available to the adapter");
+                assert_eq!(response.metadata.response_code, expected_code);
+                assert!(response.metadata.authentic_data);
             }
         }
 
@@ -2396,6 +2461,34 @@ mod tests {
                 validation_proof_status(&response.clone().into_message(), Some(RecordType::A)),
                 ValidationProofStatus::Insecure
             );
+        }
+
+        #[tokio::test]
+        async fn nsec3_iteration_limits_fail_closed_above_hard_bound() {
+            for (iterations, expected_code) in [
+                (VALIDATION_NSEC3_SOFT_LIMIT + 1, ResponseCode::NXDomain),
+                (VALIDATION_NSEC3_HARD_LIMIT + 1, ResponseCode::ServFail),
+            ] {
+                let mut fixture = Fixture::new();
+                fixture.add_nxdomain_with_nsec3_iterations(iterations);
+                let validator = DnssecDnsHandle::with_trust_anchor(
+                    MockHandle {
+                        responses: Arc::new(fixture.responses.clone()),
+                    },
+                    fixture.trust_anchor(),
+                )
+                .nsec3_iteration_limits(
+                    Some(VALIDATION_NSEC3_SOFT_LIMIT),
+                    Some(VALIDATION_NSEC3_HARD_LIMIT),
+                );
+                let request =
+                    Message::from_vec(&query("missing.example.net.", RecordType::A)).unwrap();
+                let response = validate_with_handle(&request, validator)
+                    .await
+                    .expect("fixture returns a DNS response");
+                assert_eq!(response.metadata.response_code, expected_code);
+                assert!(!response.metadata.authentic_data);
+            }
         }
 
         #[tokio::test]
