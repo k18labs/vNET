@@ -7,7 +7,9 @@
 
 use ipnet::IpNet;
 use rand::{RngCore, rngs::OsRng};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -158,7 +160,7 @@ impl IdentityStore {
         let path = path.as_ref();
         secure_database_file(path)?;
         secure_sidecars(path)?;
-        let store = Self::from_connection(Connection::open(path)?)?;
+        let store = Self::from_connection(open_identity_connection(path)?)?;
         secure_sidecars(path)?;
         Ok(store)
     }
@@ -1094,31 +1096,67 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(unix)]
 fn secure_database_file(path: &Path) -> Result<(), std::io::Error> {
-    use std::fs::{self, OpenOptions, Permissions};
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
+    use std::{
+        fs::OpenOptions,
+        os::unix::{
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawFd,
+        },
+    };
+    let open_existing = || {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    };
+    let file = match open_existing() {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?,
+        Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "identity database path must not be a symbolic link",
             ));
         }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            OpenOptions::new()
-                .create_new(true)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .open(path)?;
-        }
         Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() || metadata.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "identity database must be a single-link regular file",
+        ));
     }
-    fs::set_permissions(path, Permissions::from_mode(0o600))
+    if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 #[cfg(not(unix))]
 fn secure_database_file(_: &Path) -> Result<(), std::io::Error> {
     Ok(())
+}
+
+#[cfg(unix)]
+fn open_identity_connection(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_CREATE
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+}
+
+#[cfg(not(unix))]
+fn open_identity_connection(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open(path)
 }
 
 #[cfg(unix)]
@@ -2226,6 +2264,49 @@ mod tests {
             sidecar_name.push(suffix);
             let _ = std::fs::remove_file(std::path::PathBuf::from(sidecar_name));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_database_without_chmodding_its_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let database = StorageTestDatabase::new("symlink-database");
+        let victim = database.0.with_extension("victim");
+        std::fs::write(&victim, b"leave this file alone").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&victim, &database.0).unwrap();
+
+        assert!(secure_database_file(&database.0).is_err());
+        assert!(open_identity_connection(&database.0).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let _ = std::fs::remove_file(&database.0);
+        let _ = std::fs::remove_file(victim);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_hard_linked_database_without_chmodding_its_target() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let database = StorageTestDatabase::new("hardlink-database");
+        let victim = database.0.with_extension("victim");
+        std::fs::write(&victim, b"leave this file alone").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::hard_link(&victim, &database.0).unwrap();
+
+        assert!(secure_database_file(&database.0).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let _ = std::fs::remove_file(&database.0);
+        let _ = std::fs::remove_file(victim);
     }
 
     #[cfg(unix)]

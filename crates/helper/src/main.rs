@@ -208,6 +208,77 @@ mod linux {
         Ok(canonical)
     }
 
+    struct OperatorDatabaseDirectory {
+        directory: fs::File,
+        restored: bool,
+    }
+
+    impl OperatorDatabaseDirectory {
+        fn freeze(path: &Path, operator_gid: u32) -> io::Result<Self> {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let parent = path.parent().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "database has no parent directory",
+                )
+            })?;
+            let parent = parent.canonicalize()?;
+            let directory = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(parent)?;
+            let metadata = directory.metadata()?;
+            let mode = metadata.mode() & 0o7777;
+            // 02750 is reserved for a prior interrupted startup freeze. The normal
+            // provisioned mode is 02770, which this guard restores after startup.
+            if !metadata.is_dir()
+                || metadata.uid() != 0
+                || metadata.gid() != operator_gid
+                || !matches!(mode, 0o2750 | 0o2770)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "database parent must be root-owned operator storage with mode 02750 or 02770",
+                ));
+            }
+            let guard = Self {
+                directory,
+                restored: false,
+            };
+            if mode != 0o2750 {
+                guard.set_mode(0o2750)?;
+            }
+            Ok(guard)
+        }
+
+        fn set_mode(&self, mode: u32) -> io::Result<()> {
+            use std::os::fd::AsRawFd;
+            if unsafe { libc::fchmod(self.directory.as_raw_fd(), mode) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
+
+        fn restore(mut self) -> io::Result<()> {
+            self.set_mode(0o2770)?;
+            self.restored = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for OperatorDatabaseDirectory {
+        fn drop(&mut self) {
+            if !self.restored
+                && let Err(error) = self.set_mode(0o2770)
+            {
+                eprintln!(
+                    "vnet-helper: could not restore operator database directory mode: {error}"
+                );
+            }
+        }
+    }
+
     fn valid_database_permissions(mode: u32) -> bool {
         mode & 0o7777 == 0o600
     }
@@ -225,7 +296,7 @@ mod linux {
             let trusted = if is_database_parent {
                 metadata.uid() == 0
                     && metadata.gid() == operator_gid
-                    && metadata.mode() & 0o7777 == 0o2770
+                    && matches!(metadata.mode() & 0o7777, 0o2750 | 0o2770)
             } else {
                 metadata.uid() == 0
                     && (metadata.mode() & 0o022 == 0 || metadata.mode() & 0o1000 != 0)
@@ -1687,6 +1758,7 @@ mod linux {
         operator_gid: u32,
         allowed_uids: &[u32],
     ) -> io::Result<IdentityStore> {
+        let directory_guard = OperatorDatabaseDirectory::freeze(path, operator_gid)?;
         let database = canonical_database(path, operator_gid, allowed_uids)?;
         let meta = fs::symlink_metadata(&database)?;
         if !meta.file_type().is_file()
@@ -1748,6 +1820,7 @@ mod linux {
                 Err(error) => return Err(error),
             }
         }
+        directory_guard.restore()?;
         Ok(store)
     }
 
@@ -1829,8 +1902,10 @@ mod linux {
             libc::umask(0o007);
         }
         let args = Args::parse();
+        let directory_guard = OperatorDatabaseDirectory::freeze(&args.database, args.socket_gid)?;
         let database = canonical_database(&args.database, args.socket_gid, &args.allowed_uids)?;
         let store = Store::open_existing(&database).map_err(|e| io::Error::other(e.to_string()))?;
+        directory_guard.restore()?;
         let overlays = load_overlay_config(args.overlay_config.as_deref())?;
         let identity_store = match (args.identity_database.as_deref(), overlays.is_empty()) {
             (Some(path), false) => Some(prepare_identity_database(
@@ -2587,10 +2662,22 @@ automatic_reconcile = true
                 0
             );
             fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+            let directory_guard =
+                OperatorDatabaseDirectory::freeze(&database, OPERATOR_GID).unwrap();
+            assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o2750);
             assert_eq!(
                 canonical_database(&database, OPERATOR_GID, &[OPERATOR_UID]).unwrap(),
                 database.canonicalize().unwrap()
             );
+            directory_guard.restore().unwrap();
+            assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o2770);
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o2750)).unwrap();
+            {
+                let _recovery_guard =
+                    OperatorDatabaseDirectory::freeze(&database, OPERATOR_GID).unwrap();
+                assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o2750);
+            }
+            assert_eq!(fs::metadata(&dir).unwrap().mode() & 0o7777, 0o2770);
             fs::remove_dir_all(dir).unwrap();
         }
 
