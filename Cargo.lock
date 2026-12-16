@@ -2261,9 +2261,11 @@ dependencies = [
  "hickory-net",
  "hickory-proto",
  "ipnet",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "thiserror",
+ "time",
  "tokio",
 ]
 

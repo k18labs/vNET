@@ -191,10 +191,6 @@ fn age_records(message: &mut Message, elapsed: u32) {
     }
 }
 
-fn cache_key(request: &Message, generation: u64) -> Option<CacheKey> {
-    cache_key_for_mode(request, generation, false)
-}
-
 fn cache_key_for_mode(
     request: &Message,
     generation: u64,
@@ -1041,7 +1037,7 @@ mod tests {
     }
 
     fn cache_key_for(request: &Message, generation: u64) -> CacheKey {
-        cache_key(request, generation).unwrap()
+        cache_key_for_mode(request, generation, false).unwrap()
     }
 
     #[test]
@@ -1788,5 +1784,437 @@ mod tests {
         assert!(bounded.metadata.truncation);
         assert_eq!(bounded.queries.len(), 1);
         assert!(bounded.answers.is_empty());
+    }
+
+    mod dnssec_chain_tests {
+        use super::*;
+        use futures_util::{Stream, future, stream};
+        use hickory_net::{
+            NetError,
+            dnssec::DnssecDnsHandle,
+            runtime::TokioRuntimeProvider,
+            xfer::{DnsHandle, FirstAnswer},
+        };
+        use hickory_proto::{
+            dnssec::{
+                DnssecSigner, SigningKey, TrustAnchors,
+                crypto::Ed25519SigningKey,
+                rdata::{DNSKEY, DNSSECRData, RRSIG},
+            },
+            op::{DnsRequest, DnsRequestOptions, DnsResponse, Message, Query},
+            rr::{
+                DNSClass, LowerName, Name, RData, Record, RecordSet, RecordType,
+                rdata::{A, NS},
+            },
+        };
+        use rustls_pki_types::PrivatePkcs8KeyDer;
+        use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
+        use time::OffsetDateTime;
+
+        const TTL: u32 = 3600;
+
+        #[derive(Clone)]
+        struct MockHandle {
+            responses: Arc<HashMap<(LowerName, RecordType), Message>>,
+        }
+
+        impl DnsHandle for MockHandle {
+            type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+            type Runtime = TokioRuntimeProvider;
+
+            fn send(&self, request: DnsRequest) -> Self::Response {
+                let query = request.queries[0].clone();
+                let key = (LowerName::from(&query.name), query.query_type);
+                let Some(response) = self.responses.get(&key) else {
+                    return Box::pin(stream::once(future::err(NetError::from(format!(
+                        "no deterministic DNSSEC fixture for {query}"
+                    )))));
+                };
+                let mut response = response.clone();
+                response.metadata.id = request.metadata.id;
+                response.add_query(query);
+                Box::pin(stream::once(future::ok(
+                    DnsResponse::from_message(response.into_response()).unwrap(),
+                )))
+            }
+        }
+
+        struct Fixture {
+            signer: DnssecSigner,
+            responses: HashMap<(LowerName, RecordType), Message>,
+        }
+
+        impl Fixture {
+            fn new() -> Self {
+                Self::with_answer_inception(OffsetDateTime::now_utc() - Duration::from_secs(3600))
+            }
+
+            fn expired() -> Self {
+                Self::with_answer_inception(
+                    OffsetDateTime::from_unix_timestamp(1_600_000_000).unwrap(),
+                )
+            }
+
+            fn with_answer_inception(answer_inception: OffsetDateTime) -> Self {
+                // RFC 8410 PKCS#8 test key for a fixed Ed25519 seed.
+                let pkcs8 = [
+                    0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04,
+                    0x22, 0x04, 0x20, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
+                    0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
+                    0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x81, 0x21, 0x00, 0x21,
+                    0x52, 0xf8, 0xd1, 0x9b, 0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e,
+                    0xab, 0x6c, 0xb7, 0xcf, 0xfa, 0x7b, 0x6a, 0x5e, 0xd3, 0x00, 0x97, 0x96, 0x0e,
+                    0x06, 0x98, 0x81, 0xdb, 0x12,
+                ];
+                let pkcs8 = PrivatePkcs8KeyDer::from(pkcs8.to_vec());
+                let private = Ed25519SigningKey::from_pkcs8(&pkcs8).unwrap();
+                let public = private.to_public_key().unwrap();
+                let signer = DnssecSigner::new(
+                    DNSKEY::from_key(&public),
+                    Box::new(private),
+                    Name::root(),
+                    Duration::from_secs(86_400),
+                );
+                let key_response = response(
+                    &Name::root(),
+                    RecordType::DNSKEY,
+                    sign_at(
+                        [Record::from_rdata(
+                            Name::root(),
+                            TTL,
+                            RData::DNSSEC(DNSSECRData::DNSKEY(signer.to_dnskey())),
+                        )],
+                        &signer,
+                        OffsetDateTime::now_utc() - Duration::from_secs(3600),
+                    ),
+                );
+                let answer_name = Name::from_ascii("www.").unwrap();
+                let answer = response(
+                    &answer_name,
+                    RecordType::A,
+                    sign_at(
+                        [Record::from_rdata(
+                            answer_name.clone(),
+                            TTL,
+                            RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 41))),
+                        )],
+                        &signer,
+                        answer_inception,
+                    ),
+                );
+                let absent_name = Name::from_ascii("absent.").unwrap();
+                let mut nxdomain = Message::response(0, OpCode::Query);
+                nxdomain.metadata.response_code = ResponseCode::NXDomain;
+                nxdomain.add_authorities(sign([soa_record()], &signer));
+                nxdomain.add_authorities(sign(
+                    [nsec_record(
+                        Name::root(),
+                        Name::from_ascii("a.").unwrap(),
+                        [RecordType::SOA, RecordType::NS, RecordType::NSEC],
+                    )],
+                    &signer,
+                ));
+                nxdomain.add_authorities(sign(
+                    [nsec_record(
+                        Name::from_ascii("a.").unwrap(),
+                        Name::from_ascii("z.").unwrap(),
+                        [RecordType::NS, RecordType::NSEC],
+                    )],
+                    &signer,
+                ));
+                let mut nodata = Message::response(0, OpCode::Query);
+                nodata.metadata.response_code = ResponseCode::NoError;
+                nodata.add_authorities(sign([soa_record()], &signer));
+                nodata.add_authorities(sign(
+                    [nsec_record(
+                        answer_name.clone(),
+                        Name::from_ascii("z.").unwrap(),
+                        [RecordType::A, RecordType::NSEC],
+                    )],
+                    &signer,
+                ));
+                Self {
+                    signer,
+                    responses: HashMap::from([
+                        (
+                            (LowerName::from(Name::root()), RecordType::DNSKEY),
+                            key_response,
+                        ),
+                        ((LowerName::from(answer_name), RecordType::A), answer),
+                        ((LowerName::from(absent_name), RecordType::A), nxdomain),
+                        (
+                            (
+                                LowerName::from(Name::from_ascii("www.").unwrap()),
+                                RecordType::AAAA,
+                            ),
+                            nodata,
+                        ),
+                    ]),
+                }
+            }
+
+            fn handle(self) -> DnssecDnsHandle<MockHandle> {
+                let mut anchors = TrustAnchors::empty();
+                anchors.insert(&self.signer.key().to_public_key().unwrap());
+                DnssecDnsHandle::with_trust_anchor(
+                    MockHandle {
+                        responses: Arc::new(self.responses),
+                    },
+                    Arc::new(anchors),
+                )
+            }
+
+            fn add_insecure_child(&mut self) {
+                let child = Name::from_ascii("child.").unwrap();
+                let host = Name::from_ascii("www.child.").unwrap();
+                let ns_response = response(
+                    &child,
+                    RecordType::NS,
+                    [Record::from_rdata(
+                        child.clone(),
+                        TTL,
+                        RData::NS(NS(Name::from_ascii("ns.").unwrap())),
+                    )],
+                );
+                let host_ns = response(&host, RecordType::NS, []);
+                let unsigned_answer = response(
+                    &host,
+                    RecordType::A,
+                    [Record::from_rdata(
+                        host.clone(),
+                        TTL,
+                        RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 81))),
+                    )],
+                );
+                let mut ds_absence = Message::response(0, OpCode::Query);
+                ds_absence.metadata.response_code = ResponseCode::NoError;
+                ds_absence.add_authorities(sign([soa_record()], &self.signer));
+                ds_absence.add_authorities(sign(
+                    [nsec_record(
+                        child.clone(),
+                        Name::from_ascii("z.").unwrap(),
+                        [RecordType::NS, RecordType::NSEC],
+                    )],
+                    &self.signer,
+                ));
+                self.responses.insert(
+                    (LowerName::from(child.clone()), RecordType::NS),
+                    ns_response,
+                );
+                self.responses
+                    .insert((LowerName::from(host.clone()), RecordType::NS), host_ns);
+                self.responses.insert(
+                    (LowerName::from(host.clone()), RecordType::A),
+                    unsigned_answer,
+                );
+                self.responses
+                    .insert((LowerName::from(child), RecordType::DS), ds_absence);
+            }
+        }
+
+        fn response(
+            _name: &Name,
+            _kind: RecordType,
+            records: impl IntoIterator<Item = Record>,
+        ) -> Message {
+            let mut message = Message::response(0, OpCode::Query);
+            message.add_answers(records);
+            message
+        }
+
+        fn soa_record() -> Record {
+            Record::from_rdata(
+                Name::root(),
+                TTL,
+                RData::SOA(SOA::new(
+                    Name::from_ascii("ns.").unwrap(),
+                    Name::from_ascii("hostmaster.").unwrap(),
+                    1,
+                    3600,
+                    3600,
+                    3600,
+                    TTL,
+                )),
+            )
+        }
+
+        fn nsec_record(
+            owner: Name,
+            next: Name,
+            types: impl IntoIterator<Item = RecordType>,
+        ) -> Record {
+            Record::from_rdata(
+                owner,
+                TTL,
+                RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(next, types))),
+            )
+        }
+
+        fn sign_at(
+            records: impl IntoIterator<Item = Record>,
+            signer: &DnssecSigner,
+            inception: OffsetDateTime,
+        ) -> Vec<Record> {
+            let mut records = records.into_iter().collect::<Vec<_>>();
+            let first = records.first().expect("fixture RRset has a record");
+            let mut rrset = RecordSet::with_ttl(first.name.clone(), first.record_type(), TTL);
+            for record in &records {
+                rrset.insert(record.clone(), 0);
+            }
+            let rrsig = RRSIG::from_rrset(&rrset, DNSClass::IN, inception, signer).unwrap();
+            records.push(Record::from_rdata(
+                first.name.clone(),
+                TTL,
+                RData::DNSSEC(DNSSECRData::RRSIG(rrsig)),
+            ));
+            records
+        }
+
+        fn sign(records: impl IntoIterator<Item = Record>, signer: &DnssecSigner) -> Vec<Record> {
+            sign_at(
+                records,
+                signer,
+                OffsetDateTime::now_utc() - Duration::from_secs(3600),
+            )
+        }
+
+        #[tokio::test]
+        async fn validates_signed_positive_response_against_test_anchor() {
+            let handle = Fixture::new().handle();
+            let response = handle
+                .lookup(
+                    Query::query(Name::from_ascii("www.").unwrap(), RecordType::A),
+                    DnsRequestOptions::default(),
+                )
+                .first_answer()
+                .await
+                .unwrap();
+            assert_eq!(response.answers.len(), 2);
+            assert_eq!(
+                response
+                    .answers
+                    .iter()
+                    .filter(|record| record.record_type() == RecordType::A)
+                    .count(),
+                1
+            );
+            assert!(
+                response
+                    .answers
+                    .iter()
+                    .filter(|record| record.record_type() == RecordType::A)
+                    .all(|record| record.proof == Proof::Secure),
+                "A RRset must be locally proven secure: {:?}",
+                response.answers
+            );
+        }
+
+        #[tokio::test]
+        async fn rejects_a_signed_rrset_mutated_after_signing() {
+            let mut fixture = Fixture::new();
+            let key = (
+                LowerName::from(Name::from_ascii("www.").unwrap()),
+                RecordType::A,
+            );
+            let answer = fixture.responses.get_mut(&key).unwrap();
+            answer.answers[0] = Record::from_rdata(
+                Name::from_ascii("www.").unwrap(),
+                TTL,
+                RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 99))),
+            );
+            let handle = fixture.handle();
+            let result = handle
+                .lookup(
+                    Query::query(Name::from_ascii("www.").unwrap(), RecordType::A),
+                    DnsRequestOptions::default(),
+                )
+                .first_answer()
+                .await;
+            let response = result.expect("validator returns proof status for a bogus RRset");
+            let message = response.into_message();
+            assert!(message.answers.iter().any(|record| {
+                record.record_type() == RecordType::A && record.proof == Proof::Bogus
+            }));
+            assert_eq!(
+                validation_proof_status(&message, Some(RecordType::A)),
+                ValidationProofStatus::BogusOrIndeterminate
+            );
+        }
+
+        #[tokio::test]
+        async fn rejects_an_expired_rrsig() {
+            let handle = Fixture::expired().handle();
+            let response = handle
+                .lookup(
+                    Query::query(Name::from_ascii("www.").unwrap(), RecordType::A),
+                    DnsRequestOptions::default(),
+                )
+                .first_answer()
+                .await
+                .unwrap();
+            let message = response.into_message();
+            assert!(message.answers.iter().any(|record| {
+                record.record_type() == RecordType::A && record.proof == Proof::Bogus
+            }));
+            assert_eq!(
+                validation_proof_status(&message, Some(RecordType::A)),
+                ValidationProofStatus::BogusOrIndeterminate
+            );
+        }
+
+        #[tokio::test]
+        async fn validates_signed_nxdomain_and_nodata_proofs() {
+            let handle = Fixture::new().handle();
+            for (name, kind, expected_code) in [
+                ("absent.", RecordType::A, ResponseCode::NXDomain),
+                ("www.", RecordType::AAAA, ResponseCode::NoError),
+            ] {
+                let response = handle
+                    .lookup(
+                        Query::query(Name::from_ascii(name).unwrap(), kind),
+                        DnsRequestOptions::default(),
+                    )
+                    .first_answer()
+                    .await
+                    .unwrap();
+                assert_eq!(response.response_code, expected_code);
+                assert!(
+                    response
+                        .authorities
+                        .iter()
+                        .any(|record| record.record_type() == RecordType::NSEC
+                            && record.proof == Proof::Secure)
+                );
+                assert_eq!(
+                    validation_proof_status(&response.clone().into_message(), Some(kind)),
+                    ValidationProofStatus::Secure
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn accepts_a_proven_insecure_delegation_without_ad() {
+            let mut fixture = Fixture::new();
+            fixture.add_insecure_child();
+            let response = fixture
+                .handle()
+                .lookup(
+                    Query::query(Name::from_ascii("www.child.").unwrap(), RecordType::A),
+                    DnsRequestOptions::default(),
+                )
+                .first_answer()
+                .await
+                .unwrap();
+            let insecure_answer = response
+                .answers
+                .iter()
+                .find(|record| record.record_type() == RecordType::A)
+                .expect("insecure A answer is present");
+            assert_eq!(insecure_answer.proof, Proof::Insecure);
+            assert_eq!(
+                validation_proof_status(&response.clone().into_message(), Some(RecordType::A)),
+                ValidationProofStatus::Insecure
+            );
+        }
     }
 }
