@@ -7,11 +7,11 @@
 
 use std::{
     ffi::CString,
-    fs,
-    io::{self, Write},
+    fs, io,
     os::unix::{
         ffi::{OsStrExt, OsStringExt},
         fs::MetadataExt,
+        io::AsRawFd,
     },
     path::PathBuf,
     thread,
@@ -160,12 +160,28 @@ impl RunCgroup {
                     "local vnet run requires non-root cgroup.events and kernel cgroup.kill support (Linux 5.14 or newer)",
                 ));
             }
-            let mut membership = fs::OpenOptions::new()
+            let membership = fs::OpenOptions::new()
                 .write(true)
                 .open(path.join("cgroup.procs"))
                 .map_err(|error| context(error, "cannot open workload cgroup.procs"))?;
-            writeln!(membership, "{pid}")
-                .map_err(|error| context(error, "cannot move trampoline into workload cgroup"))?;
+            let pid = format!("{pid}\n");
+            // cgroup.procs accepts one PID per write. Keep the digits and
+            // newline in a single syscall rather than a formatter that could
+            // split the value across writes.
+            let written =
+                unsafe { libc::write(membership.as_raw_fd(), pid.as_ptr().cast(), pid.len()) };
+            if written < 0 {
+                return Err(context(
+                    io::Error::last_os_error(),
+                    "cannot move trampoline into workload cgroup",
+                ));
+            }
+            if written as usize != pid.len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "short write moving trampoline into workload cgroup",
+                ));
+            }
             Ok(())
         })();
         if let Err(error) = result {
