@@ -17,7 +17,7 @@ if [[ "${VNET_HELPER_ACCEPTANCE_DELEGATED:-}" != 1 ]]; then
   }
   exec systemd-run --scope --quiet \
     --property=Delegate=yes --setenv=VNET_HELPER_ACCEPTANCE_DELEGATED=1 \
-    -- "$0" "$@"
+    -- bash "$0" "$@"
 fi
 
 cli_bin="${1:-target/debug/vnet}"
