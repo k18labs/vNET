@@ -85,7 +85,9 @@ impl RunCgroup {
     /// and move the still-blocked trampoline into it.
     pub(crate) fn attach(pid: u32, invocation_id: &str) -> io::Result<Self> {
         let root = cgroup_v2_mount()?;
-        for file in ["cgroup.controllers", "cgroup.procs", "cgroup.events"] {
+        // cgroup.events and cgroup.kill are defined for non-root cgroups, so
+        // validate them on the newly created invocation child below.
+        for file in ["cgroup.controllers", "cgroup.procs"] {
             let path = root.join(file);
             if !path.exists() {
                 return Err(io::Error::other(format!(
@@ -135,9 +137,9 @@ impl RunCgroup {
         })?;
         let result = (|| {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            if !path.join("cgroup.kill").exists() {
+            if !path.join("cgroup.kill").exists() || !path.join("cgroup.events").exists() {
                 return Err(io::Error::other(
-                    "local vnet run requires kernel cgroup.kill support (Linux 5.14 or newer)",
+                    "local vnet run requires non-root cgroup.events and kernel cgroup.kill support (Linux 5.14 or newer)",
                 ));
             }
             let mut membership = fs::OpenOptions::new()
