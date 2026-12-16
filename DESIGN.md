@@ -128,7 +128,7 @@ Use routed Layer 3 overlays with WireGuard. Authenticate node membership separat
 
 ### 6.3 IPAM and DNS
 
-Allocate addresses transactionally within the network and subnet scope. Reject duplicate allocations and overlapping subnets within a network. Reserve infrastructure addresses and reclaim leases safely after endpoint removal. Allow overlapping ranges between isolated networks. Private DNS records are scoped to the network and updated as endpoints change. Use explicit DNS forwarding policy; do not expose private names to unrelated networks.
+Allocate addresses transactionally within the network and subnet scope. Reject duplicate allocations and overlapping subnets within a network. Reserve infrastructure addresses and reclaim leases safely after endpoint removal. Allow overlapping ranges between isolated networks. Private DNS records are scoped to the network and updated as endpoints change. Use explicit DNS forwarding policy; do not expose private names to unrelated networks. Cache only explicitly forwarded responses in a bounded per-network cache, honor DNS TTLs, and invalidate entries when the registry changes. DNSSEC validation is a separate capability and must not be inferred from an upstream AD bit.
 
 ### 6.4 Gateways and peering
 

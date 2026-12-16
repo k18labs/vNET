@@ -182,7 +182,8 @@ def query(name, transport):
         stream = sock.makefile("rb")
         return stream.read(struct.unpack("!H", stream.read(2))[0])
 
-for transport in ("udp", "tcp"):
+transports = ("udp",) if len(sys.argv) > 1 else ("udp", "udp", "tcp")
+for transport in transports:
     response = query("www.example.net.", transport)
     ident, flags, questions, answers = struct.unpack_from("!4H", response)
     assert (ident, flags & 15, questions, answers) == (0x4321, 0, 1, 1), (transport, response)
@@ -198,8 +199,17 @@ _, flags, questions, answers = struct.unpack_from("!4H", unmatched)
 assert (flags & 15, questions, answers) == (5, 1, 0), unmatched
 PY
 "$bin" --db "$db" run --network "$forward" --subnet workloads --name probe -- python3 "$tmp/dns-forward-probe.py"
-if [[ "$(wc -l <"$tmp/forwarded-names")" != 2 ]] || [[ "$(sort -u "$tmp/forwarded-names" | tr '\n' ' ')" != "www.example.net " ]]; then
+if [[ "$(wc -l <"$tmp/forwarded-names")" != 1 ]] || [[ "$(sort -u "$tmp/forwarded-names" | tr '\n' ' ')" != "www.example.net " ]]; then
   echo "DNS forwarding leaked a private or unmatched name upstream: $(cat "$tmp/forwarded-names")" >&2
+  exit 1
+fi
+
+# A validated registry replacement must invalidate the owner-local forwarded
+# answer cache before the replacement is acknowledged.
+"$bin" --db "$db" endpoint create "$forward" workloads cache-bump >/dev/null
+"$bin" --db "$db" run --network "$forward" --subnet workloads --name cache-replacement -- python3 "$tmp/dns-forward-probe.py" after-replacement
+if [[ "$(wc -l <"$tmp/forwarded-names")" != 2 ]]; then
+  echo "DNS registry replacement did not invalidate its forwarded answer cache" >&2
   exit 1
 fi
 

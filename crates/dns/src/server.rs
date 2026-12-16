@@ -9,10 +9,14 @@ use hickory_proto::{
     },
 };
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    sync::{Arc, RwLock},
-    time::Duration,
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{
@@ -32,6 +36,201 @@ const MAX_TCP_QUERIES_PER_CONNECTION: usize = 100;
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_TTL: u32 = 30;
+const MAX_CACHE_ENTRIES: usize = 1_024;
+const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
+const MAX_CACHE_ENTRY_BYTES: usize = MAX_TCP_MESSAGE;
+const MAX_POSITIVE_TTL: u32 = 60 * 60;
+const MAX_NEGATIVE_TTL: u32 = 5 * 60;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    generation: u64,
+    name: String,
+    query_type: String,
+    query_class: String,
+    recursion_desired: bool,
+}
+
+#[derive(Debug)]
+struct CacheEntry {
+    response: Message,
+    stored_at: Instant,
+    expires_at: Instant,
+    bytes: usize,
+    last_used: u64,
+}
+
+#[derive(Debug, Default)]
+struct ResponseCache {
+    entries: HashMap<CacheKey, CacheEntry>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl ResponseCache {
+    fn get(&mut self, key: &CacheKey, request: &Message, now: Instant) -> Option<Message> {
+        self.remove_expired(now);
+        self.clock = self.clock.wrapping_add(1);
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = self.clock;
+        let elapsed_duration = now.saturating_duration_since(entry.stored_at);
+        let elapsed = elapsed_duration
+            .as_secs()
+            .saturating_add(u64::from(elapsed_duration.subsec_nanos() != 0));
+        let elapsed = u32::try_from(elapsed).unwrap_or(u32::MAX);
+        let mut response = entry.response.clone();
+        age_records(&mut response, elapsed);
+        response.metadata.id = request.metadata.id;
+        response.metadata.recursion_desired = request.metadata.recursion_desired;
+        response.metadata.authentic_data = false;
+        response.metadata.checking_disabled = false;
+        response.queries.clone_from(&request.queries);
+        response.edns = request.edns.as_ref().map(|_| {
+            let mut edns = Edns::new();
+            edns.set_max_payload(MAX_UDP_RESPONSE as u16);
+            edns
+        });
+        Some(response)
+    }
+
+    fn insert(&mut self, key: CacheKey, request: &Message, response: &Message, now: Instant) {
+        let Some(ttl) = cache_ttl(request, response) else {
+            return;
+        };
+        let mut response = response.clone();
+        if response.metadata.response_code == ResponseCode::NXDomain || response.answers.is_empty()
+        {
+            for record in &mut response.authorities {
+                if matches!(record.data, RData::SOA(_)) {
+                    record.ttl = record.ttl.min(ttl);
+                }
+            }
+        }
+        response.metadata.authentic_data = false;
+        response.metadata.checking_disabled = false;
+        response.edns = None;
+        let Ok(bytes) = response.to_vec() else {
+            return;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_CACHE_ENTRY_BYTES {
+            return;
+        }
+        self.remove_expired(now);
+        if let Some(previous) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(previous.bytes);
+        }
+        while self.entries.len() >= MAX_CACHE_ENTRIES
+            || self.bytes.saturating_add(bytes.len()) > MAX_CACHE_BYTES
+        {
+            let Some(oldest) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone())
+            else {
+                return;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(removed.bytes);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        self.bytes += bytes.len();
+        self.entries.insert(
+            key,
+            CacheEntry {
+                response,
+                stored_at: now,
+                expires_at: now + Duration::from_secs(u64::from(ttl)),
+                bytes: bytes.len(),
+                last_used: self.clock,
+            },
+        );
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+    }
+
+    fn remove_expired(&mut self, now: Instant) {
+        self.entries.retain(|_, entry| {
+            if entry.expires_at > now {
+                true
+            } else {
+                self.bytes = self.bytes.saturating_sub(entry.bytes);
+                false
+            }
+        });
+    }
+}
+
+fn age_records(message: &mut Message, elapsed: u32) {
+    for record in message
+        .answers
+        .iter_mut()
+        .chain(message.authorities.iter_mut())
+        .chain(message.additionals.iter_mut())
+    {
+        record.ttl = record.ttl.saturating_sub(elapsed);
+    }
+}
+
+fn cache_key(request: &Message, generation: u64) -> Option<CacheKey> {
+    let query = request.queries.first()?;
+    Some(CacheKey {
+        generation,
+        name: query.name().to_ascii().to_ascii_lowercase(),
+        query_type: format!("{:?}", query.query_type()),
+        query_class: format!("{:?}", query.query_class()),
+        recursion_desired: request.metadata.recursion_desired,
+    })
+}
+
+fn cache_ttl(request: &Message, response: &Message) -> Option<u32> {
+    if request.queries.len() != 1
+        || request.queries[0].query_class() != hickory_proto::rr::DNSClass::IN
+        || request.metadata.checking_disabled
+        || request.edns.as_ref().is_some_and(|edns| {
+            edns.version() != 0 || edns.flags().dnssec_ok || !edns.options().as_ref().is_empty()
+        })
+        || response.metadata.truncation
+        || response.metadata.response_code == ResponseCode::ServFail
+        || response.metadata.response_code == ResponseCode::Refused
+    {
+        return None;
+    }
+    let ttl = if response.metadata.response_code == ResponseCode::NoError
+        && !response.answers.is_empty()
+    {
+        response
+            .answers
+            .iter()
+            .map(|record| record.ttl)
+            .min()?
+            .min(MAX_POSITIVE_TTL)
+    } else if response.metadata.response_code == ResponseCode::NXDomain
+        || (response.metadata.response_code == ResponseCode::NoError && response.answers.is_empty())
+    {
+        let negative_ttl = response
+            .authorities
+            .iter()
+            .filter_map(|record| match &record.data {
+                RData::SOA(soa) => Some(record.ttl.min(soa.minimum)),
+                _ => None,
+            })
+            .min()?
+            .min(MAX_NEGATIVE_TTL);
+        if response.answers.is_empty() {
+            negative_ttl
+        } else {
+            negative_ttl.min(response.answers.iter().map(|record| record.ttl).min()?)
+        }
+    } else {
+        return None;
+    };
+    (ttl > 0).then_some(ttl)
+}
 
 #[derive(Clone, Copy)]
 enum UpstreamTransport {
@@ -56,6 +255,8 @@ pub enum ServerError {
 pub struct AuthoritativeServer {
     local_addr: SocketAddr,
     task: Option<JoinHandle<()>>,
+    cache: Arc<Mutex<ResponseCache>>,
+    cache_generation: Arc<AtomicU64>,
 }
 
 impl AuthoritativeServer {
@@ -81,10 +282,21 @@ impl AuthoritativeServer {
         let tcp = TcpListener::bind(local_addr)
             .await
             .map_err(ServerError::TcpBind)?;
-        let task = tokio::spawn(run(socket, tcp, registry, network));
+        let cache = Arc::new(Mutex::new(ResponseCache::default()));
+        let cache_generation = Arc::new(AtomicU64::new(0));
+        let task = tokio::spawn(run(
+            socket,
+            tcp,
+            registry,
+            network,
+            Arc::clone(&cache),
+            Arc::clone(&cache_generation),
+        ));
         Ok(Self {
             local_addr,
             task: Some(task),
+            cache,
+            cache_generation,
         })
     }
 
@@ -111,6 +323,15 @@ impl AuthoritativeServer {
         }
     }
 
+    /// Invalidate forwarded answers after a validated registry replacement.
+    pub fn invalidate_cache(&self) {
+        self.cache_generation.fetch_add(1, Ordering::AcqRel);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
     pub async fn shutdown(mut self) {
         self.request_shutdown();
         self.wait_for_exit().await;
@@ -128,6 +349,8 @@ async fn run(
     tcp: TcpListener,
     registry: Arc<RwLock<Registry>>,
     network: String,
+    cache: Arc<Mutex<ResponseCache>>,
+    cache_generation: Arc<AtomicU64>,
 ) {
     let socket = Arc::new(socket);
     let mut buffer = [0_u8; MAX_DATAGRAM];
@@ -142,16 +365,20 @@ async fn run(
                 let socket = Arc::clone(&socket);
                 let registry = Arc::clone(&registry);
                 let network = network.clone();
+                let cache = Arc::clone(&cache);
+                let cache_generation = Arc::clone(&cache_generation);
                 udp_queries.spawn(async move {
-                    serve_udp_query(socket, packet, peer, registry, network).await;
+                    serve_udp_query(socket, packet, peer, registry, network, cache, cache_generation).await;
                 });
             }
             accepted = tcp.accept(), if tcp_connections.len() < MAX_TCP_CONNECTIONS => {
                 let Ok((stream, _peer)) = accepted else { break };
                 let registry = Arc::clone(&registry);
                 let network = network.clone();
+                let cache = Arc::clone(&cache);
+                let cache_generation = Arc::clone(&cache_generation);
                 tcp_connections.spawn(async move {
-                    serve_tcp_connection(stream, registry, network).await;
+                    serve_tcp_connection(stream, registry, network, cache, cache_generation).await;
                 });
             }
             _ = udp_queries.join_next(), if !udp_queries.is_empty() => {}
@@ -166,12 +393,22 @@ async fn serve_udp_query(
     peer: SocketAddr,
     registry: Arc<RwLock<Registry>>,
     network: String,
+    cache: Arc<Mutex<ResponseCache>>,
+    cache_generation: Arc<AtomicU64>,
 ) {
     let Ok(request) = Message::from_vec(&packet) else {
         return;
     };
     let limit = udp_response_limit(&request);
-    let response = build_response(&request, &registry, &network, UpstreamTransport::Udp).await;
+    let response = build_response(
+        &request,
+        &registry,
+        &network,
+        UpstreamTransport::Udp,
+        &cache,
+        &cache_generation,
+    )
+    .await;
     let Some(bytes) = encode_udp_response(response, limit) else {
         return;
     };
@@ -182,6 +419,8 @@ async fn serve_tcp_connection(
     mut stream: TcpStream,
     registry: Arc<RwLock<Registry>>,
     network: String,
+    cache: Arc<Mutex<ResponseCache>>,
+    cache_generation: Arc<AtomicU64>,
 ) {
     for _ in 0..MAX_TCP_QUERIES_PER_CONNECTION {
         let mut length = [0_u8; 2];
@@ -206,7 +445,15 @@ async fn serve_tcp_connection(
         let Ok(request) = Message::from_vec(&buffer) else {
             return;
         };
-        let response = build_response(&request, &registry, &network, UpstreamTransport::Tcp).await;
+        let response = build_response(
+            &request,
+            &registry,
+            &network,
+            UpstreamTransport::Tcp,
+            &cache,
+            &cache_generation,
+        )
+        .await;
         let Some(bytes) = encode_bounded_response(response) else {
             return;
         };
@@ -291,6 +538,8 @@ async fn build_response(
     registry: &RwLock<Registry>,
     network: &str,
     transport: UpstreamTransport,
+    cache: &Mutex<ResponseCache>,
+    cache_generation: &AtomicU64,
 ) -> Message {
     let mut response = response_shell(request);
 
@@ -309,7 +558,7 @@ async fn build_response(
         response.metadata.response_code = ResponseCode::FormErr;
         return response;
     };
-    let (authoritative, answers, upstreams) = {
+    let (authoritative, answers, upstreams, generation) = {
         let Ok(guard) = registry.read() else {
             response.metadata.response_code = ResponseCode::ServFail;
             return response;
@@ -323,7 +572,12 @@ async fn build_response(
                 response.metadata.response_code = ResponseCode::ServFail;
                 return response;
             };
-            (true, Some(answers), None)
+            (
+                true,
+                Some(answers),
+                None,
+                cache_generation.load(Ordering::Acquire),
+            )
         } else {
             let upstreams = match guard.forwarding_upstreams(network, &name) {
                 Ok(upstreams) => upstreams,
@@ -332,12 +586,24 @@ async fn build_response(
                     return response;
                 }
             };
-            (false, None, upstreams)
+            (
+                false,
+                None,
+                upstreams,
+                cache_generation.load(Ordering::Acquire),
+            )
         }
     };
     if !authoritative {
         if let Some(upstreams) = upstreams {
-            return forward_to_upstreams(request, &upstreams, transport)
+            let key = cache_key(request, generation);
+            if let Some(hit) = key
+                .as_ref()
+                .and_then(|key| cache.lock().ok()?.get(key, request, Instant::now()))
+            {
+                return hit;
+            }
+            let mut forwarded = forward_to_upstreams(request, &upstreams, transport)
                 .await
                 .unwrap_or_else(|| {
                     let mut failed = response_shell(request);
@@ -348,6 +614,15 @@ async fn build_response(
                     failed.metadata.response_code = ResponseCode::ServFail;
                     failed
                 });
+            // Upstream data is not DNSSEC validated here; never relay an AD claim.
+            forwarded.metadata.authentic_data = false;
+            forwarded.metadata.checking_disabled = false;
+            if let (Some(key), Ok(mut cache)) = (key, cache.lock())
+                && key.generation == cache_generation.load(Ordering::Acquire)
+            {
+                cache.insert(key, request, &forwarded, Instant::now());
+            }
+            return forwarded;
         }
         response.metadata.authoritative = false;
         response.metadata.response_code = ResponseCode::Refused;
@@ -467,7 +742,10 @@ mod tests {
     use super::*;
     use crate::{EndpointRecord, ForwardingPolicy};
     use hickory_proto::op::Query;
-    use hickory_proto::rr::Name;
+    use hickory_proto::rr::{
+        Name,
+        rdata::{A, SOA},
+    };
     use std::{net::IpAddr, str::FromStr};
     use tokio::time::{Duration, timeout};
 
@@ -519,6 +797,183 @@ mod tests {
         edns.set_max_payload(max_payload);
         message.set_edns(edns);
         message.to_vec().unwrap()
+    }
+
+    fn cache_request(name: &str, kind: RecordType, id: u16) -> Message {
+        let mut message = Message::new(id, MessageType::Query, OpCode::Query);
+        message.metadata.recursion_desired = true;
+        message.add_query(Query::query(Name::from_ascii(name).unwrap(), kind));
+        message
+    }
+
+    fn cache_positive(request: &Message, ttl: u32) -> Message {
+        let mut response = Message::response(request.metadata.id, request.metadata.op_code);
+        response.add_query(request.queries[0].clone());
+        response.add_answer(Record::from_rdata(
+            request.queries[0].name().clone(),
+            ttl,
+            RData::A(A::new(192, 0, 2, 10)),
+        ));
+        response
+    }
+
+    fn cache_key_for(request: &Message, generation: u64) -> CacheKey {
+        cache_key(request, generation).unwrap()
+    }
+
+    #[test]
+    fn response_cache_ages_ttl_expires_and_keeps_generation_isolated() {
+        let now = Instant::now();
+        let request = cache_request("www.example.net.", RecordType::A, 17);
+        let response = cache_positive(&request, 10);
+        let key = cache_key_for(&request, 4);
+        let mut cache = ResponseCache::default();
+        cache.insert(key.clone(), &request, &response, now);
+
+        let later_request = cache_request("www.example.net.", RecordType::A, 99);
+        let hit = cache
+            .get(&key, &later_request, now + Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(hit.metadata.id, 99);
+        assert_eq!(hit.queries, later_request.queries);
+        assert_eq!(hit.answers[0].ttl, 7);
+        assert!(
+            cache
+                .get(&key, &later_request, now + Duration::from_secs(10))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get(&cache_key_for(&request, 5), &later_request, now)
+                .is_none()
+        );
+        assert!(
+            ResponseCache::default()
+                .get(&key, &later_request, now)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cached_answers_still_obey_udp_edns_limits_and_tcp_frame_bounds() {
+        let now = Instant::now();
+        let request = cache_request("www.example.net.", RecordType::A, 11);
+        let key = cache_key_for(&request, 0);
+        let mut response = cache_positive(&request, 60);
+        for index in 0..50 {
+            response.add_answer(Record::from_rdata(
+                Name::from_ascii(format!("answer-{index}.example.net.")).unwrap(),
+                60,
+                RData::A(A::new(192, 0, 2, index as u8)),
+            ));
+        }
+        let mut cache = ResponseCache::default();
+        cache.insert(key.clone(), &request, &response, now);
+
+        let mut edns_request = cache_request("www.example.net.", RecordType::A, 12);
+        let mut edns = Edns::new();
+        edns.set_max_payload(512);
+        edns_request.set_edns(edns);
+        let cached = cache.get(&key, &edns_request, now).unwrap();
+        let udp = encode_udp_response(cached.clone(), udp_response_limit(&edns_request)).unwrap();
+        assert!(udp.len() <= 512);
+        assert!(Message::from_vec(&udp).unwrap().metadata.truncation);
+        assert!(encode_bounded_response(cached).unwrap().len() <= MAX_TCP_MESSAGE);
+    }
+
+    #[test]
+    fn response_cache_uses_rfc_negative_ttl_and_rejects_zero_or_dnssec_ttl() {
+        let request = cache_request("missing.example.net.", RecordType::AAAA, 8);
+        let mut negative = Message::response(8, OpCode::Query);
+        negative.metadata.response_code = ResponseCode::NXDomain;
+        negative.add_query(request.queries[0].clone());
+        negative.add_authority(Record::from_rdata(
+            Name::from_ascii("example.net.").unwrap(),
+            90,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns.example.net.").unwrap(),
+                Name::from_ascii("hostmaster.example.net.").unwrap(),
+                1,
+                60,
+                60,
+                600,
+                30,
+            )),
+        ));
+        assert_eq!(cache_ttl(&request, &negative), Some(30));
+
+        let mut zero = cache_positive(&request, 0);
+        assert_eq!(cache_ttl(&request, &zero), None);
+        zero = cache_positive(&request, 10);
+        let mut dnssec = request.clone();
+        let mut edns = Edns::new();
+        edns.set_dnssec_ok(true);
+        dnssec.set_edns(edns);
+        assert_eq!(cache_ttl(&dnssec, &zero), None);
+
+        let mut no_soa = Message::response(8, OpCode::Query);
+        no_soa.metadata.response_code = ResponseCode::NXDomain;
+        no_soa.add_query(request.queries[0].clone());
+        assert_eq!(cache_ttl(&request, &no_soa), None);
+    }
+
+    #[test]
+    fn response_cache_evicts_lru_at_entry_limit_and_invalidation_clears() {
+        let now = Instant::now();
+        let mut cache = ResponseCache::default();
+        let first = cache_request("0.example.net.", RecordType::A, 1);
+        let first_key = cache_key_for(&first, 0);
+        cache.insert(first_key.clone(), &first, &cache_positive(&first, 60), now);
+        for index in 1..=MAX_CACHE_ENTRIES {
+            let request = cache_request(&format!("{index}.example.net."), RecordType::A, 1);
+            cache.insert(
+                cache_key_for(&request, 0),
+                &request,
+                &cache_positive(&request, 60),
+                now,
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_CACHE_ENTRIES);
+        assert!(!cache.entries.contains_key(&first_key));
+        assert!(cache.bytes <= MAX_CACHE_BYTES);
+
+        let server_cache = Arc::new(Mutex::new(cache));
+        let server = AuthoritativeServer {
+            local_addr: "127.0.0.1:53".parse().unwrap(),
+            task: None,
+            cache: Arc::clone(&server_cache),
+            cache_generation: Arc::new(AtomicU64::new(0)),
+        };
+        server.invalidate_cache();
+        assert!(server_cache.lock().unwrap().entries.is_empty());
+        assert_eq!(server.cache_generation.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn response_cache_enforces_serialized_byte_limit() {
+        let now = Instant::now();
+        let mut cache = ResponseCache::default();
+        let mut first_key = None;
+        for index in 0..1_020 {
+            let request = cache_request(&format!("large-{index}.example.net."), RecordType::A, 1);
+            let mut response = cache_positive(&request, 60);
+            for octet in 0..90_u16 {
+                response.add_answer(Record::from_rdata(
+                    Name::from_ascii(format!("answer-{index}-{octet}.example.net.")).unwrap(),
+                    60,
+                    RData::A(A::new(192, 0, (octet / 250) as u8, (octet % 250) as u8)),
+                ));
+            }
+            assert!(response.to_vec().unwrap().len() <= MAX_CACHE_ENTRY_BYTES);
+            let key = cache_key_for(&request, 0);
+            if index == 0 {
+                first_key = Some(key.clone());
+            }
+            cache.insert(key, &request, &response, now);
+        }
+        assert!(cache.bytes <= MAX_CACHE_BYTES);
+        assert!(cache.entries.len() < MAX_CACHE_ENTRIES);
+        assert!(!cache.entries.contains_key(&first_key.unwrap()));
     }
 
     async fn exchange(server: &AuthoritativeServer, bytes: &[u8]) -> Message {

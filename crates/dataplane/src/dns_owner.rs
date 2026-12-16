@@ -187,6 +187,9 @@ async fn serve_owner(
                     let result = registry
                         .write()
                         .map(|mut live| {
+                            if let Some(server) = server.as_ref() {
+                                server.invalidate_cache();
+                            }
                             *live = candidate;
                             DnsControlResult::Applied
                         })
