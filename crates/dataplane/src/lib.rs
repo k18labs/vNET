@@ -43,6 +43,10 @@ pub enum DataplaneError {
     NoGateway(String),
     #[error("network `{0}` has too many endpoints for the local point-to-point address pool")]
     AddressPoolExhausted(String),
+    #[error(
+        "decision capture requires {required} baseline observers, exceeding the router limit of {limit}"
+    )]
+    CaptureObserverLimit { required: usize, limit: usize },
     #[error("private DNS operation failed: {0}")]
     Dns(String),
     #[error(
@@ -212,26 +216,6 @@ impl<'a> NetworkWriter<'a> {
         }
     }
 
-    /// Confirm that the router still has decision-capture rules for the
-    /// expected collector group and applied generation. Helper-driven policy
-    /// updates can atomically replace these observational rules without
-    /// changing the enforcement fingerprint.
-    pub fn decision_capture_rules_ready(
-        &self,
-        group: u16,
-        generation: u64,
-    ) -> Result<bool, DataplaneError> {
-        #[cfg(target_os = "linux")]
-        {
-            linux::capture::ready(self.network, DecisionCaptureConfig { group, generation })
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (group, generation);
-            Err(DataplaneError::Unsupported)
-        }
-    }
-
     /// Install only observers for the already applied policy, or remove them.
     /// The writer lock covers both the handle snapshot and the atomic edit.
     /// `expected` binds the listener's fingerprint and namespace (device, inode).
@@ -251,14 +235,31 @@ impl<'a> NetworkWriter<'a> {
             peers,
             capture,
             expected,
-        )?;
+        );
         #[cfg(target_os = "linux")]
         {
-            linux::capture::apply(self.network, &script)
+            match script {
+                Ok(script) => linux::capture::apply(self.network, &script),
+                Err(error @ DataplaneError::CaptureObserverLimit { .. }) => {
+                    // Under the writer lock, clear only recognized observers
+                    // from the same enforced policy and namespace.
+                    let cleanup = self.decision_capture_changes(
+                        config,
+                        endpoints,
+                        policy_endpoints,
+                        peers,
+                        None,
+                        expected,
+                    )?;
+                    linux::capture::apply(self.network, &cleanup)?;
+                    Err(error)
+                }
+                Err(error) => Err(error),
+            }
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = script;
+            let _ = script?;
             Err(DataplaneError::Unsupported)
         }
     }
@@ -2680,14 +2681,25 @@ mod linux {
         peers: &[vnet_core::PeeringNetworkSpec],
         capture: Option<DecisionCaptureConfig>,
     ) -> Result<(), DataplaneError> {
-        let script = firewall_script_with_decision_capture(
+        let script = match firewall_script_with_decision_capture(
             config,
             endpoints,
             policy_endpoints,
             gateway,
             peers,
             capture,
-        )?;
+        ) {
+            Err(DataplaneError::CaptureObserverLimit { .. }) => {
+                firewall_script_with_policy_endpoints(
+                    config,
+                    endpoints,
+                    policy_endpoints,
+                    gateway,
+                    peers,
+                )?
+            }
+            result => result?,
+        };
         checked_stdin("ip", &["netns", "exec", router, "nft", "-f", "-"], &script)?;
         Ok(())
     }
@@ -2897,15 +2909,15 @@ mod linux {
             // The inet forward chain already drops unmatched IPv4 and IPv6
             // traffic. Observing it must not introduce another verdict.
         }
-        if let Some(capture) = capture.filter(|_| !subnet_observers.is_empty()) {
+        if let Some(capture) = capture {
             script = capture::expand_sources(
                 capture,
-                &script,
+                script,
                 config,
                 endpoints,
                 policy_endpoints,
                 &subnet_observers,
-            );
+            )?;
         }
         Ok(script)
     }
@@ -4731,14 +4743,6 @@ for port in (80, 443):
                 assert_eq!(capture::inventory(&router).unwrap(), original);
                 install(first);
                 assert!(matches(first));
-                let ready = writer
-                    .decision_capture_rules_ready(first.group, first.generation)
-                    .unwrap();
-                assert!(
-                    ready,
-                    "decision capture rules were not ready: {:#?}",
-                    capture::inventory(&router).unwrap()
-                );
                 verify();
                 let installed = capture::inventory(&router).unwrap();
                 assert_eq!(
@@ -4793,11 +4797,6 @@ for port in (80, 443):
                     )
                     .unwrap();
                     assert!(!matches(first));
-                    assert!(
-                        !writer
-                            .decision_capture_rules_ready(first.group, first.generation)
-                            .unwrap()
-                    );
                     install(first);
                     assert!(matches(first));
                     verify();
@@ -4939,6 +4938,163 @@ for port in (80, 443):
             .unwrap();
             assert!(legacy.contains("v1:21:00000000000000000000000000000000:anti_spoof\""));
             assert!(!legacy.contains("unsafe:endpoint-name"));
+        }
+
+        fn capture_overflow_fixture() -> (NetworkConfig, Vec<Endpoint>) {
+            let (mut config, template) = fixture(format!("cap-limit-{}", std::process::id()));
+            config.network.cidr = "fd00:211::/48".parse().unwrap();
+            config.subnets[0].cidr = "fd00:211:0:1::/64".parse().unwrap();
+            config.subnets.push(SubnetSpec {
+                name: "other".into(),
+                cidr: "fd00:211:0:2::/64".parse().unwrap(),
+            });
+            let endpoints = (1..=4095)
+                .map(|i| {
+                    let subnet = if i == 1 { 0 } else { 1 };
+                    Endpoint {
+                        id: format!("{i:032x}"),
+                        name: format!("workload-{i}"),
+                        subnet: config.subnets[subnet].name.clone(),
+                        address: format!("fd00:211:0:{}::{i:x}", subnet + 1).parse().unwrap(),
+                        ..template.clone()
+                    }
+                })
+                .collect();
+            config.policies = vec![PolicySpec {
+                name: "local".into(),
+                source: "workload".into(),
+                destination: "other".into(),
+                source_endpoint_id: None,
+                destination_endpoint_id: None,
+                protocol: Protocol::Any,
+                ports: vec![],
+                action: PolicyAction::Allow,
+            }];
+            (config, endpoints)
+        }
+
+        #[test]
+        fn baseline_limit_applies_with_and_without_subnet_observers() {
+            let (mut config, endpoints) = capture_overflow_fixture();
+            let settings = Some(DecisionCaptureConfig {
+                group: 7,
+                generation: 3,
+            });
+            for selector in [None, Some(endpoints[0].id.clone())] {
+                config.policies[0].source_endpoint_id = selector;
+                // One policy observer plus the terminal observer. The final
+                // ingress changes the baseline from exactly 4096 to 4097.
+                let at_limit = &endpoints[..4094];
+                let script = firewall_script_with_decision_capture(
+                    &config,
+                    at_limit,
+                    at_limit,
+                    None,
+                    &[],
+                    settings,
+                )
+                .unwrap();
+                assert_eq!(
+                    script
+                        .lines()
+                        .filter(|l| l.ends_with(" snaplen 0 queue-threshold 1"))
+                        .count(),
+                    4096
+                );
+                assert!(matches!(
+                    firewall_script_with_decision_capture(
+                        &config,
+                        &endpoints,
+                        &endpoints,
+                        None,
+                        &[],
+                        settings
+                    ),
+                    Err(DataplaneError::CaptureObserverLimit {
+                        required: 4097,
+                        limit: 4096
+                    })
+                ));
+                let plain = firewall_script(&config, &endpoints, None, &[]).unwrap();
+                assert!(plain.contains("counter accept comment \"policy:local\""));
+                assert!(!plain.contains("log group"));
+            }
+        }
+
+        #[test]
+        #[ignore = "requires root, iproute2 and nftables with NFLOG"]
+        fn capture_overflow_preserves_applied_enforcement_and_clears_stale_logs() {
+            let (config, endpoints) = capture_overflow_fixture();
+            let writer = NetworkWriter::acquire(&config.network.name).unwrap();
+            let router = router_namespace_name(&config.network.name);
+            ensure_namespace(&router).unwrap();
+            let _cleanup = TestNamespace(router.clone());
+            let settings = DecisionCaptureConfig {
+                group: 7,
+                generation: 3,
+            };
+            firewall(
+                &config,
+                &endpoints,
+                &endpoints,
+                &router,
+                None,
+                &[],
+                Some(settings),
+            )
+            .unwrap();
+            set_forwarding(&router, true).unwrap();
+            let original = capture::inventory(&router).unwrap();
+            assert!(
+                original
+                    .iter()
+                    .all(|row| capture::observer(&row["rule"]).is_none())
+            );
+            assert!(
+                original
+                    .iter()
+                    .any(|row| row["rule"]["comment"] == "policy:local")
+            );
+            let fingerprint = writer.enforcement_fingerprint(&config).unwrap();
+            let namespace = writer
+                .existing_decision_capture_namespace_identity()
+                .unwrap()
+                .unwrap();
+            let old = DecisionCaptureConfig {
+                generation: 2,
+                ..settings
+            }
+            .log_rule(
+                "forward",
+                "ct state new",
+                "00000000000000000000000000000000",
+                "deny",
+            );
+            checked_stdin(
+                "ip",
+                &["netns", "exec", &router, "nft", "-f", "-"],
+                &format!("{old}\n"),
+            )
+            .unwrap();
+            assert!(matches!(
+                writer.update_decision_capture(
+                    &config,
+                    &endpoints,
+                    &endpoints,
+                    &[],
+                    Some(settings),
+                    (&fingerprint, namespace)
+                ),
+                Err(DataplaneError::CaptureObserverLimit {
+                    required: 4097,
+                    limit: 4096
+                })
+            ));
+            assert_eq!(capture::inventory(&router).unwrap(), original);
+            assert_eq!(
+                writer.enforcement_fingerprint(&config).unwrap(),
+                fingerprint
+            );
         }
 
         #[test]

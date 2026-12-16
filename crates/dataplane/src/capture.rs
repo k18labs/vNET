@@ -82,20 +82,28 @@ pub(super) struct SubnetObserver {
 // before allocating extra rules in enforcement order.
 pub(super) fn expand_sources(
     capture: DecisionCaptureConfig,
-    script: &str,
+    script: String,
     config: &NetworkConfig,
     local: &[Endpoint],
     inventory: &[Endpoint],
     subnet_observers: &BTreeMap<String, SubnetObserver>,
-) -> String {
+) -> Result<String, DataplaneError> {
     use std::fmt::Write;
+    let required = script
+        .lines()
+        .filter(|line| line.ends_with(" snaplen 0 queue-threshold 1"))
+        .count();
+    let mut available =
+        MAX_OBSERVERS
+            .checked_sub(required)
+            .ok_or(DataplaneError::CaptureObserverLimit {
+                required,
+                limit: MAX_OBSERVERS,
+            })?;
+    if subnet_observers.is_empty() || available < 2 {
+        return Ok(script);
+    }
     let subnets = local_sources(config, local, inventory);
-    let mut available = MAX_OBSERVERS.saturating_sub(
-        script
-            .lines()
-            .filter(|line| line.ends_with(" snaplen 0 queue-threshold 1"))
-            .count(),
-    );
     let mut output = String::new();
     for line in script.lines() {
         let expansion = subnet_observers.get(line).and_then(|observer| {
@@ -146,7 +154,7 @@ pub(super) fn expand_sources(
             writeln!(output, "{line}").unwrap();
         }
     }
-    output
+    Ok(output)
 }
 
 fn invalid() -> DataplaneError {
@@ -454,49 +462,6 @@ pub(super) fn observer(rule: &Value) -> Option<DecisionCaptureConfig> {
 
 fn log_statement(group: u16, prefix: &str) -> Value {
     json!({"log":{"prefix":prefix, "group":group, "snaplen":0, "queue-threshold":1}})
-}
-
-pub(crate) fn ready(network: &str, capture: DecisionCaptureConfig) -> Result<bool, DataplaneError> {
-    let rows = inventory(&router_namespace_name(network))?;
-    Ok(rows_ready(&rows, capture))
-}
-
-fn rows_ready(rows: &[Value], capture: DecisionCaptureConfig) -> bool {
-    for chain in ["ingress", "forward"] {
-        let mut pending = vec![];
-        for rule in rows
-            .iter()
-            .filter_map(|row| row.get("rule"))
-            .filter(|rule| rule["chain"] == chain)
-        {
-            if let Some(config) = observer(rule) {
-                if config != capture || pending.len() > MAX_SOURCES * 2 {
-                    return false;
-                }
-                pending.push(rule);
-                continue;
-            }
-            if let Some((decision, selector)) = anchor_selector(chain, rule) {
-                if !group_matches(&pending, decision, &selector) {
-                    return false;
-                }
-            } else if !pending.is_empty()
-                || rule["expr"]
-                    .as_array()
-                    .is_some_and(|expr| expr.iter().any(|s| s.get("log").is_some()))
-            {
-                return false;
-            }
-            pending.clear();
-        }
-        if chain == "forward" {
-            return matches!(pending.as_slice(), [rule] if rule["expr"].as_array().is_some_and(|e| e.len()==2));
-        }
-        if !pending.is_empty() {
-            return false;
-        }
-    }
-    false
 }
 
 // Every expanded pair must cover exactly one interface. Its exact source,
@@ -965,31 +930,83 @@ mod tests {
         }
         add(vec![iface_match(json!({"set":names}), "!=")], &unknown);
         rows.extend([json!({"rule":anchor}), json!({"rule":terminal()})]);
-        assert!(rows_ready(&rows, CAPTURE));
+        let selector = "ct state new ip saddr 10.0.0.1 ip daddr 10.0.0.2";
+        let mut compiler = vec![];
+        for (i, name) in names.iter().enumerate() {
+            let suffix = format!("iifname {} ip saddr", nft_quote(name));
+            let host = format!("10.0.0.{}", i + 1);
+            compiler.push(CAPTURE.log_rule_with_endpoint(
+                "forward",
+                &format!("{selector} {suffix} {host}"),
+                &policy,
+                "allow",
+                Some(&format!("{:032x}", i + 1)),
+            ));
+            compiler.push(CAPTURE.log_rule(
+                "forward",
+                &format!("{selector} {suffix} != {host}"),
+                &policy,
+                "allow",
+            ));
+        }
+        compiler.push(CAPTURE.log_rule(
+            "forward",
+            &format!(
+                "{selector} iifname != {{ {}, {} }}",
+                nft_quote(names[0]),
+                nft_quote(names[1])
+            ),
+            &policy,
+            "allow",
+        ));
+        compiler.push(format!(
+            "add rule inet vnet forward {selector} counter accept"
+        ));
+        compiler.push(CAPTURE.log_rule("forward", "ct state new", ZERO_ID, "deny"));
+        let script = compiler.join("\n");
+        let ready = |observed: &[Value]| {
+            edits(observed, Some((&script, CAPTURE))).is_ok_and(|commands| commands.is_empty())
+        };
+        assert!(ready(&rows));
+        let mut swapped = rows.clone();
+        let first = swapped[0]["rule"]["expr"][5].clone();
+        swapped[0]["rule"]["expr"][5] = swapped[2]["rule"]["expr"][5].clone();
+        swapped[2]["rule"]["expr"][5] = first;
+        assert!(!ready(&swapped));
+        let mut shortened = rows.clone();
+        shortened.drain(0..2);
+        shortened[2]["rule"]["expr"][3] = iface_match(names[1], "!=");
+        assert!(!ready(&shortened));
+        shortened.drain(0..2);
+        shortened[0]["rule"]["expr"]
+            .as_array_mut()
+            .unwrap()
+            .remove(3);
+        assert!(!ready(&shortened));
         for i in 0..5 {
             let mut missing = rows.clone();
             missing.remove(i);
-            assert!(!rows_ready(&missing, CAPTURE));
+            assert!(!ready(&missing));
         }
         let mut changed = rows.clone();
         changed.swap(0, 1);
-        assert!(!rows_ready(&changed, CAPTURE));
+        assert!(!ready(&changed));
         let mut changed = rows.clone();
         changed[1]["rule"]["expr"][4]["match"]["right"] = json!("10.0.0.9");
-        assert!(!rows_ready(&changed, CAPTURE));
+        assert!(!ready(&changed));
         let mut changed = rows.clone();
         changed[0]["rule"]["expr"][1]["match"]["right"] = json!("10.0.0.9");
-        assert!(!rows_ready(&changed, CAPTURE));
+        assert!(!ready(&changed));
         let mut changed = rows.clone();
         changed[4]["rule"]["expr"][3]["match"]["right"] = json!({"set":[names[1],names[0]]});
-        assert!(rows_ready(&changed, CAPTURE));
+        assert!(ready(&changed));
         assert!(same_expressions(
             &changed[4]["rule"]["expr"],
             &rows[4]["rule"]["expr"]
         ));
         let mut changed = rows.clone();
         changed[4]["rule"]["expr"][3]["match"]["right"] = json!({"set":[names[1],names[1]]});
-        assert!(!rows_ready(&changed, CAPTURE));
+        assert!(!ready(&changed));
         // This last malformed statement is enforcement. Cleanup removes only
         // the other four recognized rows and the terminal observer by handle.
         let commands: Value = serde_json::from_str(&edits(&changed, None).unwrap()).unwrap();
