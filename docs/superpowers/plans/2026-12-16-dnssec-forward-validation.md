@@ -39,7 +39,8 @@
 - [x] Exercise secure NXDOMAIN/NODATA through the production validation adapter and signed NSEC3 proofs above the soft and hard iteration bounds; insecure proofs clear AD and hard-limit proofs return SERVFAIL.
 - [x] A deterministic stalled-future regression verifies the production validation-deadline wrapper returns failure within its bound.
 - [x] Mock-upstream signed traffic passes through the response cache, preserves AD on a hit, and misses after the registry generation changes.
-- [ ] Privileged router-namespace acceptance, production root-anchor chain coverage, and end-to-end timeout/NSEC3 computational stress remain to be tested.
+- [x] An ignored WSL acceptance passed against `1.1.1.1:53`, validating `example.com` through the production adapter with Hickory's bundled root anchor. It is excluded from deterministic CI because it depends on public DNS.
+- [ ] Privileged router-namespace DNSSEC acceptance and end-to-end timeout/NSEC3 computational stress remain to be tested.
 - [x] Local `cargo audit --deny warnings`, the pinned `cargo-about` license report, DNS crate tests, Clippy, formatting, and workspace tests passed.
 - [ ] Verify hosted CI on the latest commit.
 - [ ] Keep DNSSEC marked opt-in until remaining acceptance passes; commit and push the adapter acceptance updates, then verify hosted checks.

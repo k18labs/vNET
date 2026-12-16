@@ -2551,6 +2551,28 @@ mod tests {
         }
 
         #[tokio::test]
+        #[ignore = "requires outbound DNS access to 1.1.1.1:53"]
+        async fn bundled_root_anchor_validates_example_com_through_production_adapter() {
+            let request = Message::from_vec(&query("example.com.", RecordType::A)).unwrap();
+            let response = validate_with_deadline(
+                VALIDATION_TIMEOUT,
+                validate_forwarded(
+                    &request,
+                    &["1.1.1.1:53".parse().unwrap()],
+                    UpstreamTransport::Udp,
+                ),
+            )
+            .await
+            .expect("production adapter validates using the bundled root trust anchor");
+
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.metadata.authentic_data);
+            assert!(response.answers.iter().any(|record| {
+                record.record_type() == RecordType::A && record.proof == Proof::Secure
+            }));
+        }
+
+        #[tokio::test]
         async fn validated_mock_traffic_caches_secure_answers_per_registry_generation() {
             let fixture = Fixture::new();
             let upstream = MockUpstream::bind(
