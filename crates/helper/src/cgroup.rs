@@ -40,13 +40,14 @@ impl RunCgroup {
     /// and move the still-blocked trampoline into it.
     pub(crate) fn attach(pid: u32, invocation_id: &str) -> io::Result<Self> {
         let root = Path::new(CGROUP_ROOT);
-        if !root.join("cgroup.controllers").is_file()
-            || !root.join("cgroup.procs").is_file()
-            || !root.join("cgroup.events").is_file()
-        {
-            return Err(io::Error::other(
-                "local vnet run requires a delegated cgroup v2 hierarchy",
-            ));
+        for file in ["cgroup.controllers", "cgroup.procs", "cgroup.events"] {
+            let path = root.join(file);
+            if !path.exists() {
+                return Err(io::Error::other(format!(
+                    "local vnet run requires a delegated cgroup v2 hierarchy; missing {}",
+                    path.display()
+                )));
+            }
         }
 
         let membership = fs::read_to_string("/proc/self/cgroup")?;
@@ -84,7 +85,7 @@ impl RunCgroup {
         })?;
         let result = (|| {
             fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
-            if !path.join("cgroup.kill").is_file() {
+            if !path.join("cgroup.kill").exists() {
                 return Err(io::Error::other(
                     "local vnet run requires kernel cgroup.kill support (Linux 5.14 or newer)",
                 ));
