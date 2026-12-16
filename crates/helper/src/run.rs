@@ -167,6 +167,7 @@ pub(crate) struct StartedWorkload {
     pub(crate) child: Child,
     pub(crate) streams: Streams,
     pub(crate) session: RunSession,
+    pub(crate) cgroup: crate::cgroup::RunCgroup,
 }
 
 fn signal_group(child: &Child, signal: i32) -> io::Result<()> {
@@ -518,11 +519,26 @@ pub(crate) fn supervise(
         }
     }
     drop(run.streams);
+    // Enforce the cgroup boundary even if reaping the original child later
+    // encounters an error. The persisted run intent remains if we cannot
+    // confirm emptiness, so endpoint cleanup stays fail closed.
+    let contained = run.cgroup.remove();
     let status = run.child.wait()?;
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0)) as u8;
-    let cleaned = cleanup(&run.session);
+    // A normal leader exit does not imply its descendants have exited. The
+    // cgroup must be empty before removing the endpoint that provides access.
+    let cleaned = match contained {
+        Ok(()) => cleanup(&run.session),
+        Err(error) => {
+            eprintln!(
+                "vnet-helper: workload cgroup for invocation {} did not empty: {error}",
+                run.session.invocation_id
+            );
+            Err(WorkloadError::CleanupFailed)
+        }
+    };
     if let Err(error) = cleaned {
         eprintln!(
             "vnet-helper: cleanup of invocation {} failed: {error}",
@@ -633,6 +649,7 @@ mod tests {
                     streams,
                     child,
                     session,
+                    cgroup: crate::cgroup::RunCgroup::empty_for_test(),
                 },
                 |_| Ok(()),
             )

@@ -6,6 +6,20 @@ if [[ "$(id -u)" != 0 ]]; then
   exit 2
 fi
 
+# The helper uses a delegated cgroup-v2 child for each local workload. Put the
+# complete acceptance process tree in a transient delegated systemd scope so
+# the directly launched helper has the same cgroup ownership it gets from its
+# packaged Delegate=yes service.
+if [[ "${VNET_HELPER_ACCEPTANCE_DELEGATED:-}" != 1 ]]; then
+  command -v systemd-run >/dev/null || {
+    echo "privileged helper acceptance requires systemd-run and cgroup-v2 delegation" >&2
+    exit 2
+  }
+  exec systemd-run --scope --quiet --wait --pipe --collect \
+    --property=Delegate=yes --setenv=VNET_HELPER_ACCEPTANCE_DELEGATED=1 \
+    -- "$0" "$@"
+fi
+
 cli_bin="${1:-target/debug/vnet}"
 helper_bin="${2:-target/debug/vnet-helper}"
 if [[ "$cli_bin" != /* ]]; then

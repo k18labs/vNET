@@ -24,6 +24,10 @@ Restart=on-failure
 RestartSec=2s
 NoNewPrivileges=yes
 KillMode=control-group
+# vnet-helper creates one cgroup v2 child per local workload so that normal
+# exit and client disconnect also clean descendants that escaped the process
+# group. The service manager must leave this subtree to the helper.
+Delegate=yes
 # ProtectControlGroups creates a mount namespace and prevents new /run/netns
 # bind mounts from propagating to the host. Keep the unit cgroup root-owned.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK AF_INET AF_INET6

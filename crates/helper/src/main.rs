@@ -1,4 +1,6 @@
 #[cfg(target_os = "linux")]
+mod cgroup;
+#[cfg(target_os = "linux")]
 mod deadline;
 #[cfg(target_os = "linux")]
 mod peer;
@@ -1213,14 +1215,23 @@ mod linux {
                     .attach_run_process(&session, &process)
                     .map_err(|_| Internal)?;
                 session.process = Some(process);
+                // The trampoline is still blocked on its private ACK pipe.
+                // Contain it before Prepared::start() permits user code to exec.
+                let cgroup =
+                    crate::cgroup::RunCgroup::attach(prepared.id(), &session.invocation_id)
+                        .map_err(|error| {
+                            eprintln!("vnet-helper: cannot contain local workload: {error}");
+                            LaunchFailed
+                        })?;
                 let child = prepared.start().map_err(|_| ExecFailed)?;
-                Ok((child, streams))
+                Ok((child, streams, cgroup))
             })();
             match launch {
-                Ok((child, streams)) => Ok(crate::run::StartedWorkload {
+                Ok((child, streams, cgroup)) => Ok(crate::run::StartedWorkload {
                     child,
                     streams,
                     session,
+                    cgroup,
                 }),
                 Err(err) => {
                     self.finish_locked(&session, &writer)?;

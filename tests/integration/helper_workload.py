@@ -85,6 +85,18 @@ def wait_until(predicate):
         time.sleep(0.05)
 
 
+def assert_process_stopped(pid):
+    for _ in range(150):
+        try:
+            state = open(f"/proc/{pid}/stat", "rb").read().rsplit(b")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return
+        if state in (b"Z", b"X"):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"process {pid} remained live")
+
+
 def run_cli(*args):
     return subprocess.check_output([cli, "--db", db, *args], timeout=20)
 
@@ -157,6 +169,61 @@ sys.exit(37)
     conn = started(["/bin/sleep", "60"])
     send(conn, 5, bytes([signal.SIGTERM]))
     assert finish(conn) == (b"", b"", [], 143)
+
+    # Ordinary leader exit must still remove a child that escaped the
+    # supervised process group with setsid(). The helper's invocation cgroup
+    # remains the containment boundary and must be empty before endpoint cleanup.
+    with tempfile.TemporaryDirectory() as directory:
+        pid_file = os.path.join(directory, "escaped-pid")
+        conn = started(["/usr/bin/python3", "-c", """
+import os, sys, time
+from pathlib import Path
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    Path(sys.argv[1]).write_text(str(os.getpid()))
+    time.sleep(120)
+else:
+    deadline = time.monotonic() + 5
+    while not Path(sys.argv[1]).exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert Path(sys.argv[1]).exists()
+    print('leader exits while detached child remains', flush=True)
+""", pid_file])
+        out, err, failures, status = finish(conn)
+        assert (out, err, failures, status) == (
+            b"leader exits while detached child remains\n", b"", [], 0)
+        escaped_pid = int(open(pid_file).read())
+        assert_process_stopped(escaped_pid)
+        assert not rows("select 1 from run_sessions")
+        assert not rows("select 1 from endpoints where name='supervised-worker'")
+
+    # Client loss follows the same cgroup cleanup path after process-group
+    # signaling, including a descendant that escaped with setsid().
+    with tempfile.TemporaryDirectory() as directory:
+        pid_file = os.path.join(directory, "disconnected-pid")
+        conn = started(["/usr/bin/python3", "-c", """
+import os, sys, time
+from pathlib import Path
+pid = os.fork()
+if pid == 0:
+    os.setsid()
+    Path(sys.argv[1]).write_text(str(os.getpid()))
+    time.sleep(120)
+else:
+    deadline = time.monotonic() + 5
+    while not Path(sys.argv[1]).exists() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert Path(sys.argv[1]).exists()
+    print('leader waits for disconnect', flush=True)
+    time.sleep(120)
+""", pid_file])
+        assert receive(conn) == (7, b"leader waits for disconnect\n")
+        escaped_pid = int(open(pid_file).read())
+        conn.close()
+        wait_until(lambda: not rows("select 1 from run_sessions"))
+        assert_process_stopped(escaped_pid)
+        assert not rows("select 1 from endpoints where name='supervised-worker'")
 
     conn = started(["/usr/bin/python3", "-c",
                     "import os; print(input(), *os.get_terminal_size(), flush=True)"], True)

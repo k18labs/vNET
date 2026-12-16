@@ -1,0 +1,147 @@
+//! Per-invocation cgroup-v2 containment for helper-launched workloads.
+//!
+//! A process group is insufficient here: a workload can call `setsid()` and
+//! escape it. The helper is run in a delegated systemd cgroup subtree and
+//! moves the blocked trampoline into a private child cgroup before permitting
+//! exec. The cgroup is emptied before the endpoint namespace is removed.
+
+use std::{
+    fs,
+    io::{self, Write},
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
+
+const CGROUP_ROOT: &str = "/sys/fs/cgroup";
+const EMPTY_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) struct RunCgroup {
+    path: PathBuf,
+}
+
+impl RunCgroup {
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "vnet-helper-cgroup-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).expect("create test cgroup directory");
+        fs::write(path.join("cgroup.kill"), b"").expect("create fake cgroup.kill");
+        fs::write(path.join("cgroup.events"), b"populated 0\n").expect("create fake cgroup.events");
+        Self { path }
+    }
+
+    /// Create a private workload cgroup below this helper's delegated cgroup
+    /// and move the still-blocked trampoline into it.
+    pub(crate) fn attach(pid: u32, invocation_id: &str) -> io::Result<Self> {
+        let root = Path::new(CGROUP_ROOT);
+        if !root.join("cgroup.controllers").is_file()
+            || !root.join("cgroup.procs").is_file()
+            || !root.join("cgroup.events").is_file()
+        {
+            return Err(io::Error::other(
+                "local vnet run requires a delegated cgroup v2 hierarchy",
+            ));
+        }
+
+        let membership = fs::read_to_string("/proc/self/cgroup")?;
+        let relative = membership
+            .lines()
+            .find_map(|line| line.strip_prefix("0::"))
+            .ok_or_else(|| io::Error::other("helper is not in a unified cgroup v2 hierarchy"))?;
+        let relative = relative.trim_start_matches('/');
+        if relative
+            .split('/')
+            .any(|part| part == ".." || part.is_empty())
+        {
+            return Err(io::Error::other("invalid helper cgroup path"));
+        }
+        let parent = root.join(relative);
+        let parent = fs::canonicalize(parent)?;
+        let canonical_root = fs::canonicalize(root)?;
+        if !parent.starts_with(&canonical_root) || fs::metadata(&parent)?.uid() != 0 {
+            return Err(io::Error::other("helper cgroup escaped cgroup v2 mount"));
+        }
+
+        if invocation_id.len() != 36
+            || !invocation_id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+        {
+            return Err(io::Error::other("invalid workload invocation identifier"));
+        }
+        let path = parent.join(format!("vnet-run-{invocation_id}"));
+        fs::create_dir(&path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot create delegated workload cgroup: {error}"),
+            )
+        })?;
+        let result = (|| {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+            if !path.join("cgroup.kill").is_file() {
+                return Err(io::Error::other(
+                    "local vnet run requires kernel cgroup.kill support (Linux 5.14 or newer)",
+                ));
+            }
+            let mut membership = fs::OpenOptions::new()
+                .write(true)
+                .open(path.join("cgroup.procs"))?;
+            writeln!(membership, "{pid}")?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_dir(&path);
+            return Err(error);
+        }
+        Ok(Self { path })
+    }
+
+    /// Kill every process in the invocation, including descendants that have
+    /// created new sessions, then wait until the kernel reports the cgroup is
+    /// empty. Call this before cleaning the vNET endpoint.
+    pub(crate) fn terminate_and_wait(&self) -> io::Result<()> {
+        fs::write(self.path.join("cgroup.kill"), b"1")?;
+        let deadline = Instant::now() + EMPTY_TIMEOUT;
+        loop {
+            let events = fs::read_to_string(self.path.join("cgroup.events"))?;
+            if events.lines().any(|line| line == "populated 0") {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "workload cgroup remained populated after cgroup.kill",
+                ));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    pub(crate) fn remove(self) -> io::Result<()> {
+        self.terminate_and_wait()?;
+        #[cfg(test)]
+        for entry in fs::read_dir(&self.path)? {
+            fs::remove_file(entry?.path())?;
+        }
+        fs::remove_dir(&self.path)
+    }
+}
+
+impl Drop for RunCgroup {
+    fn drop(&mut self) {
+        // Best effort for pre-exec failures. Once a workload has started,
+        // supervise() explicitly checks this operation before endpoint cleanup.
+        let _ = fs::write(self.path.join("cgroup.kill"), b"1");
+        if fs::read_to_string(self.path.join("cgroup.events"))
+            .is_ok_and(|events| events.lines().any(|line| line == "populated 0"))
+        {
+            let _ = fs::remove_dir(&self.path);
+        }
+    }
+}

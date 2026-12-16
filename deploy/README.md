@@ -42,14 +42,18 @@ doctor` before enabling the helper; without it, non-root helper operations are
 unsupported and fail closed.
 
 The helper also serves local `vnet run` for the allowlisted operator. Enable it
-before starting non-root workloads. The CLI streams stdin/stdout/stderr, or uses
-a PTY when stdin and stdout are terminals; it forwards signals, returns the
-workload status, and restores terminal settings. Active workload sessions do
-not have an absolute timeout. On helper restart, saved launch intents are
-reconciled before the socket begins accepting requests. If a matching process
-thread group is still alive, startup fails closed; otherwise the saved endpoint
-incarnation is cleaned before normal operation. A missing helper permits direct
-run fallback only for root.
+before starting non-root workloads. Its systemd unit uses `Delegate=yes` so the
+helper can create one cgroup-v2 child per workload. Local helper runs require a
+writable delegated cgroup v2 subtree and Linux 5.14 or newer for `cgroup.kill`;
+they fail before user code executes if those prerequisites are unavailable. The
+trampoline enters its cgroup before exec, and the helper kills and waits for all
+descendants before removing the endpoint, including children that call
+`setsid()`. The CLI streams stdin/stdout/stderr, or uses a PTY when stdin and
+stdout are terminals; it forwards signals, returns the workload status, and
+restores terminal settings. Active workload sessions do not have an absolute
+timeout. On helper restart, systemd kills the helper's complete cgroup tree
+before saved launch intents are reconciled. A missing helper permits direct run
+fallback only for root.
 
 The helper systemd unit also exposes the Docker Engine remote network and IPAM
 drivers at the root-only `/run/docker/plugins/vnet.sock`. Keep Docker Engine

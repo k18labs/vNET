@@ -10,7 +10,7 @@ if grep -Eq '^ProtectControlGroups=' "$unit"; then
     echo "helper must publish namespace mounts to the host" >&2
     exit 1
 fi
-for property in "CapabilityBoundingSet=$caps" "AmbientCapabilities=$caps" 'KillMode=control-group' 'NoNewPrivileges=yes'; do
+for property in "CapabilityBoundingSet=$caps" "AmbientCapabilities=$caps" 'KillMode=control-group' 'Delegate=yes' 'NoNewPrivileges=yes'; do
     [[ $(grep "^${property%%=*}=" "$unit") == "$property" ]] || { echo "wrong unit property: $property" >&2; exit 1; }
     properties+=(-p "$property")
 done
