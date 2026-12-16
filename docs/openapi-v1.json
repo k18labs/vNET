@@ -3923,6 +3923,36 @@
           },
           "domain": {
             "type": "string"
+          },
+          "forwarding": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DnsForwardingRuleSpec"
+            },
+            "default": []
+          }
+        },
+        "additionalProperties": false
+      },
+      "DnsForwardingRuleSpec": {
+        "type": "object",
+        "required": [
+          "zone",
+          "upstreams"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "upstreams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "validate_dnssec": {
+            "type": "boolean",
+            "default": false
           }
         },
         "additionalProperties": false

@@ -53,6 +53,8 @@ pub struct RegistrySnapshot {
 pub struct DnsForwardingSnapshot {
     pub zone: String,
     pub upstreams: Vec<SocketAddr>,
+    #[serde(default)]
+    pub validate_dnssec: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +202,7 @@ impl Registry {
                                 rule.zone.strip_suffix('.').unwrap_or(&rule.zone)
                             ))?,
                             upstreams: rule.upstreams.clone(),
+                            validate_dnssec: rule.validate_dnssec,
                         })
                     })
                     .collect::<Result<Vec<_>, DnsError>>()?,
@@ -234,6 +237,7 @@ impl Registry {
                 .map(|rule| DnsForwardingSnapshot {
                     zone: rule.zone.as_str().into(),
                     upstreams: rule.upstreams.clone(),
+                    validate_dnssec: rule.validate_dnssec,
                 })
                 .collect(),
             ForwardingPolicy::AllowZones(_) => return Err(DnsControlError::ForwardingEnabled),

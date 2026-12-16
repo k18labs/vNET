@@ -930,6 +930,7 @@ mod linux {
                 .map(|rule| DnsForwardingSnapshot {
                     zone: rule.zone.clone(),
                     upstreams: rule.upstreams.clone(),
+                    validate_dnssec: rule.validate_dnssec,
                 })
                 .collect(),
             endpoints: endpoints

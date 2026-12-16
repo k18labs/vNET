@@ -83,6 +83,14 @@ fn valid_fqdn(value: &str) -> bool {
 pub struct ForwardingRule {
     pub zone: Fqdn,
     pub upstreams: Vec<SocketAddr>,
+    pub validate_dnssec: bool,
+}
+
+/// Selected upstreams and validation policy for a forwarded query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardingSettings {
+    pub upstreams: Vec<SocketAddr>,
+    pub validate_dnssec: bool,
 }
 
 pub const MAX_FORWARDING_RULES: usize = 32;
@@ -335,6 +343,29 @@ impl Registry {
             .filter(|rule| name.is_within(&rule.zone))
             .max_by_key(|rule| rule.zone.as_str().len())
             .map(|rule| rule.upstreams.clone()))
+    }
+
+    /// Return forwarding settings for the most-specific matching out-of-zone suffix.
+    pub fn forwarding_settings(
+        &self,
+        network: &str,
+        name: &Fqdn,
+    ) -> Result<Option<ForwardingSettings>, DnsError> {
+        let state = self.network(network)?;
+        if name.is_within(&state.zone) {
+            return Ok(None);
+        }
+        let ForwardingPolicy::Rules(rules) = &state.forwarding else {
+            return Ok(None);
+        };
+        Ok(rules
+            .iter()
+            .filter(|rule| name.is_within(&rule.zone))
+            .max_by_key(|rule| rule.zone.as_str().len())
+            .map(|rule| ForwardingSettings {
+                upstreams: rule.upstreams.clone(),
+                validate_dnssec: rule.validate_dnssec,
+            }))
     }
 
     /// Reports whether this registry is authoritative for the name in the selected network.
@@ -731,10 +762,12 @@ mod tests {
             ForwardingRule {
                 zone: n("example.net."),
                 upstreams: vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()],
+                validate_dnssec: false,
             },
             ForwardingRule {
                 zone: n("internal.example.net."),
                 upstreams: vec!["[2001:db8::53]:5353".parse::<SocketAddr>().unwrap()],
+                validate_dnssec: true,
             },
         ];
         registry
@@ -749,9 +782,12 @@ mod tests {
         );
         assert_eq!(
             registry
-                .forwarding_upstreams("prod", &n("db.internal.example.net."))
+                .forwarding_settings("prod", &n("db.internal.example.net."))
                 .unwrap(),
-            Some(vec!["[2001:db8::53]:5353".parse().unwrap()])
+            Some(ForwardingSettings {
+                upstreams: vec!["[2001:db8::53]:5353".parse().unwrap()],
+                validate_dnssec: true,
+            })
         );
         assert_eq!(
             registry
@@ -779,6 +815,7 @@ mod tests {
                 ForwardingPolicy::Rules(vec![ForwardingRule {
                     zone: n("example.net."),
                     upstreams: vec!["192.0.2.53:53".parse::<SocketAddr>().unwrap()],
+                    validate_dnssec: true,
                 }]),
             )
             .unwrap();
@@ -787,9 +824,12 @@ mod tests {
         let rebuilt = Registry::from_snapshot(&snapshot).unwrap();
         assert_eq!(
             rebuilt
-                .forwarding_upstreams("prod", &n("www.example.net."))
+                .forwarding_settings("prod", &n("www.example.net."))
                 .unwrap(),
-            Some(vec!["192.0.2.53:53".parse().unwrap()])
+            Some(ForwardingSettings {
+                upstreams: vec!["192.0.2.53:53".parse().unwrap()],
+                validate_dnssec: true,
+            })
         );
 
         let legacy: RegistrySnapshot = serde_json::from_str(
@@ -811,6 +851,7 @@ mod tests {
         snapshot.forwarding.push(DnsForwardingSnapshot {
             zone: "example.net".into(),
             upstreams: vec!["[::ffff:192.0.2.53]:53".parse().unwrap()],
+            validate_dnssec: false,
         });
         assert!(matches!(
             Registry::from_snapshot(&snapshot),
