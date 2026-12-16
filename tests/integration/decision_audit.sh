@@ -19,8 +19,18 @@ server_pid=""
 server6_pid=""
 reply_server_pid=""
 reply_client_pid=""
+reply6_server_pid=""
+reply6_client_pid=""
 
 cleanup() {
+  if [[ -n "$reply6_client_pid" ]]; then
+    kill "$reply6_client_pid" 2>/dev/null || true
+    wait "$reply6_client_pid" 2>/dev/null || true
+  fi
+  if [[ -n "$reply6_server_pid" ]]; then
+    kill "$reply6_server_pid" 2>/dev/null || true
+    wait "$reply6_server_pid" 2>/dev/null || true
+  fi
   if [[ -n "$reply_client_pid" ]]; then
     kill "$reply_client_pid" 2>/dev/null || true
     wait "$reply_client_pid" 2>/dev/null || true
@@ -353,6 +363,12 @@ EOF
 "$vnet_bin" --db "$db" apply "$tmp/network6.toml" >/dev/null
 "$vnet_bin" --db "$db" endpoint create "$network6" client client6 >/dev/null
 "$vnet_bin" --db "$db" endpoint create "$network6" server server6 >/dev/null
+network6_initial_generation="$(python3 - "$db" "$network6" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print(db.execute("SELECT revision FROM networks WHERE name=?", (sys.argv[2],)).fetchone()[0])
+PY
+)"
 client6_ns="$("$vnet_bin" --db "$db" endpoint namespace "$network6" client6)"
 server6_ns="$("$vnet_bin" --db "$db" endpoint namespace "$network6" server6)"
 router6_ns="$(comm -13 <(printf '%s\n' "$routers_before6") \
@@ -404,6 +420,107 @@ if [[ "$allowed6_flow" != true ]]; then
   exit 1
 fi
 
+# Keep an allowed IPv6 TCP flow open while an explicit deny is applied. The
+# established reply must be blocked and sampled at the newly installed revision.
+kill "$server6_pid" 2>/dev/null || true
+wait "$server6_pid" 2>/dev/null || true
+server6_pid=""
+reply6_ready="$tmp/reply6-ready"
+reply6_listening="$tmp/reply6-listening"
+reply6_send="$tmp/reply6-send"
+reply6_attempted="$tmp/reply6-attempted"
+ip netns exec "$server6_ns" python3 -u - "$reply6_listening" "$reply6_ready" "$reply6_send" "$reply6_attempted" <<'PY' >/dev/null 2>&1 &
+import pathlib, socket, sys, time
+listening, ready, send, attempted = map(pathlib.Path, sys.argv[1:])
+s=socket.socket(socket.AF_INET6); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.setsockopt(socket.IPPROTO_IPV6,socket.IPV6_V6ONLY,1); s.bind(("::",18083)); s.listen(1)
+listening.write_text("ready")
+c,_=s.accept(); c.sendall(b"open"); ready.write_text("ready")
+deadline=time.monotonic()+60
+while not send.exists() and time.monotonic()<deadline: time.sleep(.01)
+if not send.exists(): raise SystemExit("timed out waiting for IPv6 policy revocation")
+c.sendall(b"revoked")
+attempted.write_text("sent")
+c.close(); s.close()
+PY
+reply6_server_pid=$!
+for _ in $(seq 1 100); do
+  [[ -f "$reply6_listening" ]] && break
+  sleep 0.05
+done
+[[ -f "$reply6_listening" ]] || { echo "IPv6 reply-deny server did not start listening" >&2; exit 1; }
+ip netns exec "$client6_ns" python3 -u - "$server6_ip" "$tmp/reply6-client-ready" "$reply6_send" "$reply6_attempted" <<'PY' >/dev/null 2>&1 &
+import pathlib, socket, sys, time
+server, ready, send, attempted = sys.argv[1], pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
+s=socket.socket(socket.AF_INET6); s.settimeout(2); s.connect((server,18083))
+received=bytearray()
+while len(received)<4:
+    chunk=s.recv(4-len(received))
+    if not chunk: raise SystemExit("IPv6 reply-deny server closed before opening the flow")
+    received.extend(chunk)
+assert received==b"open", received
+ready.write_text("ready")
+deadline=time.monotonic()+60
+while not send.exists() and time.monotonic()<deadline: time.sleep(.01)
+if not send.exists(): raise SystemExit("timed out waiting for IPv6 policy revocation")
+deadline=time.monotonic()+30
+while not attempted.exists() and time.monotonic()<deadline: time.sleep(.01)
+if not attempted.exists(): raise SystemExit("IPv6 reply-deny server did not submit the response")
+try:
+    s.settimeout(2); s.recv(7)
+except (TimeoutError, OSError):
+    pass
+else:
+    raise SystemExit("IPv6 established response passed after explicit deny")
+s.close()
+PY
+reply6_client_pid=$!
+for _ in $(seq 1 100); do
+  [[ -f "$reply6_ready" && -f "$tmp/reply6-client-ready" ]] && break
+  sleep 0.05
+done
+if [[ ! -f "$reply6_ready" || ! -f "$tmp/reply6-client-ready" ]]; then
+  echo "could not establish the flow used for IPv6 reply-deny acceptance" >&2
+  cat "$tmp/agent.log" >&2
+  exit 1
+fi
+cp "$tmp/network6.toml" "$tmp/network6-revoked.toml"
+cat >>"$tmp/network6-revoked.toml" <<EOF
+
+[[policies]]
+name = "deny-established-audit-probe"
+source = "client"
+destination = "server"
+protocol = "tcp"
+ports = [18083]
+action = "deny"
+EOF
+"$vnet_bin" --db "$db" apply "$tmp/network6-revoked.toml" >/dev/null
+reply6_generation="$(python3 - "$db" "$network6" <<'PY'
+import sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    print(db.execute("SELECT revision FROM networks WHERE name=?", (sys.argv[2],)).fetchone()[0])
+PY
+)"
+(( reply6_generation > network6_initial_generation )) || { echo "IPv6 deny policy did not advance the applied revision" >&2; exit 1; }
+for _ in $(seq 1 200); do
+  if ip netns exec "$router6_ns" nft list chain inet vnet forward 2>/dev/null | grep 'reply_denied' | grep -F '18083' >/dev/null; then
+    break
+  fi
+  sleep 0.05
+done
+if ! ip netns exec "$router6_ns" nft list chain inet vnet forward 2>/dev/null | grep 'reply_denied' | grep -F '18083' >/dev/null; then
+  echo "agent did not install the IPv6 rate-limited reply-deny observer" >&2
+  ip netns exec "$router6_ns" nft list chain inet vnet forward >&2 || true
+  cat "$tmp/agent.log" >&2
+  exit 1
+fi
+touch "$reply6_send"
+wait "$reply6_client_pid"
+reply6_client_pid=""
+wait "$reply6_server_pid"
+reply6_server_pid=""
+[[ -f "$reply6_attempted" ]] || { echo "IPv6 reply-deny server did not send its post-revocation response" >&2; exit 1; }
+
 ip -6 -n "$client6_ns" address add fd10:247:1::99/64 dev eth0
 for _ in $(seq 1 100); do
   spoof_address6="$(ip -6 -n "$client6_ns" -o address show dev eth0 | grep -F 'fd10:247:1::99/64' || true)"
@@ -450,11 +567,14 @@ PY
   done
 done
 
-python3 - "$vnet_bin" "$db" "$audit_db" "$network6" <<'PY'
+python3 - "$vnet_bin" "$db" "$audit_db" "$network6" "$network6_initial_generation" "$reply6_generation" <<'PY'
 import json, sqlite3, subprocess, sys, time
-vnet, db, audit, network = sys.argv[1:]
+vnet, db, audit, network = sys.argv[1:5]
+initial_generation, reply_generation = map(int, sys.argv[5:7])
 with sqlite3.connect(db) as conn:
     generation = conn.execute("SELECT revision FROM networks WHERE name=?", (network,)).fetchone()[0]
+assert generation == reply_generation, f"unexpected final IPv6 policy revision: {generation} != {reply_generation}"
+assert reply_generation > initial_generation, "IPv6 reply-deny revision did not advance"
 deadline=time.monotonic()+10
 events=[]
 while time.monotonic()<deadline:
@@ -463,17 +583,19 @@ while time.monotonic()<deadline:
     if any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events) \
-       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" for e in events):
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="replydenied" and e["applied_revision"]==reply_generation for e in events):
         break
     time.sleep(.1)
 assert events, "kernel NFLOG produced no IPv6 SQLite decision events"
 for event in events:
-    assert event["applied_revision"] == generation
+    assert event["applied_revision"] in (initial_generation, reply_generation)
     assert len(event["enforcement_fingerprint"]) == 64
-assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events), "missing IPv6 allowed-flow event"
+assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" and e["applied_revision"]==initial_generation for e in events), "missing IPv6 allowed-flow event at the initial generation"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing IPv6 explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing IPv6 terminal default-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" and e["direction"].lower()=="ingress" for e in events), "missing IPv6 ingress anti-spoof event"
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="replydenied" and e["applied_revision"]==reply_generation for e in events), "missing IPv6 established-flow reply-deny event at the new generation"
 assert all("fd10:247:1::99" not in str(event) for event in events), "IPv6 event stored the spoofed source address"
 PY
 
@@ -488,4 +610,4 @@ if ip netns exec "$router6_ns" nft list chain inet vnet forward | grep -Eq 'log 
   echo "orderly agent shutdown left IPv6 decision capture rules installed" >&2
   exit 1
 fi
-echo "privileged decision-audit integration passed (kernel NFLOG, IPv4/IPv6 allow/deny/anti-spoof, IPv4 reply-deny, privacy, applied generation, orderly cleanup)"
+echo "privileged decision-audit integration passed (kernel NFLOG, IPv4/IPv6 allow/deny/anti-spoof/reply-deny, privacy, applied generation, orderly cleanup)"
