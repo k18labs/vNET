@@ -784,34 +784,18 @@ async fn validate_forwarded(
     let response = validator.send(DnsRequest::new(query, options));
     futures_util::pin_mut!(response);
     let mut message = response.next().await?.ok()?.into_message();
-    let relevant = message
-        .answers
-        .iter()
-        .chain(message.authorities.iter())
-        .filter(|record| {
-            !matches!(
-                record.record_type(),
-                RecordType::OPT | RecordType::RRSIG | RecordType::DNSKEY | RecordType::DS
-            )
-        })
-        .collect::<Vec<_>>();
-    let secure =
-        !relevant.is_empty() && relevant.iter().all(|record| record.proof == Proof::Secure);
-    let insecure = !relevant.is_empty()
-        && relevant
-            .iter()
-            .any(|record| record.proof == Proof::Insecure)
-        && relevant
-            .iter()
-            .all(|record| matches!(record.proof, Proof::Secure | Proof::Insecure));
-    if secure {
-        message.metadata.authentic_data = true;
-    } else if insecure {
-        message.metadata.authentic_data = false;
-    } else {
-        message = response_shell(request);
-        message.metadata.authoritative = false;
-        message.metadata.response_code = ResponseCode::ServFail;
+    match validation_proof_status(&message) {
+        ValidationProofStatus::Secure => {
+            message.metadata.authentic_data = true;
+        }
+        ValidationProofStatus::Insecure => {
+            message.metadata.authentic_data = false;
+        }
+        ValidationProofStatus::BogusOrIndeterminate => {
+            message = response_shell(request);
+            message.metadata.authoritative = false;
+            message.metadata.response_code = ResponseCode::ServFail;
+        }
     }
     message.metadata.checking_disabled = false;
     if request
@@ -851,6 +835,68 @@ async fn validate_forwarded(
         });
     }
     Some(message)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ValidationProofStatus {
+    Secure,
+    Insecure,
+    BogusOrIndeterminate,
+}
+
+fn validation_proof_status(message: &Message) -> ValidationProofStatus {
+    let answers = message
+        .answers
+        .iter()
+        .filter(|record| {
+            !matches!(
+                record.record_type(),
+                RecordType::OPT | RecordType::RRSIG | RecordType::DNSKEY | RecordType::DS
+            )
+        })
+        .collect::<Vec<_>>();
+    let denial = message
+        .authorities
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.record_type(),
+                RecordType::SOA | RecordType::NSEC | RecordType::NSEC3
+            )
+        })
+        .collect::<Vec<_>>();
+    let has_denial = message.metadata.response_code == ResponseCode::NXDomain
+        || (message.metadata.response_code == ResponseCode::NoError && answers.is_empty());
+    let relevant: Vec<_> = if has_denial {
+        answers
+            .iter()
+            .copied()
+            .chain(denial.iter().copied())
+            .collect()
+    } else {
+        answers.clone()
+    };
+    let secure = if has_denial {
+        !denial.is_empty()
+            && denial.iter().all(|record| record.proof == Proof::Secure)
+            && answers.iter().all(|record| record.proof == Proof::Secure)
+    } else {
+        !answers.is_empty() && answers.iter().all(|record| record.proof == Proof::Secure)
+    };
+    if secure {
+        return ValidationProofStatus::Secure;
+    }
+    if !relevant.is_empty()
+        && relevant
+            .iter()
+            .any(|record| record.proof == Proof::Insecure)
+        && relevant
+            .iter()
+            .all(|record| matches!(record.proof, Proof::Secure | Proof::Insecure))
+    {
+        return ValidationProofStatus::Insecure;
+    }
+    ValidationProofStatus::BogusOrIndeterminate
 }
 
 async fn forward_udp(request: &[u8], upstream: SocketAddr) -> io::Result<Message> {
@@ -907,6 +953,7 @@ fn response_matches(request: &Message, response: &Message) -> bool {
 mod tests {
     use super::*;
     use crate::{EndpointRecord, ForwardingPolicy};
+    use hickory_proto::dnssec::rdata::{DNSSECRData, NSEC};
     use hickory_proto::op::Query;
     use hickory_proto::rr::{
         Name,
@@ -1464,6 +1511,67 @@ mod tests {
                 .unwrap()
                 .metadata
                 .authentic_data
+        );
+    }
+
+    #[test]
+    fn secure_negative_proofs_and_insecure_delegations_map_correctly() {
+        let absent = Name::from_ascii("absent.example.net.").unwrap();
+        let mut nx = Message::response(1, OpCode::Query);
+        nx.metadata.response_code = ResponseCode::NXDomain;
+        nx.add_query(Query::query(absent.clone(), RecordType::A));
+        let mut soa = Record::from_rdata(
+            Name::from_ascii("example.net.").unwrap(),
+            60,
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns.example.net.").unwrap(),
+                Name::from_ascii("hostmaster.example.net.").unwrap(),
+                1,
+                60,
+                60,
+                600,
+                30,
+            )),
+        );
+        soa.proof = Proof::Secure;
+        nx.add_authority(soa);
+        let mut nsec = Record::from_rdata(
+            Name::from_ascii("example.net.").unwrap(),
+            60,
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(
+                Name::from_ascii("z.example.net.").unwrap(),
+                [RecordType::SOA, RecordType::NS],
+            ))),
+        );
+        nsec.proof = Proof::Secure;
+        nx.add_authority(nsec);
+        assert_eq!(validation_proof_status(&nx), ValidationProofStatus::Secure);
+
+        let mut nodata = Message::response(2, OpCode::Query);
+        nodata.add_query(Query::query(absent, RecordType::AAAA));
+        let mut nodata_soa = nx.authorities[0].clone();
+        nodata_soa.proof = Proof::Secure;
+        nodata.add_authority(nodata_soa);
+        let mut nodata_nsec = nx.authorities[1].clone();
+        nodata_nsec.proof = Proof::Secure;
+        nodata.add_authority(nodata_nsec);
+        assert_eq!(
+            validation_proof_status(&nodata),
+            ValidationProofStatus::Secure
+        );
+
+        let mut insecure = Message::response(3, OpCode::Query);
+        insecure.metadata.response_code = ResponseCode::NXDomain;
+        insecure.add_query(Query::query(
+            Name::from_ascii("absent.unsigned.example.net.").unwrap(),
+            RecordType::A,
+        ));
+        let mut unsigned_soa = nx.authorities[0].clone();
+        unsigned_soa.proof = Proof::Insecure;
+        insecure.add_authority(unsigned_soa);
+        assert_eq!(
+            validation_proof_status(&insecure),
+            ValidationProofStatus::Insecure
         );
     }
 
