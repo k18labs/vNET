@@ -1,13 +1,22 @@
 //! UDP and TCP authoritative DNS adapter backed by a single network scope.
 
 use crate::{DnsError, Fqdn, Registry};
+use futures_util::{Stream, StreamExt, stream};
+use hickory_net::{
+    NetError, dnssec::DnssecDnsHandle, runtime::TokioRuntimeProvider, xfer::DnsHandle,
+};
 use hickory_proto::{
-    op::{Edns, Message, MessageType, OpCode, ResponseCode},
+    dnssec::Proof,
+    op::{
+        DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, MessageType, OpCode,
+        ResponseCode,
+    },
     rr::{
         RData, Record, RecordType,
         rdata::{A, AAAA},
     },
 };
+use std::pin::Pin;
 use std::{
     collections::HashMap,
     io,
@@ -35,6 +44,10 @@ const MAX_TCP_CONNECTIONS: usize = 64;
 const MAX_TCP_QUERIES_PER_CONNECTION: usize = 100;
 const TCP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(1);
+const VALIDATION_TIMEOUT: Duration = Duration::from_secs(5);
+const VALIDATION_CACHE_SIZE: usize = 256;
+const VALIDATION_NSEC3_SOFT_LIMIT: u16 = 50;
+const VALIDATION_NSEC3_HARD_LIMIT: u16 = 100;
 const DEFAULT_TTL: u32 = 30;
 const MAX_CACHE_ENTRIES: usize = 1_024;
 const MAX_CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -49,6 +62,7 @@ struct CacheKey {
     query_type: String,
     query_class: String,
     recursion_desired: bool,
+    validate_dnssec: bool,
 }
 
 #[derive(Debug)]
@@ -82,7 +96,7 @@ impl ResponseCache {
         age_records(&mut response, elapsed);
         response.metadata.id = request.metadata.id;
         response.metadata.recursion_desired = request.metadata.recursion_desired;
-        response.metadata.authentic_data = false;
+        response.metadata.authentic_data = entry.response.metadata.authentic_data;
         response.metadata.checking_disabled = false;
         response.queries.clone_from(&request.queries);
         response.edns = request.edns.as_ref().map(|_| {
@@ -106,7 +120,8 @@ impl ResponseCache {
                 }
             }
         }
-        response.metadata.authentic_data = false;
+        // AD is retained only for entries that entered through successful local validation.
+        response.metadata.authentic_data = key.validate_dnssec && response.metadata.authentic_data;
         response.metadata.checking_disabled = false;
         response.edns = None;
         let Ok(bytes) = response.to_vec() else {
@@ -177,6 +192,14 @@ fn age_records(message: &mut Message, elapsed: u32) {
 }
 
 fn cache_key(request: &Message, generation: u64) -> Option<CacheKey> {
+    cache_key_for_mode(request, generation, false)
+}
+
+fn cache_key_for_mode(
+    request: &Message,
+    generation: u64,
+    validate_dnssec: bool,
+) -> Option<CacheKey> {
     let query = request.queries.first()?;
     Some(CacheKey {
         generation,
@@ -184,6 +207,7 @@ fn cache_key(request: &Message, generation: u64) -> Option<CacheKey> {
         query_type: format!("{:?}", query.query_type()),
         query_class: format!("{:?}", query.query_class()),
         recursion_desired: request.metadata.recursion_desired,
+        validate_dnssec,
     })
 }
 
@@ -558,7 +582,7 @@ async fn build_response(
         response.metadata.response_code = ResponseCode::FormErr;
         return response;
     };
-    let (authoritative, answers, upstreams, generation) = {
+    let (authoritative, answers, forwarding, generation) = {
         let Ok(guard) = registry.read() else {
             response.metadata.response_code = ResponseCode::ServFail;
             return response;
@@ -579,8 +603,8 @@ async fn build_response(
                 cache_generation.load(Ordering::Acquire),
             )
         } else {
-            let upstreams = match guard.forwarding_upstreams(network, &name) {
-                Ok(upstreams) => upstreams,
+            let forwarding = match guard.forwarding_settings(network, &name) {
+                Ok(settings) => settings,
                 Err(_) => {
                     response.metadata.response_code = ResponseCode::ServFail;
                     return response;
@@ -589,35 +613,51 @@ async fn build_response(
             (
                 false,
                 None,
-                upstreams,
+                forwarding,
                 cache_generation.load(Ordering::Acquire),
             )
         }
     };
     if !authoritative {
-        if let Some(upstreams) = upstreams {
-            let key = cache_key(request, generation);
+        if let Some(settings) = forwarding {
+            let validate = settings.validate_dnssec && !request.metadata.checking_disabled;
+            let key = cache_key_for_mode(request, generation, settings.validate_dnssec);
+            let bypass_cache = settings.validate_dnssec
+                || request.metadata.checking_disabled
+                || request.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
             if let Some(hit) = key
                 .as_ref()
+                .filter(|_| !bypass_cache)
                 .and_then(|key| cache.lock().ok()?.get(key, request, Instant::now()))
             {
                 return hit;
             }
-            let mut forwarded = forward_to_upstreams(request, &upstreams, transport)
+            let mut forwarded = if validate {
+                timeout(
+                    VALIDATION_TIMEOUT,
+                    validate_forwarded(request, &settings.upstreams, transport),
+                )
                 .await
-                .unwrap_or_else(|| {
-                    let mut failed = response_shell(request);
-                    if let Some(query) = request.queries.first() {
-                        failed.add_query(query.clone());
-                    }
-                    failed.metadata.authoritative = false;
-                    failed.metadata.response_code = ResponseCode::ServFail;
-                    failed
-                });
+                .ok()
+                .flatten()
+            } else {
+                forward_to_upstreams(request, &settings.upstreams, transport).await
+            }
+            .unwrap_or_else(|| {
+                let mut failed = response_shell(request);
+                if let Some(query) = request.queries.first() {
+                    failed.add_query(query.clone());
+                }
+                failed.metadata.authoritative = false;
+                failed.metadata.response_code = ResponseCode::ServFail;
+                failed
+            });
             // Upstream data is not DNSSEC validated here; never relay an AD claim.
-            forwarded.metadata.authentic_data = false;
+            if !validate {
+                forwarded.metadata.authentic_data = false;
+            }
             forwarded.metadata.checking_disabled = false;
-            if let (Some(key), Ok(mut cache)) = (key, cache.lock())
+            if let (Some(key), Ok(mut cache)) = (key.filter(|_| !bypass_cache), cache.lock())
                 && key.generation == cache_generation.load(Ordering::Acquire)
             {
                 cache.insert(key, request, &forwarded, Instant::now());
@@ -681,10 +721,136 @@ async fn forward_to_upstreams(
             continue;
         };
         if response_matches(request, &response) {
+            if matches!(transport, UpstreamTransport::Udp) && response.metadata.truncation {
+                let tcp = timeout(UPSTREAM_TIMEOUT, forward_tcp(&request_bytes, *upstream)).await;
+                if let Ok(Ok(response)) = tcp
+                    && response_matches(request, &response)
+                {
+                    return Some(response);
+                }
+                continue;
+            }
             return Some(response);
         }
     }
     None
+}
+
+#[derive(Clone)]
+struct ForwardingHandle {
+    upstreams: Arc<Vec<SocketAddr>>,
+    transport: UpstreamTransport,
+}
+
+impl DnsHandle for ForwardingHandle {
+    type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+    type Runtime = TokioRuntimeProvider;
+
+    fn send(&self, request: DnsRequest) -> Self::Response {
+        let message = (*request).clone();
+        let upstreams = Arc::clone(&self.upstreams);
+        let transport = self.transport;
+        Box::pin(stream::once(async move {
+            forward_to_upstreams(&message, &upstreams, transport)
+                .await
+                .ok_or_else(|| NetError::from("all configured DNS upstreams failed"))
+                .and_then(|message| DnsResponse::from_message(message).map_err(NetError::from))
+        }))
+    }
+}
+
+async fn validate_forwarded(
+    request: &Message,
+    upstreams: &[SocketAddr],
+    transport: UpstreamTransport,
+) -> Option<Message> {
+    let mut query = request.clone();
+    query.metadata.authentic_data = false;
+    query.metadata.checking_disabled = false;
+    // Hickory sets DO and fetches chain records through this same upstream adapter.
+    let validator = DnssecDnsHandle::new(ForwardingHandle {
+        upstreams: Arc::new(upstreams.to_vec()),
+        transport,
+    })
+    .nsec3_iteration_limits(
+        Some(VALIDATION_NSEC3_SOFT_LIMIT),
+        Some(VALIDATION_NSEC3_HARD_LIMIT),
+    )
+    .validation_cache_size(VALIDATION_CACHE_SIZE);
+    let mut options = DnsRequestOptions::default();
+    options.max_request_depth = 8;
+    options.edns_set_dnssec_ok = true;
+    options.edns_payload_len = MAX_UDP_RESPONSE as u16;
+    let response = validator.send(DnsRequest::new(query, options));
+    futures_util::pin_mut!(response);
+    let mut message = response.next().await?.ok()?.into_message();
+    let relevant = message
+        .answers
+        .iter()
+        .chain(message.authorities.iter())
+        .filter(|record| {
+            !matches!(
+                record.record_type(),
+                RecordType::OPT | RecordType::RRSIG | RecordType::DNSKEY | RecordType::DS
+            )
+        })
+        .collect::<Vec<_>>();
+    let secure =
+        !relevant.is_empty() && relevant.iter().all(|record| record.proof == Proof::Secure);
+    let insecure = !relevant.is_empty()
+        && relevant
+            .iter()
+            .any(|record| record.proof == Proof::Insecure)
+        && relevant
+            .iter()
+            .all(|record| matches!(record.proof, Proof::Secure | Proof::Insecure));
+    if secure {
+        message.metadata.authentic_data = true;
+    } else if insecure {
+        message.metadata.authentic_data = false;
+    } else {
+        message = response_shell(request);
+        message.metadata.authoritative = false;
+        message.metadata.response_code = ResponseCode::ServFail;
+    }
+    message.metadata.checking_disabled = false;
+    if request
+        .edns
+        .as_ref()
+        .is_none_or(|edns| !edns.flags().dnssec_ok)
+    {
+        message.answers.retain(|record| {
+            !matches!(
+                record.record_type(),
+                RecordType::RRSIG
+                    | RecordType::NSEC
+                    | RecordType::NSEC3
+                    | RecordType::DNSKEY
+                    | RecordType::DS
+            )
+        });
+        message.authorities.retain(|record| {
+            !matches!(
+                record.record_type(),
+                RecordType::RRSIG
+                    | RecordType::NSEC
+                    | RecordType::NSEC3
+                    | RecordType::DNSKEY
+                    | RecordType::DS
+            )
+        });
+        message.additionals.retain(|record| {
+            !matches!(
+                record.record_type(),
+                RecordType::RRSIG
+                    | RecordType::NSEC
+                    | RecordType::NSEC3
+                    | RecordType::DNSKEY
+                    | RecordType::DS
+            )
+        });
+    }
+    Some(message)
 }
 
 async fn forward_udp(request: &[u8], upstream: SocketAddr) -> io::Result<Message> {
@@ -1219,6 +1385,86 @@ mod tests {
             .unwrap();
         assert_eq!(response.queries[0].query_type(), RecordType::TXT);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_truncated_upstream_response_retries_same_server_over_tcp() {
+        let upstream_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = upstream_udp.local_addr().unwrap();
+        let upstream_tcp = TcpListener::bind(address).await.unwrap();
+        let task = tokio::spawn(async move {
+            let mut packet = [0_u8; MAX_DATAGRAM];
+            let (length, peer) = upstream_udp.recv_from(&mut packet).await.unwrap();
+            let query = Message::from_vec(&packet[..length]).unwrap();
+            let mut truncated = Message::response(query.metadata.id, query.metadata.op_code);
+            truncated.metadata.truncation = true;
+            truncated.add_query(query.queries[0].clone());
+            upstream_udp
+                .send_to(&truncated.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+
+            let (mut stream, _) = upstream_tcp.accept().await.unwrap();
+            let mut frame = [0; 2];
+            stream.read_exact(&mut frame).await.unwrap();
+            let mut bytes = vec![0; usize::from(u16::from_be_bytes(frame))];
+            stream.read_exact(&mut bytes).await.unwrap();
+            let query = Message::from_vec(&bytes).unwrap();
+            let mut answer = Message::response(query.metadata.id, query.metadata.op_code);
+            answer.add_query(query.queries[0].clone());
+            answer.add_answer(Record::from_rdata(
+                query.queries[0].name().clone(),
+                30,
+                RData::A(A::new(192, 0, 2, 4)),
+            ));
+            let bytes = answer.to_vec().unwrap();
+            stream
+                .write_all(&(bytes.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&bytes).await.unwrap();
+        });
+        let request = Message::from_vec(&query("fallback.example.net.", RecordType::A)).unwrap();
+        let response = forward_to_upstreams(&request, &[address], UpstreamTransport::Udp)
+            .await
+            .unwrap();
+        assert_eq!(response.answers.len(), 1);
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn cache_keys_separate_validation_and_cd_bypasses_cache_ttl() {
+        let request = cache_request("secure.example.net.", RecordType::A, 2);
+        assert_ne!(
+            cache_key_for_mode(&request, 4, false),
+            cache_key_for_mode(&request, 4, true)
+        );
+        let mut cd = request.clone();
+        cd.metadata.checking_disabled = true;
+        assert_eq!(cache_ttl(&cd, &cache_positive(&request, 30)), None);
+        let mut do_request = request.clone();
+        let mut edns = Edns::new();
+        edns.set_dnssec_ok(true);
+        do_request.set_edns(edns);
+        assert_eq!(cache_ttl(&do_request, &cache_positive(&request, 30)), None);
+    }
+
+    #[test]
+    fn validated_cache_hit_preserves_ad() {
+        let now = Instant::now();
+        let request = cache_request("secure.example.net.", RecordType::A, 2);
+        let mut response = cache_positive(&request, 30);
+        response.metadata.authentic_data = true;
+        let key = cache_key_for_mode(&request, 0, true).unwrap();
+        let mut cache = ResponseCache::default();
+        cache.insert(key.clone(), &request, &response, now);
+        assert!(
+            cache
+                .get(&key, &request, now)
+                .unwrap()
+                .metadata
+                .authentic_data
+        );
     }
 
     #[tokio::test]
