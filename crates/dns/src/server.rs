@@ -590,6 +590,14 @@ async fn build_response(
             return response;
         };
         if authoritative {
+            if !matches!(
+                query.query_class(),
+                hickory_proto::rr::DNSClass::IN | hickory_proto::rr::DNSClass::ANY
+            ) {
+                response.metadata.authoritative = false;
+                response.metadata.response_code = ResponseCode::Refused;
+                return response;
+            }
             let Ok(answers) = guard.resolve(network, &name) else {
                 response.metadata.response_code = ResponseCode::ServFail;
                 return response;
@@ -1393,6 +1401,25 @@ mod tests {
         let outside = exchange_tcp(&server, &query("example.com.", RecordType::A)).await;
         assert_eq!(outside.metadata.response_code, ResponseCode::Refused);
         assert!(!outside.metadata.authoritative);
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn private_authority_refuses_non_internet_dns_classes() {
+        let server = AuthoritativeServer::bind("127.0.0.1:0".parse().unwrap(), registry(), "blue")
+            .await
+            .unwrap();
+        let mut query = Query::query(
+            Name::from_ascii("api.svc.internal.").unwrap(),
+            RecordType::A,
+        );
+        query.set_query_class(hickory_proto::rr::DNSClass::CH);
+        let mut request = Message::new(42, MessageType::Query, OpCode::Query);
+        request.add_query(query);
+
+        let response = exchange(&server, &request.to_vec().unwrap()).await;
+        assert_eq!(response.metadata.response_code, ResponseCode::Refused);
+        assert!(response.answers.is_empty());
         server.shutdown().await;
     }
 
