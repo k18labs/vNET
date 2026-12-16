@@ -8,6 +8,7 @@ rust-version.workspace = true
 
 [dependencies]
 ipnet.workspace = true
+libc = "0.2"
 rand = "0.8"
 rusqlite.workspace = true
 sha2 = "0.10"

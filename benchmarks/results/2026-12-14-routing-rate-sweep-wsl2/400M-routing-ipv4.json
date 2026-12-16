@@ -1,0 +1,146 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Ubuntu 24.04.5 LTS",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-14T07:29:31.337299+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-6.1.0, libbpf 1.3.0",
+      "iperf3": "iperf 3.16 (cJSON 1.7.15)",
+      "nft": "nftables v1.0.9 (Old Doc Yak #3)",
+      "python3": "Python 3.12.3"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "cpu_utilization_percent": {
+        "host_system": 3.411883331218103,
+        "host_total": 100.94735674477032,
+        "host_user": 97.5354734135522,
+        "remote_total": 39.364224719640276
+      },
+      "datapath": "linux_baseline",
+      "duration_seconds": 1.000298,
+      "iteration": 1,
+      "jitter_ms": 0.00849187619237402,
+      "loss_percent": 0.0,
+      "lost_packets": 0,
+      "offered_packets_per_second": 35687.43501559625,
+      "packets": 35696,
+      "packets_per_second": 35685.365761003224,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.019,
+        "mean": 0.016666666666666666,
+        "median": 0.018,
+        "min": 0.013,
+        "p95": 0.019
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 399.6760965232361
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 56.04059939868286,
+        "host_total": 101.2868666460832,
+        "host_user": 45.24626724740034,
+        "remote_total": 58.91904481538756
+      },
+      "datapath": "vnet",
+      "duration_seconds": 1.000306,
+      "iteration": 1,
+      "jitter_ms": 0.011248921448104153,
+      "loss_percent": 0.0,
+      "lost_packets": 0,
+      "offered_packets_per_second": 35681.15107453352,
+      "packets": 35690,
+      "packets_per_second": 35679.08220084655,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.03,
+        "mean": 0.026333333333333334,
+        "median": 0.027,
+        "min": 0.022,
+        "p95": 0.03
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 399.60572064948127
+    }
+  ],
+  "scenario": {
+    "family": "ipv4",
+    "iperf_bandwidth_mode": "bounded_offered_rate",
+    "iperf_protocol": "UDP",
+    "iterations_per_path": 1,
+    "measurement_seconds": 1,
+    "mtu_bytes": 1500,
+    "name": "native_routing_comparison",
+    "network": "vnetbench-vnb-149954-28171-22468-4",
+    "note": "Native baseline is a same-host Linux veth pair; virtualized hosts are labeled in host metadata.",
+    "offered_udp_rate": "400M",
+    "parallel_flows": 1,
+    "paths": [
+      "linux_baseline",
+      "vnet"
+    ],
+    "rtt_probes_per_path": 3,
+    "udp_payload_bytes": 1400,
+    "warmup_seconds": 1
+  },
+  "schema_version": 1,
+  "summary": {
+    "proposed_target_ratio": 0.95,
+    "target_met_on_this_host": true,
+    "throughput_mbps": {
+      "linux_baseline": {
+        "count": 1,
+        "max": 399.6760965232361,
+        "mean": 399.6760965232361,
+        "median": 399.6760965232361,
+        "min": 399.6760965232361,
+        "p95": 399.6760965232361
+      },
+      "vnet": {
+        "count": 1,
+        "max": 399.60572064948127,
+        "mean": 399.60572064948127,
+        "median": 399.60572064948127,
+        "min": 399.60572064948127,
+        "p95": 399.60572064948127
+      }
+    },
+    "vnet_to_linux_baseline_throughput_ratio": 0.9998239177314655
+  }
+}

@@ -1,0 +1,90 @@
+#!/bin/sh
+set -eu
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+fail() {
+    printf 'vnet-suspend-guard: %s\n' "$*" >&2
+    exit 1
+}
+
+[ "$#" -eq 1 ] || fail 'usage: vnet-suspend-guard prepare|resume'
+case "$1" in
+    prepare|resume) ;;
+    *) fail 'usage: vnet-suspend-guard prepare|resume' ;;
+esac
+[ "$(id -u)" = 0 ] || fail 'must run as root'
+
+state_dir=/run/vnet
+marker=$state_dir/suspend-agent-active
+start_block=$state_dir/suspend-agent-block-start
+failed=$state_dir/suspend-agent-close-failed
+agent=vnet-agent.service
+
+[ ! -L "$state_dir" ] || fail "unsafe state directory $state_dir"
+if [ ! -e "$state_dir" ]; then
+    mkdir -m 0700 "$state_dir"
+fi
+[ -d "$state_dir" ] && [ "$(stat -c %u:%g:%a "$state_dir")" = 0:0:700 ] ||
+    fail "unsafe state directory $state_dir"
+
+read_agent_state() {
+    agent_state=$(/usr/bin/systemctl show --property=ActiveState,Result,ExecMainCode,ExecMainStatus "$agent")
+}
+
+agent_has() {
+    printf '%s\n' "$agent_state" | grep -Fxq "$1"
+}
+
+if [ "$1" = prepare ]; then
+    # Any marker from an earlier invocation cannot authorize this resume.
+    rm -f "$marker"
+    prepared=no
+    trap '[ "$prepared" = yes ] || rm -f "$marker" "$start_block"' EXIT
+    trap 'exit 1' HUP INT TERM
+    previous_failure=no
+    if [ -e "$failed" ]; then
+        previous_failure=yes
+    fi
+    # A manager reset cannot erase an unconfirmed stop or gate verification.
+    : >"$failed"
+    # Stop a queued or concurrent agent start from passing its unit condition.
+    : >"$start_block"
+    read_agent_state || fail "cannot read $agent state"
+    if agent_has ActiveState=inactive && agent_has Result=success && agent_has ExecMainStatus=0 &&
+        { agent_has ExecMainCode=0 || agent_has ExecMainCode=1; }; then
+        [ "$previous_failure" = no ] || fail "$agent must complete a clean fenced stop after a previous failure"
+    else
+        agent_has ActiveState=active || fail "$agent is not active or cleanly stopped"
+        printf 'stopping\n' >"$marker"
+        # The stop job can succeed even when the process exited with an error
+        # or was killed. Require CLD_EXITED (1) and exit status zero.
+        if ! /usr/bin/systemctl stop "$agent" || ! read_agent_state ||
+            ! agent_has ActiveState=inactive || ! agent_has Result=success ||
+            ! agent_has ExecMainCode=1 || ! agent_has ExecMainStatus=0; then
+            fail "$agent did not confirm graceful shutdown"
+        fi
+    fi
+    # Check the kernel state directly, including when an older binary exited.
+    /usr/sbin/vnet-agent --verify-suspend-fence || fail 'cannot confirm all remote lease gates are closed'
+    if [ -e "$marker" ]; then
+        printf 'stopped\n' >"$marker"
+    fi
+    rm -f "$failed"
+    prepared=yes
+else
+    rm -f "$start_block"
+    # ExecStopPost receives the manager's result even after a killed prepare.
+    if [ "${SERVICE_RESULT:-success}" != success ]; then
+        exit 0
+    fi
+    if [ ! -e "$marker" ] && [ ! -L "$marker" ]; then
+        exit 0
+    fi
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ "$(stat -c %u:%g:%a "$marker")" = 0:0:600 ] &&
+        [ "$(cat "$marker")" = stopped ] || fail "invalid suspend marker $marker"
+    if ! /usr/bin/systemctl start "$agent" || ! read_agent_state || ! agent_has ActiveState=active; then
+        fail "cannot restart $agent"
+    fi
+    rm -f "$marker"
+fi

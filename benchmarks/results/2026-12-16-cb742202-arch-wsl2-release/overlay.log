@@ -1,0 +1,2 @@
+{"output": "/var/tmp/vnet-bench-cb742202-results/run-_h6u6_eb/overlay-ipv4.json", "throughput_mbps_median": 774.1270817491328, "rtt_ms_p95": 0.682, "rtt_packet_loss_percent": 0.0}
+{"output": "/var/tmp/vnet-bench-cb742202-results/run-_h6u6_eb/overlay-ipv6.json", "throughput_mbps_median": 682.2802793542, "rtt_ms_p95": 0.637, "rtt_packet_loss_percent": 0.0}

@@ -8,6 +8,8 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 pub enum ConfigError {
     #[error("WireGuard keys must be canonical base64 encodings of exactly 32 bytes")]
     InvalidKey,
+    #[error("WireGuard all-zero private key clears the interface identity")]
+    ZeroPrivateKey,
     #[error("invalid Linux interface name")]
     InvalidInterface,
     #[error("invalid Linux network namespace name")]
@@ -30,6 +32,8 @@ pub enum ConfigError {
     DuplicateNodeIdentity,
     #[error("listen port must be non-zero")]
     InvalidListenPort,
+    #[error("WireGuard MTU must be between 1280 and 65535 bytes")]
+    InvalidMtu,
     #[error("local overlay addresses must be scoped, non-multicast host prefixes")]
     InvalidLocalAddress,
 }
@@ -38,7 +42,11 @@ pub enum ConfigError {
 pub struct PrivateKey(String);
 impl PrivateKey {
     pub fn parse(value: impl Into<String>) -> Result<Self, ConfigError> {
-        validate_key(value.into()).map(Self)
+        let value = validate_key(value.into())?;
+        if value == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" {
+            return Err(ConfigError::ZeroPrivateKey);
+        }
+        Ok(Self(value))
     }
     pub fn expose_secret(&self) -> &str {
         &self.0
@@ -103,8 +111,17 @@ impl fmt::Display for NodeIdentity {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(try_from = "String")]
 pub struct InterfaceName(String);
+impl TryFrom<String> for InterfaceName {
+    type Error = ConfigError;
+    fn try_from(name: String) -> Result<Self, ConfigError> {
+        Self::new(name)
+    }
+}
 impl InterfaceName {
     pub fn new(value: impl Into<String>) -> Result<Self, ConfigError> {
         let value = value.into();
@@ -149,6 +166,7 @@ pub struct OverlayContext {
     namespace: Option<NamespaceName>,
     socket_namespace: SocketNamespace,
     route_table: u32,
+    owner: Option<NodeIdentity>,
 }
 
 /// Namespace that owns the WireGuard UDP socket used for underlay traffic.
@@ -175,11 +193,22 @@ impl OverlayContext {
             namespace,
             socket_namespace: SocketNamespace::Interface,
             route_table,
+            owner: None,
         }
     }
     pub fn with_socket_namespace(mut self, namespace: SocketNamespace) -> Self {
         self.socket_namespace = namespace;
         self
+    }
+    pub fn with_owner(mut self, owner: NodeIdentity) -> Self {
+        self.owner = Some(owner);
+        self
+    }
+    pub fn owner(&self) -> Option<&NodeIdentity> {
+        self.owner.as_ref()
+    }
+    pub(crate) fn set_interface(&mut self, interface: InterfaceName) {
+        self.interface = interface;
     }
     pub fn interface(&self) -> &InterfaceName {
         &self.interface
@@ -218,7 +247,7 @@ impl PeerConfig {
             identity,
             public_key,
             endpoint,
-            allowed_prefixes,
+            allowed_prefixes: allowed_prefixes.iter().map(IpNet::trunc).collect(),
             persistent_keepalive,
         })
     }
@@ -241,6 +270,7 @@ pub struct OverlayConfig {
     pub(crate) context: OverlayContext,
     pub(crate) private_key: PrivateKey,
     pub(crate) listen_port: Option<u16>,
+    pub(crate) mtu: u32,
     pub(crate) local_addresses: BTreeSet<IpNet>,
     pub(crate) peers: Vec<PeerConfig>,
 }
@@ -291,6 +321,7 @@ impl OverlayConfig {
             context,
             private_key,
             listen_port,
+            mtu: 1420,
             local_addresses: BTreeSet::new(),
             peers,
         })
@@ -300,6 +331,13 @@ impl OverlayConfig {
     }
     pub fn peers(&self) -> &[PeerConfig] {
         &self.peers
+    }
+    pub fn with_mtu(mut self, mtu: u32) -> Result<Self, ConfigError> {
+        if !(1280..=65535).contains(&mtu) {
+            return Err(ConfigError::InvalidMtu);
+        }
+        self.mtu = mtu;
+        Ok(self)
     }
     pub fn with_local_addresses(mut self, addresses: BTreeSet<IpNet>) -> Result<Self, ConfigError> {
         if addresses.iter().any(|net| {

@@ -7,7 +7,15 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-hickory-proto = { version = "=0.26.1", default-features = false }
+hickory-proto = { version = "=0.26.4", default-features = false, features = ["dnssec-ring"] }
+hickory-net = { version = "=0.26.4", default-features = false, features = ["dnssec-ring", "tokio"] }
+futures-util = "0.3"
 ipnet.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
+
+[dev-dependencies]
+rustls-pki-types = "=1.16.0"
+serde_json.workspace = true
+time = "=0.3.47"

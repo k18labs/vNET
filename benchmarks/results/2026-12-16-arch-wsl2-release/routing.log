@@ -1,0 +1,90 @@
+{
+  "output": "/root/vnet-performance/benchmarks/results/2026-12-16-arch-wsl2-full/run-d0_z6zb7/routing-ipv4.json",
+  "summary": {
+    "throughput_mbps": {
+      "linux_direct": {
+        "count": 3,
+        "min": 1756.2003912105488,
+        "median": 1810.2994566363718,
+        "p95": 1823.7139386026945,
+        "max": 1823.7139386026945,
+        "mean": 1796.7379288165384
+      },
+      "linux_routed": {
+        "count": 3,
+        "min": 1157.3440575187237,
+        "median": 1158.9158876261724,
+        "p95": 1180.787314764746,
+        "max": 1180.787314764746,
+        "mean": 1165.6824199698806
+      },
+      "linux_filtered": {
+        "count": 3,
+        "min": 720.9368690167366,
+        "median": 745.390368781697,
+        "p95": 762.865759920638,
+        "max": 762.865759920638,
+        "mean": 743.0643325730239
+      },
+      "vnet": {
+        "count": 3,
+        "min": 737.705848833998,
+        "median": 758.857127010194,
+        "p95": 772.289452678092,
+        "max": 772.289452678092,
+        "mean": 756.2841428407613
+      }
+    },
+    "vnet_to_linux_routed_baseline_throughput_ratio": 0.6487908969754408,
+    "vnet_to_linux_filtered_baseline_throughput_ratio": 1.0177909363809199,
+    "linux_routed_to_direct_throughput_ratio": 0.6487770983594048,
+    "linux_filtered_to_routed_throughput_ratio": 0.6374500634505782,
+    "proposed_target_ratio": 0.95,
+    "target_met_on_this_host": true
+  }
+}
+{
+  "output": "/root/vnet-performance/benchmarks/results/2026-12-16-arch-wsl2-full/run-d0_z6zb7/routing-ipv6.json",
+  "summary": {
+    "throughput_mbps": {
+      "linux_direct": {
+        "count": 3,
+        "min": 1610.3078746998128,
+        "median": 1671.2791100370819,
+        "p95": 1685.898234733125,
+        "max": 1685.898234733125,
+        "mean": 1655.8284064900065
+      },
+      "linux_routed": {
+        "count": 3,
+        "min": 981.7134600337153,
+        "median": 1007.10547009682,
+        "p95": 1037.9326951024464,
+        "max": 1037.9326951024464,
+        "mean": 1008.9172084109938
+      },
+      "linux_filtered": {
+        "count": 3,
+        "min": 631.2443931547707,
+        "median": 634.8002572427177,
+        "p95": 641.0365106495144,
+        "max": 641.0365106495144,
+        "mean": 635.693720349001
+      },
+      "vnet": {
+        "count": 3,
+        "min": 640.3376176399964,
+        "median": 656.6174421900249,
+        "p95": 662.8611784962283,
+        "max": 662.8611784962283,
+        "mean": 653.2720794420833
+      }
+    },
+    "vnet_to_linux_routed_baseline_throughput_ratio": 0.6474982030200099,
+    "vnet_to_linux_filtered_baseline_throughput_ratio": 1.0276522459328867,
+    "linux_routed_to_direct_throughput_ratio": 0.6093126585197782,
+    "linux_filtered_to_routed_throughput_ratio": 0.6300752084010881,
+    "proposed_target_ratio": 0.95,
+    "target_met_on_this_host": true
+  }
+}

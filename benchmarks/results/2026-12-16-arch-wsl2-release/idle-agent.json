@@ -1,0 +1,51 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Arch Linux",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T10:10:27.408790+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-7.3.0, libbpf 1.8.0",
+      "iperf3": "iperf 3.22.1 (cJSON 1.7.15)",
+      "nft": "nftables v1.1.7 (Commodore Bullmoose #8)",
+      "python3": "Python 3.14.10"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "cpu_percent_one_logical_core": 0.01666663662810765,
+      "cpu_seconds": 0.01,
+      "observation_seconds": 60.00010813900735,
+      "rss_bytes_after_warmup": 7704576
+    }
+  ],
+  "scenario": {
+    "agent_binary": "/root/vnet-target/release/vnet-agent",
+    "cpu_clock_ticks_per_second": 100,
+    "desired_state": "empty_local_database",
+    "name": "idle_agent",
+    "reconciliation_interval_ms": 1000,
+    "rss_page_size_bytes": 4096,
+    "sample_seconds": 60,
+    "warmup_seconds": 30
+  },
+  "schema_version": 1,
+  "summary": {
+    "cpu_percent_one_logical_core": 0.01666663662810765,
+    "cpu_seconds": 0.01,
+    "observation_seconds": 60.00010813900735,
+    "rss_bytes_after_warmup": 7704576
+  }
+}

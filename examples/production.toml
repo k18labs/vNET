@@ -1,3 +1,5 @@
+schema_version = 1
+
 [network]
 name = "production"
 cidr = "10.100.0.0/16"
@@ -37,5 +39,5 @@ enabled = true
 domain = "production.vnet.internal"
 
 [gateway]
-enabled = true
-nat = true
+enabled = false
+nat = false

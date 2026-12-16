@@ -1,0 +1,280 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Arch Linux",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T19:08:07.277689+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-7.3.0, libbpf 1.8.0",
+      "iperf3": "iperf 3.22.1 (cJSON 1.7.15)",
+      "nft": "nftables v1.1.7 (Commodore Bullmoose #8)",
+      "python3": "Python 3.14.10"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "cpu_utilization_percent": {
+        "host_system": 96.65254606057356,
+        "host_total": 99.89588787609233,
+        "host_user": 3.2433418155187828,
+        "remote_total": 32.74423062186358
+      },
+      "datapath": "gateway_default_deny_filtering",
+      "duration_seconds": 30.000909,
+      "iteration": 1,
+      "jitter_ms": 0.014146981766106419,
+      "loss_percent": 2.723209354028004,
+      "lost_packets": 63107,
+      "offered_packets_per_second": 77243.7398890284,
+      "packets": 2317376,
+      "packets_per_second": 75140.02325729531,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 841.5682604817074
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 96.5422829406119,
+        "host_total": 99.9054752744797,
+        "host_user": 3.36319233386777,
+        "remote_total": 32.64253248512913
+      },
+      "datapath": "gateway_default_deny_filtering",
+      "duration_seconds": 30.00123,
+      "iteration": 2,
+      "jitter_ms": 0.014167320255131914,
+      "loss_percent": 1.9998538895846185,
+      "lost_packets": 46263,
+      "offered_packets_per_second": 77107.66982855626,
+      "packets": 2313319,
+      "packets_per_second": 75565.43515049217,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 846.3328736855121
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 96.42411988338897,
+        "host_total": 99.87622002157816,
+        "host_user": 3.452103471342432,
+        "remote_total": 32.672637915440916
+      },
+      "datapath": "gateway_default_deny_filtering",
+      "duration_seconds": 30.00129,
+      "iteration": 3,
+      "jitter_ms": 0.015060123482055144,
+      "loss_percent": 2.032042585183329,
+      "lost_packets": 47030,
+      "offered_packets_per_second": 77144.23470657262,
+      "packets": 2314420,
+      "packets_per_second": 75576.4168807408,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 846.455869064297
+    }
+  ],
+  "scenario": {
+    "dataplane": "isolated_linux_kernel",
+    "denied_echo_probe": {
+      "destination": "198.18.0.3",
+      "dropped_requests": 1
+    },
+    "destination": "198.18.0.2",
+    "encryption": "none",
+    "family": "ipv4",
+    "filtering": "nftables_default_deny",
+    "iperf_bandwidth_mode": "bounded_offered_rate_per_flow",
+    "iperf_port": 5201,
+    "iperf_protocol": "UDP",
+    "iterations_per_path": 3,
+    "measurement_seconds": 30,
+    "mtu_bytes": 1500,
+    "name": "gateway_default_deny_filtering",
+    "nat": "disabled",
+    "nftables_rules": "table inet vnet_benchmark {\n  counter dropped_echo {}\n\n  chain forward {\n    type filter hook forward priority filter; policy drop;\n    iifname \"uplink0\" oifname \"lan0\" ip saddr 198.18.0.2 ip daddr 10.248.1.2 ct state established accept\n    iifname \"lan0\" oifname \"uplink0\" ip saddr 10.248.1.2 ip daddr 198.18.0.2 udp dport 5201 accept\n    iifname \"lan0\" oifname \"uplink0\" ip saddr 10.248.1.2 ip daddr 198.18.0.2 tcp dport 5201 accept\n    iifname \"lan0\" oifname \"uplink0\" ip saddr 10.248.1.2 ip daddr 198.18.0.2 icmp type echo-request accept\n    iifname \"lan0\" oifname \"uplink0\" ip saddr 10.248.1.2 icmp type echo-request counter name dropped_echo drop\n  }\n}\n",
+    "offered_udp_rate": "10G",
+    "parallel_flows": 1,
+    "ping_version": "ping from iputils 20250605",
+    "rtt_interval_seconds": 0.01,
+    "rtt_payload_bytes": 56,
+    "rtt_probes_per_path": 100,
+    "source": "10.248.1.2",
+    "udp_payload_bytes": 1400,
+    "warmup_seconds": 5
+  },
+  "schema_version": 1,
+  "summary": {
+    "offered_packets_per_second": {
+      "count": 3,
+      "max": 77243.7398890284,
+      "mean": 77165.21480805242,
+      "median": 77144.23470657262,
+      "min": 77107.66982855626,
+      "p95": 77243.7398890284
+    },
+    "packets_per_second": {
+      "count": 3,
+      "max": 75576.4168807408,
+      "mean": 75427.29176284275,
+      "median": 75565.43515049217,
+      "min": 75140.02325729531,
+      "p95": 75576.4168807408
+    },
+    "rtt": {
+      "loss_percent": 0.0,
+      "probe_count": 100,
+      "rtt_ms": {
+        "count": 100,
+        "max": 0.068,
+        "mean": 0.01967,
+        "median": 0.0175,
+        "min": 0.016,
+        "p95": 0.024
+      },
+      "rtt_observations_ms": [
+        0.068,
+        0.024,
+        0.02,
+        0.021,
+        0.024,
+        0.02,
+        0.017,
+        0.017,
+        0.018,
+        0.017,
+        0.02,
+        0.017,
+        0.017,
+        0.017,
+        0.017,
+        0.017,
+        0.019,
+        0.017,
+        0.017,
+        0.018,
+        0.016,
+        0.03,
+        0.017,
+        0.017,
+        0.017,
+        0.024,
+        0.02,
+        0.017,
+        0.017,
+        0.016,
+        0.017,
+        0.02,
+        0.017,
+        0.02,
+        0.024,
+        0.016,
+        0.017,
+        0.024,
+        0.021,
+        0.017,
+        0.017,
+        0.024,
+        0.017,
+        0.018,
+        0.016,
+        0.02,
+        0.016,
+        0.017,
+        0.017,
+        0.017,
+        0.024,
+        0.017,
+        0.02,
+        0.017,
+        0.023,
+        0.02,
+        0.017,
+        0.016,
+        0.024,
+        0.017,
+        0.017,
+        0.017,
+        0.017,
+        0.021,
+        0.018,
+        0.017,
+        0.024,
+        0.017,
+        0.018,
+        0.017,
+        0.018,
+        0.018,
+        0.019,
+        0.017,
+        0.023,
+        0.017,
+        0.016,
+        0.025,
+        0.017,
+        0.02,
+        0.017,
+        0.023,
+        0.024,
+        0.024,
+        0.02,
+        0.02,
+        0.024,
+        0.024,
+        0.024,
+        0.017,
+        0.023,
+        0.02,
+        0.017,
+        0.02,
+        0.023,
+        0.017,
+        0.02,
+        0.017,
+        0.016,
+        0.024
+      ],
+      "upper_bound_samples": 0
+    },
+    "throughput_mbps": {
+      "count": 3,
+      "max": 846.455869064297,
+      "mean": 844.7856677438389,
+      "median": 846.3328736855121,
+      "min": 841.5682604817074,
+      "p95": 846.455869064297
+    }
+  }
+}

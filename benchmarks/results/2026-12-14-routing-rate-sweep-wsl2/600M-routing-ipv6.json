@@ -1,0 +1,146 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Ubuntu 24.04.5 LTS",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-14T07:29:57.729455+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-6.1.0, libbpf 1.3.0",
+      "iperf3": "iperf 3.16 (cJSON 1.7.15)",
+      "nft": "nftables v1.0.9 (Old Doc Yak #3)",
+      "python3": "Python 3.12.3"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "cpu_utilization_percent": {
+        "host_system": 60.862908754404586,
+        "host_total": 101.31143183212714,
+        "host_user": 40.44852307772255,
+        "remote_total": 57.51004875181557
+      },
+      "datapath": "linux_baseline",
+      "duration_seconds": 1.000348,
+      "iteration": 1,
+      "jitter_ms": 0.0023743798011358775,
+      "loss_percent": 0.022414823670053794,
+      "lost_packets": 12,
+      "offered_packets_per_second": 53522.19127465114,
+      "packets": 53536,
+      "packets_per_second": 53505.38012771555,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.019,
+        "mean": 0.016999999999999998,
+        "median": 0.018,
+        "min": 0.014,
+        "p95": 0.019
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 599.2602574304142
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 49.93010333115833,
+        "host_total": 100.84335651897602,
+        "host_user": 50.9132531878177,
+        "remote_total": 104.81639733479358
+      },
+      "datapath": "vnet",
+      "duration_seconds": 1.000734,
+      "iteration": 1,
+      "jitter_ms": 0.004188104878098984,
+      "loss_percent": 33.58001502629602,
+      "lost_packets": 17878,
+      "offered_packets_per_second": 53500.79647591884,
+      "packets": 53240,
+      "packets_per_second": 35336.06332951613,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "rtt_ms": {
+        "count": 3,
+        "max": 0.057,
+        "mean": 0.046000000000000006,
+        "median": 0.049,
+        "min": 0.032,
+        "p95": 0.057
+      },
+      "rtt_packet_loss_percent": 0.0,
+      "rtt_probe_count": 3,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 395.76390929058067
+    }
+  ],
+  "scenario": {
+    "family": "ipv6",
+    "iperf_bandwidth_mode": "bounded_offered_rate",
+    "iperf_protocol": "UDP",
+    "iterations_per_path": 1,
+    "measurement_seconds": 1,
+    "mtu_bytes": 1500,
+    "name": "native_routing_comparison",
+    "network": "vnetbench-vnb-150374-12038-22045-6",
+    "note": "Native baseline is a same-host Linux veth pair; virtualized hosts are labeled in host metadata.",
+    "offered_udp_rate": "600M",
+    "parallel_flows": 1,
+    "paths": [
+      "linux_baseline",
+      "vnet"
+    ],
+    "rtt_probes_per_path": 3,
+    "udp_payload_bytes": 1400,
+    "warmup_seconds": 1
+  },
+  "schema_version": 1,
+  "summary": {
+    "proposed_target_ratio": 0.95,
+    "target_met_on_this_host": false,
+    "throughput_mbps": {
+      "linux_baseline": {
+        "count": 1,
+        "max": 599.2602574304142,
+        "mean": 599.2602574304142,
+        "median": 599.2602574304142,
+        "min": 599.2602574304142,
+        "p95": 599.2602574304142
+      },
+      "vnet": {
+        "count": 1,
+        "max": 395.76390929058067,
+        "mean": 395.76390929058067,
+        "median": 395.76390929058067,
+        "min": 395.76390929058067,
+        "p95": 395.76390929058067
+      }
+    },
+    "vnet_to_linux_baseline_throughput_ratio": 0.6604207510566251
+  }
+}

@@ -1,0 +1,158 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Debian GNU/Linux 12 (bookworm)",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T08:57:10.304368+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-6.1.0, libbpf 1.1.2",
+      "iperf3": "iperf 3.12 (cJSON 1.7.15)",
+      "nft": "nftables v1.0.6 (Lester Gooch #5)",
+      "python3": "Python 3.11.2"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl",
+        "container"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "accepted_to_reconciled_ms": 143.315513,
+      "cli_end_to_end_ms": 163.991868,
+      "iteration": 1
+    },
+    {
+      "accepted_to_reconciled_ms": 141.799148,
+      "cli_end_to_end_ms": 163.966309,
+      "iteration": 2
+    },
+    {
+      "accepted_to_reconciled_ms": 183.703573,
+      "cli_end_to_end_ms": 214.014901,
+      "iteration": 3
+    },
+    {
+      "accepted_to_reconciled_ms": 141.652617,
+      "cli_end_to_end_ms": 163.981007,
+      "iteration": 4
+    },
+    {
+      "accepted_to_reconciled_ms": 144.645244,
+      "cli_end_to_end_ms": 164.057165,
+      "iteration": 5
+    },
+    {
+      "accepted_to_reconciled_ms": 154.41494,
+      "cli_end_to_end_ms": 163.946412,
+      "iteration": 6
+    },
+    {
+      "accepted_to_reconciled_ms": 153.671717,
+      "cli_end_to_end_ms": 163.958545,
+      "iteration": 7
+    },
+    {
+      "accepted_to_reconciled_ms": 177.970793,
+      "cli_end_to_end_ms": 214.06247,
+      "iteration": 8
+    },
+    {
+      "accepted_to_reconciled_ms": 178.843425,
+      "cli_end_to_end_ms": 214.093124,
+      "iteration": 9
+    },
+    {
+      "accepted_to_reconciled_ms": 150.492306,
+      "cli_end_to_end_ms": 164.017772,
+      "iteration": 10
+    },
+    {
+      "accepted_to_reconciled_ms": 149.025641,
+      "cli_end_to_end_ms": 163.979826,
+      "iteration": 11
+    },
+    {
+      "accepted_to_reconciled_ms": 132.648296,
+      "cli_end_to_end_ms": 163.98998,
+      "iteration": 12
+    },
+    {
+      "accepted_to_reconciled_ms": 184.671488,
+      "cli_end_to_end_ms": 214.067895,
+      "iteration": 13
+    },
+    {
+      "accepted_to_reconciled_ms": 142.222888,
+      "cli_end_to_end_ms": 167.019084,
+      "iteration": 14
+    },
+    {
+      "accepted_to_reconciled_ms": 155.714352,
+      "cli_end_to_end_ms": 163.927737,
+      "iteration": 15
+    },
+    {
+      "accepted_to_reconciled_ms": 143.812442,
+      "cli_end_to_end_ms": 164.001165,
+      "iteration": 16
+    },
+    {
+      "accepted_to_reconciled_ms": 164.137207,
+      "cli_end_to_end_ms": 213.987972,
+      "iteration": 17
+    },
+    {
+      "accepted_to_reconciled_ms": 160.816852,
+      "cli_end_to_end_ms": 214.13176,
+      "iteration": 18
+    },
+    {
+      "accepted_to_reconciled_ms": 196.464924,
+      "cli_end_to_end_ms": 214.111983,
+      "iteration": 19
+    },
+    {
+      "accepted_to_reconciled_ms": 120.016196,
+      "cli_end_to_end_ms": 163.95843,
+      "iteration": 20
+    }
+  ],
+  "scenario": {
+    "accepted_to_reconciled_boundary": "endpoint write start through exact revision reconciliation",
+    "dataplane": "direct_local_reconciliation",
+    "family": "ipv4",
+    "iterations": 20,
+    "name": "local_endpoint_creation",
+    "setup": "freshly_applied_empty_network_per_sample",
+    "vnet_binary": "/tmp/vnet-target/release/vnet"
+  },
+  "schema_version": 1,
+  "summary": {
+    "accepted_to_reconciled_ms": {
+      "count": 20,
+      "max": 196.464924,
+      "mean": 156.0019781,
+      "median": 152.08201150000002,
+      "min": 120.016196,
+      "p95": 184.671488
+    },
+    "accepted_to_reconciled_status": "available",
+    "cli_end_to_end_ms": {
+      "count": 20,
+      "max": 214.13176,
+      "mean": 181.66327025,
+      "median": 164.0094685,
+      "min": 163.927737,
+      "p95": 214.111983
+    }
+  }
+}

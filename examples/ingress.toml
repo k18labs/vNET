@@ -1,0 +1,35 @@
+schema_version = 1
+
+[network]
+name = "production-ingress"
+cidr = "10.120.0.0/16"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "apps"
+cidr = "10.120.1.0/24"
+
+# Provision uplink0 in this network's router namespace before applying this
+# configuration. Its alias must be vnet-gateway:production-ingress, and the
+# external addresses below must be assigned to it.
+[gateway]
+enabled = true
+nat = false
+uplink_interface = "uplink0"
+node_identity = "gateway-a"
+
+# The endpoint must be assigned to gateway-a so that the gateway can route to it.
+[[gateway.ingress]]
+endpoint = "web"
+external_address = "198.51.100.10"
+protocol = "tcp"
+external_port = 8443
+target_port = 8080
+
+[[gateway.ingress]]
+endpoint = "web"
+external_address = "198.51.100.10"
+protocol = "udp"
+external_port = 8125
+target_port = 8125

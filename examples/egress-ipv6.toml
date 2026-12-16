@@ -1,0 +1,23 @@
+schema_version = 1
+
+[network]
+name = "production-v6-egress"
+cidr = "2001:db8:42::/48"
+default_policy = "deny"
+encryption = "wireguard"
+
+[[subnets]]
+name = "frontend"
+cidr = "2001:db8:42:1::/64"
+
+[gateway]
+enabled = true
+nat = false
+uplink_interface = "uplink0"
+
+[[gateway.egress]]
+name = "https-v6"
+source = "frontend"
+destination = "2001:db8:99::/64"
+protocol = "tcp"
+ports = [443]

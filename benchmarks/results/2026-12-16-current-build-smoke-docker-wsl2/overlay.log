@@ -1,0 +1,2 @@
+{"output": "/tmp/vnet-bench-d31bb1e8/run-mlqy4ow_/overlay-ipv4.json", "throughput_mbps_median": 627.409419619692, "rtt_ms_p95": 0.266, "rtt_packet_loss_percent": 0.0}
+{"output": "/tmp/vnet-bench-d31bb1e8/run-mlqy4ow_/overlay-ipv6.json", "throughput_mbps_median": 627.1771888230991, "rtt_ms_p95": 0.279, "rtt_packet_loss_percent": 0.0}

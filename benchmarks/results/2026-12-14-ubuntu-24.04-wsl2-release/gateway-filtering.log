@@ -1,0 +1,2 @@
+{"output": "$RUN_DIR/gateway-filtering-ipv4.json", "throughput_mbps_median": 618.0869673157993, "rtt_ms_p95": 0.033, "rtt_packet_loss_percent": 0.0}
+{"output": "$RUN_DIR/gateway-filtering-ipv6.json", "throughput_mbps_median": 433.96080190565544, "rtt_ms_p95": 0.039, "rtt_packet_loss_percent": 0.0}

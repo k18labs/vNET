@@ -1,0 +1,142 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Debian GNU/Linux 12 (bookworm)",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T08:53:48.573823+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-6.1.0, libbpf 1.1.2",
+      "iperf3": "iperf 3.12 (cJSON 1.7.15)",
+      "nft": "nftables v1.0.6 (Lester Gooch #5)",
+      "python3": "Python 3.11.2"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl",
+        "container"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "cpu_utilization_percent": {
+        "host_system": 77.00547046389055,
+        "host_total": 82.54126823654462,
+        "host_user": 5.535797772654074,
+        "remote_total": 26.153604739954183
+      },
+      "datapath": "wireguard_overlay",
+      "duration_seconds": 1.000492,
+      "iteration": 1,
+      "jitter_ms": 0.027595588134606188,
+      "loss_percent": 1.6729547259729944,
+      "lost_packets": 1011,
+      "offered_packets_per_second": 60433.2748007024,
+      "packets": 60432,
+      "packets_per_second": 59391.77924461166,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 627.1771888230991
+    }
+  ],
+  "scenario": {
+    "dataplane": "isolated_linux_kernel",
+    "destination": "fd42:248:2::2",
+    "encryption": "wireguard",
+    "family": "ipv6",
+    "filtering": "no_benchmark_rules",
+    "iperf_bandwidth_mode": "bounded_offered_rate_per_flow",
+    "iperf_port": 5201,
+    "iperf_protocol": "UDP",
+    "iterations_per_path": 1,
+    "measurement_seconds": 1,
+    "mtu_bytes": 1420,
+    "name": "wireguard_overlay",
+    "nat": "disabled",
+    "offered_udp_rate": "10G",
+    "parallel_flows": 1,
+    "ping_version": "ping from iputils 20221126",
+    "rtt_interval_seconds": 0.01,
+    "rtt_payload_bytes": 56,
+    "rtt_probes_per_path": 5,
+    "source": "fd42:248:1::2",
+    "udp_payload_bytes": 1320,
+    "warmup_seconds": 1,
+    "wireguard": {
+      "endpoint_transport": "UDP over IPv4 veth",
+      "listen_port": 51820,
+      "peer_allowed_ips": {
+        "client_router": "fd42:248:2::2/128",
+        "server_router": "fd42:248:1::2/128"
+      },
+      "persistent_keepalive_seconds": 0,
+      "underlay_endpoints": {
+        "client_router": "198.19.0.1",
+        "server_router": "198.19.0.2"
+      },
+      "underlay_mtu_bytes": 1500,
+      "wg_version": "wireguard-tools v1.0.20210914 - https://git.zx2c4.com/wireguard-tools/"
+    }
+  },
+  "schema_version": 1,
+  "summary": {
+    "offered_packets_per_second": {
+      "count": 1,
+      "max": 60433.2748007024,
+      "mean": 60433.2748007024,
+      "median": 60433.2748007024,
+      "min": 60433.2748007024,
+      "p95": 60433.2748007024
+    },
+    "packets_per_second": {
+      "count": 1,
+      "max": 59391.77924461166,
+      "mean": 59391.77924461166,
+      "median": 59391.77924461166,
+      "min": 59391.77924461166,
+      "p95": 59391.77924461166
+    },
+    "rtt": {
+      "loss_percent": 0.0,
+      "probe_count": 5,
+      "rtt_ms": {
+        "count": 5,
+        "max": 0.279,
+        "mean": 0.21260000000000004,
+        "median": 0.202,
+        "min": 0.18,
+        "p95": 0.279
+      },
+      "rtt_observations_ms": [
+        0.212,
+        0.19,
+        0.279,
+        0.202,
+        0.18
+      ],
+      "upper_bound_samples": 0
+    },
+    "throughput_mbps": {
+      "count": 1,
+      "max": 627.1771888230991,
+      "mean": 627.1771888230991,
+      "median": 627.1771888230991,
+      "min": 627.1771888230991,
+      "p95": 627.1771888230991
+    }
+  }
+}

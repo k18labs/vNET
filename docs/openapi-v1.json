@@ -1,0 +1,5106 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "vNET Management API",
+    "version": "1.0.0",
+    "description": "Stable HTTP contract for vNET's versioned management API. Adding optional response properties or operations is compatible. Removing or renaming operations, changing field types or meanings, authentication, or established status/header behavior requires a new major API path (for example /v2). Identity operations are registered only when identity storage is configured. Agent pull/status operations are registered on the separately configured mutual-TLS listener."
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8787",
+      "description": "Default loopback listener; non-loopback listeners require TLS."
+    }
+  ],
+  "tags": [
+    {
+      "name": "Health"
+    },
+    {
+      "name": "Observability"
+    },
+    {
+      "name": "Networks"
+    },
+    {
+      "name": "Identity"
+    },
+    {
+      "name": "Remote agent"
+    }
+  ],
+  "paths": {
+    "/healthz": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Liveness",
+        "description": "Unauthenticated process liveness. Does not assert dataplane readiness.",
+        "tags": [
+          "Health"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/metrics": {
+      "get": {
+        "operationId": "getMetrics",
+        "summary": "Prometheus metrics",
+        "description": "Desired-state and reconciliation metrics. Requires administrator read scope.",
+        "tags": [
+          "Observability"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/audit": {
+      "get": {
+        "operationId": "listAuditEvents",
+        "summary": "List audit events",
+        "description": "Newest-first durable management mutation audit events.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "before_id",
+            "in": "query",
+            "description": "Return events before this positive event identifier.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Number of events (1-200); defaults to 50.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks": {
+      "get": {
+        "operationId": "listNetworks",
+        "summary": "List desired networks",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "applyNetwork",
+        "summary": "Create or update a network",
+        "description": "Successful persistence returns 202; it does not imply reconciliation completed. Updates to existing networks require If-Match.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Desired network accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MutationResult"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Current network revision in quoted form.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[0-9]+\"$"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "network_write",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Optional when creating; required when updating an existing network.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:\"[0-9]+\"|[0-9]+)$"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NetworkConfig"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/networks/{name}": {
+      "get": {
+        "operationId": "getNetwork",
+        "summary": "Read desired network",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkResponse"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Current network revision in quoted form.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[0-9]+\"$"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "deleteNetwork",
+        "summary": "Delete a network",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Deletion accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedNetwork"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "network_write",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Required current revision.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:\"[0-9]+\"|[0-9]+)$"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks/{name}/status": {
+      "get": {
+        "operationId": "getNetworkStatus",
+        "summary": "Read reconciliation status",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkStatus"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks/{name}/policies": {
+      "get": {
+        "operationId": "listNetworkPolicies",
+        "summary": "List desired policies",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkPolicyList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks/{name}/routes": {
+      "get": {
+        "operationId": "listNetworkRoutes",
+        "summary": "List desired routes",
+        "description": "Reports desired routes and authorized overlay prefixes, not whether they are installed in the kernel.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkRouteList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks/{name}/peers": {
+      "get": {
+        "operationId": "listNetworkPeerings",
+        "summary": "List direct peerings",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkPeeringList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks/{name}/peers/{peer}": {
+      "post": {
+        "operationId": "approveNetworkPeering",
+        "summary": "Approve a direct peering",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Peering active immediately.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeeringResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              },
+              "ETag": {
+                "description": "Current revision of the network whose peering approval changed.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\\\"[0-9]+\\\"$"
+                }
+          },
+          "X-VNET-Peer-ETag": {
+            "description": "Current revision of the affected peer network.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\\"[0-9]+\\\"$"
+            }
+              }
+            }
+          },
+          "202": {
+            "description": "Approval stored; peer approval or authority publication remains pending.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeeringResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              },
+              "ETag": {
+                "description": "Current revision of the network whose peering approval changed.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\\\"[0-9]+\\\"$"
+                }
+          },
+          "X-VNET-Peer-ETag": {
+            "description": "Current revision of the affected peer network.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\\"[0-9]+\\\"$"
+            }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "network_write",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "peer",
+            "in": "path",
+            "description": "Path parameter peer.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      },
+      "delete": {
+        "operationId": "revokeNetworkPeering",
+        "summary": "Revoke a direct peering",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Peering revoked.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              },
+              "ETag": {
+                "description": "Current revision of the network whose peering was revoked.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\\\"[0-9]+\\\"$"
+                }
+          },
+          "X-VNET-Peer-ETag": {
+            "description": "Current revision of the affected peer network.",
+            "schema": {
+              "type": "string",
+              "pattern": "^\\\"[0-9]+\\\"$"
+            }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "network_write",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "peer",
+            "in": "path",
+            "description": "Path parameter peer.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks/{name}/endpoints": {
+      "get": {
+        "operationId": "listNetworkEndpoints",
+        "summary": "List network endpoints",
+        "description": "",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EndpointList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      },
+      "post": {
+        "operationId": "createNetworkEndpoint",
+        "summary": "Allocate a network endpoint",
+        "description": "Requires If-Match for the current network revision.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Endpoint allocated.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Endpoint"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Current network revision in quoted form.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[0-9]+\"$"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "network_write",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Required current network revision.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:\"[0-9]+\"|[0-9]+)$"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateEndpoint"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/networks/{name}/endpoints/{endpoint}": {
+      "delete": {
+        "operationId": "deleteNetworkEndpoint",
+        "summary": "Remove a network endpoint",
+        "description": "Requires If-Match for the current network revision.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "Endpoint removal accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedEndpoint"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Current network revision in quoted form.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[0-9]+\"$"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-VNET-Operation-ID": {
+                "description": "Opaque identifier for the durable accepted operation.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^op_[0-9a-f]{64}$"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "network_write",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "endpoint",
+            "in": "path",
+            "description": "Path parameter endpoint.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "If-Match",
+            "in": "header",
+            "description": "Required current network revision.",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^(?:\"[0-9]+\"|[0-9]+)$"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/identity/enrollments": {
+      "post": {
+        "operationId": "issueEnrollment",
+        "summary": "Issue an enrollment token",
+        "description": "Available only when the daemon has identity storage configured. The one-time token is returned only on creation.",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Enrollment token issued; response has Cache-Control: no-store.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrollmentToken"
+                }
+              }
+            },
+            "headers": {
+              "Cache-Control": {
+                "description": "Prevents caching the one-time enrollment secret.",
+                "schema": {
+                  "const": "no-store"
+                }
+              },
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueEnrollment"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/identity/enroll": {
+      "post": {
+        "operationId": "consumeEnrollment",
+        "summary": "Consume an enrollment token",
+        "description": "Available only when identity storage is configured. Tokens are one-time and network-scoped.",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Identity enrolled.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnrolledIdentity"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConsumeEnrollment"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/networks/{name}/nodes": {
+      "get": {
+        "operationId": "listNetworkNodes",
+        "summary": "List active network nodes",
+        "description": "Available only when identity storage is configured.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeerList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/identity/networks/{network}/peers": {
+      "get": {
+        "operationId": "listIdentityPeers",
+        "summary": "List authorized overlay peers",
+        "description": "Available only when identity storage is configured.",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PeerList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Path parameter network.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/identity/nodes/{identity}/key": {
+      "put": {
+        "operationId": "rotateIdentityKey",
+        "summary": "Rotate an identity key",
+        "description": "Requires network when the identity has multiple memberships.",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Key rotated.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "identity",
+            "in": "path",
+            "description": "Path parameter identity.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RotateIdentityKey"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/identity/nodes/{identity}/endpoint": {
+      "put": {
+        "operationId": "setIdentityEndpoint",
+        "summary": "Set an identity underlay endpoint",
+        "description": "Requires network when the identity has multiple memberships.",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Endpoint updated.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "identity",
+            "in": "path",
+            "description": "Path parameter identity.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetIdentityEndpoint"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/identity/nodes/{identity}": {
+      "delete": {
+        "operationId": "revokeIdentity",
+        "summary": "Revoke an identity",
+        "description": "",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Identity revoked from all memberships.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "identity",
+            "in": "path",
+            "description": "Path parameter identity.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/identity/agent-credentials": {
+      "post": {
+        "operationId": "provisionAgentCredential",
+        "summary": "Provision an agent certificate fingerprint",
+        "description": "",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "Agent credential provisioned.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCredential"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProvisionAgentCredential"
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "operationId": "replaceAgentCredential",
+        "summary": "Replace an agent certificate fingerprint",
+        "description": "",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Agent credential replaced.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentCredential"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReplaceAgentCredential"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/identity/networks/{network}/nodes/{identity}/agent-credential": {
+      "delete": {
+        "operationId": "revokeAgentCredential",
+        "summary": "Revoke an agent certificate",
+        "description": "",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Agent credential revoked.",
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Path parameter network.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "identity",
+            "in": "path",
+            "description": "Path parameter identity.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/identity/networks/{network}/nodes/{identity}/endpoints": {
+      "get": {
+        "operationId": "getNodeEndpoints",
+        "summary": "Read node endpoint assignments",
+        "description": "",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssignedEndpoints"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Path parameter network.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "identity",
+            "in": "path",
+            "description": "Path parameter identity.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      },
+      "put": {
+        "operationId": "setNodeEndpoints",
+        "summary": "Assign endpoints to a remote node",
+        "description": "",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Assignments updated and authority publication attempted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssignedEndpoints"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Path parameter network.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "identity",
+            "in": "path",
+            "description": "Path parameter identity.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional key for replay-safe authenticated mutations (1-128 safe ASCII characters).",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetAgentEndpoints"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/identity/networks/{network}/nodes/{identity}/status": {
+      "get": {
+        "operationId": "getNodeStatus",
+        "summary": "Read remote node report status",
+        "description": "",
+        "tags": [
+          "Identity"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NodeAuthorityStatus"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "identity_admin",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "path",
+            "description": "Path parameter network.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "identity",
+            "in": "path",
+            "description": "Path parameter identity.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/agent/pull": {
+      "post": {
+        "operationId": "pullAgentAuthority",
+        "summary": "Pull a bounded authority grant",
+        "description": "Available only on the separately configured mutual-TLS agent listener. The presented certificate fingerprint identifies and scopes the node.",
+        "tags": [
+          "Remote agent"
+        ],
+        "security": [
+          {
+            "agentMtls": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Challenge-bound authority grant issued.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentPullResponse"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AgentStorageExhausted"
+          },
+          "default": {
+            "description": "Certificate-scoped agent error; the response does not include the administrator request-ID header.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentPullRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/agent/status": {
+      "post": {
+        "operationId": "reportAgentStatus",
+        "summary": "Report agent reconciliation status",
+        "description": "Available only on the separately configured mutual-TLS agent listener. The report is scoped to the authenticated certificate and grant.",
+        "tags": [
+          "Remote agent"
+        ],
+        "security": [
+          {
+            "agentMtls": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Status accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentStatusResponse"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AgentStorageExhausted"
+          },
+          "default": {
+            "description": "Certificate-scoped agent error; the response does not include the administrator request-ID header.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AgentStatusRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/agent/decision-events": {
+      "post": {
+        "operationId": "exportAgentDecisionEvents",
+        "summary": "Export bounded privacy-limited policy decisions",
+        "description": "Available only on the mutual-TLS agent listener. The certificate scopes the node and network; retries with the same source store ID and source event ID are idempotent, and conflicting payloads for an existing event identity are rejected. Export is opt-in and disabled by default.",
+        "tags": [
+          "Remote agent"
+        ],
+        "security": [
+          {
+            "agentMtls": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Decision batch accepted.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentStatusResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A source store ID and event ID already exist with a different event payload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AgentStorageExhausted"
+          },
+          "default": {
+            "description": "Certificate-scoped agent error; the response does not include the administrator request-ID header.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {}
+          }
+        },
+        "parameters": [],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecisionEventExportRequest"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/networks/{name}/subnets": {
+      "get": {
+        "operationId": "listNetworkSubnets",
+        "summary": "List desired subnets",
+        "description": "Reports configured subnet inventory at the returned desired revision.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkSubnetList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/networks/{name}/gateway": {
+      "get": {
+        "operationId": "getNetworkGateway",
+        "summary": "Read desired gateway",
+        "description": "Reports desired gateway configuration only; it does not claim dataplane application. An unconfigured gateway is returned as state absent and gateway null.",
+        "tags": [
+          "Networks"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkGateway"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response. Admin errors include a stable code/message and X-Request-Id; agent errors are certificate-scoped.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Path parameter name.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ]
+      }
+    },
+    "/v1/operations": {
+      "get": {
+        "operationId": "listOperations",
+        "summary": "List reconciliation operations",
+        "description": "Newest-first durable operations and per-target deployment status.",
+        "tags": [
+          "Operations"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "network",
+            "in": "query",
+            "required": false,
+            "description": "Filter operations for one network.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before_id",
+            "in": "query",
+            "required": false,
+            "description": "Return operations before this positive page cursor.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "description": "Number of operations (1-200); defaults to 50.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationPage"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response with stable code/message and X-Request-Id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/operations/{operation_id}": {
+      "get": {
+        "operationId": "getOperation",
+        "summary": "Read reconciliation operation",
+        "description": "Read durable operation and its local and remote target states by opaque operation ID.",
+        "tags": [
+          "Operations"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "x-vnet-required-scope": "read",
+        "parameters": [
+          {
+            "name": "operation_id",
+            "in": "path",
+            "required": true,
+            "description": "Opaque public operation ID.",
+            "schema": {
+              "type": "string",
+              "pattern": "^op_[0-9a-f]{64}$"
+            }
+          },
+          {
+            "name": "X-Request-ID",
+            "in": "header",
+            "required": false,
+            "description": "Optional safe ASCII request correlation ID (1-128 characters).",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9._:-]{1,128}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OperationResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier, generated when the request does not provide one.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Operation is unknown or expired.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "507": {
+            "$ref": "#/components/responses/AdminStorageExhausted"
+          },
+          "default": {
+            "description": "Error response with stable code/message and X-Request-Id.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-ID": {
+                "description": "Request correlation identifier.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "bearerAuth": {
+        "type": "http",
+        "scheme": "bearer",
+        "bearerFormat": "opaque",
+        "description": "Administrator API token or scoped administrator credential."
+      },
+      "agentMtls": {
+        "type": "mutualTLS",
+        "description": "Agent certificate fingerprint must be active and provisioned for the requested network and node."
+      }
+    },
+    "schemas": {
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "api"
+        ],
+        "properties": {
+          "status": {
+            "const": "ok"
+          },
+          "api": {
+            "const": "v1"
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": true,
+                "properties": {
+                  "currentRevision": {
+                    "type": "integer"
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "code": {
+                    "type": "string"
+                  },
+                  "expectedRevision": {
+                    "type": "integer"
+                  }
+                },
+                "required": [
+                  "code",
+                  "message"
+                ]
+              },
+              {
+                "type": "string",
+                "description": "Authentication failure returned before the administrator error middleware."
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "NetworkList": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "items"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "revision",
+                "config"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "revision": {
+                  "type": "integer"
+                },
+                "config": {
+                  "$ref": "#/components/schemas/NetworkConfig"
+                }
+              }
+            }
+          }
+        }
+      },
+      "NetworkResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "revision",
+          "config"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "config": {
+            "$ref": "#/components/schemas/NetworkConfig"
+          }
+        }
+      },
+      "MutationResult": {
+        "type": "object",
+        "required": [
+          "network",
+          "revision",
+          "status"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "description": "Desired network mutation result; accepted persistence does not imply applied dataplane state."
+      },
+      "DeletionAccepted": {
+        "type": "object",
+        "additionalProperties": true
+      },
+      "NetworkStatus": {
+        "type": "object",
+        "required": [
+          "network",
+          "desiredRevision",
+          "observedRevision",
+          "appliedRevision",
+          "status",
+          "error"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "desiredRevision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "observedRevision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "appliedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEvent"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      },
+      "PeeringResponse": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "peering"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "peering": {
+            "$ref": "#/components/schemas/NetworkPeering"
+          }
+        }
+      },
+      "Endpoint": {
+        "type": "object",
+        "required": [
+          "id",
+          "network",
+          "subnet",
+          "name",
+          "address",
+          "attachment"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "subnet": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "address": {
+            "type": "string"
+          },
+          "attachment": {
+            "enum": [
+              "namespace",
+              "docker",
+              "vm_tap"
+            ]
+          },
+          "mac": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "domain_uuid": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "EnrollmentToken": {
+        "type": "object",
+        "required": [
+          "token",
+          "network",
+          "expiresAt"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "integer"
+          }
+        }
+      },
+      "EnrolledIdentity": {
+        "type": "object",
+        "required": [
+          "identity",
+          "network",
+          "tunnelPublicKey",
+          "authorizedPrefixes"
+        ],
+        "properties": {
+          "identity": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "tunnelPublicKey": {
+            "type": "string"
+          },
+          "authorizedPrefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AgentCredential": {
+        "type": "object",
+        "required": [
+          "network",
+          "identity",
+          "fingerprint"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      },
+      "NodeAuthorityStatus": {
+        "type": "object",
+        "required": [
+          "identity",
+          "network",
+          "publicationPending",
+          "freshness",
+          "lastReport"
+        ],
+        "properties": {
+          "identity": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "desiredRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "publicationPending": {
+            "type": "boolean"
+          },
+          "freshness": {
+            "enum": [
+              "neverReported",
+              "recent",
+              "stale"
+            ]
+          },
+          "lastReport": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/LastAgentReport"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "AgentPullResponse": {
+        "type": "object",
+        "required": [
+          "controller",
+          "node",
+          "network",
+          "challenge",
+          "grantId",
+          "revision",
+          "digest",
+          "durationSeconds",
+          "payload"
+        ],
+        "properties": {
+          "controller": {
+            "type": "string"
+          },
+          "node": {
+            "type": "string"
+          },
+          "network": {
+            "type": "string"
+          },
+          "challenge": {
+            "type": "string"
+          },
+          "grantId": {
+            "type": "integer"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "digest": {
+            "type": "string"
+          },
+          "durationSeconds": {
+            "type": "integer"
+          },
+          "payload": {
+            "type": "object",
+            "additionalProperties": true
+          }
+        }
+      },
+      "AgentStatusResponse": {
+        "type": "object",
+        "required": [
+          "accepted"
+        ],
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NetworkConfig": {
+        "type": "object",
+        "required": [
+          "network"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1,
+            "default": 1
+          },
+          "network": {
+            "$ref": "#/components/schemas/NetworkSpec"
+          },
+          "subnets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubnetSpec"
+            },
+            "default": []
+          },
+          "policies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicySpec"
+            },
+            "default": []
+          },
+          "peering_policies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PeeringPolicySpec"
+            },
+            "default": []
+          },
+          "dns": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DnsSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "gateway": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GatewaySpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "NetworkSpec": {
+        "type": "object",
+        "required": [
+          "name",
+          "cidr"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 63,
+            "minLength": 1,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+          },
+          "cidr": {
+            "type": "string"
+          },
+          "default_policy": {
+            "type": "string",
+            "enum": [
+              "deny"
+            ],
+            "default": "deny"
+          },
+          "encryption": {
+            "type": "string",
+            "enum": [
+              "wireguard"
+            ],
+            "default": "wireguard"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SubnetSpec": {
+        "type": "object",
+        "required": [
+          "name",
+          "cidr"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$"
+          },
+          "cidr": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PolicySpec": {
+        "type": "object",
+        "required": [
+          "name",
+          "source",
+          "destination",
+          "protocol",
+          "action"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "source_endpoint_id": {
+            "type": "string"
+          },
+          "destination_endpoint_id": {
+            "type": "string"
+          },
+          "protocol": {
+            "enum": [
+              "tcp",
+              "udp",
+              "icmp",
+              "any"
+            ]
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          },
+          "action": {
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "PeeringPolicySpec": {
+        "type": "object",
+        "required": [
+          "name",
+          "source_network",
+          "source_subnet",
+          "destination_network",
+          "destination_subnet",
+          "protocol",
+          "action"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "source_network": {
+            "type": "string"
+          },
+          "source_subnet": {
+            "type": "string"
+          },
+          "source_endpoint_id": {
+            "type": "string"
+          },
+          "destination_network": {
+            "type": "string"
+          },
+          "destination_subnet": {
+            "type": "string"
+          },
+          "destination_endpoint_id": {
+            "type": "string"
+          },
+          "protocol": {
+            "enum": [
+              "tcp",
+              "udp",
+              "icmp",
+              "any"
+            ]
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          },
+          "action": {
+            "enum": [
+              "allow",
+              "deny"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "DnsSpec": {
+        "type": "object",
+        "required": [
+          "enabled",
+          "domain"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "domain": {
+            "type": "string"
+          },
+          "forwarding": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DnsForwardingRuleSpec"
+            },
+            "default": []
+          }
+        },
+        "additionalProperties": false
+      },
+      "DnsForwardingRuleSpec": {
+        "type": "object",
+        "required": [
+          "zone",
+          "upstreams"
+        ],
+        "properties": {
+          "zone": {
+            "type": "string"
+          },
+          "upstreams": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "validate_dnssec": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "GatewaySpec": {
+        "type": "object",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          },
+          "node_identity": {
+            "type": "string"
+          },
+          "nat": {
+            "type": "boolean",
+            "default": false
+          },
+          "uplink_interface": {
+            "type": "string"
+          },
+          "egress": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EgressRuleSpec"
+            },
+            "default": []
+          },
+          "ingress": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/IngressRuleSpec"
+            },
+            "default": []
+          }
+        },
+        "additionalProperties": false
+      },
+      "EgressRuleSpec": {
+        "type": "object",
+        "required": [
+          "name",
+          "source",
+          "destination",
+          "protocol"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          },
+          "destination": {
+            "type": "string"
+          },
+          "protocol": {
+            "enum": [
+              "tcp",
+              "udp",
+              "icmp",
+              "any"
+            ]
+          },
+          "ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "IngressRuleSpec": {
+        "type": "object",
+        "required": [
+          "endpoint",
+          "external_address",
+          "protocol",
+          "external_port",
+          "target_port"
+        ],
+        "properties": {
+          "endpoint": {
+            "type": "string"
+          },
+          "external_address": {
+            "type": "string"
+          },
+          "protocol": {
+            "enum": [
+              "tcp",
+              "udp",
+              "icmp",
+              "any"
+            ]
+          },
+          "external_port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "target_port": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          }
+        },
+        "additionalProperties": false
+      },
+      "CreateEndpoint": {
+        "type": "object",
+        "required": [
+          "subnet",
+          "name"
+        ],
+        "properties": {
+          "subnet": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "IssueEnrollment": {
+        "type": "object",
+        "required": [
+          "network",
+          "identity",
+          "prefixes",
+          "expiresInSeconds"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "prefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1
+          },
+          "expiresInSeconds": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 86400
+          }
+        },
+        "additionalProperties": false
+      },
+      "ConsumeEnrollment": {
+        "type": "object",
+        "required": [
+          "token",
+          "tunnelPublicKey"
+        ],
+        "properties": {
+          "token": {
+            "type": "string"
+          },
+          "tunnelPublicKey": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "RotateIdentityKey": {
+        "type": "object",
+        "required": [
+          "expectedCurrentKey",
+          "newKey"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "expectedCurrentKey": {
+            "type": "string"
+          },
+          "newKey": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SetIdentityEndpoint": {
+        "type": "object",
+        "required": [
+          "endpoint"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ProvisionAgentCredential": {
+        "type": "object",
+        "required": [
+          "network",
+          "identity",
+          "fingerprint"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "fingerprint": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ReplaceAgentCredential": {
+        "type": "object",
+        "required": [
+          "network",
+          "identity",
+          "expectedFingerprint",
+          "newFingerprint"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "expectedFingerprint": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "newFingerprint": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "SetAgentEndpoints": {
+        "type": "object",
+        "required": [
+          "endpointIds"
+        ],
+        "properties": {
+          "endpointIds": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "AgentPullRequest": {
+        "type": "object",
+        "required": [
+          "network",
+          "challenge"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "challenge": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AgentStatusRequest": {
+        "type": "object",
+        "required": [
+          "network",
+          "grantId",
+          "reportSequence",
+          "observedRevision",
+          "status"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "grantId": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "reportSequence": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "observedRevision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "appliedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "enum": [
+              "pending",
+              "applied",
+              "degraded",
+              "expired",
+              "withdrawn"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "DecisionEventExportRequest": {
+        "type": "object",
+        "required": [
+          "network",
+          "events"
+        ],
+        "properties": {
+          "network": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "events": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/ExportedDecisionEventRequest"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ExportedDecisionEventRequest": {
+        "type": "object",
+        "required": [
+          "sourceStoreId",
+          "sourceEventId",
+          "event"
+        ],
+        "properties": {
+          "sourceStoreId": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$",
+            "description": "Persistent 128-bit identity of the local decision database."
+          },
+          "sourceEventId": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9223372036854775807
+          },
+          "event": {
+            "$ref": "#/components/schemas/PolicyDecisionEvent"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PolicyDecisionEvent": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "timestamp_micros",
+          "host_id",
+          "network_id",
+          "endpoint_id",
+          "direction",
+          "protocol",
+          "verdict",
+          "reason",
+          "policy_id",
+          "applied_revision",
+          "enforcement_fingerprint",
+          "attribution"
+        ],
+        "properties": {
+          "schema_version": {
+            "type": "integer",
+            "const": 1
+          },
+          "timestamp_micros": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "host_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "network_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "endpoint_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 256
+          },
+          "direction": {
+            "enum": [
+              "Ingress",
+              "Egress",
+              "Forward"
+            ]
+          },
+          "protocol": {
+            "enum": [
+              "Tcp",
+              "Udp",
+              "Icmp",
+              "Icmpv6",
+              "Other"
+            ]
+          },
+          "verdict": {
+            "enum": [
+              "Allow",
+              "Deny"
+            ]
+          },
+          "reason": {
+            "enum": [
+              "Policy",
+              "DefaultDeny",
+              "AntiSpoof",
+              "ReplyDenied"
+            ]
+          },
+          "policy_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{32}$"
+          },
+          "applied_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "maximum": 9223372036854775807
+          },
+          "enforcement_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "attribution": {
+            "enum": [
+              "Known",
+              "Unknown"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "NetworkPolicyList": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "network",
+          "revision",
+          "state",
+          "items"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "state": {
+            "const": "desired"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PolicySpec"
+            }
+          }
+        }
+      },
+      "RouteIntent": {
+        "type": "object",
+        "required": [
+          "kind",
+          "destination"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "local_subnet",
+              "authorized_overlay_prefix"
+            ]
+          },
+          "destination": {
+            "type": "string"
+          },
+          "subnet": {
+            "type": "string"
+          },
+          "peer": {
+            "type": "string"
+          },
+          "underlayEndpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "NetworkRouteList": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "network",
+          "revision",
+          "state",
+          "items"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "state": {
+            "const": "desired"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RouteIntent"
+            }
+          }
+        }
+      },
+      "NetworkPeering": {
+        "type": "object",
+        "required": [
+          "network",
+          "peer",
+          "approvedByNetwork",
+          "approvedByPeer",
+          "active"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "peer": {
+            "type": "string"
+          },
+          "approvedByNetwork": {
+            "type": "boolean"
+          },
+          "approvedByPeer": {
+            "type": "boolean"
+          },
+          "active": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NetworkPeeringList": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "network",
+          "items"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "network": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NetworkPeering"
+            }
+          }
+        }
+      },
+      "EndpointList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Endpoint"
+            }
+          }
+        }
+      },
+      "DeletedEndpoint": {
+        "type": "object",
+        "required": [
+          "status",
+          "endpoint"
+        ],
+        "properties": {
+          "status": {
+            "const": "deleting"
+          },
+          "endpoint": {
+            "$ref": "#/components/schemas/Endpoint"
+          }
+        }
+      },
+      "DeletedNetwork": {
+        "type": "object",
+        "required": [
+          "network",
+          "status"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "status": {
+            "const": "deleting"
+          }
+        }
+      },
+      "AuthorizedPeer": {
+        "type": "object",
+        "required": [
+          "identity",
+          "tunnelPublicKey",
+          "allowedPrefixes"
+        ],
+        "properties": {
+          "identity": {
+            "type": "string"
+          },
+          "tunnelPublicKey": {
+            "type": "string"
+          },
+          "endpoint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "allowedPrefixes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PeerList": {
+        "type": "object",
+        "required": [
+          "network",
+          "items"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuthorizedPeer"
+            }
+          },
+          "apiVersion": {
+            "type": "string",
+            "const": "v1"
+          }
+        }
+      },
+      "AssignedEndpoints": {
+        "type": "object",
+        "required": [
+          "network",
+          "identity",
+          "items"
+        ],
+        "properties": {
+          "network": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Endpoint"
+            }
+          }
+        }
+      },
+      "LastAgentReport": {
+        "type": "object",
+        "required": [
+          "status",
+          "observedRevision",
+          "receivedAt",
+          "contactAgeSeconds",
+          "grantExpiresAt"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          },
+          "observedRevision": {
+            "type": "integer"
+          },
+          "appliedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "receivedAt": {
+            "type": "integer"
+          },
+          "contactAgeSeconds": {
+            "type": "integer"
+          },
+          "grantExpiresAt": {
+            "type": "integer"
+          }
+        }
+      },
+      "AuditEvent": {
+        "type": "object",
+        "required": [
+          "id",
+          "occurredAt",
+          "requestId",
+          "target",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "integer"
+          },
+          "occurredAt": {
+            "type": "integer"
+          },
+          "completedAt": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "requestId": {
+            "type": "string"
+          },
+          "actorFingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "method": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target": {
+            "type": "string"
+          },
+          "responseStatus": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "enum": [
+              "http",
+              "cli",
+              "helper"
+            ]
+          },
+          "actorUid": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "operation": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "identityOperation": {
+            "type": "string"
+          },
+          "identityNetwork": {
+            "type": "string"
+          },
+          "identity": {
+            "type": "string"
+          }
+        }
+      },
+      "StorageExhausted": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "code",
+              "message"
+            ],
+            "properties": {
+              "code": {
+                "const": "storage_exhausted"
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      },
+      "NetworkSubnetList": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "network",
+          "revision",
+          "state",
+          "items"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "state": {
+            "const": "desired"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SubnetSpec"
+            }
+          }
+        }
+      },
+      "NetworkGateway": {
+        "type": "object",
+        "required": [
+          "apiVersion",
+          "network",
+          "revision",
+          "state",
+          "gateway"
+        ],
+        "properties": {
+          "apiVersion": {
+            "const": "v1"
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "desired",
+              "absent"
+            ]
+          },
+          "gateway": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GatewaySpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "OperationTarget": {
+        "type": "object",
+        "required": [
+          "kind",
+          "network",
+          "revision",
+          "node",
+          "authorityGeneration",
+          "authorityRevision",
+          "observedRevision",
+          "appliedRevision",
+          "status",
+          "error",
+          "updatedAt"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "local",
+              "agent"
+            ]
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "node": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "authorityGeneration": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "authorityRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "observedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "appliedRevision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "failed",
+              "superseded"
+            ]
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string",
+            "format": "date-time"
+          }
+        }
+      },
+      "Operation": {
+        "type": "object",
+        "required": [
+          "id",
+          "network",
+          "revision",
+          "kind",
+          "status",
+          "createdAt",
+          "completedAt",
+          "targets"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^op_[0-9a-f]{64}$"
+          },
+          "network": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "kind": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "partially_succeeded",
+              "failed",
+              "superseded"
+            ]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "completedAt": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OperationTarget"
+            }
+          }
+        }
+      },
+      "OperationPage": {
+        "type": "object",
+        "required": [
+          "items",
+          "nextCursor"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Operation"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      },
+      "OperationResponse": {
+        "type": "object",
+        "required": [
+          "operation"
+        ],
+        "properties": {
+          "operation": {
+            "$ref": "#/components/schemas/Operation"
+          }
+        }
+      }
+    },
+    "responses": {
+      "AdminStorageExhausted": {
+        "description": "SQLite reported exhausted storage. Possible causes include the configured database size limit and exhausted filesystem capacity. If authority publication is pending, agents remain blocked and the desired-state change may already have committed.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StorageExhausted"
+            }
+          }
+        },
+        "headers": {
+          "X-Request-ID": {
+            "description": "Request correlation identifier.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "AgentStorageExhausted": {
+        "description": "SQLite reported exhausted storage during certificate lookup, grant issuance or status persistence.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/StorageExhausted"
+            }
+          }
+        }
+      }
+    }
+  }
+}

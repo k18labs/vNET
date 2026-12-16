@@ -1,0 +1,290 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Arch Linux",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T10:26:36.430269+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-7.3.0, libbpf 1.8.0",
+      "iperf3": "iperf 3.22.1 (cJSON 1.7.15)",
+      "nft": "nftables v1.1.7 (Commodore Bullmoose #8)",
+      "python3": "Python 3.14.10"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "cpu_utilization_percent": {
+        "host_system": 77.4236432622063,
+        "host_total": 80.7845589770976,
+        "host_user": 3.360912381780389,
+        "remote_total": 17.5324824452119
+      },
+      "datapath": "wireguard_overlay",
+      "duration_seconds": 30.001334,
+      "iteration": 1,
+      "jitter_ms": 0.02003610048541449,
+      "loss_percent": 1.058888872353918,
+      "lost_packets": 22058,
+      "offered_packets_per_second": 69435.05774658009,
+      "packets": 2083127,
+      "packets_per_second": 68699.24517356462,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 725.4640290328424
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 77.86164591571617,
+        "host_total": 80.99749756643035,
+        "host_user": 3.1358516507141916,
+        "remote_total": 17.702571322259118
+      },
+      "datapath": "wireguard_overlay",
+      "duration_seconds": 30.000547,
+      "iteration": 2,
+      "jitter_ms": 0.01566313609696664,
+      "loss_percent": 0.5580309964914708,
+      "lost_packets": 11617,
+      "offered_packets_per_second": 69392.11301808112,
+      "packets": 2081784,
+      "packets_per_second": 69004.30848810857,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 728.6854976344265
+    },
+    {
+      "cpu_utilization_percent": {
+        "host_system": 77.6826416272238,
+        "host_total": 80.74906677879153,
+        "host_user": 3.0664251515677234,
+        "remote_total": 17.486570352474
+      },
+      "datapath": "wireguard_overlay",
+      "duration_seconds": 30.001508,
+      "iteration": 3,
+      "jitter_ms": 0.020126145928094,
+      "loss_percent": 1.0014949045193884,
+      "lost_packets": 20882,
+      "offered_packets_per_second": 69499.87547184703,
+      "packets": 2085083,
+      "packets_per_second": 68803.24149039442,
+      "packets_per_second_status": "available",
+      "parallel_streams": 1,
+      "protocol": "UDP",
+      "retransmits": null,
+      "streams": [
+        {
+          "index": 0
+        }
+      ],
+      "throughput_mbps": 726.5622301385649
+    }
+  ],
+  "scenario": {
+    "dataplane": "isolated_linux_kernel",
+    "destination": "10.248.2.2",
+    "encryption": "wireguard",
+    "family": "ipv4",
+    "filtering": "no_benchmark_rules",
+    "iperf_bandwidth_mode": "bounded_offered_rate_per_flow",
+    "iperf_port": 5201,
+    "iperf_protocol": "UDP",
+    "iterations_per_path": 3,
+    "measurement_seconds": 30,
+    "mtu_bytes": 1420,
+    "name": "wireguard_overlay",
+    "nat": "disabled",
+    "offered_udp_rate": "10G",
+    "parallel_flows": 1,
+    "ping_version": "ping from iputils 20250605",
+    "rtt_interval_seconds": 0.01,
+    "rtt_payload_bytes": 56,
+    "rtt_probes_per_path": 100,
+    "source": "10.248.1.2",
+    "udp_payload_bytes": 1320,
+    "warmup_seconds": 5,
+    "wireguard": {
+      "endpoint_transport": "UDP over IPv4 veth",
+      "listen_port": 51820,
+      "peer_allowed_ips": {
+        "client_router": "10.248.2.2/32",
+        "server_router": "10.248.1.2/32"
+      },
+      "persistent_keepalive_seconds": 0,
+      "underlay_endpoints": {
+        "client_router": "198.19.0.1",
+        "server_router": "198.19.0.2"
+      },
+      "underlay_mtu_bytes": 1500,
+      "wg_version": "wireguard-tools v1.0.20260223 - https://git.zx2c4.com/wireguard-tools/"
+    }
+  },
+  "schema_version": 1,
+  "summary": {
+    "offered_packets_per_second": {
+      "count": 3,
+      "max": 69499.87547184703,
+      "mean": 69442.34874550275,
+      "median": 69435.05774658009,
+      "min": 69392.11301808112,
+      "p95": 69499.87547184703
+    },
+    "packets_per_second": {
+      "count": 3,
+      "max": 69004.30848810857,
+      "mean": 68835.59838402254,
+      "median": 68803.24149039442,
+      "min": 68699.24517356462,
+      "p95": 69004.30848810857
+    },
+    "rtt": {
+      "loss_percent": 0.0,
+      "probe_count": 100,
+      "rtt_ms": {
+        "count": 100,
+        "max": 0.94,
+        "mean": 0.32375,
+        "median": 0.257,
+        "min": 0.158,
+        "p95": 0.82
+      },
+      "rtt_observations_ms": [
+        0.35,
+        0.213,
+        0.246,
+        0.315,
+        0.191,
+        0.237,
+        0.268,
+        0.456,
+        0.197,
+        0.169,
+        0.94,
+        0.187,
+        0.17,
+        0.213,
+        0.257,
+        0.82,
+        0.224,
+        0.224,
+        0.309,
+        0.31,
+        0.203,
+        0.271,
+        0.22,
+        0.262,
+        0.264,
+        0.74,
+        0.246,
+        0.786,
+        0.158,
+        0.855,
+        0.237,
+        0.267,
+        0.28,
+        0.248,
+        0.218,
+        0.26,
+        0.211,
+        0.257,
+        0.847,
+        0.231,
+        0.271,
+        0.198,
+        0.226,
+        0.196,
+        0.178,
+        0.255,
+        0.264,
+        0.217,
+        0.26,
+        0.25,
+        0.285,
+        0.75,
+        0.181,
+        0.274,
+        0.265,
+        0.516,
+        0.285,
+        0.205,
+        0.306,
+        0.691,
+        0.2,
+        0.27,
+        0.258,
+        0.254,
+        0.473,
+        0.177,
+        0.786,
+        0.224,
+        0.62,
+        0.26,
+        0.644,
+        0.882,
+        0.253,
+        0.168,
+        0.311,
+        0.83,
+        0.198,
+        0.243,
+        0.259,
+        0.268,
+        0.23,
+        0.229,
+        0.312,
+        0.206,
+        0.198,
+        0.291,
+        0.275,
+        0.208,
+        0.244,
+        0.209,
+        0.268,
+        0.263,
+        0.213,
+        0.273,
+        0.246,
+        0.229,
+        0.262,
+        0.178,
+        0.815,
+        0.218
+      ],
+      "upper_bound_samples": 0
+    },
+    "throughput_mbps": {
+      "count": 3,
+      "max": 728.6854976344265,
+      "mean": 726.9039189352779,
+      "median": 726.5622301385649,
+      "min": 725.4640290328424,
+      "p95": 728.6854976344265
+    }
+  }
+}

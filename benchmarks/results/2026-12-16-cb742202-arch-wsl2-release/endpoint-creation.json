@@ -1,0 +1,157 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Arch Linux",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T19:10:01.706963+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-7.3.0, libbpf 1.8.0",
+      "iperf3": "iperf 3.22.1 (cJSON 1.7.15)",
+      "nft": "nftables v1.1.7 (Commodore Bullmoose #8)",
+      "python3": "Python 3.14.10"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "accepted_to_reconciled_ms": 152.176923,
+      "cli_end_to_end_ms": 164.006896,
+      "iteration": 1
+    },
+    {
+      "accepted_to_reconciled_ms": 156.07152,
+      "cli_end_to_end_ms": 163.933607,
+      "iteration": 2
+    },
+    {
+      "accepted_to_reconciled_ms": 148.411965,
+      "cli_end_to_end_ms": 164.001334,
+      "iteration": 3
+    },
+    {
+      "accepted_to_reconciled_ms": 164.004473,
+      "cli_end_to_end_ms": 214.077811,
+      "iteration": 4
+    },
+    {
+      "accepted_to_reconciled_ms": 152.16989,
+      "cli_end_to_end_ms": 163.954632,
+      "iteration": 5
+    },
+    {
+      "accepted_to_reconciled_ms": 130.890534,
+      "cli_end_to_end_ms": 163.936492,
+      "iteration": 6
+    },
+    {
+      "accepted_to_reconciled_ms": 135.522248,
+      "cli_end_to_end_ms": 163.940714,
+      "iteration": 7
+    },
+    {
+      "accepted_to_reconciled_ms": 146.902146,
+      "cli_end_to_end_ms": 163.976362,
+      "iteration": 8
+    },
+    {
+      "accepted_to_reconciled_ms": 169.037523,
+      "cli_end_to_end_ms": 214.135876,
+      "iteration": 9
+    },
+    {
+      "accepted_to_reconciled_ms": 146.840116,
+      "cli_end_to_end_ms": 164.367551,
+      "iteration": 10
+    },
+    {
+      "accepted_to_reconciled_ms": 161.491986,
+      "cli_end_to_end_ms": 214.013706,
+      "iteration": 11
+    },
+    {
+      "accepted_to_reconciled_ms": 146.974313,
+      "cli_end_to_end_ms": 163.989877,
+      "iteration": 12
+    },
+    {
+      "accepted_to_reconciled_ms": 146.090554,
+      "cli_end_to_end_ms": 163.934589,
+      "iteration": 13
+    },
+    {
+      "accepted_to_reconciled_ms": 146.111589,
+      "cli_end_to_end_ms": 163.932178,
+      "iteration": 14
+    },
+    {
+      "accepted_to_reconciled_ms": 141.791068,
+      "cli_end_to_end_ms": 163.919207,
+      "iteration": 15
+    },
+    {
+      "accepted_to_reconciled_ms": 180.765772,
+      "cli_end_to_end_ms": 213.983002,
+      "iteration": 16
+    },
+    {
+      "accepted_to_reconciled_ms": 191.394544,
+      "cli_end_to_end_ms": 214.05057,
+      "iteration": 17
+    },
+    {
+      "accepted_to_reconciled_ms": 161.359652,
+      "cli_end_to_end_ms": 214.133516,
+      "iteration": 18
+    },
+    {
+      "accepted_to_reconciled_ms": 159.458338,
+      "cli_end_to_end_ms": 213.988424,
+      "iteration": 19
+    },
+    {
+      "accepted_to_reconciled_ms": 197.323324,
+      "cli_end_to_end_ms": 214.030919,
+      "iteration": 20
+    }
+  ],
+  "scenario": {
+    "accepted_to_reconciled_boundary": "endpoint write start through exact revision reconciliation",
+    "dataplane": "direct_local_reconciliation",
+    "family": "ipv4",
+    "iterations": 20,
+    "name": "local_endpoint_creation",
+    "setup": "freshly_applied_empty_network_per_sample",
+    "vnet_binary": "/tmp/vnet-bench-target-cb742202/release/vnet"
+  },
+  "schema_version": 1,
+  "summary": {
+    "accepted_to_reconciled_ms": {
+      "count": 20,
+      "max": 197.323324,
+      "mean": 156.7394239,
+      "median": 152.1734065,
+      "min": 130.890534,
+      "p95": 191.394544
+    },
+    "accepted_to_reconciled_status": "available",
+    "cli_end_to_end_ms": {
+      "count": 20,
+      "max": 214.135876,
+      "mean": 184.01536315,
+      "median": 164.004115,
+      "min": 163.919207,
+      "p95": 214.133516
+    }
+  }
+}
