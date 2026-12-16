@@ -23,4 +23,5 @@
 ## Completion
 
 - [x] Validate workflow and documentation changes; inspect effective job permissions and identity constraints.
-- [ ] Commit and push; verify pull request checks. Validate real signatures when the next version tag workflow runs.
+- [x] Commit and push the implementation; hosted pull request verification is in progress.
+- [ ] Validate real signatures when the next version tag workflow runs.
