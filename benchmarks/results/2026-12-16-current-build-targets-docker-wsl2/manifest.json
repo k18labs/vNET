@@ -1,0 +1,64 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Debian GNU/Linux 12 (bookworm)",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T08:57:10.318645+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-6.1.0, libbpf 1.1.2",
+      "iperf3": "iperf 3.12 (cJSON 1.7.15)",
+      "nft": "nftables v1.0.6 (Lester Gooch #5)",
+      "python3": "Python 3.11.2"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl",
+        "container"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "errors": [],
+      "exit_code": 0,
+      "log": "idle-agent.log",
+      "name": "idle-agent",
+      "results": [
+        "idle-agent.json"
+      ],
+      "status": "passed"
+    },
+    {
+      "errors": [],
+      "exit_code": 0,
+      "log": "endpoint-creation.log",
+      "name": "endpoint-creation",
+      "results": [
+        "endpoint-creation.json"
+      ],
+      "status": "passed"
+    }
+  ],
+  "scenario": {
+    "dual_stack_family": "both",
+    "name": "benchmark_manifest",
+    "selected": [
+      "idle-agent",
+      "endpoint-creation"
+    ]
+  },
+  "schema_version": 1,
+  "summary": {
+    "failed": 0,
+    "interrupted": 0,
+    "not_run": 0,
+    "passed": 2
+  }
+}

@@ -1,0 +1,2 @@
+{"output": "/tmp/vnet-bench-d31bb1e8/run-mlqy4ow_/gateway-filtering-ipv4.json", "throughput_mbps_median": 783.1106640281663, "rtt_ms_p95": 0.022, "rtt_packet_loss_percent": 0.0}
+{"output": "/tmp/vnet-bench-d31bb1e8/run-mlqy4ow_/gateway-filtering-ipv6.json", "throughput_mbps_median": 760.5924767491973, "rtt_ms_p95": 0.029, "rtt_packet_loss_percent": 0.0}

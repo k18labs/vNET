@@ -1,0 +1,73 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Debian GNU/Linux 12 (bookworm)",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T08:53:59.555087+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-6.1.0, libbpf 1.1.2",
+      "iperf3": "iperf 3.12 (cJSON 1.7.15)",
+      "nft": "nftables v1.0.6 (Lester Gooch #5)",
+      "python3": "Python 3.11.2"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl",
+        "container"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "accepted_to_reconciled_ms": 160.012885,
+      "cli_end_to_end_ms": 214.024667,
+      "iteration": 1
+    },
+    {
+      "accepted_to_reconciled_ms": 136.697247,
+      "cli_end_to_end_ms": 163.922852,
+      "iteration": 2
+    },
+    {
+      "accepted_to_reconciled_ms": 153.050324,
+      "cli_end_to_end_ms": 164.001209,
+      "iteration": 3
+    }
+  ],
+  "scenario": {
+    "accepted_to_reconciled_boundary": "endpoint write start through exact revision reconciliation",
+    "dataplane": "direct_local_reconciliation",
+    "family": "ipv4",
+    "iterations": 3,
+    "name": "local_endpoint_creation",
+    "setup": "freshly_applied_empty_network_per_sample",
+    "vnet_binary": "/tmp/vnet-target/release/vnet"
+  },
+  "schema_version": 1,
+  "summary": {
+    "accepted_to_reconciled_ms": {
+      "count": 3,
+      "max": 160.012885,
+      "mean": 149.920152,
+      "median": 153.050324,
+      "min": 136.697247,
+      "p95": 160.012885
+    },
+    "accepted_to_reconciled_status": "available",
+    "cli_end_to_end_ms": {
+      "count": 3,
+      "max": 214.024667,
+      "mean": 180.649576,
+      "median": 164.001209,
+      "min": 163.922852,
+      "p95": 214.024667
+    }
+  }
+}

@@ -1,0 +1,1 @@
+{"output": "/tmp/vnet-bench-d31bb1e8/run-mlqy4ow_/gateway-nat-ipv4.json", "throughput_mbps_median": 658.413769449908, "rtt_ms_p95": 0.066, "rtt_packet_loss_percent": 0.0}
