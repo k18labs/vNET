@@ -622,8 +622,7 @@ async fn build_response(
         if let Some(settings) = forwarding {
             let validate = settings.validate_dnssec && !request.metadata.checking_disabled;
             let key = cache_key_for_mode(request, generation, settings.validate_dnssec);
-            let bypass_cache = settings.validate_dnssec
-                || request.metadata.checking_disabled
+            let bypass_cache = request.metadata.checking_disabled
                 || request.edns.as_ref().is_some_and(|e| e.flags().dnssec_ok);
             if let Some(hit) = key
                 .as_ref()
@@ -656,7 +655,7 @@ async fn build_response(
             if !validate {
                 forwarded.metadata.authentic_data = false;
             }
-            forwarded.metadata.checking_disabled = false;
+            forwarded.metadata.checking_disabled = request.metadata.checking_disabled;
             if let (Some(key), Ok(mut cache)) = (key.filter(|_| !bypass_cache), cache.lock())
                 && key.generation == cache_generation.load(Ordering::Acquire)
             {
@@ -798,43 +797,34 @@ async fn validate_forwarded(
         }
     }
     message.metadata.checking_disabled = false;
+    let requested_type = request.queries.first().map(|query| query.query_type());
     if request
         .edns
         .as_ref()
         .is_none_or(|edns| !edns.flags().dnssec_ok)
     {
-        message.answers.retain(|record| {
-            !matches!(
-                record.record_type(),
-                RecordType::RRSIG
-                    | RecordType::NSEC
-                    | RecordType::NSEC3
-                    | RecordType::DNSKEY
-                    | RecordType::DS
-            )
-        });
-        message.authorities.retain(|record| {
-            !matches!(
-                record.record_type(),
-                RecordType::RRSIG
-                    | RecordType::NSEC
-                    | RecordType::NSEC3
-                    | RecordType::DNSKEY
-                    | RecordType::DS
-            )
-        });
-        message.additionals.retain(|record| {
-            !matches!(
-                record.record_type(),
-                RecordType::RRSIG
-                    | RecordType::NSEC
-                    | RecordType::NSEC3
-                    | RecordType::DNSKEY
-                    | RecordType::DS
-            )
-        });
+        message
+            .answers
+            .retain(|record| !is_dnssec_only(record.record_type(), requested_type));
+        message
+            .authorities
+            .retain(|record| !is_dnssec_only(record.record_type(), requested_type));
+        message
+            .additionals
+            .retain(|record| !is_dnssec_only(record.record_type(), requested_type));
     }
     Some(message)
+}
+
+fn is_dnssec_only(record_type: RecordType, requested_type: Option<RecordType>) -> bool {
+    matches!(
+        record_type,
+        RecordType::RRSIG
+            | RecordType::NSEC
+            | RecordType::NSEC3
+            | RecordType::DNSKEY
+            | RecordType::DS
+    ) && requested_type != Some(record_type)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1511,6 +1501,41 @@ mod tests {
                 .unwrap()
                 .metadata
                 .authentic_data
+        );
+    }
+
+    #[test]
+    fn dnssec_record_stripping_keeps_explicitly_queried_type() {
+        for queried in [
+            RecordType::RRSIG,
+            RecordType::NSEC,
+            RecordType::NSEC3,
+            RecordType::DNSKEY,
+            RecordType::DS,
+        ] {
+            assert!(!is_dnssec_only(queried, Some(queried)));
+            assert!(is_dnssec_only(queried, Some(RecordType::A)));
+        }
+    }
+
+    #[test]
+    fn cd_is_echoed_and_validation_mode_cache_is_allowed_without_do_cd() {
+        let now = Instant::now();
+        let request = cache_request("secure.example.net.", RecordType::A, 7);
+        let response = cache_positive(&request, 30);
+        let key = cache_key_for_mode(&request, 0, true).unwrap();
+        let mut cache = ResponseCache::default();
+        cache.insert(key.clone(), &request, &response, now);
+        assert!(cache.get(&key, &request, now).is_some());
+
+        let mut cd = request.clone();
+        cd.metadata.checking_disabled = true;
+        let mut echoed = cache_positive(&cd, 30);
+        echoed.metadata.checking_disabled = cd.metadata.checking_disabled;
+        assert!(echoed.metadata.checking_disabled);
+        assert!(
+            cd.metadata.checking_disabled,
+            "CD remains set on the client request"
         );
     }
 
