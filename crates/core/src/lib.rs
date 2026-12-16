@@ -1275,13 +1275,13 @@ mod tests {
             "[[dns.forwarding]]\nzone = \"example.net\"\nupstreams = [\"192.0.2.53:53\"]",
         ))
         .unwrap();
-        assert!(!legacy.dns.forwarding[0].validate_dnssec);
+        assert!(!legacy.dns.unwrap().forwarding[0].validate_dnssec);
 
         let enabled: NetworkConfig = toml::from_str(&forwarding_config(
             "[[dns.forwarding]]\nzone = \"example.net\"\nupstreams = [\"192.0.2.53:53\"]\nvalidate_dnssec = true",
         ))
         .unwrap();
-        assert!(enabled.dns.forwarding[0].validate_dnssec);
+        assert!(enabled.dns.as_ref().unwrap().forwarding[0].validate_dnssec);
         assert_eq!(
             serde_json::to_value(enabled).unwrap()["dns"]["forwarding"][0]["validate_dnssec"],
             true
