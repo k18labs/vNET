@@ -8,14 +8,59 @@
 use std::{
     fs,
     io::{self, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::{Path, PathBuf},
+    os::unix::{
+        ffi::OsStringExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
+    path::PathBuf,
     thread,
     time::{Duration, Instant},
 };
 
-const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 const EMPTY_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn decode_mount_field(field: &str) -> Vec<u8> {
+    let mut decoded = Vec::with_capacity(field.len());
+    let mut bytes = field.as_bytes().iter().copied().peekable();
+    while let Some(byte) = bytes.next() {
+        if byte == b'\\' {
+            let digits: Vec<_> = bytes.clone().take(3).collect();
+            if digits.len() == 3 && digits.iter().all(u8::is_ascii_digit) {
+                let value = (digits[0] - b'0') * 64 + (digits[1] - b'0') * 8 + digits[2] - b'0';
+                for _ in 0..3 {
+                    bytes.next();
+                }
+                decoded.push(value);
+                continue;
+            }
+        }
+        decoded.push(byte);
+    }
+    decoded
+}
+
+fn cgroup_v2_mount() -> io::Result<PathBuf> {
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    for line in mounts.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        if right.split_ascii_whitespace().next() != Some("cgroup2") {
+            continue;
+        }
+        let mountpoint = left
+            .split_ascii_whitespace()
+            .nth(4)
+            .ok_or_else(|| io::Error::other("invalid cgroup v2 mountinfo entry"))?;
+        let path = PathBuf::from(std::ffi::OsString::from_vec(decode_mount_field(mountpoint)));
+        if path.is_absolute() {
+            return Ok(path);
+        }
+    }
+    Err(io::Error::other(
+        "local vnet run requires a cgroup v2 mount",
+    ))
+}
 
 pub(crate) struct RunCgroup {
     path: PathBuf,
@@ -39,7 +84,7 @@ impl RunCgroup {
     /// Create a private workload cgroup below this helper's delegated cgroup
     /// and move the still-blocked trampoline into it.
     pub(crate) fn attach(pid: u32, invocation_id: &str) -> io::Result<Self> {
-        let root = Path::new(CGROUP_ROOT);
+        let root = cgroup_v2_mount()?;
         for file in ["cgroup.controllers", "cgroup.procs", "cgroup.events"] {
             let path = root.join(file);
             if !path.exists() {
@@ -55,14 +100,19 @@ impl RunCgroup {
             .lines()
             .find_map(|line| line.strip_prefix("0::"))
             .ok_or_else(|| io::Error::other("helper is not in a unified cgroup v2 hierarchy"))?;
-        let relative = relative.trim_start_matches('/');
-        if relative
-            .split('/')
-            .any(|part| part == ".." || part.is_empty())
+        let relative = relative.trim_matches('/');
+        if !relative.is_empty()
+            && relative
+                .split('/')
+                .any(|part| part == ".." || part.is_empty())
         {
             return Err(io::Error::other("invalid helper cgroup path"));
         }
-        let parent = root.join(relative);
+        let parent = if relative.is_empty() {
+            root.clone()
+        } else {
+            root.join(relative)
+        };
         let parent = fs::canonicalize(parent)?;
         let canonical_root = fs::canonicalize(root)?;
         if !parent.starts_with(&canonical_root) || fs::metadata(&parent)?.uid() != 0 {
