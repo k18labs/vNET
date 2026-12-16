@@ -1716,25 +1716,49 @@ mod linux {
             let mut sidecar_name = database.as_os_str().to_os_string();
             sidecar_name.push(suffix);
             let sidecar = PathBuf::from(sidecar_name);
-            match fs::symlink_metadata(&sidecar) {
-                Ok(_) => {
-                    let cpath = std::ffi::CString::new(sidecar.as_os_str().as_encoded_bytes())
-                        .map_err(|_| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                "invalid identity database path",
-                            )
-                        })?;
-                    if unsafe { libc::chown(cpath.as_ptr(), meta.uid(), meta.gid()) } != 0 {
+            match open_identity_sidecar(&sidecar) {
+                Ok(file) => {
+                    let sidecar_meta = file.metadata()?;
+                    if !sidecar_meta.file_type().is_file()
+                        || sidecar_meta.nlink() != 1
+                        || !(allowed_uids.contains(&sidecar_meta.uid()) || sidecar_meta.uid() == 0)
+                        || sidecar_meta.gid() != operator_gid
+                        || sidecar_meta.mode() & 0o7777 != 0o600
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "identity database sidecar changed during initialization",
+                        ));
+                    }
+                    if unsafe {
+                        libc::fchown(
+                            std::os::fd::AsRawFd::as_raw_fd(&file),
+                            meta.uid(),
+                            meta.gid(),
+                        )
+                    } != 0
+                    {
                         return Err(io::Error::last_os_error());
                     }
-                    fs::set_permissions(&sidecar, fs::Permissions::from_mode(0o600))?;
+                    if unsafe { libc::fchmod(std::os::fd::AsRawFd::as_raw_fd(&file), 0o600) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error),
             }
         }
         Ok(store)
+    }
+
+    fn open_identity_sidecar(path: &Path) -> io::Result<fs::File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Pin privileged metadata changes to a regular file descriptor; never follow a
+        // sidecar symlink that an operator can swap in the writable database directory.
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
     }
 
     fn validate_identity_sidecars(
@@ -2516,6 +2540,27 @@ automatic_reconcile = true
                 0o644,
                 "preflight must not change the linked target's permissions"
             );
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        #[test]
+        fn opens_identity_sidecars_without_following_symlinks() {
+            use std::os::unix::fs::symlink;
+
+            let dir = std::env::temp_dir().join(format!(
+                "vnet-helper-identity-symlink-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir(&dir).unwrap();
+            let target = dir.join("unrelated");
+            let sidecar = dir.join("identity.db-wal");
+            fs::write(&target, b"leave this file alone").unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+            symlink(&target, &sidecar).unwrap();
+
+            assert!(open_identity_sidecar(&sidecar).is_err());
+            assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o644);
             fs::remove_dir_all(dir).unwrap();
         }
 

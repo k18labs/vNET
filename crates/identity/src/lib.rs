@@ -1123,28 +1123,41 @@ fn secure_database_file(_: &Path) -> Result<(), std::io::Error> {
 
 #[cfg(unix)]
 fn secure_sidecars(path: &Path) -> Result<(), std::io::Error> {
-    use std::fs::{self, Permissions};
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::fs;
+    use std::os::unix::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawFd,
+    };
     for suffix in ["-wal", "-shm"] {
         let mut sidecar_name = path.as_os_str().to_os_string();
         sidecar_name.push(suffix);
         let sidecar = std::path::PathBuf::from(sidecar_name);
-        match fs::symlink_metadata(&sidecar) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
+        // SQLite sidecars live beside an operator-writable database. Keep chmod bound to
+        // the opened inode so a concurrent path replacement cannot redirect it.
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&sidecar)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "identity database sidecar must not be a symbolic link",
                 ));
             }
-            Ok(metadata) if !metadata.file_type().is_file() || metadata.nlink() != 1 => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "identity database sidecar must be a single-link regular file",
-                ));
-            }
-            Ok(_) => fs::set_permissions(sidecar, Permissions::from_mode(0o600))?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
+        };
+        let metadata = file.metadata()?;
+        if !metadata.file_type().is_file() || metadata.nlink() != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "identity database sidecar must be a single-link regular file",
+            ));
+        }
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(std::io::Error::last_os_error());
         }
     }
     Ok(())
@@ -2243,5 +2256,29 @@ mod tests {
         let _ = std::fs::remove_file(&database);
         let _ = std::fs::remove_file(&sidecar);
         let _ = std::fs::remove_file(&victim);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_sidecar_without_chmodding_its_target() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let database = StorageTestDatabase::new("symlink-sidecar");
+        let victim = database.0.with_extension("victim");
+        std::fs::write(&victim, b"leave this file alone").unwrap();
+        std::fs::set_permissions(&victim, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut sidecar_name = database.0.as_os_str().to_os_string();
+        sidecar_name.push("-wal");
+        let sidecar = std::path::PathBuf::from(sidecar_name);
+        symlink(&victim, &sidecar).unwrap();
+
+        assert!(secure_sidecars(&database.0).is_err());
+        assert_eq!(
+            std::fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+
+        let _ = std::fs::remove_file(sidecar);
+        let _ = std::fs::remove_file(victim);
     }
 }
