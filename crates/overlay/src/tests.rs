@@ -1045,6 +1045,7 @@ fn reconcile_rotates_the_local_key_even_when_the_port_is_unchanged() {
 #[test]
 #[ignore = "requires root, iproute2, wireguard-tools, and kernel WireGuard support"]
 fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
+    use std::net::IpAddr;
     use std::process::Command;
 
     fn run(args: &[&str]) {
@@ -1112,6 +1113,16 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
     let right_key = key();
     let left_public_key = left_key.public_key();
     let right_public_key = right_key.public_key();
+    let family = std::env::var("VNET_TEST_WG_FAMILY").unwrap_or_else(|_| "4".into());
+    let (left_address, right_address, prefix, ping_family, ping_payload) = match family.as_str() {
+        "4" => ("10.254.0.1", "10.254.0.2", "/32", "-4", "1352"),
+        "6" => ("fd42:254::1", "fd42:254::2", "/128", "-6", "1312"),
+        other => panic!("VNET_TEST_WG_FAMILY must be 4 or 6, got {other:?}"),
+    };
+    let left_ip: IpAddr = left_address.parse().unwrap();
+    let right_ip: IpAddr = right_address.parse().unwrap();
+    let left_prefix = format!("{left_address}{prefix}");
+    let right_prefix = format!("{right_address}{prefix}");
     let left = OverlayConfig::new(
         OverlayContext::new(
             InterfaceName::new("wg-left").unwrap(),
@@ -1126,14 +1137,14 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
                 NodeIdentity::new("right").unwrap(),
                 right_public_key,
                 Some("127.0.0.1:51822".parse().unwrap()),
-                ["10.254.0.2/32".parse().unwrap()].into(),
+                [right_prefix.parse().unwrap()].into(),
                 Some(1),
             )
             .unwrap(),
         ],
     )
     .unwrap()
-    .with_local_addresses(["10.254.0.1/24".parse().unwrap()].into())
+    .with_local_addresses([left_prefix.parse().unwrap()].into())
     .unwrap()
     .with_mtu(1380)
     .unwrap();
@@ -1151,14 +1162,14 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
                 NodeIdentity::new("left").unwrap(),
                 left_public_key,
                 Some("127.0.0.1:51821".parse().unwrap()),
-                ["10.254.0.1/32".parse().unwrap()].into(),
+                [left_prefix.parse().unwrap()].into(),
                 Some(1),
             )
             .unwrap(),
         ],
     )
     .unwrap()
-    .with_local_addresses(["10.254.0.2/24".parse().unwrap()].into())
+    .with_local_addresses([right_prefix.parse().unwrap()].into())
     .unwrap()
     .with_mtu(1380)
     .unwrap();
@@ -1188,6 +1199,7 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
                 "exec",
                 &left_ns,
                 "ping",
+                ping_family,
                 "-c",
                 "1",
                 "-W",
@@ -1195,10 +1207,10 @@ fn linux_backend_establishes_encrypted_connectivity_between_namespaces() {
                 "-M",
                 "do",
                 "-s",
-                "1352",
+                ping_payload,
                 "-I",
-                "10.254.0.1",
-                "10.254.0.2",
+                &left_ip.to_string(),
+                &right_ip.to_string(),
             ])
             .output()
             .unwrap();

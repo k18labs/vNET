@@ -586,16 +586,15 @@ boot_b=$(sed -n 's/^GUEST_READY name=b .*boot_id=\([^ ]*\).*/\1/p' "$tmp/guest-b
 grep -Fq 'CONTROLLER_REACHABLE name=a' "$tmp/guest-a.ssh.log"
 grep -Fq 'CONTROLLER_REACHABLE name=b' "$tmp/guest-b.ssh.log"
 
-# Run the production overlay backend's SIGKILL recovery scenario on each
-# distro's IPv4 guest kernel (Ubuntu 22.04/24.04 and Debian 12/13).
-if [[ $workload_family == 4 ]]; then
-  ssh_guest "$ssh_port_a" '/usr/local/sbin/vnet-qemu-guest-check a' "https://$host_ctrl_ip:$controller_port" "$guest_a_underlay" \
-    "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" \
-    - wireguard-crash-acceptance \
-    >"$tmp/guest-a-wireguard-recovery.ssh.log" 2>&1
-  cat "$tmp/guest-a-wireguard-recovery.ssh.log"
-  grep -Fq 'WIREGUARD_CRASH_RECOVERY_PASS' "$tmp/guest-a-wireguard-recovery.ssh.log"
-fi
+# Run the production overlay backend's SIGKILL recovery scenario against the
+# same IPv4 or IPv6 workload family as this guest-matrix job.
+ssh_guest "$ssh_port_a" "VNET_TEST_WG_FAMILY=$workload_family /usr/local/sbin/vnet-qemu-guest-check a" \
+  "https://$host_ctrl_ip:$controller_port" "$guest_a_underlay" \
+  "$VNET_QEMU_EXPECTED_ID" "$VNET_QEMU_EXPECTED_VERSION_ID" "$VNET_QEMU_KERNEL_PACKAGE" \
+  - wireguard-crash-acceptance \
+  >"$tmp/guest-a-wireguard-recovery.ssh.log" 2>&1
+cat "$tmp/guest-a-wireguard-recovery.ssh.log"
+grep -Fq 'WIREGUARD_CRASH_RECOVERY_PASS' "$tmp/guest-a-wireguard-recovery.ssh.log"
 
 # Create two networks and enroll one guest agent into each. The advertised peer
 # endpoint is the relay address on the receiver's own point-to-point /30; the

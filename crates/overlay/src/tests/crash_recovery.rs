@@ -27,13 +27,18 @@ fn interrupted_creator() {
     )
     .with_socket_namespace(SocketNamespace::Root);
     if let Ok(public_key) = std::env::var("VNET_TEST_DELAYED_PEER") {
+        let allowed_prefix = if std::env::var("VNET_TEST_WG_FAMILY").as_deref() == Ok("6") {
+            "fd42:254::2/128"
+        } else {
+            "10.254.0.2/32"
+        };
         LinuxBackend::new()
             .upsert_peer(
                 &ctx,
                 &PeerState {
                     public_key: PublicKey::parse(&public_key).unwrap(),
                     endpoint: None,
-                    allowed_prefixes: ["10.254.0.2/32".parse().unwrap()].into(),
+                    allowed_prefixes: [allowed_prefix.parse().unwrap()].into(),
                     persistent_keepalive: None,
                 },
             )
@@ -245,6 +250,21 @@ fn delayed_add(left: &OverlayConfig, journal: &Path) {
 fn delayed_peer_withdrawal(left: &OverlayConfig, journal: &Path) {
     let ns = left.context.namespace().unwrap();
     let key = left.peers()[0].public_key();
+    let source = left
+        .local_addresses()
+        .iter()
+        .next()
+        .unwrap()
+        .addr()
+        .to_string();
+    let destination = left.peers()[0]
+        .allowed_prefixes()
+        .iter()
+        .next()
+        .unwrap()
+        .addr()
+        .to_string();
+    let family = if source.contains(':') { "-6" } else { "-4" };
     let mut backend = LinuxBackend::new();
     backend.remove_peer(&left.context, key).unwrap();
     let mut old = creator(ns);
@@ -265,13 +285,14 @@ fn delayed_peer_withdrawal(left: &OverlayConfig, journal: &Path) {
                 "exec",
                 ns,
                 "ping",
+                family,
                 "-c",
                 "1",
                 "-W",
                 "1",
                 "-I",
-                "10.254.0.1",
-                "10.254.0.2"
+                &source,
+                &destination
             ])
             .output()
             .unwrap()

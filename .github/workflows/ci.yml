@@ -262,7 +262,7 @@ jobs:
           if-no-files-found: error
 
   linux-network-qemu:
-    name: Linux QEMU ${{ matrix.guest_distribution }} peering and suspend (IPv${{ matrix.family }})
+    name: Linux QEMU ${{ matrix.guest_distribution }} crash recovery, peering and suspend (IPv${{ matrix.family }})
     runs-on: ubuntu-24.04
     needs: [package-deb, qemu-dataplane-test-binary]
     timeout-minutes: 25
