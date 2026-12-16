@@ -20,6 +20,10 @@ use std::{
 
 const EMPTY_TIMEOUT: Duration = Duration::from_secs(5);
 
+fn context(error: io::Error, operation: &str) -> io::Error {
+    io::Error::new(error.kind(), format!("{operation}: {error}"))
+}
+
 fn decode_mount_field(field: &str) -> Vec<u8> {
     let mut decoded = Vec::with_capacity(field.len());
     let mut bytes = field.as_bytes().iter().copied().peekable();
@@ -98,7 +102,8 @@ impl RunCgroup {
             }
         }
 
-        let membership = fs::read_to_string("/proc/self/cgroup")?;
+        let membership = fs::read_to_string("/proc/self/cgroup")
+            .map_err(|error| context(error, "cannot read helper cgroup membership"))?;
         let relative = membership
             .lines()
             .find_map(|line| line.strip_prefix("0::"))
@@ -116,9 +121,16 @@ impl RunCgroup {
         } else {
             root.join(relative)
         };
-        let parent = fs::canonicalize(parent)?;
-        let canonical_root = fs::canonicalize(root)?;
-        if !parent.starts_with(&canonical_root) || fs::metadata(&parent)?.uid() != 0 {
+        let parent = fs::canonicalize(parent)
+            .map_err(|error| context(error, "cannot resolve helper cgroup path"))?;
+        let canonical_root = fs::canonicalize(root)
+            .map_err(|error| context(error, "cannot resolve cgroup v2 mount"))?;
+        if !parent.starts_with(&canonical_root)
+            || fs::metadata(&parent)
+                .map_err(|error| context(error, "cannot inspect helper cgroup"))?
+                .uid()
+                != 0
+        {
             return Err(io::Error::other("helper cgroup escaped cgroup v2 mount"));
         }
 
@@ -136,7 +148,10 @@ impl RunCgroup {
             let error = io::Error::last_os_error();
             return Err(io::Error::new(
                 error.kind(),
-                format!("cannot create delegated workload cgroup: {error}"),
+                format!(
+                    "cannot create delegated workload cgroup at {}: {error}",
+                    path.display()
+                ),
             ));
         }
         let result = (|| {
@@ -147,8 +162,10 @@ impl RunCgroup {
             }
             let mut membership = fs::OpenOptions::new()
                 .write(true)
-                .open(path.join("cgroup.procs"))?;
-            writeln!(membership, "{pid}")?;
+                .open(path.join("cgroup.procs"))
+                .map_err(|error| context(error, "cannot open workload cgroup.procs"))?;
+            writeln!(membership, "{pid}")
+                .map_err(|error| context(error, "cannot move trampoline into workload cgroup"))?;
             Ok(())
         })();
         if let Err(error) = result {
