@@ -259,12 +259,25 @@ EOF
     bench_forwarding "$filtered_router" ipv4
     ip netns exec "$filtered_router" nft -f - <<'EOF'
 table inet vnetbench {
+    chain ingress {
+        type filter hook prerouting priority raw; policy accept;
+        iifname "client0" ip saddr != 198.18.11.2 ip saddr != 198.18.11.1 drop
+        iifname "server0" ip saddr != 198.18.12.2 ip saddr != 198.18.12.1 drop
+    }
     chain forward {
         type filter hook forward priority filter; policy drop;
-        ct state established,related accept
-        ip saddr 198.18.11.0/30 ip daddr 198.18.12.0/30 udp dport 5201 ct state new,established counter accept
-        ip saddr 198.18.11.0/30 ip daddr 198.18.12.0/30 tcp dport 5201 ct state new,established accept
-        ip protocol icmp icmp type echo-request accept
+        ct state new ip saddr 198.18.11.0/30 ip daddr 198.18.12.0/30 udp dport 5201 counter accept
+        ct state established ct direction original ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol udp udp dport 5201 counter accept
+        ct state established ct direction reply ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol udp udp sport 5201 counter accept
+        ct state related ct direction reply ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol udp counter accept
+        ct state new ip saddr 198.18.11.0/30 ip daddr 198.18.12.0/30 tcp dport 5201 counter accept
+        ct state established ct direction original ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol tcp tcp dport 5201 counter accept
+        ct state established ct direction reply ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol tcp tcp sport 5201 counter accept
+        ct state related ct direction reply ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol tcp counter accept
+        ct state new ip saddr 198.18.11.0/30 ip daddr 198.18.12.0/30 ip protocol icmp counter accept
+        ct state established ct direction original ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol icmp ip protocol icmp counter accept
+        ct state established ct direction reply ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol icmp ip protocol icmp counter accept
+        ct state related ct direction reply ct original ip saddr 198.18.11.0/30 ct original ip daddr 198.18.12.0/30 ct original protocol icmp counter accept
     }
 }
 EOF
@@ -278,12 +291,25 @@ EOF
     bench_forwarding "$filtered_router" ipv6
     ip netns exec "$filtered_router" nft -f - <<'EOF'
 table inet vnetbench {
+    chain ingress {
+        type filter hook prerouting priority raw; policy accept;
+        iifname "client0" ip6 saddr != fd80:11::2 ip6 saddr != fd80:11::1 ip6 saddr != fe80::/10 ip6 saddr != :: drop
+        iifname "server0" ip6 saddr != fd80:12::2 ip6 saddr != fd80:12::1 ip6 saddr != fe80::/10 ip6 saddr != :: drop
+    }
     chain forward {
         type filter hook forward priority filter; policy drop;
-        ct state established,related accept
-        ip6 saddr fd80:11::/64 ip6 daddr fd80:12::/64 udp dport 5201 ct state new,established counter accept
-        ip6 saddr fd80:11::/64 ip6 daddr fd80:12::/64 tcp dport 5201 ct state new,established accept
-        meta l4proto ipv6-icmp icmpv6 type echo-request accept
+        ct state new ip6 saddr fd80:11::/64 ip6 daddr fd80:12::/64 udp dport 5201 counter accept
+        ct state established ct direction original ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol udp udp dport 5201 counter accept
+        ct state established ct direction reply ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol udp udp sport 5201 counter accept
+        ct state related ct direction reply ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol udp counter accept
+        ct state new ip6 saddr fd80:11::/64 ip6 daddr fd80:12::/64 tcp dport 5201 counter accept
+        ct state established ct direction original ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol tcp tcp dport 5201 counter accept
+        ct state established ct direction reply ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol tcp tcp sport 5201 counter accept
+        ct state related ct direction reply ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol tcp counter accept
+        ct state new ip6 saddr fd80:11::/64 ip6 daddr fd80:12::/64 meta l4proto ipv6-icmp counter accept
+        ct state established ct direction original ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol ipv6-icmp meta l4proto ipv6-icmp counter accept
+        ct state established ct direction reply ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol ipv6-icmp meta l4proto ipv6-icmp counter accept
+        ct state related ct direction reply ct original ip6 saddr fd80:11::/64 ct original ip6 daddr fd80:12::/64 ct original protocol ipv6-icmp counter accept
     }
 }
 EOF
@@ -390,7 +416,7 @@ scenario = {
     "iperf_bandwidth_mode": "bounded_offered_rate",
     "offered_udp_rate": udp_rate,
     "paths": ["linux_direct", "linux_routed", "linux_filtered", "vnet"],
-    "note": "linux_direct is a single-veth reference; linux_routed matches the two-veth, three-namespace topology without firewall policy; linux_filtered adds a stateful UDP/5201 allow rule; vnet includes its full anti-spoofing and nftables policy. Path order rotates each iteration. Virtualized hosts are labeled in metadata.",
+    "note": "linux_direct is a single-veth reference; linux_routed matches the two-veth, three-namespace topology without firewall policy; linux_filtered matches the vNET benchmark config's endpoint anti-spoof rules and stateful UDP/TCP/ICMP policies; measured traffic is UDP. vnet includes its full router plumbing and nftables policy. Path order rotates each iteration. WSL and Docker results are virtualized diagnostics, not native-host acceptance.",
 }
 write_result(output, scenario, samples, summary)
 print(json.dumps({"output": output, "summary": summary}, indent=2))
