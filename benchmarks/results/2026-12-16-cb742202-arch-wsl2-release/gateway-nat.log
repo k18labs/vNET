@@ -1,0 +1,1 @@
+{"output": "/var/tmp/vnet-bench-cb742202-results/run-_h6u6_eb/gateway-nat-ipv4.json", "throughput_mbps_median": 785.0291882750654, "rtt_ms_p95": 0.027, "rtt_packet_loss_percent": 0.0}
