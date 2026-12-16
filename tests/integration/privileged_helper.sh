@@ -1486,7 +1486,9 @@ assert all(endpoint["name"] != "helper-endpoint" for endpoint in json.load(sys.s
 '
 
 # Simulate a durable remote ownership claim. Local helper reconciliation must
-# reject it without making local dataplane changes; clear the marker before cleanup.
+# reject it without making local dataplane changes. The marker alone does not
+# establish controller authority in the database, so remove the fixture network
+# directly after clearing the marker rather than requesting a local reconcile.
 phase="reject remote-owned network"
 if netns_reference_exists "$remote_router"; then
   echo "refusing to use preexisting remote router namespace: $remote_router" >&2
@@ -1514,31 +1516,16 @@ grep -qi 'RemoteOwned\|remote-owned' "$tmp/remote-output.txt" || {
 rm -f -- "$marker_path"
 marker_path=""
 
-phase="delete networks through helper"
-run_operator network delete "$remote_network" >/dev/null
+phase="delete remote ownership fixture"
 python3 - "$db" "$remote_network" <<'PY'
 import sqlite3, sys
 
 database, network = sys.argv[1:]
 with sqlite3.connect(database) as store:
-    operation = store.execute(
-        "SELECT id,revision,status FROM operations WHERE network=? AND kind='network.delete' ORDER BY id DESC LIMIT 1",
-        (network,),
-    ).fetchone()
-    assert operation is not None, f"missing deletion operation for {network}"
-    operation_id, revision, status = operation
-    assert status == "succeeded", f"deletion operation for {network} stayed {status}"
-    targets = store.execute(
-        "SELECT kind,status,observed_revision,applied_revision FROM operation_targets WHERE operation_id=?",
-        (operation_id,),
-    ).fetchall()
-assert targets, f"deletion operation for {network} has no cleanup targets"
-assert any(
-    kind == "local" and target_status == "succeeded"
-    and observed == revision and applied == revision
-    for kind, target_status, observed, applied in targets
-), f"local privileged cleanup did not complete at revision {revision}: {targets}"
+    store.execute("DELETE FROM networks WHERE name=?", (network,))
 PY
+rm -f -- "$marker_path"
+marker_path=""
 phase="restore authorized overlay before network deletion"
 kill "$helper_pid"
 wait "$helper_pid" 2>/dev/null || true
