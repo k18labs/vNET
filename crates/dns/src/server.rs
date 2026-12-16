@@ -2056,6 +2056,30 @@ mod tests {
                 Self::with_answer_inception(OffsetDateTime::now_utc() - Duration::from_secs(3600))
             }
 
+            fn nsec3_stress_zone(zone: Name) -> Self {
+                let signer = signer_for_zone(zone.clone());
+                let key_response = response(
+                    &zone,
+                    RecordType::DNSKEY,
+                    sign_at(
+                        [Record::from_rdata(
+                            zone.clone(),
+                            TTL,
+                            RData::DNSSEC(DNSSECRData::DNSKEY(signer.to_dnskey())),
+                        )],
+                        &signer,
+                        OffsetDateTime::now_utc() - Duration::from_secs(3600),
+                    ),
+                );
+                Self {
+                    signer,
+                    responses: HashMap::from([(
+                        (LowerName::from(zone), RecordType::DNSKEY),
+                        key_response,
+                    )]),
+                }
+            }
+
             fn expired() -> Self {
                 Self::with_answer_inception(
                     OffsetDateTime::from_unix_timestamp(1_600_000_000).unwrap(),
@@ -2063,25 +2087,7 @@ mod tests {
             }
 
             fn with_answer_inception(answer_inception: OffsetDateTime) -> Self {
-                // RFC 8410 PKCS#8 test key for a fixed Ed25519 seed.
-                let pkcs8 = [
-                    0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04,
-                    0x22, 0x04, 0x20, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
-                    0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
-                    0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x81, 0x21, 0x00, 0x21,
-                    0x52, 0xf8, 0xd1, 0x9b, 0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e,
-                    0xab, 0x6c, 0xb7, 0xcf, 0xfa, 0x7b, 0x6a, 0x5e, 0xd3, 0x00, 0x97, 0x96, 0x0e,
-                    0x06, 0x98, 0x81, 0xdb, 0x12,
-                ];
-                let pkcs8 = PrivatePkcs8KeyDer::from(pkcs8.to_vec());
-                let private = Ed25519SigningKey::from_pkcs8(&pkcs8).unwrap();
-                let public = private.to_public_key().unwrap();
-                let signer = DnssecSigner::new(
-                    DNSKEY::from_key(&public),
-                    Box::new(private),
-                    Name::root(),
-                    Duration::from_secs(86_400),
-                );
+                let signer = signer_for_zone(Name::root());
                 let key_response = response(
                     &Name::root(),
                     RecordType::DNSKEY,
@@ -2192,9 +2198,24 @@ mod tests {
             }
 
             fn add_nxdomain_with_nsec3_iterations(&mut self, iterations: u16) {
-                let queried = Name::from_ascii("missing.example.net.").unwrap();
+                self.add_nxdomain_with_nsec3_iterations_in_zone(iterations, Name::root());
+            }
+
+            fn add_nxdomain_with_nsec3_iterations_in_zone(&mut self, iterations: u16, zone: Name) {
+                let queried = if zone == Name::root() {
+                    Name::from_ascii("missing.example.net.").unwrap()
+                } else {
+                    Name::from_ascii("missing.")
+                        .unwrap()
+                        .append_name(&zone)
+                        .unwrap()
+                };
+                let owner = Name::from_ascii("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.")
+                    .unwrap()
+                    .append_name(&zone)
+                    .unwrap();
                 let proof = Record::from_rdata(
-                    Name::from_ascii("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.").unwrap(),
+                    owner,
                     TTL,
                     RData::DNSSEC(DNSSECRData::NSEC3(
                         NSEC3::try_new(
@@ -2210,7 +2231,7 @@ mod tests {
                 );
                 let mut negative = Message::response(0, OpCode::Query);
                 negative.metadata.response_code = ResponseCode::NXDomain;
-                negative.add_authorities(sign([soa_record()], &self.signer));
+                negative.add_authorities(sign([soa_record_at(zone)], &self.signer));
                 negative.add_authorities(sign([proof], &self.signer));
                 self.responses
                     .insert((LowerName::from(queried), RecordType::A), negative);
@@ -2264,6 +2285,27 @@ mod tests {
             }
         }
 
+        fn signer_for_zone(zone: Name) -> DnssecSigner {
+            // RFC 8410 PKCS#8 test key for a fixed Ed25519 seed.
+            let pkcs8 = [
+                0x30, 0x51, 0x02, 0x01, 0x01, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+                0x04, 0x20, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
+                0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42,
+                0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x81, 0x21, 0x00, 0x21, 0x52, 0xf8, 0xd1, 0x9b,
+                0x79, 0x1d, 0x24, 0x45, 0x32, 0x42, 0xe1, 0x5f, 0x2e, 0xab, 0x6c, 0xb7, 0xcf, 0xfa,
+                0x7b, 0x6a, 0x5e, 0xd3, 0x00, 0x97, 0x96, 0x0e, 0x06, 0x98, 0x81, 0xdb, 0x12,
+            ];
+            let pkcs8 = PrivatePkcs8KeyDer::from(pkcs8.to_vec());
+            let private = Ed25519SigningKey::from_pkcs8(&pkcs8).unwrap();
+            let public = private.to_public_key().unwrap();
+            DnssecSigner::new(
+                DNSKEY::from_key(&public),
+                Box::new(private),
+                zone,
+                Duration::from_secs(86_400),
+            )
+        }
+
         fn response(
             _name: &Name,
             _kind: RecordType,
@@ -2291,8 +2333,12 @@ mod tests {
         }
 
         fn soa_record() -> Record {
+            soa_record_at(Name::root())
+        }
+
+        fn soa_record_at(owner: Name) -> Record {
             Record::from_rdata(
-                Name::root(),
+                owner,
                 TTL,
                 RData::SOA(SOA::new(
                     Name::from_ascii("ns.").unwrap(),
@@ -2524,6 +2570,60 @@ mod tests {
                 assert_eq!(response.metadata.response_code, expected_code);
                 assert!(!response.metadata.authentic_data);
             }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+        async fn nsec3_near_limit_validation_remains_bounded_under_sustained_load() {
+            const WORKERS: usize = 8;
+            const QUERIES_PER_WORKER: usize = 32;
+
+            let zone = Name::from_ascii("example.net.").unwrap();
+            let mut fixture = Fixture::nsec3_stress_zone(zone.clone());
+            fixture.add_nxdomain_with_nsec3_iterations_in_zone(VALIDATION_NSEC3_SOFT_LIMIT, zone);
+            let responses = Arc::new(fixture.responses.clone());
+            let trust_anchor = fixture.trust_anchor();
+            let request =
+                Arc::new(Message::from_vec(&query("missing.example.net.", RecordType::A)).unwrap());
+            let started = Instant::now();
+            let tasks = (0..WORKERS).map(|_| {
+                let responses = Arc::clone(&responses);
+                let trust_anchor = Arc::clone(&trust_anchor);
+                let request = Arc::clone(&request);
+                tokio::spawn(async move {
+                    for _ in 0..QUERIES_PER_WORKER {
+                        let validator = DnssecDnsHandle::with_trust_anchor(
+                            MockHandle {
+                                responses: Arc::clone(&responses),
+                            },
+                            Arc::clone(&trust_anchor),
+                        )
+                        .nsec3_iteration_limits(
+                            Some(VALIDATION_NSEC3_SOFT_LIMIT),
+                            Some(VALIDATION_NSEC3_HARD_LIMIT),
+                        )
+                        .validation_cache_size(0);
+                        let response = validate_with_handle(&request, validator)
+                            .await
+                            .expect("signed NSEC3 fixture responds");
+                        assert!(matches!(
+                            response.metadata.response_code,
+                            ResponseCode::NXDomain | ResponseCode::ServFail
+                        ));
+                        assert!(!response.metadata.authentic_data);
+                    }
+                })
+            });
+            timeout(
+                Duration::from_secs(10),
+                futures_util::future::join_all(tasks),
+            )
+            .await
+            .expect("near-limit DNSSEC work remains within the stress-test budget")
+            .into_iter()
+            .for_each(|task| task.expect("stress worker completes"));
+
+            assert_eq!(WORKERS * QUERIES_PER_WORKER, 256);
+            assert!(started.elapsed() < Duration::from_secs(10));
         }
 
         #[tokio::test]

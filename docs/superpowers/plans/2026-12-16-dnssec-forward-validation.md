@@ -41,7 +41,8 @@
 - [x] Mock-upstream signed traffic passes through the response cache, preserves AD on a hit, and misses after the registry generation changes.
 - [x] An ignored WSL acceptance passed against `1.1.1.1:53`, validating `example.com` through the production adapter with Hickory's bundled root anchor. It is excluded from deterministic CI because it depends on public DNS.
 - [x] Manual privileged WSL acceptance passed through actual vNET router/workload namespaces for IPv4 and IPv6 DNS clients over UDP/TCP. It validates through the bundled root anchor, observes DNSKEY chain fetches, and checks CD clears AD; its public DNS relay keeps it out of deterministic CI.
-- [ ] Full five-second multi-upstream timeout and sustained NSEC3 computational stress remain to be tested.
+- [x] A four-thread DNSSEC stress regression runs 256 no-cache validations against signed child-zone NSEC3 negative proofs at the 50-iteration soft limit; all complete within a 10-second test budget.
+- [ ] Full five-second multi-upstream timeout remains to be tested.
 - [x] Local `cargo audit --deny warnings`, the pinned `cargo-about` license report, DNS crate tests, Clippy, formatting, and workspace tests passed.
 - [ ] Verify hosted CI on the latest commit.
 - [ ] Keep DNSSEC marked opt-in until remaining acceptance passes; commit and push the adapter acceptance updates, then verify hosted checks.
