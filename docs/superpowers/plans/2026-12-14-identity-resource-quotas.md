@@ -1,5 +1,7 @@
 # Identity and Agent Resource Quotas Implementation Plan
 
+**Status:** Complete
+
 **Goal:** Bound identity-store and controller assignment cardinality while preserving revocation and cleanup semantics.
 
 **Spec:** `docs/superpowers/specs/2026-12-14-identity-resource-quotas-design.md`
@@ -34,4 +36,4 @@
 ## Verification and publication
 
 - [x] Run focused crate tests, `cargo test --locked --workspace`, `cargo fmt --all -- --check`, `cargo clippy --locked --workspace --all-targets -- -D warnings`, and `git diff --check`.
-- [ ] Review staged paths, commit the implementation and docs, push `feature/manual-overlay-reconcile`, and verify push/PR CI.
+- [x] Reviewed and pushed implementation and documentation in commit `dde55580af15238953dd6c728812bc8c412f8d7f`; exact-head CI [run 49219118155](https://github.com/k18labs/vNET/actions/runs/49219118155) passed all 15 jobs, including Linux networking, packaging, Docker, libvirt, and the eight-job QEMU distro/family matrix.
