@@ -1892,6 +1892,36 @@ mod tests {
             }
         }
 
+        #[derive(Clone)]
+        struct DelayedMockHandle {
+            responses: Arc<HashMap<(LowerName, RecordType), Message>>,
+            delay: Duration,
+        }
+
+        impl DnsHandle for DelayedMockHandle {
+            type Response = Pin<Box<dyn Stream<Item = Result<DnsResponse, NetError>> + Send>>;
+            type Runtime = TokioRuntimeProvider;
+
+            fn send(&self, request: DnsRequest) -> Self::Response {
+                let responses = Arc::clone(&self.responses);
+                let delay = self.delay;
+                Box::pin(stream::once(async move {
+                    tokio::time::sleep(delay).await;
+                    let query = request.queries[0].clone();
+                    let key = (LowerName::from(&query.name), query.query_type);
+                    let Some(response) = responses.get(&key) else {
+                        return Err(NetError::from(format!(
+                            "no deterministic DNSSEC fixture for {query}"
+                        )));
+                    };
+                    let mut response = response.clone();
+                    response.metadata.id = request.metadata.id;
+                    response.add_query(query);
+                    DnsResponse::from_message(response.into_response()).map_err(NetError::from)
+                }))
+            }
+        }
+
         struct Fixture {
             signer: DnssecSigner,
             responses: HashMap<(LowerName, RecordType), Message>,
@@ -2489,6 +2519,32 @@ mod tests {
                 assert_eq!(response.metadata.response_code, expected_code);
                 assert!(!response.metadata.authentic_data);
             }
+        }
+
+        #[tokio::test]
+        async fn validation_deadline_cancels_a_slow_dnssec_chain_request() {
+            let fixture = Fixture::new();
+            let validator = DnssecDnsHandle::with_trust_anchor(
+                DelayedMockHandle {
+                    responses: Arc::new(fixture.responses.clone()),
+                    delay: Duration::from_secs(1),
+                },
+                fixture.trust_anchor(),
+            )
+            .nsec3_iteration_limits(
+                Some(VALIDATION_NSEC3_SOFT_LIMIT),
+                Some(VALIDATION_NSEC3_HARD_LIMIT),
+            );
+            let request = Message::from_vec(&query("www.example.net.", RecordType::A)).unwrap();
+            let started = Instant::now();
+            let response = validate_with_deadline(
+                Duration::from_millis(10),
+                validate_with_handle(&request, validator),
+            )
+            .await;
+
+            assert!(response.is_none());
+            assert!(started.elapsed() < Duration::from_millis(250));
         }
 
         #[tokio::test]
