@@ -66,6 +66,9 @@ enum Command {
         /// Validate and summarize the desired configuration without saving or applying it.
         #[arg(long)]
         dry_run: bool,
+        /// Apply only if the network still has this positive revision.
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        if_match: Option<i64>,
     },
     Doctor,
     Status {
@@ -1312,6 +1315,79 @@ fn create_network(
     })
 }
 
+fn persist_network_apply(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    config: &NetworkConfig,
+    if_match: Option<i64>,
+) -> Result<vnet_core::ApplyResult> {
+    let network = &config.network.name;
+    publisher.mutate_network(store, network, || {
+        audit_local_mutation(
+            store,
+            vnet_controller::LocalAuditOperation::NetworkApply,
+            network,
+            || {
+                Ok(match if_match {
+                    Some(revision) => store.apply_if_revision(config, Some(revision))?,
+                    None => store.apply(config)?,
+                })
+            },
+            |result| Some(result.revision),
+        )
+    })
+}
+
+fn apply_network_with_helper(
+    store: &Store,
+    publisher: &AuthorityPublisher,
+    socket: &Path,
+    config: &NetworkConfig,
+    if_match: Option<i64>,
+) -> Result<vnet_core::ApplyResult> {
+    let result = persist_network_apply(store, publisher, config, if_match)?;
+    reconcile_applied_network(store, publisher, socket, &result)?;
+    Ok(result)
+}
+
+fn check_apply_dry_run_revision(
+    database: &Path,
+    network: &str,
+    if_match: Option<i64>,
+) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    let Some(expected) = if_match else {
+        return Ok(());
+    };
+    require_existing_regular_file(database, "controller")?;
+    // Do not use Store::open_existing: it initializes/migrates the schema.
+    // SQLite may maintain WAL coordination sidecars, but this connection cannot
+    // write desired state, revisions or audit records and never creates the DB.
+    let conn = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )?;
+    let current = conn
+        .query_row(
+            "SELECT revision FROM networks WHERE name=?1",
+            [network],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if expected != current {
+        return Err(vnet_controller::StoreError::RevisionMismatch {
+            network: network.to_owned(),
+            expected,
+            current,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 fn create_subnet(
     store: &Store,
     publisher: &AuthorityPublisher,
@@ -1783,10 +1859,15 @@ fn main() -> Result<ExitCode> {
             validate_config(&c)?;
             println!("valid: {}", c.network.name);
         }
-        Command::Apply { file, dry_run } => {
+        Command::Apply {
+            file,
+            dry_run,
+            if_match,
+        } => {
             let c = read_config(&file)?;
             validate_config(&c)?;
             if dry_run {
+                check_apply_dry_run_revision(&cli.db, &c.network.name, if_match)?;
                 println!(
                     "{}",
                     serde_json::json!({
@@ -1808,26 +1889,8 @@ fn main() -> Result<ExitCode> {
                 &store,
                 cli.publication_lock_gid,
             )?;
-            let network = c.network.name.clone();
-            let result = publisher.mutate_network(&store, &network, || {
-                audit_local_mutation(
-                    &store,
-                    vnet_controller::LocalAuditOperation::NetworkApply,
-                    &network,
-                    || Ok(store.apply(&c)?),
-                    |result| Some(result.revision),
-                )
-            })?;
-            if publisher.identity.is_none() {
-                reconcile_local_with_helper(
-                    &store,
-                    &publisher,
-                    &cli.helper_socket,
-                    &result.network,
-                    result.revision,
-                    vnet_helper_protocol::ReconcileStatus::Applied,
-                )?;
-            }
+            let result =
+                apply_network_with_helper(&store, &publisher, &cli.helper_socket, &c, if_match)?;
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Command::Doctor => {
@@ -2552,6 +2615,284 @@ mod tests {
     use ipnet::IpNet;
     use std::str::FromStr;
     use vnet_core::{GatewaySpec, NetworkSpec, PolicyAction, PolicySpec, SubnetSpec};
+
+    #[test]
+    fn conditional_apply_cli_accepts_positive_revision_with_dry_run() {
+        for args in [
+            vec!["vnet", "apply", "network.toml", "--if-match", "3"],
+            vec![
+                "vnet",
+                "apply",
+                "--dry-run",
+                "--if-match",
+                "3",
+                "network.toml",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        for revision in ["0", "-1", "invalid", "9223372036854775808"] {
+            assert!(
+                Cli::try_parse_from(["vnet", "apply", "network.toml", "--if-match", revision])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn conditional_apply_dry_run_reads_live_wal_without_mutating_state() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-conditional-dry-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(check_apply_dry_run_revision(&path, "dry", None).is_ok());
+        assert!(check_apply_dry_run_revision(&path, "dry", Some(1)).is_err());
+        assert!(!path.exists());
+        let store = Store::open(&path).unwrap();
+        let config = config("dry");
+        store.apply(&config).unwrap();
+        store.apply(&config).unwrap();
+        let before = serde_json::to_value(store.get_network("dry").unwrap().1).unwrap();
+        assert!(check_apply_dry_run_revision(&path, "dry", Some(2)).is_ok());
+        assert!(check_apply_dry_run_revision(&path, "dry", Some(1)).is_err());
+        assert!(check_apply_dry_run_revision(&path, "absent", Some(2)).is_err());
+        assert_eq!(store.get_network("dry").unwrap().0, 2);
+        assert_eq!(
+            serde_json::to_value(store.get_network("dry").unwrap().1).unwrap(),
+            before
+        );
+        assert!(store.audit_events(None, 10).unwrap().is_empty());
+        assert!(store.reconciliation_status("dry").unwrap().is_none());
+        drop(store);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn conditional_apply_dry_run_does_not_migrate_legacy_schema() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-conditional-legacy-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE networks(name TEXT PRIMARY KEY, revision INTEGER NOT NULL); INSERT INTO networks VALUES('legacy',7);").unwrap();
+        drop(conn);
+        let before = fs::read(&path).unwrap();
+        check_apply_dry_run_revision(&path, "legacy", Some(7)).unwrap();
+        assert!(check_apply_dry_run_revision(&path, "legacy", Some(6)).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        let conn = rusqlite::Connection::open_with_flags(
+            &path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        assert_eq!(
+            conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        drop(conn);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn conditional_apply_competing_transactions_only_commit_one_revision() {
+        let path = std::env::temp_dir().join(format!(
+            "vnet-conditional-race-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Store::open(&path).unwrap();
+        store.apply(&config("race")).unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let mut workers = vec![];
+        for (name, cidr) in [("left", "10.0.2.0/24"), ("right", "10.0.3.0/24")] {
+            let store = Store::open(&path).unwrap();
+            let barrier = barrier.clone();
+            let mut config = config("race");
+            config.subnets.push(SubnetSpec {
+                name: name.into(),
+                cidr: cidr.parse().unwrap(),
+            });
+            workers.push(std::thread::spawn(move || {
+                // Separate connections and publication objects deliberately
+                // exercise SQLite's transaction-level precondition check.
+                barrier.wait();
+                (
+                    name,
+                    persist_network_apply(&store, &AuthorityPublisher::default(), &config, Some(1))
+                        .is_ok(),
+                )
+            }));
+        }
+        barrier.wait();
+        let outcomes = workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes.iter().filter(|(_, accepted)| *accepted).count(), 1);
+        let (revision, saved) = store.get_network("race").unwrap();
+        assert_eq!(revision, 2);
+        assert_eq!(
+            saved.subnets[1].name,
+            outcomes.iter().find(|(_, accepted)| *accepted).unwrap().0
+        );
+        let audit = store.audit_events(None, 10).unwrap();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(
+            audit
+                .iter()
+                .filter(|event| event.outcome == Some(vnet_controller::LocalAuditOutcome::Rejected))
+                .count(),
+            1
+        );
+        // Omitting the option keeps ordinary unconditional update behavior.
+        assert_eq!(
+            persist_network_apply(
+                &store,
+                &AuthorityPublisher::default(),
+                &config("race"),
+                None
+            )
+            .unwrap()
+            .revision,
+            3
+        );
+        drop(store);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn conditional_apply_success_reconciles_and_stale_failure_is_audited_without_helper_call() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+        use vnet_helper_protocol::{
+            Operation, Receipt, Request, Response, VERSION, read_frame, write_frame,
+        };
+        let socket = std::env::temp_dir().join(format!(
+            "vnet-condition-{}-{}.sock",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let listener = UnixListener::bind(&socket).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let store = Store::in_memory().unwrap();
+        store.apply(&config("conditional")).unwrap();
+        let peer_store = store.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let peer_stopped = stopped.clone();
+        let peer_calls = calls.clone();
+        let peer = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !peer_stopped.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .unwrap();
+                let request: Request =
+                    serde_json::from_slice(&read_frame(&mut stream).unwrap()).unwrap();
+                assert_eq!(
+                    request.operation,
+                    Operation::ReconcileNetwork {
+                        network: "conditional".into()
+                    }
+                );
+                peer_calls.fetch_add(1, Ordering::AcqRel);
+                let revision = peer_store.get_network("conditional").unwrap().0;
+                peer_store
+                    .record_reconciliation(
+                        "conditional",
+                        revision,
+                        revision,
+                        Some(revision),
+                        "applied",
+                        None,
+                    )
+                    .unwrap();
+                let response = Response {
+                    version: VERSION,
+                    request_id: request.request_id,
+                    result: Ok(Receipt {
+                        revision,
+                        status: vnet_helper_protocol::ReconcileStatus::Applied,
+                        vm_endpoint: None,
+                    }),
+                };
+                write_frame(&mut stream, &serde_json::to_vec(&response).unwrap()).unwrap();
+            }
+        });
+        let mut changed = config("conditional");
+        changed.subnets.push(SubnetSpec {
+            name: "extra".into(),
+            cidr: "10.0.2.0/24".parse().unwrap(),
+        });
+        let publisher = AuthorityPublisher::default();
+        let applied =
+            apply_network_with_helper(&store, &publisher, &socket, &changed, Some(1)).unwrap();
+        assert_eq!(applied.revision, 2);
+        let rejected =
+            apply_network_with_helper(&store, &publisher, &socket, &config("conditional"), Some(1));
+        assert!(rejected.is_err());
+        stopped.store(true, Ordering::Release);
+        peer.join().unwrap();
+        fs::remove_file(socket).unwrap();
+        assert_eq!(calls.load(Ordering::Acquire), 1);
+        let (revision, saved) = store.get_network("conditional").unwrap();
+        assert_eq!(revision, 2);
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(changed).unwrap()
+        );
+        let audit = store.audit_events(None, 10).unwrap();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(
+            audit[0].outcome,
+            Some(vnet_controller::LocalAuditOutcome::Rejected)
+        );
+        assert_eq!(audit[0].actor_uid, Some(effective_uid()));
+        assert_eq!(
+            audit[0].operation,
+            Some(vnet_controller::LocalAuditOperation::NetworkApply)
+        );
+        assert_eq!(audit[1].revision, Some(2));
+        assert_eq!(
+            store
+                .reconciliation_status("conditional")
+                .unwrap()
+                .unwrap()
+                .applied_revision,
+            Some(2)
+        );
+    }
 
     #[test]
     fn authoring_cli_accepts_ipv4_and_ipv6_network_and_subnet_creation() {

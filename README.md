@@ -57,6 +57,8 @@ Local `apply` validates and persists configuration, then asks the root-owned hel
 
 Use `vnet validate network.toml` to check configuration, or `vnet apply --dry-run network.toml` to validate it and print a JSON summary without changing state. A normal `apply` persists the desired state and reconciles the local Linux dataplane.
 
+Use `vnet apply network.toml --if-match REVISION` to reject an update when the network's current revision differs from the supplied positive revision. Omitting the option preserves ordinary apply behavior. Combining `--dry-run --if-match REVISION` checks an existing database without saving desired configuration, advancing revisions, recording audit events, or running schema migrations; a successful check does not reserve that revision for a later apply.
+
 Identity operations use a separate identity database. The management API binds to loopback by default. Remote access requires the configured mutual TLS and bearer-token controls.
 
 ### Backing up and restoring state
