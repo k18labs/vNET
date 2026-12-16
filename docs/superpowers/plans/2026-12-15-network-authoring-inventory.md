@@ -1,6 +1,6 @@
 # Network Authoring and Inventory Plan
 
-**Status:** In progress under the repository's approved `design.md` target architecture
+**Status:** Complete
 **Date:** 2026-12-15
 
 ## Goal
@@ -39,6 +39,6 @@ Run focused CLI/API/SDK tests, workspace tests, formatting and Clippy. Keep the 
 - [x] Implement revisioned subnet and desired gateway API reads, SDK types/methods, OpenAPI schemas and route contracts.
 - [x] CLI full test suite: 52 passed, 2 existing privileged ignores; six new focused authoring tests pass. CLI formatting and warnings-as-errors Clippy pass in Linux Docker.
 - [x] API focused read test, SDK network contract tests (5 passed), Clippy, formatting, 10 API contract unit tests, OpenAPI route validator (28 paths / 34 operations), and `git diff --check` pass in Linux Docker.
-- [ ] Run the complete workspace suite and push after the current PR CI run completes.
+- [x] The complete workspace suite, formatting, warnings-as-errors Clippy, Linux networking, Docker, libvirt, Debian package, and eight QEMU distro/family checks passed on exact PR head `22b32960614d7e4413b5579dec4f6e383d999f11` in [CI run 49886302774](https://github.com/k18labs/vNET/actions/runs/49886302774); CodeQL passed on the same commit. The implementation and docs are pushed to `feature/manual-overlay-reconcile`.
 
-The combined API/SDK test command stalled while the linker compiled an unrelated SDK identity-contract binary on a Windows bind mount. Focused API and SDK tests were rerun with a container-local Cargo target directory and passed. The existing PR run validates the preceding crash-recovery commit; pushing this slice remains gated on that run completing.
+The combined API/SDK test command originally stalled while the linker compiled an unrelated SDK identity-contract binary on a Windows bind mount. Focused API and SDK tests were rerun with a container-local Cargo target directory and passed. Later exact-head workspace CI provides complete integration validation. The subsequent CLI `--if-match` implementation and its tests are documented in the README and implementation status.
