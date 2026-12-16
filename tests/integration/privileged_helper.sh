@@ -15,7 +15,7 @@ if [[ "${VNET_HELPER_ACCEPTANCE_DELEGATED:-}" != 1 ]]; then
     echo "privileged helper acceptance requires systemd-run and cgroup-v2 delegation" >&2
     exit 2
   }
-  exec systemd-run --scope --quiet --wait --pipe --collect \
+  exec systemd-run --scope --quiet \
     --property=Delegate=yes --setenv=VNET_HELPER_ACCEPTANCE_DELEGATED=1 \
     -- "$0" "$@"
 fi
