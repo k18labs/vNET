@@ -30,6 +30,7 @@ Validate DNSSEC for explicitly selected forwarded suffixes without treating an u
 
 - Configuration parsing, serialization, CLI/API/OpenAPI parity and snapshots preserve the opt-in flag; legacy rules default to disabled.
 - Deterministic offline Hickory fixtures now cover a valid signed positive answer, secure NXDOMAIN/NODATA, an insecure delegation, a mutated RRset, and an expired signature using a fixed test-only Ed25519 key and test trust anchor. The mock supplies the root DNSKEY used to validate the chain.
-- Still required: missing/invalid chain failure, upstream AD spoofing, CD behavior and DO record visibility at the vNET wire adapter, timeout/resource bounds, validated cache behavior under traffic, registry invalidation with validation enabled, and IPv4/IPv6 UDP/TCP against configured upstreams.
+- Local mock-upstream adapter tests cover missing-chain failure, upstream AD spoofing, CD raw forwarding, DO record visibility, and DNSKEY chain fetches over IPv4/IPv6 UDP/TCP. Separate cache tests cover validation-mode keys, AD preservation, and CD/DO bypass.
+- Still required: privileged router-namespace acceptance, production root-anchor chain coverage, cache/revision behavior under validated traffic, and whole-transaction/NSEC3 resource stress.
 - Integration confirms private authoritative names stay local and unsigned, unmatched zones remain refused, and no policy/listener/forwarding behavior broadens.
 - The pinned Hickory version and features pass the repository's dependency/license/security checks. Its security fixes are verified against upstream release notes before merge.

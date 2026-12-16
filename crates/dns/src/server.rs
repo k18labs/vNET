@@ -759,9 +759,6 @@ async fn validate_forwarded(
     upstreams: &[SocketAddr],
     transport: UpstreamTransport,
 ) -> Option<Message> {
-    let mut query = request.clone();
-    query.metadata.authentic_data = false;
-    query.metadata.checking_disabled = false;
     // Hickory sets DO and fetches chain records through this same upstream adapter.
     let validator = DnssecDnsHandle::new(ForwardingHandle {
         upstreams: Arc::new(upstreams.to_vec()),
@@ -772,6 +769,19 @@ async fn validate_forwarded(
         Some(VALIDATION_NSEC3_HARD_LIMIT),
     )
     .validation_cache_size(VALIDATION_CACHE_SIZE);
+    validate_with_handle(request, validator).await
+}
+
+async fn validate_with_handle<H>(
+    request: &Message,
+    validator: DnssecDnsHandle<H>,
+) -> Option<Message>
+where
+    H: DnsHandle,
+{
+    let mut query = request.clone();
+    query.metadata.authentic_data = false;
+    query.metadata.checking_disabled = false;
     let mut options = DnsRequestOptions::default();
     options.max_request_depth = 8;
     options.edns_set_dnssec_ok = true;
@@ -1788,6 +1798,7 @@ mod tests {
 
     mod dnssec_chain_tests {
         use super::*;
+        use crate::ForwardingRule;
         use futures_util::{Stream, future, stream};
         use hickory_net::{
             NetError,
@@ -1844,6 +1855,125 @@ mod tests {
             responses: HashMap<(LowerName, RecordType), Message>,
         }
 
+        struct MockUpstream {
+            address: SocketAddr,
+            observed: Arc<Mutex<Vec<(RecordType, bool)>>>,
+            tasks: Vec<tokio::task::JoinHandle<()>>,
+        }
+
+        impl MockUpstream {
+            async fn bind(
+                ip: IpAddr,
+                responses: Arc<HashMap<(LowerName, RecordType), Message>>,
+                spoof_ad: bool,
+            ) -> Self {
+                let tcp = TcpListener::bind(SocketAddr::new(ip, 0)).await.unwrap();
+                let address = tcp.local_addr().unwrap();
+                let udp = UdpSocket::bind(address).await.unwrap();
+                let observed = Arc::new(Mutex::new(Vec::new()));
+
+                let udp_responses = Arc::clone(&responses);
+                let udp_observed = Arc::clone(&observed);
+                let udp_task = tokio::spawn(async move {
+                    let mut buffer = [0_u8; MAX_DATAGRAM];
+                    loop {
+                        let Ok((length, peer)) = udp.recv_from(&mut buffer).await else {
+                            return;
+                        };
+                        if let Some(answer) = fixture_reply(
+                            &buffer[..length],
+                            &udp_responses,
+                            &udp_observed,
+                            spoof_ad,
+                        ) {
+                            let _ = udp.send_to(&answer, peer).await;
+                        }
+                    }
+                });
+
+                let tcp_responses = Arc::clone(&responses);
+                let tcp_observed = Arc::clone(&observed);
+                let tcp_task = tokio::spawn(async move {
+                    loop {
+                        let Ok((mut stream, _)) = tcp.accept().await else {
+                            return;
+                        };
+                        let mut length = [0_u8; 2];
+                        if stream.read_exact(&mut length).await.is_err() {
+                            continue;
+                        }
+                        let length = usize::from(u16::from_be_bytes(length));
+                        if !(12..=MAX_TCP_MESSAGE).contains(&length) {
+                            continue;
+                        }
+                        let mut request = vec![0_u8; length];
+                        if stream.read_exact(&mut request).await.is_err() {
+                            continue;
+                        }
+                        let Some(answer) =
+                            fixture_reply(&request, &tcp_responses, &tcp_observed, spoof_ad)
+                        else {
+                            continue;
+                        };
+                        let Ok(length) = u16::try_from(answer.len()) else {
+                            continue;
+                        };
+                        if stream.write_all(&length.to_be_bytes()).await.is_err()
+                            || stream.write_all(&answer).await.is_err()
+                        {
+                            continue;
+                        }
+                    }
+                });
+
+                Self {
+                    address,
+                    observed,
+                    tasks: vec![udp_task, tcp_task],
+                }
+            }
+        }
+
+        async fn local_routed_ipv4() -> IpAddr {
+            let probe = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+            probe
+                .connect(SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 53))
+                .await
+                .unwrap();
+            probe.local_addr().unwrap().ip()
+        }
+
+        impl Drop for MockUpstream {
+            fn drop(&mut self) {
+                for task in &self.tasks {
+                    task.abort();
+                }
+            }
+        }
+
+        fn fixture_reply(
+            bytes: &[u8],
+            responses: &HashMap<(LowerName, RecordType), Message>,
+            observed: &Mutex<Vec<(RecordType, bool)>>,
+            spoof_ad: bool,
+        ) -> Option<Vec<u8>> {
+            let request = Message::from_vec(bytes).ok()?;
+            let query = request.queries.first()?.clone();
+            observed.lock().ok()?.push((
+                query.query_type(),
+                request
+                    .edns
+                    .as_ref()
+                    .is_some_and(|edns| edns.flags().dnssec_ok),
+            ));
+            let key = (LowerName::from(&query.name), query.query_type());
+            let mut response = responses.get(&key)?.clone();
+            response.metadata.id = request.metadata.id;
+            response.metadata.authentic_data = spoof_ad;
+            response.add_query(query);
+            response.to_vec().ok()
+        }
+
         impl Fixture {
             fn new() -> Self {
                 Self::with_answer_inception(OffsetDateTime::now_utc() - Duration::from_secs(3600))
@@ -1888,7 +2018,7 @@ mod tests {
                         OffsetDateTime::now_utc() - Duration::from_secs(3600),
                     ),
                 );
-                let answer_name = Name::from_ascii("www.").unwrap();
+                let answer_name = Name::from_ascii("www.example.net.").unwrap();
                 let answer = response(
                     &answer_name,
                     RecordType::A,
@@ -1940,28 +2070,48 @@ mod tests {
                             (LowerName::from(Name::root()), RecordType::DNSKEY),
                             key_response,
                         ),
-                        ((LowerName::from(answer_name), RecordType::A), answer),
-                        ((LowerName::from(absent_name), RecordType::A), nxdomain),
                         (
-                            (
-                                LowerName::from(Name::from_ascii("www.").unwrap()),
-                                RecordType::AAAA,
-                            ),
-                            nodata,
+                            (LowerName::from(answer_name.clone()), RecordType::A),
+                            answer,
                         ),
+                        ((LowerName::from(absent_name), RecordType::A), nxdomain),
+                        ((LowerName::from(answer_name), RecordType::AAAA), nodata),
                     ]),
                 }
             }
 
             fn handle(self) -> DnssecDnsHandle<MockHandle> {
-                let mut anchors = TrustAnchors::empty();
-                anchors.insert(&self.signer.key().to_public_key().unwrap());
+                let trust_anchor = self.trust_anchor();
                 DnssecDnsHandle::with_trust_anchor(
                     MockHandle {
                         responses: Arc::new(self.responses),
                     },
-                    Arc::new(anchors),
+                    trust_anchor,
                 )
+            }
+
+            fn trust_anchor(&self) -> Arc<TrustAnchors> {
+                let mut anchors = TrustAnchors::empty();
+                anchors.insert(&self.signer.key().to_public_key().unwrap());
+                Arc::new(anchors)
+            }
+
+            fn corrupt_answer(&mut self) {
+                let key = (
+                    LowerName::from(Name::from_ascii("www.example.net.").unwrap()),
+                    RecordType::A,
+                );
+                let answer = self.responses.get_mut(&key).unwrap();
+                answer.answers[0] = Record::from_rdata(
+                    Name::from_ascii("www.example.net.").unwrap(),
+                    TTL,
+                    RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 99))),
+                );
+            }
+
+            fn remove_root_dnskey(&mut self) {
+                self.responses
+                    .remove(&(LowerName::from(Name::root()), RecordType::DNSKEY));
             }
 
             fn add_insecure_child(&mut self) {
@@ -2020,6 +2170,22 @@ mod tests {
             let mut message = Message::response(0, OpCode::Query);
             message.add_answers(records);
             message
+        }
+
+        fn forwarding_registry(upstream: SocketAddr) -> RwLock<Registry> {
+            let mut registry = Registry::new();
+            registry
+                .add_network(
+                    "red",
+                    Fqdn::parse("svc.internal.").unwrap(),
+                    ForwardingPolicy::Rules(vec![ForwardingRule {
+                        zone: Fqdn::parse("example.net.").unwrap(),
+                        upstreams: vec![upstream],
+                        validate_dnssec: true,
+                    }]),
+                )
+                .unwrap();
+            RwLock::new(registry)
         }
 
         fn soa_record() -> Record {
@@ -2083,7 +2249,7 @@ mod tests {
             let handle = Fixture::new().handle();
             let response = handle
                 .lookup(
-                    Query::query(Name::from_ascii("www.").unwrap(), RecordType::A),
+                    Query::query(Name::from_ascii("www.example.net.").unwrap(), RecordType::A),
                     DnsRequestOptions::default(),
                 )
                 .first_answer()
@@ -2113,19 +2279,19 @@ mod tests {
         async fn rejects_a_signed_rrset_mutated_after_signing() {
             let mut fixture = Fixture::new();
             let key = (
-                LowerName::from(Name::from_ascii("www.").unwrap()),
+                LowerName::from(Name::from_ascii("www.example.net.").unwrap()),
                 RecordType::A,
             );
             let answer = fixture.responses.get_mut(&key).unwrap();
             answer.answers[0] = Record::from_rdata(
-                Name::from_ascii("www.").unwrap(),
+                Name::from_ascii("www.example.net.").unwrap(),
                 TTL,
                 RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 99))),
             );
             let handle = fixture.handle();
             let result = handle
                 .lookup(
-                    Query::query(Name::from_ascii("www.").unwrap(), RecordType::A),
+                    Query::query(Name::from_ascii("www.example.net.").unwrap(), RecordType::A),
                     DnsRequestOptions::default(),
                 )
                 .first_answer()
@@ -2146,7 +2312,7 @@ mod tests {
             let handle = Fixture::expired().handle();
             let response = handle
                 .lookup(
-                    Query::query(Name::from_ascii("www.").unwrap(), RecordType::A),
+                    Query::query(Name::from_ascii("www.example.net.").unwrap(), RecordType::A),
                     DnsRequestOptions::default(),
                 )
                 .first_answer()
@@ -2167,7 +2333,7 @@ mod tests {
             let handle = Fixture::new().handle();
             for (name, kind, expected_code) in [
                 ("absent.", RecordType::A, ResponseCode::NXDomain),
-                ("www.", RecordType::AAAA, ResponseCode::NoError),
+                ("www.example.net.", RecordType::AAAA, ResponseCode::NoError),
             ] {
                 let response = handle
                     .lookup(
@@ -2215,6 +2381,150 @@ mod tests {
                 validation_proof_status(&response.clone().into_message(), Some(RecordType::A)),
                 ValidationProofStatus::Insecure
             );
+        }
+
+        #[tokio::test]
+        async fn configured_forwarding_adapter_validates_chain_over_v4_v6_udp_and_tcp() {
+            for (ip, transport) in [
+                (IpAddr::V4(Ipv4Addr::LOCALHOST), UpstreamTransport::Udp),
+                (IpAddr::V6(Ipv6Addr::LOCALHOST), UpstreamTransport::Udp),
+                (IpAddr::V4(Ipv4Addr::LOCALHOST), UpstreamTransport::Tcp),
+                (IpAddr::V6(Ipv6Addr::LOCALHOST), UpstreamTransport::Tcp),
+            ] {
+                let fixture = Fixture::new();
+                let responses = Arc::new(fixture.responses.clone());
+                let anchor = fixture.trust_anchor();
+                let upstream = MockUpstream::bind(ip, responses, true).await;
+                let handle = ForwardingHandle {
+                    upstreams: Arc::new(vec![upstream.address]),
+                    transport,
+                };
+                let validator = DnssecDnsHandle::with_trust_anchor(handle, anchor)
+                    .nsec3_iteration_limits(
+                        Some(VALIDATION_NSEC3_SOFT_LIMIT),
+                        Some(VALIDATION_NSEC3_HARD_LIMIT),
+                    )
+                    .validation_cache_size(VALIDATION_CACHE_SIZE);
+
+                for client_do in [false, true] {
+                    let mut request =
+                        Message::from_vec(&query("www.example.net.", RecordType::A)).unwrap();
+                    if client_do {
+                        let mut edns = Edns::new();
+                        edns.set_dnssec_ok(true);
+                        request.set_edns(edns);
+                    }
+                    let response = validate_with_handle(&request, validator.clone())
+                        .await
+                        .expect("local upstream answers the signed query and chain fetch");
+                    assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+                    assert!(response.metadata.authentic_data);
+                    assert!(response.answers.iter().any(|record| {
+                        record.record_type() == RecordType::A && record.proof == Proof::Secure
+                    }));
+                    assert_eq!(
+                        response
+                            .answers
+                            .iter()
+                            .any(|record| record.record_type() == RecordType::RRSIG),
+                        client_do
+                    );
+                }
+
+                let queries = upstream.observed.lock().unwrap();
+                assert!(
+                    queries
+                        .iter()
+                        .any(|(kind, do_set)| { *kind == RecordType::DNSKEY && *do_set }),
+                    "DNSKEY chain lookups must request DNSSEC records upstream"
+                );
+                assert!(queries.iter().all(|(_, do_set)| *do_set));
+            }
+        }
+
+        #[tokio::test]
+        async fn configured_upstream_ad_spoof_does_not_hide_a_forged_signature() {
+            let mut fixture = Fixture::new();
+            fixture.corrupt_answer();
+            let responses = Arc::new(fixture.responses.clone());
+            let upstream =
+                MockUpstream::bind(IpAddr::V4(Ipv4Addr::LOCALHOST), responses, true).await;
+            let validator = DnssecDnsHandle::with_trust_anchor(
+                ForwardingHandle {
+                    upstreams: Arc::new(vec![upstream.address]),
+                    transport: UpstreamTransport::Udp,
+                },
+                fixture.trust_anchor(),
+            );
+            let request = Message::from_vec(&query("www.example.net.", RecordType::A)).unwrap();
+            let response = validate_with_handle(&request, validator)
+                .await
+                .expect("the validator returns a failure response for forged data");
+            assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+            assert!(!response.metadata.authentic_data);
+        }
+
+        #[tokio::test]
+        async fn cd_request_uses_raw_forwarder_and_echoes_cd_without_ad() {
+            let fixture = Fixture::new();
+            let upstream = MockUpstream::bind(
+                local_routed_ipv4().await,
+                Arc::new(fixture.responses.clone()),
+                true,
+            )
+            .await;
+            let registry = forwarding_registry(upstream.address);
+            let cache = Mutex::new(ResponseCache::default());
+            let generation = AtomicU64::new(0);
+            let mut request = Message::from_vec(&query("www.example.net.", RecordType::A)).unwrap();
+            request.metadata.checking_disabled = true;
+            let response = build_response(
+                &request,
+                &registry,
+                "red",
+                UpstreamTransport::Udp,
+                &cache,
+                &generation,
+            )
+            .await;
+            assert_eq!(response.metadata.response_code, ResponseCode::NoError);
+            assert!(response.metadata.checking_disabled);
+            assert!(!response.metadata.authentic_data);
+            assert!(
+                response
+                    .answers
+                    .iter()
+                    .any(|record| record.record_type() == RecordType::A)
+            );
+            assert!(cache.lock().unwrap().entries.is_empty());
+        }
+
+        #[tokio::test]
+        async fn missing_chain_data_fails_closed_and_is_not_cached() {
+            let mut fixture = Fixture::new();
+            fixture.remove_root_dnskey();
+            let upstream = MockUpstream::bind(
+                local_routed_ipv4().await,
+                Arc::new(fixture.responses.clone()),
+                false,
+            )
+            .await;
+            let registry = forwarding_registry(upstream.address);
+            let cache = Mutex::new(ResponseCache::default());
+            let generation = AtomicU64::new(0);
+            let request = Message::from_vec(&query("www.example.net.", RecordType::A)).unwrap();
+            let response = build_response(
+                &request,
+                &registry,
+                "red",
+                UpstreamTransport::Udp,
+                &cache,
+                &generation,
+            )
+            .await;
+            assert_eq!(response.metadata.response_code, ResponseCode::ServFail);
+            assert!(!response.metadata.authentic_data);
+            assert!(cache.lock().unwrap().entries.is_empty());
         }
     }
 }
