@@ -2,8 +2,152 @@
 //! inspect the existing table and submit a single rule-only nft transaction.
 use super::*;
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 
 const ZERO_ID: &str = "00000000000000000000000000000000";
+
+const MAX_SOURCES: usize = 64;
+const MAX_OBSERVERS: usize = 4096;
+
+fn counts<T: Eq + std::hash::Hash>(keys: impl Iterator<Item = T>) -> HashMap<T, usize> {
+    let mut result = HashMap::new();
+    for key in keys {
+        *result.entry(key).or_default() += 1;
+    }
+    result
+}
+
+fn local_sources<'a>(
+    config: &NetworkConfig,
+    local: &'a [Endpoint],
+    inventory: &[Endpoint],
+) -> BTreeMap<&'a str, Vec<(String, &'a Endpoint)>> {
+    let local_ids = counts(local.iter().map(|e| e.id.as_str()));
+    let local_addresses = counts(local.iter().map(|e| e.address));
+    let interfaces = counts(local.iter().map(router_if));
+    let policy_addresses = counts(inventory.iter().map(|e| e.address));
+    let mut policy_ids = HashMap::new();
+    for endpoint in inventory {
+        policy_ids
+            .entry(endpoint.id.as_str())
+            .and_modify(|e| *e = None)
+            .or_insert(Some(endpoint));
+    }
+    let mut subnets = BTreeMap::<_, Vec<_>>::new();
+    for endpoint in local {
+        let interface = router_if(endpoint);
+        let id = endpoint.id.as_str();
+        if !matches!(
+            endpoint.attachment,
+            EndpointAttachment::Namespace | EndpointAttachment::Docker
+        ) || endpoint.network != config.network.name
+            || id.len() != 32
+            || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || local_ids[id] != 1
+            || local_addresses[&endpoint.address] != 1
+            || interfaces[&interface] != 1
+            || policy_addresses.get(&endpoint.address) != Some(&1)
+            || !policy_ids.get(id).copied().flatten().is_some_and(|e| {
+                e.attachment != EndpointAttachment::VmTap
+                    && e.network == endpoint.network
+                    && e.subnet == endpoint.subnet
+                    && e.address == endpoint.address
+            })
+            || !config
+                .subnets
+                .iter()
+                .any(|s| s.name == endpoint.subnet && s.cidr.contains(&endpoint.address))
+        {
+            continue;
+        }
+        subnets
+            .entry(endpoint.subnet.as_str())
+            .or_default()
+            .push((interface, endpoint));
+    }
+    for entries in subnets.values_mut() {
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    }
+    subnets
+}
+
+pub(super) struct SubnetObserver {
+    pub subnet: String,
+    pub selector: String,
+    pub policy_id: String,
+    pub decision: &'static str,
+}
+
+// Reserve all baseline logs, including the terminal and peering observers,
+// before allocating extra rules in enforcement order.
+pub(super) fn expand_sources(
+    capture: DecisionCaptureConfig,
+    script: &str,
+    config: &NetworkConfig,
+    local: &[Endpoint],
+    inventory: &[Endpoint],
+    subnet_observers: &BTreeMap<String, SubnetObserver>,
+) -> String {
+    use std::fmt::Write;
+    let subnets = local_sources(config, local, inventory);
+    let mut available = MAX_OBSERVERS.saturating_sub(
+        script
+            .lines()
+            .filter(|line| line.ends_with(" snaplen 0 queue-threshold 1"))
+            .count(),
+    );
+    let mut output = String::new();
+    for line in script.lines() {
+        let expansion = subnet_observers.get(line).and_then(|observer| {
+            subnets
+                .get(observer.subnet.as_str())
+                .map(|entries| (observer, entries))
+        });
+        if let Some((observer, entries)) = expansion
+            .filter(|(_, entries)| entries.len() <= MAX_SOURCES && 2 * entries.len() <= available)
+        {
+            available -= 2 * entries.len();
+            let mut emit = |suffix: String, id| {
+                let selector = format!("{} {suffix}", observer.selector);
+                let rule = capture.log_rule_with_endpoint(
+                    "forward",
+                    &selector,
+                    &observer.policy_id,
+                    observer.decision,
+                    id,
+                );
+                writeln!(output, "{rule}").unwrap();
+            };
+            let mut interfaces = vec![];
+            for (interface, endpoint) in entries {
+                let iface = nft_quote(interface);
+                let family = if endpoint.address.is_ipv4() {
+                    "ip"
+                } else {
+                    "ip6"
+                };
+                emit(
+                    format!("iifname {iface} {family} saddr {}", endpoint.address),
+                    Some(&endpoint.id),
+                );
+                emit(
+                    format!("iifname {iface} {family} saddr != {}", endpoint.address),
+                    None,
+                );
+                interfaces.push(iface);
+            }
+            let excluded = if interfaces.len() == 1 {
+                interfaces.pop().unwrap()
+            } else {
+                format!("{{ {} }}", interfaces.join(", "))
+            };
+            emit(format!("iifname != {excluded}"), None);
+        } else {
+            writeln!(output, "{line}").unwrap();
+        }
+    }
+    output
+}
 
 fn invalid() -> DataplaneError {
     DataplaneError::Authority("cannot match decision observers to installed vNET policy".into())
@@ -183,6 +327,65 @@ fn ingress_selector(matches: &[Value]) -> bool {
                 && rest[1]["match"]["right"] == "::"))
 }
 
+fn router_interface(name: &str) -> bool {
+    name.len() == 13
+        && name.starts_with('r')
+        && name[1..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn iface_match(name: impl serde::Serialize, op: &str) -> Value {
+    json!({"match":{"op":op,"left":{"meta":{"key":"iifname"}},"right":name}})
+}
+
+fn host_match(family: &str, op: &str, host: &str) -> Value {
+    json!({"match":{"op":op,"left":{"payload":{"protocol":family,"field":"saddr"}},"right":host}})
+}
+
+fn iface_name<'a>(expr: &'a Value, op: &str) -> Option<&'a str> {
+    let name = expr["match"]["right"].as_str()?;
+    (router_interface(name) && *expr == iface_match(name, op)).then_some(name)
+}
+
+fn partition_selector(base: &[Value], suffix: &[Value], version: &str) -> bool {
+    let Some(family) = base
+        .first()
+        .and_then(|e| e["match"]["left"]["payload"]["protocol"].as_str())
+    else {
+        return false;
+    };
+    if let [iface, addr] = suffix
+        && iface_name(iface, "==").is_some()
+    {
+        let op = if version == "v2" { "==" } else { "!=" };
+        return addr["match"]["right"].as_str().is_some_and(|host| {
+            host.parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_ipv4() == (family == "ip"))
+                && *addr == host_match(family, op, host)
+        });
+    }
+    version == "v1" && exclusions(suffix).is_some()
+}
+
+fn exclusions(suffix: &[Value]) -> Option<Vec<&str>> {
+    let [expr] = suffix else { return None };
+    if let Some(name) = iface_name(expr, "!=") {
+        return Some(vec![name]);
+    }
+    let right = &expr["match"]["right"];
+    let set = right["set"].as_array()?;
+    if !(2..=MAX_SOURCES).contains(&set.len()) || *expr != iface_match(json!({"set":set}), "!=") {
+        return None;
+    }
+    let mut names: Vec<_> = set
+        .iter()
+        .map(|e| e.as_str().filter(|name| router_interface(name)))
+        .collect::<Option<_>>()?;
+    names.sort_unstable();
+    (!names.windows(2).any(|p| p[0] == p[1])).then_some(names)
+}
+
 /// Only the exact vNET namespace, selector shapes and final log statement
 /// qualify. A comment, counter, verdict or any other statement is enforcement.
 pub(super) fn observer(rule: &Value) -> Option<DecisionCaptureConfig> {
@@ -232,7 +435,14 @@ pub(super) fn observer(rule: &Value) -> Option<DecisionCaptureConfig> {
         ("ingress", "anti_spoof", _) => id == ZERO_ID && ingress_selector(matches),
         ("forward", "deny", [state]) => id == ZERO_ID && *state == new_flow(),
         ("forward", "allow" | "deny", [state, selector @ ..]) => {
-            id != ZERO_ID && *state == new_flow() && policy_selector(selector)
+            let split = selector
+                .iter()
+                .position(|e| e["match"]["left"] == json!({"meta":{"key":"iifname"}}));
+            let (base, suffix) = selector.split_at(split.unwrap_or(selector.len()));
+            id != ZERO_ID
+                && *state == new_flow()
+                && policy_selector(base)
+                && (suffix.is_empty() || partition_selector(base, suffix, version))
         }
         ("forward", "reply_denied", selector) => {
             id != ZERO_ID && reply_deny_selector(selector, true)
@@ -248,54 +458,119 @@ fn log_statement(group: u16, prefix: &str) -> Value {
 
 pub(crate) fn ready(network: &str, capture: DecisionCaptureConfig) -> Result<bool, DataplaneError> {
     let rows = inventory(&router_namespace_name(network))?;
+    Ok(rows_ready(&rows, capture))
+}
+
+fn rows_ready(rows: &[Value], capture: DecisionCaptureConfig) -> bool {
     for chain in ["ingress", "forward"] {
-        let mut pending = None;
+        let mut pending = vec![];
         for rule in rows
             .iter()
             .filter_map(|row| row.get("rule"))
             .filter(|rule| rule["chain"] == chain)
         {
             if let Some(config) = observer(rule) {
-                if config != capture || pending.replace(rule).is_some() {
-                    return Ok(false);
+                if config != capture || pending.len() > MAX_SOURCES * 2 {
+                    return false;
                 }
+                pending.push(rule);
                 continue;
             }
-            match (pending.take(), anchor_selector(chain, rule)) {
-                (None, None) => (),
-                (Some(observer), Some((decision, selector))) => {
-                    let (log, actual) = observer["expr"]
-                        .as_array()
-                        .and_then(|expr| expr.split_last())
-                        .ok_or_else(invalid)?;
-                    // Reply-deny logging is sampled before its deny verdict;
-                    // the rate-limit expression is intentionally absent from
-                    // the enforcement anchor.
-                    let actual = if decision == "reply_denied" {
-                        actual
-                            .strip_suffix(&[json!({"limit":{"rate":10,"burst":50,"per":"second"}})])
-                    } else {
-                        Some(actual)
-                    };
-                    if !actual.is_some_and(|actual| actual == selector)
-                        || log["log"]["prefix"]
-                            .as_str()
-                            .is_none_or(|tag| tag.split(':').nth(3) != Some(decision))
-                    {
-                        return Ok(false);
-                    }
+            if let Some((decision, selector)) = anchor_selector(chain, rule) {
+                if !group_matches(&pending, decision, &selector) {
+                    return false;
                 }
-                _ => return Ok(false),
+            } else if !pending.is_empty()
+                || rule["expr"]
+                    .as_array()
+                    .is_some_and(|expr| expr.iter().any(|s| s.get("log").is_some()))
+            {
+                return false;
             }
+            pending.clear();
         }
         if chain == "forward" {
-            return Ok(pending
-                .is_some_and(|rule| rule["expr"].as_array().is_some_and(|expr| expr.len() == 2)));
-        } else if pending.is_some() {
-            return Ok(false);
+            return matches!(pending.as_slice(), [rule] if rule["expr"].as_array().is_some_and(|e| e.len()==2));
+        }
+        if !pending.is_empty() {
+            return false;
         }
     }
-    Ok(false)
+    false
+}
+
+// Every expanded pair must cover exactly one interface. Its exact source,
+// complementary source and final interface exclusions form a partition.
+fn group_matches(group: &[&Value], decision: &str, selector: &[Value]) -> bool {
+    let mut parts = vec![];
+    let mut policy = None;
+    for rule in group {
+        let Some((log, actual)) = rule["expr"].as_array().and_then(|e| e.split_last()) else {
+            return false;
+        };
+        let Some(prefix) = log["log"]["prefix"].as_str() else {
+            return false;
+        };
+        let Some(extra) = actual.strip_prefix(selector) else {
+            return false;
+        };
+        let fields: Vec<_> = prefix.split(':').collect();
+        if fields.get(3) != Some(&decision)
+            || policy.replace(fields[2]).is_some_and(|id| id != fields[2])
+        {
+            return false;
+        }
+        parts.push((extra, fields));
+    }
+    if let [(extra, _)] = parts.as_slice() {
+        return if decision == "reply_denied" {
+            *extra == [json!({"limit":{"rate":10,"burst":50,"per":"second"}})]
+        } else {
+            extra.is_empty()
+        };
+    }
+    if !matches!(decision, "allow" | "deny") {
+        return false;
+    }
+    let Some(((remaining, final_tag), pairs)) = parts.split_last() else {
+        return false;
+    };
+    let Some(interfaces) = exclusions(remaining) else {
+        return false;
+    };
+    if final_tag[0] != "v1" || interfaces.len() * 2 != pairs.len() {
+        return false;
+    }
+    let mut previous = "";
+    let mut ids = std::collections::HashSet::new();
+    let mut addresses = std::collections::HashSet::new();
+    for (pair, exclusion) in pairs.chunks_exact(2).zip(interfaces) {
+        let [(exact, tag), (other, unknown)] = pair else {
+            return false;
+        };
+        let [iface, addr] = *exact else { return false };
+        let Some(name) = iface_name(iface, "==") else {
+            return false;
+        };
+        let Some(host) = addr["match"]["right"].as_str() else {
+            return false;
+        };
+        let Some(family) = addr["match"]["left"]["payload"]["protocol"].as_str() else {
+            return false;
+        };
+        if tag[0] != "v2"
+            || unknown != final_tag
+            || !ids.insert(tag[4])
+            || !addresses.insert(host)
+            || name <= previous
+            || exclusion != name
+            || *other != [iface.clone(), host_match(family, "!=", host)]
+        {
+            return false;
+        }
+        previous = name;
+    }
+    true
 }
 
 fn anchor_selector(chain: &str, rule: &Value) -> Option<(&'static str, Vec<Value>)> {
@@ -325,6 +600,25 @@ fn handle(rule: &Value) -> Result<u64, DataplaneError> {
         .ok_or_else(invalid)
 }
 
+// nft lists anonymous interface sets in kernel order. Only their membership
+// is significant; every other selector and the complete log must match.
+fn same_expressions(current: &Value, expected: &Value) -> bool {
+    if current == expected {
+        return true;
+    }
+    let (Some(actual), Some(wanted)) = (current.as_array(), expected.as_array()) else {
+        return false;
+    };
+    if actual.len() != wanted.len() || actual.len() < 2 {
+        return false;
+    }
+    let i = actual.len() - 2;
+    actual[..i] == wanted[..i]
+        && actual[i + 1] == wanted[i + 1]
+        && exclusions(&actual[i..i + 1])
+            .is_some_and(|names| Some(names) == exclusions(&wanted[i..i + 1]))
+}
+
 fn edits(
     rows: &[Value],
     desired: Option<(&str, DecisionCaptureConfig)>,
@@ -348,10 +642,13 @@ fn edits(
             Some((script, capture)) => expected_rules(chain, &enforcement, script, capture)?,
             None => vec![],
         };
-        if current
-            .iter()
-            .map(|(index, rule)| (*index, &rule["expr"]))
-            .eq(expected.iter().map(|(index, rule)| (*index, &rule["expr"])))
+        if current.len() == expected.len()
+            && current
+                .iter()
+                .zip(&expected)
+                .all(|((a, actual), (b, wanted))| {
+                    a == b && same_expressions(&actual["expr"], &wanted["expr"])
+                })
         {
             continue;
         }
@@ -378,6 +675,38 @@ fn edits(
 // (including gateway and VM TAP rules) rather than locating a verdict by a
 // user-controlled comment. Use the kernel's normalized match expressions at
 // that position, never a counter, verdict or arbitrary statement.
+// The compiler appends these predicates after the policy selector. Translate
+// only this closed grammar; base matches come from the fingerprinted anchor.
+fn generated_partition(selector: &str) -> Result<Vec<Value>, DataplaneError> {
+    let Some((_, extra)) = selector.split_once(" iifname ") else {
+        return Ok(vec![]);
+    };
+    if let Some(excluded) = extra.strip_prefix("!= ") {
+        let right = if let Some(set) = excluded
+            .strip_prefix("{ ")
+            .and_then(|s| s.strip_suffix(" }"))
+        {
+            let names: Vec<String> = set
+                .split(", ")
+                .map(serde_json::from_str)
+                .collect::<Result<_, _>>()
+                .map_err(|_| invalid())?;
+            json!({"set":names})
+        } else {
+            json!(serde_json::from_str::<String>(excluded).map_err(|_| invalid())?)
+        };
+        return Ok(vec![iface_match(right, "!=")]);
+    }
+    let words: Vec<_> = extra.split_ascii_whitespace().collect();
+    let (name, family, op, host) = match words.as_slice() {
+        [name, family, "saddr", host] => (name, family, "==", host),
+        [name, family, "saddr", "!=", host] => (name, family, "!=", host),
+        _ => return Err(invalid()),
+    };
+    let name: String = serde_json::from_str(name).map_err(|_| invalid())?;
+    Ok(vec![iface_match(name, "=="), host_match(family, op, host)])
+}
+
 fn expected_rules(
     chain: &str,
     enforcement: &[&Value],
@@ -388,15 +717,13 @@ fn expected_rules(
     let log = format!(" log group {} prefix \"", capture.group);
     let mut rules = vec![];
     let mut index = 0;
-    let mut pending = None;
+    let mut pending = vec![];
     for line in script.lines().filter_map(|line| line.strip_prefix(&start)) {
-        if let Some((_, suffix)) = line.split_once(&log) {
+        if let Some((selector, suffix)) = line.split_once(&log) {
             let tag = suffix
                 .strip_suffix("\" snaplen 0 queue-threshold 1")
                 .ok_or_else(invalid)?;
-            if pending.replace(tag).is_some() {
-                return Err(invalid());
-            }
+            pending.push((tag, generated_partition(selector)?));
             continue;
         }
         let anchor = enforcement.get(index).ok_or_else(|| {
@@ -417,39 +744,41 @@ fn expected_rules(
                 "decision observer rule mismatch at index {index}"
             )));
         }
-        if let Some(prefix) = pending.take() {
-            let (decision, mut expr) = anchor_selector(chain, anchor).ok_or_else(|| {
+        if !pending.is_empty() {
+            let (decision, selector) = anchor_selector(chain, anchor).ok_or_else(|| {
                 DataplaneError::Authority(format!(
                     "cannot classify installed decision rule at index {index}"
                 ))
             })?;
-            if prefix.split(':').nth(3) != Some(decision) {
-                return Err(DataplaneError::Authority(format!(
-                    "decision observer tag mismatch at index {index}"
-                )));
+            let group_start = rules.len();
+            for (prefix, extra) in pending.drain(..) {
+                let mut expr = selector.clone();
+                if decision == "reply_denied" {
+                    expr.push(json!({"limit":{"rate":10,"burst":50,"per":"second"}}));
+                }
+                expr.extend(extra);
+                expr.push(log_statement(capture.group, prefix));
+                let rule = json!({"family":"inet","table":"vnet","chain":chain,"expr":expr});
+                if observer(&rule) != Some(capture) {
+                    return Err(invalid());
+                }
+                rules.push((index, rule));
             }
-            if decision == "reply_denied" {
-                expr.push(json!({"limit":{"rate":10,"burst":50,"per":"second"}}));
+            let group: Vec<_> = rules[group_start..].iter().map(|(_, r)| r).collect();
+            if !group_matches(&group, decision, &selector) {
+                return Err(invalid());
             }
-            expr.push(log_statement(capture.group, prefix));
-            rules.push((
-                index,
-                json!({"family":"inet","table":"vnet","chain":chain,"expr":expr}),
-            ));
         }
         index += 1;
     }
-    if index != enforcement.len() || pending.is_some() != (chain == "forward") {
+    if index != enforcement.len() || pending.len() != usize::from(chain == "forward") {
         return Err(invalid());
     }
-    if let Some(prefix) = pending {
+    if let Some((prefix, extra)) = pending.pop() {
+        if !extra.is_empty() || prefix != format!("v1:{}:{ZERO_ID}:deny", capture.generation) {
+            return Err(invalid());
+        }
         rules.push((index, json!({"family":"inet","table":"vnet","chain":chain,"expr":[new_flow(),log_statement(capture.group,prefix)]})));
-    }
-    if !rules
-        .iter()
-        .all(|(_, rule)| observer(rule) == Some(capture))
-    {
-        return Err(invalid());
     }
     Ok(rules)
 }
@@ -533,6 +862,144 @@ mod tests {
     fn terminal() -> Value {
         json!({"family":"inet","table":"vnet","chain":"forward","handle":13,
             "expr":[new_flow(),log_statement(7, &format!("v1:3:{ZERO_ID}:deny"))]})
+    }
+
+    #[test]
+    fn source_inventory_excludes_ambiguous_and_disagreeing_endpoints() {
+        let (config, mut endpoint) = super::super::tests::fixture("source-inventory".into());
+        endpoint.id = "123456789abcdef0123456789abcdef0".into();
+        let single = |e: &Endpoint| vec![e.clone()];
+        let entries = |local: &[Endpoint], policy: &[Endpoint]| {
+            local_sources(&config, local, policy)
+                .values()
+                .map(Vec::len)
+                .sum::<usize>()
+        };
+        for attachment in [EndpointAttachment::Namespace, EndpointAttachment::Docker] {
+            endpoint.attachment = attachment;
+            assert_eq!(entries(&single(&endpoint), &single(&endpoint)), 1);
+        }
+        for change in [
+            "id", "address", "subnet", "network", "absent", "vm", "invalid", "outside", "family",
+        ] {
+            let mut local = endpoint.clone();
+            let mut policy = endpoint.clone();
+            match change {
+                "id" => policy.id = "a".repeat(32),
+                "address" => policy.address = "10.211.1.4".parse().unwrap(),
+                "subnet" => policy.subnet = "other".into(),
+                "network" => policy.network = "other".into(),
+                "absent" => {
+                    assert_eq!(entries(&[], &single(&policy)), 0);
+                    continue;
+                }
+                "vm" => local.attachment = EndpointAttachment::VmTap,
+                "invalid" => {
+                    local.id = "unsafe:id".into();
+                    policy.id = local.id.clone();
+                }
+                "outside" | "family" => {
+                    local.address = if change == "family" {
+                        "fd00::1"
+                    } else {
+                        "10.210.0.2"
+                    }
+                    .parse()
+                    .unwrap();
+                    policy.address = local.address;
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(entries(&single(&local), &single(&policy)), 0, "{change}");
+        }
+        for collision in ["id", "address", "interface"] {
+            let mut second = endpoint.clone();
+            if collision != "id" {
+                second.id = "a".repeat(32);
+            }
+            if collision != "address" {
+                second.address = "10.211.1.3".parse().unwrap();
+            }
+            if collision != "interface" {
+                second.name = "another".into();
+            }
+            let both = [endpoint.clone(), second];
+            assert_eq!(entries(&both, &single(&endpoint)), 0, "local {collision}");
+            if collision != "interface" {
+                assert_eq!(entries(&single(&endpoint), &both), 0, "policy {collision}");
+            }
+        }
+    }
+
+    #[test]
+    fn partition_group_requires_all_pairs_at_one_matching_anchor() {
+        let policy = "a".repeat(32);
+        let base = vec![
+            new_flow(),
+            host_match("ip", "==", "10.0.0.1"),
+            json!({"match":{"op":"==","left":{"payload":{"protocol":"ip","field":"daddr"}},"right":"10.0.0.2"}}),
+        ];
+        let mut anchor = base.clone();
+        anchor.extend([json!({"counter":null}), json!({"accept":null})]);
+        let anchor =
+            json!({"family":"inet","table":"vnet","chain":"forward","expr":anchor,"handle":20});
+        let mut rows = vec![];
+        let unknown = format!("v1:3:{policy}:allow");
+        let names = ["r000000000001", "r000000000002"];
+        let mut add = |suffix: Vec<Value>, tag: &str| {
+            let mut expr = base.clone();
+            expr.extend(suffix);
+            expr.push(log_statement(7, tag));
+            rows.push(json!({"rule":{"family":"inet","table":"vnet","chain":"forward","expr":expr,"handle":rows.len()+1}}));
+        };
+        for (i, name) in names.iter().enumerate() {
+            let host = format!("10.0.0.{}", i + 1);
+            add(
+                vec![iface_match(name, "=="), host_match("ip", "==", &host)],
+                &format!("v2:3:{policy}:allow:{:032x}", i + 1),
+            );
+            add(
+                vec![iface_match(name, "=="), host_match("ip", "!=", &host)],
+                &unknown,
+            );
+        }
+        add(vec![iface_match(json!({"set":names}), "!=")], &unknown);
+        rows.extend([json!({"rule":anchor}), json!({"rule":terminal()})]);
+        assert!(rows_ready(&rows, CAPTURE));
+        for i in 0..5 {
+            let mut missing = rows.clone();
+            missing.remove(i);
+            assert!(!rows_ready(&missing, CAPTURE));
+        }
+        let mut changed = rows.clone();
+        changed.swap(0, 1);
+        assert!(!rows_ready(&changed, CAPTURE));
+        let mut changed = rows.clone();
+        changed[1]["rule"]["expr"][4]["match"]["right"] = json!("10.0.0.9");
+        assert!(!rows_ready(&changed, CAPTURE));
+        let mut changed = rows.clone();
+        changed[0]["rule"]["expr"][1]["match"]["right"] = json!("10.0.0.9");
+        assert!(!rows_ready(&changed, CAPTURE));
+        let mut changed = rows.clone();
+        changed[4]["rule"]["expr"][3]["match"]["right"] = json!({"set":[names[1],names[0]]});
+        assert!(rows_ready(&changed, CAPTURE));
+        assert!(same_expressions(
+            &changed[4]["rule"]["expr"],
+            &rows[4]["rule"]["expr"]
+        ));
+        let mut changed = rows.clone();
+        changed[4]["rule"]["expr"][3]["match"]["right"] = json!({"set":[names[1],names[1]]});
+        assert!(!rows_ready(&changed, CAPTURE));
+        // This last malformed statement is enforcement. Cleanup removes only
+        // the other four recognized rows and the terminal observer by handle.
+        let commands: Value = serde_json::from_str(&edits(&changed, None).unwrap()).unwrap();
+        let removed: Vec<_> = commands["nftables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["delete"]["rule"]["handle"].as_u64().unwrap())
+            .collect();
+        assert_eq!(removed, [1, 2, 3, 4, 13]);
     }
 
     #[test]

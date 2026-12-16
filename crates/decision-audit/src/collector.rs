@@ -916,6 +916,38 @@ mod tests {
     }
 
     #[test]
+    fn queued_local_subnet_flows_lose_identity_after_same_address_replacement() {
+        for verdict in [Verdict::Allow, Verdict::Deny] {
+            let mut config = config();
+            let queued = nflog::ParsedDecision {
+                endpoint_id: Some("1".repeat(32)),
+                group: config.group,
+                generation: config.applied_revision,
+                direction: Direction::Forward,
+                verdict,
+                reason: DecisionReason::Policy,
+                policy_id: PolicyId::new("a".repeat(32)).unwrap(),
+                family: nflog::AddressFamily::Ipv4,
+                protocol: Protocol::Other,
+            };
+            config.applied_revision += 1;
+            // A same-address replacement retains the policy and enforcement
+            // fingerprint. Only the listener generation and endpoint ID change.
+            let current = nflog::ParsedDecision {
+                generation: config.applied_revision,
+                endpoint_id: Some("2".repeat(32)),
+                ..queued.clone()
+            };
+            let fresh = event_from_decision(&current, &config);
+            assert_eq!(fresh.endpoint_id, current.endpoint_id);
+            let late = event_from_decision(&queued, &config);
+            assert_eq!(late.endpoint_id, None);
+            assert_eq!(late.attribution, Attribution::Unknown);
+            assert_eq!(late.enforcement_fingerprint, None);
+        }
+    }
+
+    #[test]
     fn selected_flow_identity_is_current_and_is_not_assumed_to_be_packet_origin() {
         for reason in [DecisionReason::Policy, DecisionReason::ReplyDenied] {
             let mut config = config();

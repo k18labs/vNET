@@ -2049,8 +2049,8 @@ mod linux {
         config: &NetworkConfig,
         policy_endpoints: &[Endpoint],
         action: &PolicyAction,
-        state: &str,
         capture: Option<&PolicyDecisionCapture>,
+        subnet_observers: &mut std::collections::BTreeMap<String, capture::SubnetObserver>,
     ) -> Result<(), DataplaneError> {
         for policy in config
             .policies
@@ -2149,7 +2149,7 @@ mod linux {
                         .join(", ")
                 ));
             }
-            if state == "new" {
+            if matches!(action, PolicyAction::Allow) {
                 selector = format!("ct state new {selector}");
             }
             if let Some(capture) = capture {
@@ -2175,23 +2175,36 @@ mod linux {
                     .map(u16::to_string)
                     .collect::<Vec<_>>()
                     .join(",");
-                rules.push(capture.log_rule_with_endpoint(
+                let policy_id = stable_policy_id(&format!(
+                    "local|{}|{}|{}|{}|{}|{}|{}|{}",
+                    config.network.name,
+                    policy.source,
+                    policy.destination,
+                    policy.source_endpoint_id.as_deref().unwrap_or("*"),
+                    policy.destination_endpoint_id.as_deref().unwrap_or("*"),
+                    protocol,
+                    ports,
+                    decision
+                ));
+                let observer = capture.log_rule_with_endpoint(
                     "forward",
                     &decision_selector,
-                    &stable_policy_id(&format!(
-                        "local|{}|{}|{}|{}|{}|{}|{}|{}",
-                        config.network.name,
-                        policy.source,
-                        policy.destination,
-                        policy.source_endpoint_id.as_deref().unwrap_or("*"),
-                        policy.destination_endpoint_id.as_deref().unwrap_or("*"),
-                        protocol,
-                        ports,
-                        decision
-                    )),
+                    &policy_id,
                     decision,
                     audit_endpoint_id,
-                ));
+                );
+                if policy.source_endpoint_id.is_none() && policy.destination_endpoint_id.is_none() {
+                    subnet_observers.insert(
+                        observer.clone(),
+                        capture::SubnetObserver {
+                            subnet: source.name.clone(),
+                            selector: decision_selector,
+                            policy_id,
+                            decision,
+                        },
+                    );
+                }
+                rules.push(observer);
             }
             rules.push(format!(
                 "add rule inet vnet forward {selector} counter {} comment {}",
@@ -2844,7 +2857,8 @@ mod linux {
         // Explicit denies are evaluated before all allows. The chain's drop policy
         // denies unmatched traffic. Replies match the original authorized tuple,
         // so deleting an allow rule also blocks replies on existing flows.
-        for (action, state) in [(PolicyAction::Deny, ""), (PolicyAction::Allow, "new")] {
+        let mut subnet_observers = std::collections::BTreeMap::new();
+        for action in [PolicyAction::Deny, PolicyAction::Allow] {
             if matches!(action, PolicyAction::Allow)
                 && let Some(plan) = gateway
             {
@@ -2856,8 +2870,8 @@ mod linux {
                 config,
                 policy_endpoints,
                 &action,
-                state,
                 capture.as_ref(),
+                &mut subnet_observers,
             )?;
             append_peering_policy_rules(
                 &mut rules,
@@ -2882,6 +2896,16 @@ mod linux {
             script.push('\n');
             // The inet forward chain already drops unmatched IPv4 and IPv6
             // traffic. Observing it must not introduce another verdict.
+        }
+        if let Some(capture) = capture.filter(|_| !subnet_observers.is_empty()) {
+            script = capture::expand_sources(
+                capture,
+                &script,
+                config,
+                endpoints,
+                policy_endpoints,
+                &subnet_observers,
+            );
         }
         Ok(script)
     }
@@ -4542,7 +4566,14 @@ exec "$@""#,
                         action,
                     });
                 }
-                let endpoints = &[endpoint];
+                endpoint.id = "0123456789abcdef0123456789abcdef".into();
+                let mut second = endpoint.clone();
+                second.name = "second".into();
+                second.id = "1123456789abcdef0123456789abcdef".into();
+                second.address = if ipv6 { "fd00:211:1::3" } else { "10.211.1.3" }
+                    .parse()
+                    .unwrap();
+                let endpoints = &[endpoint, second];
                 let writer = NetworkWriter::acquire(&network).unwrap();
                 let router = router_namespace_name(&network);
                 writer.clear_decision_capture().unwrap();
@@ -4583,6 +4614,48 @@ exec "$@""#,
                     ],
                 )
                 .unwrap();
+                let _workloads: Vec<_> = endpoints
+                    .iter()
+                    .map(|endpoint| {
+                        let ns = endpoint_name(endpoint);
+                        ensure_namespace(&ns).unwrap();
+                        let cleanup = TestNamespace(ns);
+                        ensure_link(endpoint, &router, config.network.cidr).unwrap();
+                        cleanup
+                    })
+                    .collect();
+                // The destination has no TCP listeners. A forwarded SYN gets
+                // ECONNREFUSED, while the explicitly dropped SYN times out.
+                let probe = || {
+                    checked(
+                        "ip",
+                        &[
+                            "netns",
+                            "exec",
+                            &endpoint_name(&endpoints[0]),
+                            "python3",
+                            "-c",
+                            r#"
+import errno, socket, sys
+address = sys.argv[1]
+for port in (80, 443):
+    with socket.socket(socket.AF_INET6 if ':' in address else socket.AF_INET) as sock:
+        sock.settimeout(6 if port == 80 else 0.5)
+        try:
+            sock.connect((address, port))
+        except TimeoutError:
+            assert port == 443
+        except ConnectionRefusedError as error:
+            assert port == 80 and error.errno == errno.ECONNREFUSED
+        else:
+            raise AssertionError('unexpected listener')
+"#,
+                            &endpoints[1].address.to_string(),
+                        ],
+                    )
+                    .unwrap();
+                };
+                probe();
                 let fingerprint = writer.enforcement_fingerprint(&config).unwrap();
                 let identity = writer
                     .existing_decision_capture_namespace_identity()
@@ -4590,9 +4663,9 @@ exec "$@""#,
                     .unwrap();
                 let expected = (fingerprint.as_str(), identity);
                 let original = capture::inventory(&router).unwrap();
-                let counters = writer.policy_counters().unwrap();
+                let mut counters = writer.policy_counters().unwrap();
                 assert!(counters.iter().any(|c| c.packets >= 9));
-                let verify = || {
+                let mut verify = || {
                     let mut rows = capture::inventory(&router).unwrap();
                     rows.retain(|row| capture::observer(&row["rule"]).is_none());
                     assert_eq!(rows, original, "enforcement handles changed");
@@ -4607,6 +4680,8 @@ exec "$@""#,
                     )
                     .unwrap();
                     assert!(String::from_utf8_lossy(&flows.stdout).contains("sport=4080"));
+                    probe();
+                    counters = writer.policy_counters().unwrap();
                 };
                 let first = DecisionCaptureConfig {
                     group: 7,
@@ -4671,9 +4746,8 @@ exec "$@""#,
                         .iter()
                         .filter_map(|row| capture::observer(&row["rule"]))
                         .count(),
-                    // Anti-spoof, explicit deny, reply-deny, explicit allow,
-                    // and the forward chain's default-deny observer.
-                    5
+                    // Two ingress, two groups of five, reply deny and terminal.
+                    14
                 );
                 install(first);
                 assert_eq!(capture::inventory(&router).unwrap(), installed);
@@ -4693,6 +4767,7 @@ exec "$@""#,
                 insert["insert"]["rule"]["handle"] = serde_json::json!(999999);
                 assert!(capture::apply(&network, &batch.to_string()).is_err());
                 assert_eq!(capture::inventory(&router).unwrap(), installed);
+                verify();
                 for chain in ["ingress", "forward"] {
                     let rows = capture::inventory(&router).unwrap();
                     let observer = rows
@@ -4864,6 +4939,163 @@ exec "$@""#,
             .unwrap();
             assert!(legacy.contains("v1:21:00000000000000000000000000000000:anti_spoof\""));
             assert!(!legacy.contains("unsafe:endpoint-name"));
+        }
+
+        #[test]
+        fn subnet_flow_budgets_reserve_all_baseline_observers() {
+            let (mut config, template) = fixture("source-limits".into());
+            let endpoints: Vec<_> = (1..=65)
+                .map(|i| Endpoint {
+                    id: format!("{i:032x}"),
+                    name: format!("worker-{i}"),
+                    address: format!("10.211.1.{i}").parse().unwrap(),
+                    ..template.clone()
+                })
+                .collect();
+            // 64 ingress + 63 allow + terminal leaves room for exactly 31
+            // expansions of 128 additional observers, totalling 4096.
+            config.policies = (1..=63)
+                .map(|port| PolicySpec {
+                    name: format!("allow-{port}"),
+                    source: "workload".into(),
+                    destination: "workload".into(),
+                    source_endpoint_id: None,
+                    destination_endpoint_id: None,
+                    protocol: Protocol::Tcp,
+                    ports: vec![port],
+                    action: PolicyAction::Allow,
+                })
+                .collect();
+            let generate = |endpoints: &[Endpoint]| {
+                firewall_script_with_decision_capture(
+                    &config,
+                    endpoints,
+                    endpoints,
+                    None,
+                    &[],
+                    Some(PolicyDecisionCapture {
+                        group: 7,
+                        generation: 3,
+                    }),
+                )
+                .unwrap()
+            };
+            let full = generate(&endpoints[..64]);
+            assert_eq!(
+                full.lines().filter(|l| l.contains("log group")).count(),
+                4096
+            );
+            assert_eq!(
+                full.lines().filter(|l| l.contains(":allow:")).count(),
+                31 * 64
+            );
+            let unknown = generate(&endpoints);
+            assert_eq!(
+                unknown.lines().filter(|l| l.contains("log group")).count(),
+                65 + 63 + 1
+            );
+            assert!(!unknown.contains(":allow:"));
+            let mut reversed = endpoints[..64].to_vec();
+            reversed.reverse();
+            let forward = |script: &str| {
+                script
+                    .lines()
+                    .filter(|l| l.starts_with("add rule inet vnet forward"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            assert_eq!(forward(&generate(&reversed)), forward(&full));
+        }
+
+        #[test]
+        fn subnet_flow_expands_for_local_ipv4_and_ipv6_only() {
+            for (address, cidr, network, family) in [
+                ("10.211.1.2", "10.211.1.0/24", "10.211.0.0/16", "ip"),
+                (
+                    "fd00:211:0:1::2",
+                    "fd00:211:0:1::/64",
+                    "fd00:211::/48",
+                    "ip6",
+                ),
+            ] {
+                let (mut config, mut endpoint) = fixture("local-flow".into());
+                endpoint.id = "0123456789abcdef0123456789abcdef".into();
+                config.network.cidr = network.parse().unwrap();
+                config.subnets[0].cidr = cidr.parse().unwrap();
+                endpoint.address = address.parse().unwrap();
+                for action in [PolicyAction::Allow, PolicyAction::Deny] {
+                    config.policies = vec![PolicySpec {
+                        name: "local".into(),
+                        source: "workload".into(),
+                        destination: "workload".into(),
+                        source_endpoint_id: None,
+                        destination_endpoint_id: None,
+                        protocol: Protocol::Any,
+                        ports: vec![],
+                        action,
+                    }];
+                    let inventory = std::slice::from_ref(&endpoint);
+                    let script = firewall_script_with_decision_capture(
+                        &config,
+                        inventory,
+                        inventory,
+                        None,
+                        &[],
+                        Some(PolicyDecisionCapture {
+                            group: 16,
+                            generation: 31,
+                        }),
+                    )
+                    .unwrap();
+                    let logs: Vec<_> = script
+                        .lines()
+                        .filter(|l| {
+                            l.starts_with("add rule inet vnet forward ct state new")
+                                && l.contains("log group")
+                                && l.contains(cidr)
+                        })
+                        .collect();
+                    assert_eq!(logs.len(), 3);
+                    let iface = nft_quote(&router_if(&endpoint));
+                    assert!(
+                        logs[0].contains(&format!("iifname {iface} {family} saddr {address} log"))
+                    );
+                    let mut replacement = endpoint.clone();
+                    replacement.id = "fedcba9876543210fedcba9876543210".into();
+                    let changed = std::slice::from_ref(&replacement);
+                    let replacement_script = firewall_script_with_decision_capture(
+                        &config,
+                        changed,
+                        changed,
+                        None,
+                        &[],
+                        Some(PolicyDecisionCapture {
+                            group: 16,
+                            generation: 32,
+                        }),
+                    )
+                    .unwrap();
+                    assert!(
+                        replacement_script.contains(
+                            &logs[0]
+                                .replace("v2:31:", "v2:32:")
+                                .replace(&endpoint.id, &replacement.id)
+                        )
+                    );
+                    assert!(!replacement_script.contains(&endpoint.id));
+                    assert!(logs[0].contains(&format!(":{}\"", endpoint.id)));
+                    assert!(
+                        logs[1]
+                            .contains(&format!("iifname {iface} {family} saddr != {address} log"))
+                    );
+                    assert!(logs[2].contains(&format!("iifname != {iface} log")));
+                    assert!(
+                        logs[1..]
+                            .iter()
+                            .all(|line| line.contains("prefix \"v1:31:"))
+                    );
+                }
+            }
         }
 
         #[test]
