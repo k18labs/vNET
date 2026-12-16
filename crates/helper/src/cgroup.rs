@@ -6,11 +6,12 @@
 //! exec. The cgroup is emptied before the endpoint namespace is removed.
 
 use std::{
+    ffi::CString,
     fs,
     io::{self, Write},
     os::unix::{
-        ffi::OsStringExt,
-        fs::{MetadataExt, PermissionsExt},
+        ffi::{OsStrExt, OsStringExt},
+        fs::MetadataExt,
     },
     path::PathBuf,
     thread,
@@ -129,14 +130,16 @@ impl RunCgroup {
             return Err(io::Error::other("invalid workload invocation identifier"));
         }
         let path = parent.join(format!("vnet-run-{invocation_id}"));
-        fs::create_dir(&path).map_err(|error| {
-            io::Error::new(
+        let path_c = CString::new(path.as_os_str().as_bytes())
+            .map_err(|_| io::Error::other("invalid workload cgroup path"))?;
+        if unsafe { libc::mkdir(path_c.as_ptr(), 0o700) } < 0 {
+            let error = io::Error::last_os_error();
+            return Err(io::Error::new(
                 error.kind(),
                 format!("cannot create delegated workload cgroup: {error}"),
-            )
-        })?;
+            ));
+        }
         let result = (|| {
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
             if !path.join("cgroup.kill").exists() || !path.join("cgroup.events").exists() {
                 return Err(io::Error::other(
                     "local vnet run requires non-root cgroup.events and kernel cgroup.kill support (Linux 5.14 or newer)",
