@@ -12,6 +12,10 @@ mod lifecycle;
 #[cfg(target_os = "linux")]
 pub use lifecycle::{AsyncDecisionCollector, CollectorStatus};
 pub mod nflog;
+#[cfg(target_os = "linux")]
+mod shared_rate_limit;
+#[cfg(target_os = "linux")]
+pub use shared_rate_limit::SharedRateLimit;
 
 use rusqlite::{Connection, OptionalExtension, params, types::Type};
 use serde::{Deserialize, Serialize};
@@ -28,6 +32,7 @@ use thiserror::Error;
 pub const DEFAULT_MAX_EVENTS: u64 = 100_000;
 pub const DEFAULT_RETENTION_SECONDS: i64 = 90 * 24 * 60 * 60;
 pub const MAX_PAGE_SIZE: usize = 1_000;
+pub const DEFAULT_RATE_LIMIT_STATE_FILE: &str = "/run/vnet/decision-audit-rate-limit";
 const MAX_TEXT: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -40,10 +45,16 @@ pub struct CollectorConfig {
     /// Fingerprint read back from that installed policy generation.
     pub enforcement_fingerprint: String,
     pub queue_capacity: usize,
-    /// Maximum persisted events per second. Excess records are suppressed.
+    /// Maximum persisted events per second for this network. Excess records are suppressed.
     pub rate_per_second: u32,
     /// Initial token bucket allowance and maximum accumulated allowance.
     pub burst: u32,
+    /// Aggregate persisted-event limit shared by all local collectors/processes.
+    pub host_rate_per_second: u32,
+    /// Initial token bucket allowance and maximum accumulated host allowance.
+    pub host_burst: u32,
+    /// Root-owned runtime state used to coordinate host-wide rate limits.
+    pub rate_limit_state_file: PathBuf,
 }
 
 impl Default for CollectorConfig {
@@ -57,6 +68,9 @@ impl Default for CollectorConfig {
             queue_capacity: 4096,
             rate_per_second: 100,
             burst: 200,
+            host_rate_per_second: 100,
+            host_burst: 200,
+            rate_limit_state_file: PathBuf::from(DEFAULT_RATE_LIMIT_STATE_FILE),
         }
     }
 }

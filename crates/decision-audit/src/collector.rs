@@ -5,7 +5,9 @@
 //! hands fixed-size metadata events to a bounded SQLite worker; queue pressure,
 //! malformed input, and storage errors are counted and never affect verdicts.
 
-use crate::{Attribution, CollectorConfig, DecisionStore, PolicyDecisionEvent, nflog};
+use crate::{
+    Attribution, CollectorConfig, DecisionStore, PolicyDecisionEvent, SharedRateLimit, nflog,
+};
 use std::{
     io,
     os::fd::RawFd,
@@ -16,7 +18,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 
@@ -31,6 +33,7 @@ const NLM_F_REQUEST: u16 = 1;
 const NLM_F_ACK: u16 = 4;
 const MAX_QUEUE_CAPACITY: usize = 65_536;
 const MAX_NFLOG_GROUP: u16 = 32;
+const MAX_RATE_LIMIT_NETWORKS: usize = 1024;
 const SOCKET_RCVBUF_BYTES: i32 = 256 * 1024;
 
 #[derive(Debug, Error)]
@@ -51,37 +54,6 @@ pub enum CollectorError {
 
 struct EventContext {
     config: Arc<RwLock<CollectorConfig>>,
-}
-
-struct RateLimiter {
-    tokens: f64,
-    last: Instant,
-    rate: f64,
-    burst: f64,
-}
-
-impl RateLimiter {
-    fn new(rate: u32, burst: u32) -> Self {
-        Self {
-            tokens: f64::from(burst),
-            last: Instant::now(),
-            rate: f64::from(rate),
-            burst: f64::from(burst),
-        }
-    }
-
-    fn take(&mut self) -> bool {
-        let now = Instant::now();
-        self.tokens =
-            (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.burst);
-        self.last = now;
-        if self.tokens < 1.0 {
-            false
-        } else {
-            self.tokens -= 1.0;
-            true
-        }
-    }
 }
 
 /// A running per-router NFLOG listener. Dropping it stops the receive thread,
@@ -114,6 +86,15 @@ impl DecisionCollector {
         config: CollectorConfig,
     ) -> Result<Self, CollectorError> {
         validate_config(namespace, &config)?;
+        let rate_limiter = SharedRateLimit::new(
+            config.rate_limit_state_file.clone(),
+            config.host_rate_per_second,
+            config.host_burst,
+            config.rate_per_second,
+            config.burst,
+            MAX_RATE_LIMIT_NETWORKS,
+        )
+        .map_err(|_| CollectorError::Config("invalid rate-limit configuration"))?;
         let (sender, receiver) = mpsc::sync_channel(config.queue_capacity);
         let stopping = Arc::new(AtomicBool::new(false));
         let running = Arc::new(AtomicBool::new(false));
@@ -153,6 +134,7 @@ impl DecisionCollector {
                     receiver_stopping,
                     receiver_dropped,
                     receiver_suppressed,
+                    rate_limiter,
                 );
                 receiver_running.store(false, Ordering::Release);
                 // SAFETY: `fd` was returned by `socket` and this thread owns it.
@@ -322,9 +304,13 @@ pub(crate) fn validate_config(
             "queue capacity must be in 1..=65536",
         ));
     }
-    if config.rate_per_second == 0 || config.burst == 0 {
+    if config.rate_per_second == 0
+        || config.burst == 0
+        || config.host_rate_per_second == 0
+        || config.host_burst == 0
+    {
         return Err(CollectorError::Config(
-            "rate and burst must both be positive",
+            "host and network rates and bursts must all be positive",
         ));
     }
     Ok(())
@@ -413,8 +399,8 @@ fn receive_loop(
     stopping: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
     suppressed: Arc<AtomicU64>,
+    limiter: SharedRateLimit,
 ) {
-    let mut limiter = RateLimiter::new(config.rate_per_second, config.burst);
     let mut buffer = vec![0u8; nflog::MAX_NFLOG_DATAGRAM];
     while !stopping.load(Ordering::Acquire) {
         let mut poll_fd = libc::pollfd {
@@ -473,7 +459,7 @@ fn receive_loop(
                 continue;
             }
         };
-        if !limiter.take() {
+        if !limiter.try_take(&config.network_id) {
             suppressed.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -766,6 +752,7 @@ mod tests {
             queue_capacity: 8,
             rate_per_second: 10,
             burst: 10,
+            ..CollectorConfig::default()
         }
     }
 
@@ -773,6 +760,23 @@ mod tests {
     fn rejects_invalid_start_config_before_namespace_operations() {
         let mut value = config();
         value.group = 0;
+        assert!(matches!(
+            validate_config("vnet-r-blue", &value),
+            Err(CollectorError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn rejects_nonpositive_host_and_network_rate_limits() {
+        let mut value = config();
+        value.host_rate_per_second = 0;
+        assert!(matches!(
+            validate_config("vnet-r-blue", &value),
+            Err(CollectorError::Config(_))
+        ));
+
+        let mut value = config();
+        value.burst = 0;
         assert!(matches!(
             validate_config("vnet-r-blue", &value),
             Err(CollectorError::Config(_))
@@ -796,10 +800,18 @@ mod tests {
 
     #[test]
     fn rate_limiter_suppresses_after_burst() {
-        let mut limiter = RateLimiter::new(1, 2);
-        assert!(limiter.take());
-        assert!(limiter.take());
-        assert!(!limiter.take());
+        let directory =
+            std::env::temp_dir().join(format!("vnet-audit-rate-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("state");
+        let _ = std::fs::remove_file(&path);
+        let limiter = SharedRateLimit::new(&path, 10, 10, 1, 2, MAX_RATE_LIMIT_NETWORKS).unwrap();
+        assert!(limiter.try_take("network-a"));
+        assert!(limiter.try_take("network-a"));
+        assert!(!limiter.try_take("network-a"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
     }
 
     #[test]
