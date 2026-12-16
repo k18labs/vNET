@@ -7,7 +7,8 @@ on:
 
 concurrency:
   group: vnet-ci-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}
-  cancel-in-progress: false
+  # Validate the newest commit on a branch promptly; older runs are superseded.
+  cancel-in-progress: true
 
 permissions:
   contents: read
