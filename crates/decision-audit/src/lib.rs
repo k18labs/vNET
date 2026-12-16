@@ -295,6 +295,27 @@ impl PolicyDecisionEvent {
                 "applied revision and fingerprint must be present together",
             ));
         }
+        if self.endpoint_id.is_some() {
+            let valid_decision = match self.reason {
+                DecisionReason::AntiSpoof => {
+                    self.direction == Direction::Ingress
+                        && self.verdict == Verdict::Deny
+                        && self.policy_id.as_str() == "00000000000000000000000000000000"
+                }
+                DecisionReason::Policy | DecisionReason::ReplyDenied => {
+                    self.direction == Direction::Forward
+                        && self.policy_id.as_str() != "00000000000000000000000000000000"
+                        && (self.reason != DecisionReason::ReplyDenied
+                            || self.verdict == Verdict::Deny)
+                }
+                DecisionReason::DefaultDeny => false,
+            };
+            if !valid_decision || self.applied_revision.is_none() {
+                return Err(DecisionStoreError::InvalidEvent(
+                    "endpoint attribution requires a supported decision and verified applied context",
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -1009,6 +1030,61 @@ mod tests {
         ] {
             assert!(value.get(forbidden).is_none());
         }
+    }
+
+    #[test]
+    fn attributed_events_reject_semantic_and_applied_context_mismatches() {
+        let valid = event(1);
+        valid.validate().unwrap();
+        for (reason, direction, verdict, policy) in [
+            (
+                DecisionReason::DefaultDeny,
+                Direction::Forward,
+                Verdict::Deny,
+                "00000000000000000000000000000000",
+            ),
+            (
+                DecisionReason::Policy,
+                Direction::Ingress,
+                Verdict::Allow,
+                "0123456789abcdef0123456789abcdef",
+            ),
+            (
+                DecisionReason::Policy,
+                Direction::Forward,
+                Verdict::Allow,
+                "00000000000000000000000000000000",
+            ),
+            (
+                DecisionReason::ReplyDenied,
+                Direction::Forward,
+                Verdict::Allow,
+                "0123456789abcdef0123456789abcdef",
+            ),
+            (
+                DecisionReason::AntiSpoof,
+                Direction::Forward,
+                Verdict::Deny,
+                "00000000000000000000000000000000",
+            ),
+            (
+                DecisionReason::AntiSpoof,
+                Direction::Ingress,
+                Verdict::Deny,
+                "0123456789abcdef0123456789abcdef",
+            ),
+        ] {
+            let mut invalid = valid.clone();
+            invalid.reason = reason;
+            invalid.direction = direction;
+            invalid.verdict = verdict;
+            invalid.policy_id = PolicyId::new(policy).unwrap();
+            assert!(invalid.validate().is_err());
+        }
+        let mut unknown_context = valid;
+        unknown_context.applied_revision = None;
+        unknown_context.enforcement_fingerprint = None;
+        assert!(unknown_context.validate().is_err());
     }
     #[test]
     fn policy_ids_are_stable_and_network_scoped() {

@@ -2047,7 +2047,7 @@ mod linux {
     fn append_policy_rules(
         rules: &mut Vec<String>,
         config: &NetworkConfig,
-        endpoints: &[Endpoint],
+        policy_endpoints: &[Endpoint],
         action: &PolicyAction,
         state: &str,
         capture: Option<&PolicyDecisionCapture>,
@@ -2072,7 +2072,7 @@ mod linux {
                 let Some(endpoint_id) = endpoint_id else {
                     return Ok(Some(None));
                 };
-                let Some(endpoint) = endpoints
+                let Some(endpoint) = policy_endpoints
                     .iter()
                     .find(|endpoint| endpoint.id == *endpoint_id)
                 else {
@@ -2096,6 +2096,17 @@ mod linux {
             else {
                 continue;
             };
+            let audit_endpoint_id = one_selected_endpoint(
+                policy.source_endpoint_id.as_deref(),
+                policy.destination_endpoint_id.as_deref(),
+            )
+            .filter(|id| {
+                policy_endpoints
+                    .iter()
+                    .filter(|endpoint| endpoint.id == *id)
+                    .count()
+                    == 1
+            });
             let source_v4 = source_endpoint
                 .map(|address| address.is_ipv4())
                 .unwrap_or(matches!(source.cidr, ipnet::IpNet::V4(_)));
@@ -2164,7 +2175,7 @@ mod linux {
                     .map(u16::to_string)
                     .collect::<Vec<_>>()
                     .join(",");
-                rules.push(capture.log_rule(
+                rules.push(capture.log_rule_with_endpoint(
                     "forward",
                     &decision_selector,
                     &stable_policy_id(&format!(
@@ -2179,6 +2190,7 @@ mod linux {
                         decision
                     )),
                     decision,
+                    audit_endpoint_id,
                 ));
             }
             rules.push(format!(
@@ -2230,11 +2242,12 @@ mod linux {
                     // Reply-deny matches every packet in an established flow.
                     // Sample it in-kernel so audit capture cannot flood NFLOG.
                     let sampled_reply = format!("{reply} limit rate 10/second burst 50 packets");
-                    rules.push(capture.log_rule(
+                    rules.push(capture.log_rule_with_endpoint(
                         "forward",
                         &sampled_reply,
                         &stable_policy_id(&identity),
                         "reply_denied",
+                        audit_endpoint_id,
                     ));
                 }
                 rules.push(format!(
@@ -2440,6 +2453,32 @@ mod linux {
                 {
                     continue;
                 }
+                let audit_endpoint_id = one_selected_endpoint(
+                    policy.source_endpoint_id.as_deref(),
+                    policy.destination_endpoint_id.as_deref(),
+                )
+                .filter(|id| {
+                    let selected_network = if policy.source_endpoint_id.is_some() {
+                        &policy.source_network
+                    } else {
+                        &policy.destination_network
+                    };
+                    if selected_network == &config.network.name {
+                        policy_endpoints
+                            .iter()
+                            .filter(|endpoint| {
+                                endpoint.network == config.network.name && endpoint.id == *id
+                            })
+                            .count()
+                            == 1
+                    } else {
+                        peer.endpoints
+                            .iter()
+                            .filter(|endpoint| endpoint.id == *id)
+                            .count()
+                            == 1
+                    }
+                });
                 let v4 = matches!(source.cidr, ipnet::IpNet::V4(_));
                 if v4 != matches!(destination.cidr, ipnet::IpNet::V4(_)) {
                     continue;
@@ -2514,11 +2553,12 @@ mod linux {
                         ports,
                         decision
                     );
-                    rules.push(capture.log_rule(
+                    rules.push(capture.log_rule_with_endpoint(
                         "forward",
                         &decision_selector,
                         &stable_policy_id(&identity),
                         decision,
+                        audit_endpoint_id,
                     ));
                 }
                 if matches!(action, PolicyAction::Deny) {
@@ -2561,11 +2601,12 @@ mod linux {
                                 .collect::<Vec<_>>()
                                 .join(",")
                         );
-                        rules.push(capture.log_rule(
+                        rules.push(capture.log_rule_with_endpoint(
                             "forward",
                             &sampled_reply,
                             &stable_policy_id(&reply_identity),
                             "reply_denied",
+                            audit_endpoint_id,
                         ));
                     }
                     rules.push(format!(
@@ -2666,37 +2707,57 @@ mod linux {
 
     type PolicyDecisionCapture = DecisionCaptureConfig;
 
+    // The event schema carries one selected endpoint, not a source/destination
+    // pair. Keep rules selecting both sides unattributed rather than choosing
+    // a side implicitly. Resolution and uniqueness are checked by the caller.
+    fn one_selected_endpoint<'a>(
+        source: Option<&'a str>,
+        destination: Option<&'a str>,
+    ) -> Option<&'a str> {
+        match (source, destination) {
+            (Some(id), None) | (None, Some(id)) => Some(id),
+            _ => None,
+        }
+    }
+
     impl PolicyDecisionCapture {
         fn log_rule(&self, chain: &str, selector: &str, policy_id: &str, decision: &str) -> String {
+            self.log_rule_with_endpoint(chain, selector, policy_id, decision, None)
+        }
+
+        fn log_rule_with_endpoint(
+            &self,
+            chain: &str,
+            selector: &str,
+            policy_id: &str,
+            decision: &str,
+            endpoint_id: Option<&str>,
+        ) -> String {
+            let prefix = match endpoint_id.filter(|id| {
+                id.len() == 32
+                    && id
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+            }) {
+                Some(id) => format!("v2:{}:{policy_id}:{decision}:{id}", self.generation),
+                None => format!("v1:{}:{policy_id}:{decision}", self.generation),
+            };
             format!(
                 "add rule inet vnet {chain} {selector} log group {} prefix {} snaplen 0 queue-threshold 1",
                 self.group,
-                nft_quote(&format!("v1:{}:{policy_id}:{decision}", self.generation))
+                nft_quote(&prefix)
             )
         }
 
         fn endpoint_anti_spoof_log_rule(&self, selector: &str, endpoint_id: &str) -> String {
             // Legacy or malformed endpoint identities must never become
             // user-supplied NFLOG prefix text or claimed attribution.
-            if endpoint_id.len() != 32
-                || !endpoint_id
-                    .bytes()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-            {
-                return self.log_rule(
-                    "ingress",
-                    selector,
-                    "00000000000000000000000000000000",
-                    "anti_spoof",
-                );
-            }
-            format!(
-                "add rule inet vnet ingress {selector} log group {} prefix {} snaplen 0 queue-threshold 1",
-                self.group,
-                nft_quote(&format!(
-                    "v2:{}:00000000000000000000000000000000:anti_spoof:{endpoint_id}",
-                    self.generation
-                ))
+            self.log_rule_with_endpoint(
+                "ingress",
+                selector,
+                "00000000000000000000000000000000",
+                "anti_spoof",
+                Some(endpoint_id),
             )
         }
     }
@@ -4806,6 +4867,91 @@ exec "$@""#,
         }
 
         #[test]
+        fn flow_capture_attributes_only_one_uniquely_resolved_endpoint_selector() {
+            for ipv6 in [false, true] {
+                let (mut config, mut source) = fixture("flow-attribution".into());
+                source.id = "0123456789abcdef0123456789abcdef".into();
+                let mut destination = source.clone();
+                destination.id = "fedcba9876543210fedcba9876543210".into();
+                destination.name = "destination".into();
+                destination.address = "10.211.1.3".parse().unwrap();
+                if ipv6 {
+                    config.network.cidr = "fd00:211::/48".parse().unwrap();
+                    config.subnets[0].cidr = "fd00:211:0:1::/64".parse().unwrap();
+                    source.address = "fd00:211:0:1::2".parse().unwrap();
+                    destination.address = "fd00:211:0:1::3".parse().unwrap();
+                }
+                let endpoints = [source.clone(), destination.clone()];
+                for action in [PolicyAction::Allow, PolicyAction::Deny] {
+                    for selected in [
+                        "source",
+                        "destination",
+                        "both",
+                        "neither",
+                        "duplicate",
+                        "missing",
+                    ] {
+                        let source_id =
+                            matches!(selected, "source" | "both" | "duplicate" | "missing")
+                                .then(|| source.id.clone());
+                        let destination_id = matches!(selected, "destination" | "both")
+                            .then(|| destination.id.clone());
+                        config.policies = vec![PolicySpec {
+                            name: "selected-flow".into(),
+                            source: "workload".into(),
+                            destination: "workload".into(),
+                            source_endpoint_id: source_id,
+                            destination_endpoint_id: destination_id,
+                            protocol: Protocol::Tcp,
+                            ports: vec![443],
+                            action: action.clone(),
+                        }];
+                        let mut inventory = endpoints.to_vec();
+                        if selected == "duplicate" {
+                            inventory.push(source.clone());
+                        }
+                        if selected == "missing" {
+                            inventory.retain(|endpoint| endpoint.id != source.id);
+                        }
+                        let script = firewall_script_with_decision_capture(
+                            &config,
+                            &[],
+                            &inventory,
+                            None,
+                            &[],
+                            Some(PolicyDecisionCapture {
+                                group: 16,
+                                generation: 31,
+                            }),
+                        )
+                        .unwrap();
+                        let logs = script
+                            .lines()
+                            .filter(|line| line.contains("log group") && line.contains("tcp"))
+                            .collect::<Vec<_>>();
+                        if selected == "missing" {
+                            assert!(logs.is_empty());
+                            continue;
+                        }
+                        assert!(!logs.is_empty());
+                        for line in logs {
+                            match selected {
+                                "source" => {
+                                    assert!(line.contains(&format!(":{}\"", source.id)), "{line}")
+                                }
+                                "destination" => assert!(
+                                    line.contains(&format!(":{}\"", destination.id)),
+                                    "{line}"
+                                ),
+                                _ => assert!(line.contains("prefix \"v1:31:"), "{line}"),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn missing_selected_endpoint_emits_no_policy_permission() {
             let (mut config, source) = fixture("endpoint-policy-missing".into());
             config.policies = vec![PolicySpec {
@@ -5025,6 +5171,68 @@ exec "$@""#,
                 selected_script
                     .contains("ct original ip saddr 10.0.1.9 ct original ip daddr 10.2.1.9")
             );
+            for side in [
+                "source",
+                "destination",
+                "both",
+                "duplicate",
+                "missing",
+                "other-network-collision",
+            ] {
+                let mut scoped_local = local.clone();
+                let mut scoped_peer = selected_peer.clone();
+                let mut policy = scoped_peer.policies[0].clone();
+                policy.action = PolicyAction::Allow;
+                if side != "both" {
+                    if side == "destination" {
+                        policy.source_endpoint_id = None;
+                    } else {
+                        policy.destination_endpoint_id = None;
+                    }
+                }
+                scoped_local.peering_policies = vec![policy.clone()];
+                scoped_peer.policies = vec![policy];
+                let mut inventory = vec![local_endpoint.clone()];
+                if side == "duplicate" {
+                    inventory.push(local_endpoint.clone());
+                }
+                if side == "missing" {
+                    inventory.clear();
+                }
+                if side == "other-network-collision" {
+                    scoped_peer.endpoints[0].id = local_endpoint.id.clone();
+                }
+                let audited = firewall_script_with_decision_capture(
+                    &scoped_local,
+                    &[],
+                    &inventory,
+                    None,
+                    &[scoped_peer],
+                    Some(PolicyDecisionCapture {
+                        group: 16,
+                        generation: 42,
+                    }),
+                )
+                .unwrap();
+                let logs = audited
+                    .lines()
+                    .filter(|line| line.contains("log group") && line.contains("tcp dport"))
+                    .collect::<Vec<_>>();
+                if side == "missing" {
+                    assert!(logs.is_empty());
+                    continue;
+                }
+                assert_eq!(logs.len(), 1);
+                match side {
+                    "source" | "other-network-collision" => {
+                        assert!(logs[0].contains(&format!(":{}\"", local_endpoint.id)))
+                    }
+                    "destination" => {
+                        assert!(logs[0].contains(":fedcba9876543210fedcba9876543210\""))
+                    }
+                    _ => assert!(logs[0].contains("prefix \"v1:42:")),
+                }
+            }
             let mut mismatched_peer = selected_peer.clone();
             mismatched_peer.policies[0].destination_endpoint_id =
                 Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into());

@@ -170,7 +170,8 @@ pub fn parse_nflog_v1(datagram: &[u8]) -> Result<ParsedDecision, ParseError> {
     };
     let endpoint_id = if version == "v2" {
         let id = fields.next().ok_or(ParseError::InvalidPrefix)?;
-        if reason != DecisionReason::AntiSpoof
+        if reason == DecisionReason::DefaultDeny
+            || (reason == DecisionReason::Policy && policy_id.as_str() == DEFAULT_DENY_ID)
             || id.len() != 32
             || !id
                 .bytes()
@@ -386,6 +387,22 @@ mod tests {
     }
 
     #[test]
+    fn parses_exact_selected_endpoint_flow_decisions_without_packet_data() {
+        for decision in ["allow", "deny", "reply_denied"] {
+            for family in [0x0800, 0x86dd] {
+                let parsed = parse_nflog_v1(&datagram(
+                    &format!(
+                        "v2:12:0123456789abcdef0123456789abcdef:{decision}:fedcba9876543210fedcba9876543210"
+                    ),
+                    family,
+                    &[],
+                ));
+                assert!(parsed.is_ok(), "{decision}: {parsed:?}");
+            }
+        }
+    }
+
+    #[test]
     fn endpoint_prefix_rejects_nonopaque_or_ambiguous_identity() {
         for prefix in [
             "v2:9:00000000000000000000000000000000:anti_spoof",
@@ -393,7 +410,8 @@ mod tests {
             "v2:9:00000000000000000000000000000000:anti_spoof:ABCDEF0123456789abcdef0123456789ab",
             "v2:9:00000000000000000000000000000000:anti_spoof:0123456789abcdef0123456789abcdef:extra",
             "v1:9:00000000000000000000000000000000:anti_spoof:0123456789abcdef0123456789abcdef",
-            "v2:9:0123456789abcdef0123456789abcdef:allow:0123456789abcdef0123456789abcdef",
+            "v2:9:00000000000000000000000000000000:deny:0123456789abcdef0123456789abcdef",
+            "v2:9:00000000000000000000000000000000:allow:0123456789abcdef0123456789abcdef",
         ] {
             assert_eq!(
                 parse_nflog_v1(&datagram(prefix, 0x0800, &[])),

@@ -21,8 +21,13 @@ reply_server_pid=""
 reply_client_pid=""
 reply6_server_pid=""
 reply6_client_pid=""
+selected_server_pid=""
 
 cleanup() {
+  if [[ -n "$selected_server_pid" ]]; then
+    kill "$selected_server_pid" 2>/dev/null || true
+    wait "$selected_server_pid" 2>/dev/null || true
+  fi
   if [[ -n "$reply6_client_pid" ]]; then
     kill "$reply6_client_pid" 2>/dev/null || true
     wait "$reply6_client_pid" 2>/dev/null || true
@@ -329,6 +334,98 @@ health=json.loads(subprocess.check_output([vnet,"--db",db,"--decision-audit-db",
 assert health["received"] >= 5, f"collector did not persist all five kernel NFLOG decisions: {health}"
 PY
 
+# Exercise one-sided source/destination selectors and ambiguous two-sided rules.
+read -r selected_client selected_server < <(python3 - "$db" "$network" <<'PY'
+import sqlite3,sys
+db=sqlite3.connect(sys.argv[1])
+print(*(db.execute("SELECT id FROM endpoints WHERE network=? AND name=?",(sys.argv[2],name)).fetchone()[0] for name in ("client","server")))
+PY
+)
+cp "$tmp/network.toml" "$tmp/network-selected.toml"
+cat >>"$tmp/network-selected.toml" <<EOF
+
+[[policies]]
+name = "selected-source"
+source = "client"
+destination = "server"
+source_endpoint_id = "$selected_client"
+protocol = "tcp"
+ports = [18086]
+action = "allow"
+
+[[policies]]
+name = "selected-destination"
+source = "client"
+destination = "server"
+destination_endpoint_id = "$selected_server"
+protocol = "tcp"
+ports = [18087]
+action = "deny"
+
+[[policies]]
+name = "selected-both"
+source = "client"
+destination = "server"
+source_endpoint_id = "$selected_client"
+destination_endpoint_id = "$selected_server"
+protocol = "tcp"
+ports = [18088]
+action = "allow"
+EOF
+"$vnet_bin" --db "$db" apply "$tmp/network-selected.toml" >/dev/null
+ip netns exec "$server_ns" python3 -u - "$tmp/selected-listening" <<'PY' >/dev/null 2>&1 &
+import pathlib,select,socket,sys
+listeners=[]
+for port in (18086,18087,18088):
+    s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("0.0.0.0",port)); s.listen(); listeners.append(s)
+pathlib.Path(sys.argv[1]).touch()
+while True:
+    ready,_,_=select.select(listeners,[],[],30)
+    if not ready: raise SystemExit("selected flow listener timed out")
+    for s in ready: s.accept()[0].close()
+PY
+selected_server_pid=$!
+for _ in $(seq 1 200); do
+  selected_rules="$(ip netns exec "$router_ns" nft list chain inet vnet forward 2>/dev/null || true)"
+  if [[ -f "$tmp/selected-listening" ]] && grep '18086' <<<"$selected_rules" | grep -F ":$selected_client\"" >/dev/null; then break; fi
+  sleep 0.05
+done
+[[ -f "$tmp/selected-listening" ]] || { echo "selected-flow listener did not start" >&2; exit 1; }
+grep '18086' <<<"$selected_rules" | grep -F ":$selected_client\"" >/dev/null || { echo "selected-flow capture did not become ready" >&2; exit 1; }
+for _ in $(seq 1 3); do
+  ip netns exec "$client_ns" python3 - "$server_ip" <<'PY'
+import socket,sys
+for port in (18086,18087,18088):
+    with socket.socket() as s:
+        s.settimeout(.5)
+        try: s.connect((sys.argv[1],port))
+        except TimeoutError:
+            assert port==18087, f"allowed selected flow {port} timed out"
+        else:
+            assert port!=18087, "destination-selected denied flow passed"
+PY
+done
+python3 - "$vnet_bin" "$db" "$audit_db" "$network" "$selected_client" "$selected_server" <<'PY'
+import json,sqlite3,subprocess,sys,time
+vnet,db,audit,network,client,server=sys.argv[1:]
+with sqlite3.connect(db) as conn: generation=conn.execute("SELECT revision FROM networks WHERE name=?",(network,)).fetchone()[0]
+deadline=time.monotonic()+10
+while True:
+    events=json.loads(subprocess.check_output([vnet,"--decision-audit-db",audit,"decision-audit","events","--limit","100"],text=True))["events"]
+    events=[e for e in events if e["network_id"]==network and e["applied_revision"]==generation and e["reason"].lower()=="policy"]
+    source=any(e["verdict"].lower()=="allow" and e["endpoint_id"]==client and e["attribution"].lower()=="known" for e in events)
+    destination=any(e["verdict"].lower()=="deny" and e["endpoint_id"]==server and e["attribution"].lower()=="known" for e in events)
+    ambiguous=any(e["verdict"].lower()=="allow" and e["endpoint_id"] is None and e["attribution"].lower()=="unknown" for e in events)
+    if source and destination and ambiguous: break
+    if time.monotonic()>deadline: raise AssertionError(f"missing selected-source/destination/ambiguous decisions: {events}")
+    time.sleep(.1)
+assert "10.247." not in json.dumps(events)
+assert all(len(e["enforcement_fingerprint"])==64 for e in events)
+PY
+kill "$selected_server_pid"
+wait "$selected_server_pid" 2>/dev/null || true
+selected_server_pid=""
+
 # Exercise the same capture lifecycle on a separate IPv6-only network. vNET's
 # network model has one address family per network, so this creates a second
 # network while reusing the resident agent and independent decision store.
@@ -489,12 +586,14 @@ if [[ ! -f "$reply6_ready" || ! -f "$tmp/reply6-client-ready" ]]; then
   exit 1
 fi
 cp "$tmp/network6.toml" "$tmp/network6-revoked.toml"
+reply6_endpoint_id="$(python3 -c 'import sqlite3,sys; print(sqlite3.connect(sys.argv[1]).execute("SELECT id FROM endpoints WHERE network=? AND name=?",(sys.argv[2],"client6")).fetchone()[0])' "$db" "$network6")"
 cat >>"$tmp/network6-revoked.toml" <<EOF
 
 [[policies]]
 name = "deny-established-audit-probe"
 source = "client"
 destination = "server"
+source_endpoint_id = "$reply6_endpoint_id"
 protocol = "tcp"
 ports = [18083]
 action = "deny"
@@ -573,7 +672,7 @@ PY
 done
 
 python3 - "$vnet_bin" "$db" "$audit_db" "$network6" "$network6_initial_generation" "$reply6_generation" <<'PY'
-import json, sqlite3, subprocess, sys, time
+import hashlib, json, sqlite3, subprocess, sys, time
 vnet, db, audit, network = sys.argv[1:5]
 initial_generation, reply_generation = map(int, sys.argv[5:7])
 with sqlite3.connect(db) as conn:
@@ -581,6 +680,7 @@ with sqlite3.connect(db) as conn:
     client_id = conn.execute("SELECT id FROM endpoints WHERE network=? AND name='client6'", (network,)).fetchone()[0]
 assert generation == reply_generation, f"unexpected final IPv6 policy revision: {generation} != {reply_generation}"
 assert reply_generation > initial_generation, "IPv6 reply-deny revision did not advance"
+selected_deny_policy = hashlib.sha256(f"local|{network}|client|server|{client_id}|*|tcp|18083|deny".encode()).hexdigest()[:32]
 deadline=time.monotonic()+10
 events=[]
 while time.monotonic()<deadline:
@@ -597,12 +697,12 @@ assert events, "kernel NFLOG produced no IPv6 SQLite decision events"
 for event in events:
     assert event["applied_revision"] in (initial_generation, reply_generation)
     assert len(event["enforcement_fingerprint"]) == 64
-    if event["reason"].lower() == "antispoof":
-        assert event["endpoint_id"] == client_id
-        assert event["attribution"].lower() == "known"
+    if event["reason"].lower() in ("antispoof", "replydenied") or event["policy_id"] == selected_deny_policy:
+        assert event["endpoint_id"] == client_id, event
+        assert event["attribution"].lower() == "known", event
     else:
-        assert event["endpoint_id"] is None
-        assert event["attribution"].lower() == "unknown"
+        assert event["endpoint_id"] is None, event
+        assert event["attribution"].lower() == "unknown", event
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" and e["applied_revision"]==initial_generation for e in events), "missing IPv6 allowed-flow event at the initial generation"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing IPv6 explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing IPv6 terminal default-deny event"

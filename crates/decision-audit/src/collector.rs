@@ -365,8 +365,12 @@ fn event_from_decision(
             (None, None)
         };
     let endpoint_id = if applied_revision.is_some()
-        && decision.reason == crate::DecisionReason::AntiSpoof
-        && decision.direction == crate::Direction::Ingress
+        && ((decision.reason == crate::DecisionReason::AntiSpoof
+            && decision.direction == crate::Direction::Ingress)
+            || (matches!(
+                decision.reason,
+                crate::DecisionReason::Policy | crate::DecisionReason::ReplyDenied
+            ) && decision.direction == crate::Direction::Forward))
     {
         decision.endpoint_id.clone()
     } else {
@@ -904,10 +908,58 @@ mod tests {
         assert_eq!(replacement.attribution, Attribution::Known);
         replacement.validate().unwrap();
 
-        decision.reason = DecisionReason::Policy;
+        decision.reason = DecisionReason::DefaultDeny;
         decision.direction = Direction::Forward;
         let ordinary = event_from_decision(&decision, &config);
         assert_eq!(ordinary.endpoint_id, None);
         assert_eq!(ordinary.attribution, Attribution::Unknown);
+    }
+
+    #[test]
+    fn selected_flow_identity_is_current_and_is_not_assumed_to_be_packet_origin() {
+        for reason in [DecisionReason::Policy, DecisionReason::ReplyDenied] {
+            let mut config = config();
+            let mut decision = nflog::ParsedDecision {
+                endpoint_id: Some("0123456789abcdef0123456789abcdef".into()),
+                group: config.group,
+                generation: config.applied_revision,
+                direction: Direction::Forward,
+                verdict: Verdict::Deny,
+                reason,
+                policy_id: PolicyId::new("00000000000000000000000000000001").unwrap(),
+                family: nflog::AddressFamily::Ipv6,
+                protocol: Protocol::Other,
+            };
+            let event = event_from_decision(&decision, &config);
+            assert_eq!(event.attribution, Attribution::Known);
+            assert_eq!(event.endpoint_id, decision.endpoint_id);
+            event.validate().unwrap();
+            let encoded = serde_json::to_value(&event).unwrap();
+            for field in [
+                "source_ip",
+                "destination_ip",
+                "source_port",
+                "destination_port",
+                "payload",
+                "ifindex",
+            ] {
+                assert!(encoded.get(field).is_none());
+            }
+            config.applied_revision += 1;
+            let stale = event_from_decision(&decision, &config);
+            assert_eq!(stale.attribution, Attribution::Unknown);
+            assert_eq!(stale.endpoint_id, None);
+            decision.generation = config.applied_revision;
+            decision.endpoint_id = Some("fedcba9876543210fedcba9876543210".into());
+            assert_eq!(
+                event_from_decision(&decision, &config).endpoint_id,
+                decision.endpoint_id
+            );
+            decision.endpoint_id = None;
+            assert_eq!(
+                event_from_decision(&decision, &config).attribution,
+                Attribution::Unknown
+            );
+        }
     }
 }

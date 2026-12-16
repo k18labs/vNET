@@ -29,15 +29,19 @@ Decision events use a separate local SQLite store/table with configurable event 
 
 ## Security and operational constraints
 
-Exact endpoint attribution currently covers ingress anti-spoof rules for veth-backed endpoints. The installed rule binds one router interface to the persistent
-endpoint incarnation and emits a bounded `v2` prefix containing only its opaque
-endpoint ID, generation, policy ID and decision. The collector marks that ID
-known only when the queued event generation matches its verified applied context;
-older generations remain unknown. Existing `v1` records remain compatible and
-ordinary-flow, TAP and interface/address-based attribution remain unknown. No
-packet addresses, ports, payload or interface indexes are persisted. Broader
-flow attribution needs a generation-bound interface inventory with explicit
-invalidation for link replacement and interface-index reuse.
+Exact endpoint attribution covers ingress anti-spoof rules for veth-backed
+endpoints and local or bilateral peering flow policies with exactly one selected
+endpoint. The compiler resolves that selector against the applied policy inventory
+and requires a unique endpoint ID within its network. Rules selecting both sides,
+unscoped rules, missing or duplicate identities remain unknown. The installed rule
+emits a bounded `v2` prefix containing only the opaque endpoint ID, generation,
+policy ID and decision; existing `v1` records remain compatible. Allow, deny and
+sampled reply-deny records identify the policy-selected endpoint, which need not
+be the packet sender. The collector marks the ID known only when the event's
+generation matches its verified applied context; older generations remain unknown.
+No packet addresses, ports, payload or interface indexes are persisted. Broad
+interface/address attribution for unscoped flows remains a separate milestone
+requiring explicit invalidation for link replacement and interface-index reuse.
 
 - NFLOG prefixes contain no human policy name, endpoint name, network name, address, port, or other user-supplied text. They carry only versioned opaque IDs and generation data.
 - The collector validates message lengths, attributes, family, protocol, group, and identifier encoding; malformed messages are dropped and counted.

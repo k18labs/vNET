@@ -202,7 +202,8 @@ pub(super) fn observer(rule: &Value) -> Option<DecisionCaptureConfig> {
     let decision = fields.next()?;
     if version == "v2" {
         let endpoint_id = fields.next()?;
-        if decision != "anti_spoof"
+        if (decision != "anti_spoof"
+            && (id == ZERO_ID || !matches!(decision, "allow" | "deny" | "reply_denied")))
             || endpoint_id.len() != 32
             || !endpoint_id
                 .bytes()
