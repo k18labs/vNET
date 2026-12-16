@@ -39,4 +39,4 @@ DNSSEC validation is not part of this change. Never interpret an upstream AD bit
 
 ## Security constraints
 
-The cache is scoped to a DNS server instance for one network and can only be reached after current suffix authorization. It must not become a cross-network answer channel. Cache lifetime never exceeds authoritative positive or negative TTLs. It is volatile and contains no credentials. DNSSEC validation remains explicitly unsupported.
+The cache is scoped to a DNS server instance for one network and can only be reached after current suffix authorization. It must not become a cross-network answer channel. Cache lifetime never exceeds authoritative positive or negative TTLs. It is volatile and contains no credentials. DNSSEC was outside the original cache implementation scope and was added later as a separate opt-in feature; validated responses use the same cache only after local chain validation and never rely on upstream AD. See [DNSSEC validation design](2026-12-16-dnssec-forward-validation-design.md).

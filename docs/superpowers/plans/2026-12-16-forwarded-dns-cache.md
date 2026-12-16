@@ -35,7 +35,7 @@
 - [x] Cover cached-answer UDP EDNS truncation and TCP frame bounds through the existing encode path; cache hits reconstruct request-specific ID, question, RD, and EDNS response state.
 - [x] Extend DNS forwarding namespace acceptance to count upstream requests across repeated lookups and registry replacement.
 - [x] Run DNS unit tests, workspace formatting and Clippy, and privileged DNS forwarding acceptance. The namespace fixture passed with repeated UDP/TCP lookup suppression and post-replacement refetch; final TTL/generation refinements then passed all 29 DNS unit tests and workspace Clippy. A redundant final rebuild/integration rerun was stopped after its linkers remained active for more than nine minutes.
-- [x] Update `docs/IMPLEMENTATION_STATUS.md` with exact evidence and preserve DNSSEC as open.
+- [x] Update `docs/IMPLEMENTATION_STATUS.md` with the then-current evidence. DNSSEC was later implemented separately as opt-in forwarding; see [its design](../specs/2026-12-16-dnssec-forward-validation-design.md).
 
 ### 4. Publish
 

@@ -107,7 +107,7 @@
 - Modify: this plan
 
 - [x] Document suffix configuration, upstream reachability from the router namespace, privacy behavior, default refusal, timeout, and response limits.
-- [x] Update implementation status to record privileged router-namespace forwarding acceptance and DNSSEC/caching support not implemented.
+- [x] Update implementation status with the forwarding acceptance evidence at that milestone. DNSSEC and caching were not implemented then; each was added later in a separate approved design.
 - [ ] Run the DNS package tests and full repository CI acceptance relevant to config, API, Linux networking, and QEMU.
 - [ ] Verify the current PR head and push commits to `feature/manual-overlay-reconcile`.
 - [ ] Mark this plan complete only after all checks for the pushed head finish successfully.
