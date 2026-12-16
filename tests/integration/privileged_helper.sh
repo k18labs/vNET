@@ -1402,43 +1402,31 @@ else
   echo "unexpected client probe error for explicit deny" >&2
   exit 1
 fi
+check_helper_decisions() {
+  python3 - "$tmp/helper-decisions.json" "$db" "$network" "$audit_client_ip" "$audit_server_ip" <<'PY'
+import json, sqlite3, sys
+path, database, network, client_ip, server_ip = sys.argv[1:]
+with open(path) as data:
+    events = json.load(data)["events"]
+with sqlite3.connect(database) as db:
+    revision = db.execute("SELECT revision FROM networks WHERE name=?", (network,)).fetchone()[0]
+    client_id = db.execute("SELECT id FROM endpoints WHERE network=? AND name='audit-client'", (network,)).fetchone()[0]
+matched = [e for e in events if e["network_id"] == network and e["host_id"] == "local"
+           and e["applied_revision"] == revision and e["reason"].lower() == "policy"]
+assert {e["verdict"].lower() for e in matched} == {"allow", "deny"}, matched
+for event in matched:
+    assert event["endpoint_id"] == client_id and event["attribution"].lower() == "known", event
+    assert event["direction"].lower() == "forward" and len(event["enforcement_fingerprint"]) == 64
+encoded = json.dumps(events)
+assert client_ip not in encoded and server_ip not in encoded, "decision events retained endpoint addresses"
+PY
+}
 for _ in $(seq 1 30); do
   if "$cli_bin" --db "$db" --decision-audit-db "$decision_audit_db" decision-audit events --limit 100 >"$tmp/helper-decisions.json" \
-    && python3 - "$tmp/helper-decisions.json" "$db" "$network" "$audit_client_ip" "$audit_server_ip" <<'PY'
-import json, sqlite3, sys
-events=json.load(open(sys.argv[1]))["events"]
-network=sys.argv[3]
-with sqlite3.connect(sys.argv[2]) as db:
-    revision=db.execute("SELECT revision FROM networks WHERE name=?",(network,)).fetchone()[0]
-matched=[e for e in events if e["network_id"]==network and e["host_id"]=="local"]
-allow=next((e for e in matched if e["verdict"].lower()=="allow" and e["reason"].lower()=="policy"),None)
-deny=next((e for e in matched if e["verdict"].lower()=="deny" and e["reason"].lower()=="policy"),None)
-if not allow or not deny:
-    raise SystemExit(1)
-for event in (allow,deny):
-    assert event["applied_revision"]==revision, (event,revision)
-    assert len(event["enforcement_fingerprint"])==64
-    assert event["attribution"].lower()=="unknown" and event["endpoint_id"] is None
-    encoded=json.dumps(event)
-    assert sys.argv[4] not in encoded and sys.argv[5] not in encoded
-PY
-  then break; fi
+    && check_helper_decisions 2>/dev/null; then break; fi
   sleep 0.1
 done
-python3 - "$tmp/helper-decisions.json" "$db" "$network" "$audit_client_ip" "$audit_server_ip" <<'PY'
-import json, sqlite3, sys
-events=json.load(open(sys.argv[1]))["events"]
-network=sys.argv[3]
-with sqlite3.connect(sys.argv[2]) as db:
-    revision=db.execute("SELECT revision FROM networks WHERE name=?",(network,)).fetchone()[0]
-matched=[e for e in events if e["network_id"]==network and e["host_id"]=="local"]
-assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" and e["applied_revision"]==revision for e in matched), matched
-assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" and e["applied_revision"]==revision for e in matched), matched
-assert all(e["attribution"].lower()=="unknown" and e["endpoint_id"] is None for e in matched)
-assert all(len(e["enforcement_fingerprint"])==64 for e in matched)
-encoded=json.dumps(matched)
-assert sys.argv[4] not in encoded and sys.argv[5] not in encoded, "decision events retained endpoint addresses"
-PY
+check_helper_decisions
 kill "$decision_audit_server_pid" 2>/dev/null || true
 wait "$decision_audit_server_pid" 2>/dev/null || true
 decision_audit_server_pid=""

@@ -11,7 +11,7 @@ if [[ "${VNET_REMOTE_NS_REEXEC:-}" != 1 ]]; then
   exit $?
 fi
 
-for cmd in ip nsenter mount curl openssl python3 wg nft conntrack date sha256sum; do
+for cmd in ip nsenter mount curl openssl python3 ping wg nft conntrack date sha256sum; do
   command -v "$cmd" >/dev/null || { echo "missing prerequisite: $cmd" >&2; exit 2; }
 done
 probe="$(mktemp -d)"
@@ -269,10 +269,22 @@ PY
   return 1
 }
 wait_decision() {
-  local verdict="$1" revision="$2"
+  local verdict="$1" revision="$2" policy_id="${3:-}"
   for _ in $(seq 1 100); do
-    if "${target_bin_dir}/vnet" --decision-audit-db "$tmp/decision-b.db" decision-audit events --limit 100 |
-      python3 -c 'import json,sys; d=json.load(sys.stdin); sys.exit(0 if any(e["host_id"]=="node-b" and e["network_id"]==sys.argv[1] and e["verdict"].lower()==sys.argv[2] and e["reason"].lower() in ("policy", "defaultdeny") and e["direction"].lower()=="forward" and e["applied_revision"]==int(sys.argv[3]) and len(e["enforcement_fingerprint"] or "")==64 and e["attribution"].lower()=="unknown" and e["endpoint_id"] is None for e in d["events"]) else 1)' "$net" "$verdict" "$revision" 2>/dev/null; then
+    if "${target_bin_dir}/vnet" --decision-audit-db "$tmp/decision-b.db" decision-audit events --limit 100 >"$tmp/decisions.json" &&
+      python3 - "$tmp/decisions.json" "$net" "$verdict" "$revision" "$policy_id" <<'PY'
+import json, sys
+path, network, verdict, revision, policy_id = sys.argv[1:]
+with open(path) as data:
+    events = json.load(data)["events"]
+matched = [e for e in events if e["host_id"] == "node-b" and e["network_id"] == network
+           and e["direction"].lower() == "forward" and (not policy_id or e["policy_id"] == policy_id)
+           and e["verdict"].lower() == verdict and e["reason"].lower() in ("policy", "defaultdeny")
+           and e["applied_revision"] == int(revision)]
+sys.exit(0 if matched and all(len(e["enforcement_fingerprint"] or "") == 64 and
+         e["attribution"].lower() == "unknown" and e["endpoint_id"] is None for e in matched) else 1)
+PY
+    then
       return
     fi
     sleep .1
@@ -298,24 +310,25 @@ wait_decision() {
   return 1
 }
 wait_exported_decision() {
-  local verdict="$1" revision="$2"
+  local verdict="$1" revision="$2" policy_id="${3:-}"
   for _ in $(seq 1 100); do
-    if python3 - "$tmp/control.db" "$net" "$verdict" "$revision" <<'PY' 2>/dev/null
+    if python3 - "$tmp/control.db" "$net" "$verdict" "$revision" "$policy_id" <<'PY' 2>/dev/null
 import json, sqlite3, sys
-db, network, verdict, revision = sys.argv[1:]
+db, network, verdict, revision, policy_id = sys.argv[1:]
 rows = sqlite3.connect(db).execute(
     "SELECT node,network,event_json FROM exported_decision_events ORDER BY id"
 ).fetchall()
+matched = False
 for node, scope, raw in rows:
     event = json.loads(raw)
     if (node == "node-b" and scope == network and event.get("verdict", "").lower() == verdict
         and event.get("reason", "").lower() in ("policy", "defaultdeny")
-        and event.get("direction", "").lower() == "forward"
+        and (not policy_id or event["policy_id"] == policy_id) and event.get("direction", "").lower() == "forward"
         and event.get("applied_revision") == int(revision)):
-        assert event.get("endpoint_id") is None
+        matched = True
+        assert event["attribution"].lower() == "unknown" and event.get("endpoint_id") is None
         assert not any(key in event for key in ("source_ip", "destination_ip", "source_port", "destination_port", "packet"))
-        sys.exit(0)
-sys.exit(1)
+sys.exit(0 if matched else 1)
 PY
     then return; fi
     sleep .1
@@ -367,6 +380,12 @@ for _ in $(seq 1 80); do nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --m
 nsrun "$worker_a" ip netns exec "$epns_a" curl -fsS --max-time 3 "http://$addr_b:18080/" >/dev/null
 wait_decision allow "$initial_b_revision"
 wait_exported_decision allow "$initial_b_revision"
+# The ICMP rule selects only subnets. A's source reaches B over the tunnel,
+# so B must retain and export an unknown source even with both IDs enrolled.
+nsrun "$worker_a" ip netns exec "$epns_a" ping -c 1 -W 3 "$addr_b" >/dev/null
+icmp_policy="$(printf 'local|%s|workloads|workloads|*|*|icmp||allow' "$net" | sha256sum | cut -c1-32)"
+wait_decision allow "$initial_b_revision" "$icmp_policy"
+wait_exported_decision allow "$initial_b_revision" "$icmp_policy"
 
 # Same-revision route drift must be repaired before the lease gate is renewed.
 router_b="$(nsrun "$worker_b" ip netns list | awk '$1 ~ /^vnet-r-/ {print $1; exit}')"

@@ -22,8 +22,10 @@ reply_client_pid=""
 reply6_server_pid=""
 reply6_client_pid=""
 selected_server_pid=""
+unmanaged_ns=""
 
 cleanup() {
+  if [[ -n "$unmanaged_ns" ]]; then ip netns delete "$unmanaged_ns" || true; fi
   if [[ -n "$selected_server_pid" ]]; then
     kill "$selected_server_pid" 2>/dev/null || true
     wait "$selected_server_pid" 2>/dev/null || true
@@ -91,6 +93,14 @@ source = "client"
 destination = "server"
 protocol = "tcp"
 ports = [18081]
+action = "deny"
+
+[[policies]]
+name = "deny-unmanaged-probe"
+source = "client"
+destination = "server"
+protocol = "udp"
+ports = [18089]
 action = "deny"
 EOF
 
@@ -184,6 +194,25 @@ PY
     sleep 0.1
   done
 done
+
+# The source belongs to the client subnet, but neither its address nor its
+# router ingress belongs to a workload. Use a distinct policy to identify
+# its decision without storing a packet address or port.
+ip netns add "${network}-unmanaged"
+unmanaged_ns="${network}-unmanaged"
+ip -n "$router_ns" link add audit-unmanaged type veth peer name eth0 netns "$unmanaged_ns"
+ip -n "$router_ns" address add 10.247.1.100/31 dev audit-unmanaged
+ip -n "$router_ns" link set audit-unmanaged up
+ip -n "$unmanaged_ns" address add 10.247.1.101/31 dev eth0
+ip -n "$unmanaged_ns" link set eth0 up
+ip -n "$unmanaged_ns" route add "$server_ip/32" via 10.247.1.100
+ip netns exec "$unmanaged_ns" python3 - "$server_ip" <<'PY'
+import socket, sys, time
+for _ in range(3):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as client:
+        client.sendto(b"probe", (sys.argv[1], 18089))
+    time.sleep(.1)
+PY
 
 # Give the workload a second source address and bind to it explicitly. The
 # router's ingress anti-spoof rule must log the denial before dropping it.
@@ -288,17 +317,20 @@ wait "$reply_server_pid"
 reply_server_pid=""
 
 python3 - "$vnet_bin" "$db" "$audit_db" "$network" <<'PY'
-import json, sqlite3, subprocess, sys, time
+import hashlib, json, sqlite3, subprocess, sys, time
 vnet, db, audit, network = sys.argv[1:]
 with sqlite3.connect(db) as conn:
     client_id = conn.execute("SELECT id FROM endpoints WHERE network=? AND name='client'", (network,)).fetchone()[0]
+unmanaged_policy = hashlib.sha256(f"local|{network}|client|server|*|*|udp|18089|deny".encode()).hexdigest()[:32]
+managed_deny = hashlib.sha256(f"local|{network}|client|server|*|*|tcp|18081|deny".encode()).hexdigest()[:32]
 deadline=time.monotonic()+10
 events=[]
 while time.monotonic()<deadline:
     raw=subprocess.check_output([vnet,"--db",db,"--decision-audit-db",audit,"decision-audit","events","--limit","100"],text=True)
     events=json.loads(raw)["events"]
     if any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events) \
-       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["policy_id"]==managed_deny for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["policy_id"]==unmanaged_policy for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="replydenied" for e in events):
@@ -314,24 +346,25 @@ for event in events:
     assert event["network_id"] == network
     assert event["applied_revision"] is not None and event["applied_revision"] > 0
     assert len(event["enforcement_fingerprint"]) == 64
-    if event["reason"].lower() == "antispoof":
-        assert event["direction"].lower() == "ingress"
-        assert event["endpoint_id"] == client_id
+    reason = event["reason"].lower()
+    assert event["direction"].lower() == ("ingress" if reason == "antispoof" else "forward")
+    if reason == "antispoof" or (reason == "policy" and event["policy_id"] != unmanaged_policy):
+        assert event["endpoint_id"] == client_id, event
         assert event["attribution"].lower() == "known"
     else:
-        assert event["direction"].lower() == "forward"
-        assert event["endpoint_id"] is None
+        assert event["endpoint_id"] is None, event
         assert event["attribution"].lower() == "unknown"
-assert "10.247.1.99" not in json.dumps(events), "event stored the spoofed source address"
+assert "10.247." not in json.dumps(events), "event stored a packet address"
+assert any(e["policy_id"]==unmanaged_policy and e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing unmanaged subnet-source deny"
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events), "missing allowed-flow event"
-assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing explicit-deny event"
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" and e["policy_id"]==managed_deny for e in events), "missing managed explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing terminal default-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="replydenied" for e in events), "missing established-flow reply-deny event"
 if not any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" and e["direction"].lower()=="ingress" for e in events):
     print("IPv4 decision events:", json.dumps(events, indent=2), file=sys.stderr)
     raise AssertionError("missing IPv4 ingress anti-spoof event")
 health=json.loads(subprocess.check_output([vnet,"--db",db,"--decision-audit-db",audit,"decision-audit","status"],text=True))["collector"]
-assert health["received"] >= 5, f"collector did not persist all five kernel NFLOG decisions: {health}"
+assert health["received"] >= 6, f"collector did not persist all six kernel NFLOG decisions: {health}"
 PY
 
 # Exercise one-sided source/destination selectors and ambiguous two-sided rules.
@@ -680,14 +713,14 @@ with sqlite3.connect(db) as conn:
     client_id = conn.execute("SELECT id FROM endpoints WHERE network=? AND name='client6'", (network,)).fetchone()[0]
 assert generation == reply_generation, f"unexpected final IPv6 policy revision: {generation} != {reply_generation}"
 assert reply_generation > initial_generation, "IPv6 reply-deny revision did not advance"
-selected_deny_policy = hashlib.sha256(f"local|{network}|client|server|{client_id}|*|tcp|18083|deny".encode()).hexdigest()[:32]
+subnet_deny = hashlib.sha256(f"local|{network}|client|server|*|*|tcp|18084|deny".encode()).hexdigest()[:32]
 deadline=time.monotonic()+10
 events=[]
 while time.monotonic()<deadline:
     raw=subprocess.check_output([vnet,"--db",db,"--decision-audit-db",audit,"decision-audit","events","--limit","100"],text=True)
     events=[event for event in json.loads(raw)["events"] if event["network_id"] == network]
     if any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" for e in events) \
-       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events) \
+       and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" and e["policy_id"]==subnet_deny for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" for e in events) \
        and any(e["verdict"].lower()=="deny" and e["reason"].lower()=="replydenied" and e["applied_revision"]==reply_generation for e in events):
@@ -697,18 +730,18 @@ assert events, "kernel NFLOG produced no IPv6 SQLite decision events"
 for event in events:
     assert event["applied_revision"] in (initial_generation, reply_generation)
     assert len(event["enforcement_fingerprint"]) == 64
-    if event["reason"].lower() in ("antispoof", "replydenied") or event["policy_id"] == selected_deny_policy:
+    if event["reason"].lower() in ("policy", "antispoof", "replydenied"):
         assert event["endpoint_id"] == client_id, event
         assert event["attribution"].lower() == "known", event
     else:
         assert event["endpoint_id"] is None, event
         assert event["attribution"].lower() == "unknown", event
 assert any(e["verdict"].lower()=="allow" and e["reason"].lower()=="policy" and e["applied_revision"]==initial_generation for e in events), "missing IPv6 allowed-flow event at the initial generation"
-assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" for e in events), "missing IPv6 explicit-deny event"
+assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="policy" and e["policy_id"]==subnet_deny for e in events), "missing IPv6 subnet-scoped explicit-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="defaultdeny" for e in events), "missing IPv6 terminal default-deny event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="antispoof" and e["direction"].lower()=="ingress" for e in events), "missing IPv6 ingress anti-spoof event"
 assert any(e["verdict"].lower()=="deny" and e["reason"].lower()=="replydenied" and e["applied_revision"]==reply_generation for e in events), "missing IPv6 established-flow reply-deny event at the new generation"
-assert all("fd10:247:1::99" not in str(event) for event in events), "IPv6 event stored the spoofed source address"
+assert all("fd10:247:" not in str(event) for event in events), "IPv6 event stored the spoofed source address"
 PY
 
 kill "$agent_pid"

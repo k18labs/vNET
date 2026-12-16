@@ -29,19 +29,31 @@ Decision events use a separate local SQLite store/table with configurable event 
 
 ## Security and operational constraints
 
-Exact endpoint attribution covers ingress anti-spoof rules for veth-backed
-endpoints and local or bilateral peering flow policies with exactly one selected
-endpoint. The compiler resolves that selector against the applied policy inventory
-and requires a unique endpoint ID within its network. Rules selecting both sides,
-unscoped rules, missing or duplicate identities remain unknown. The installed rule
-emits a bounded `v2` prefix containing only the opaque endpoint ID, generation,
-policy ID and decision; existing `v1` records remain compatible. Allow, deny and
-sampled reply-deny records identify the policy-selected endpoint, which need not
-be the packet sender. The collector marks the ID known only when the event's
-generation matches its verified applied context; older generations remain unknown.
-No packet addresses, ports, payload or interface indexes are persisted. Broad
-interface/address attribution for unscoped flows remains a separate milestone
-requiring explicit invalidation for link replacement and interface-index reuse.
+Ingress anti-spoof decisions can identify the veth-backed endpoint. For local
+or bilateral peering flow policies with exactly one endpoint selector, the
+compiler uses the unique selected endpoint for allow, deny and sampled
+reply-deny. The selected endpoint can be the source or destination.
+
+For local policies with only subnet selectors, IPv4 and IPv6 new-flow allow
+and deny decisions identify a Namespace or Docker source when the router ingress
+interface and source address both match. The local attachment and validated
+policy inventories must agree on the opaque ID, network, subnet and address.
+Unmatched traffic, remote-only sources, VM TAPs, ambiguous identities, two-sided
+selectors, terminal default-deny and subnet-scoped reply-deny retain unknown
+attribution.
+
+The compiler installs mutually exclusive zero-snaplen observers before the
+enforcement rule. An exact match emits a v2 prefix carrying the opaque endpoint
+ID. Fallbacks emit v1. Each policy can expand for up to 64 endpoints, within
+a total budget of 4,096 observers per router. A policy exceeding either budget
+uses one unknown observer. If the baseline alone exceeds the router budget,
+combined reconciliation installs enforcement alone, and a capture-only update
+clears prior observers and reports the limit.
+
+The collector verifies the event generation against the applied context. Queued
+records from before a same-address endpoint replacement lose their endpoint ID,
+revision and fingerprint. Packet addresses and ingress interfaces are used only
+in the installed match expressions.
 
 - NFLOG prefixes contain no human policy name, endpoint name, network name, address, port, or other user-supplied text. They carry only versioned opaque IDs and generation data.
 - The collector validates message lengths, attributes, family, protocol, group, and identifier encoding; malformed messages are dropped and counted.
@@ -53,6 +65,8 @@ requiring explicit invalidation for link replacement and interface-index reuse.
 ## Acceptance
 
 - Privileged Linux tests record allowed new flows, explicit denies, terminal default denies, and supported anti-spoof/reply-deny decisions for IPv4 and IPv6.
+- Local and helper NFLOG acceptance checks the stored source ID against the current endpoint inventory. An unmanaged source on the local subnet and a remote-only source arriving over WireGuard produce unknown policy decisions. Remote acceptance also checks the exported event.
+- The collector replacement regression feeds queued allow and deny records from the prior generation and checks that both lose attribution. Dataplane tests exercise the 64-endpoint boundary and the 4,096- and 4,097-observer cases.
 - Established packets do not create repeated decision events; repeated new-flow attempts respect rate limits and expose suppression counts.
 - Policy replacement changes the event generation only after atomic firewall application; an unknown generation is marked unknown rather than guessed.
 - Collector restart preserves local events and retention limits. Flood tests remain bounded and do not change packet verdicts when the collector is stopped or full.
