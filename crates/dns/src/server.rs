@@ -16,6 +16,7 @@ use hickory_proto::{
         rdata::{A, AAAA},
     },
 };
+use std::future::Future;
 use std::pin::Pin;
 use std::{
     collections::HashMap,
@@ -628,13 +629,11 @@ async fn build_response(
                 return hit;
             }
             let mut forwarded = if validate {
-                timeout(
+                validate_with_deadline(
                     VALIDATION_TIMEOUT,
                     validate_forwarded(request, &settings.upstreams, transport),
                 )
                 .await
-                .ok()
-                .flatten()
             } else {
                 forward_to_upstreams(request, &settings.upstreams, transport).await
             }
@@ -693,6 +692,13 @@ async fn build_response(
     // An existing name with no records of the requested type is authoritative NODATA.
     response.metadata.response_code = ResponseCode::NoError;
     response
+}
+
+async fn validate_with_deadline<F>(deadline: Duration, validation: F) -> Option<Message>
+where
+    F: Future<Output = Option<Message>>,
+{
+    timeout(deadline, validation).await.ok().flatten()
 }
 
 async fn forward_to_upstreams(
@@ -977,6 +983,15 @@ mod tests {
     };
     use std::{net::IpAddr, str::FromStr};
     use tokio::time::{Duration, timeout};
+
+    #[tokio::test]
+    async fn validation_deadline_stops_a_stalled_chain_lookup() {
+        let started = Instant::now();
+        let result =
+            validate_with_deadline(Duration::from_millis(10), std::future::pending()).await;
+        assert!(result.is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 
     fn registry() -> Arc<RwLock<Registry>> {
         let mut registry = Registry::new();

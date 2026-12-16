@@ -36,7 +36,8 @@
 - [x] Task 2 adds Hickory 0.26.4 validation, transaction/depth/NSEC3/cache bounds, UDP truncation fallback, proof mapping, and cache/CD/DO semantics. Focused WSL tests cover flag handling, negative proofs, explicit DNSSEC RR queries, cache behavior, and truncation fallback.
 - [x] Offline signed fixtures use a fixed test-only Ed25519 key and cover secure positive data, secure NXDOMAIN/NODATA, insecure delegation, a mutated RRset, and expired signatures.
 - [x] Local mock-upstream tests exercise chain fetches through the vNET forwarding adapter over IPv4/IPv6 UDP/TCP, upstream AD spoofing, DO record visibility, CD raw forwarding, and missing-chain fail-closed behavior.
-- [ ] Privileged router-namespace acceptance, production root-anchor chain coverage, validated-cache/revision behavior under traffic, and timeout/NSEC3 resource stress remain to be tested.
+- [x] A deterministic stalled-future regression verifies the production validation-deadline wrapper returns failure within its bound.
+- [ ] Privileged router-namespace acceptance, production root-anchor chain coverage, validated-cache/revision behavior under traffic, and end-to-end timeout/NSEC3 resource stress remain to be tested.
 - [x] Local `cargo audit --deny warnings`, the pinned `cargo-about` license report, DNS crate tests, Clippy, formatting, and workspace tests passed.
 - [ ] Verify hosted CI on the latest commit.
 - [ ] Keep DNSSEC marked opt-in until remaining acceptance passes; commit and push the adapter acceptance updates, then verify hosted checks.
