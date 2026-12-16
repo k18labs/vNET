@@ -10,6 +10,8 @@
 
 This file tracks the implementation against [`DESIGN.md`](../DESIGN.md). A checked item means code and verification exist for the stated scope; it does not claim that later roadmap releases are complete.
 
+Physical two-host overlay evidence is still open. The [two-host acceptance procedure](two-host-acceptance.md) defines the required independent-host run and evidence bundle; namespace and QEMU results do not satisfy it.
+
 ## Current milestone
 
 The local v0.1 path is implemented and exercised on Linux:

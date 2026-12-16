@@ -4,6 +4,8 @@ vNET is a self-hosted virtual networking platform for Linux, written in Rust. It
 
 > **Development status:** early implementation. The v0.1 local dataplane is functional for Linux: each network has a private router namespace, endpoints have isolated namespaces and routed veth links, and `nftables` enforces default-deny plus configured TCP/UDP/ICMP policies. Private UDP and TCP DNS for A/AAAA records works inside local workload namespaces. Privileged CI verifies encrypted overlay traffic; independent-kernel QEMU acceptance covers peering, bilateral policy, and revocation. Physical two-host acceptance remains incomplete. The admin API supports node enrollment and key management. Optional mTLS protects remote administration and supports scoped agent pull/status; Linux agents can apply controller-assigned policy and WireGuard peers behind a bounded dual-stack lease gate. Explicit IPv4 outbound NAT, routed IPv6 egress, and TCP/UDP ingress exposure are available only through an operator-provisioned, attested uplink. Ingress is scoped to the explicitly named gateway node and endpoints assigned to that node; it does not add source NAT or terminate TLS. A packaged systemd sleep guard closes remote lease gates before system sleep and requires a fresh grant after resume; systemd QEMU acceptance covers IPv4 and IPv6. Direct suspend paths that bypass `sleep.target` remain unsupported, and physical two-host acceptance, broader compatibility coverage, and independent security review remain incomplete. Do not use this version to isolate production workloads.
 
+See the [two-host overlay acceptance procedure](docs/two-host-acceptance.md) for the physical underlay evidence still required.
+
 ## Workspace
 
 - `vnet-core`: configuration types and validation.
