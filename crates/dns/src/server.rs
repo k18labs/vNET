@@ -1938,6 +1938,48 @@ mod tests {
             tasks: Vec<tokio::task::JoinHandle<()>>,
         }
 
+        struct BlackholeUpstream {
+            address: SocketAddr,
+            observed: Arc<Mutex<Vec<RecordType>>>,
+            task: tokio::task::JoinHandle<()>,
+        }
+
+        impl BlackholeUpstream {
+            async fn bind() -> Self {
+                let socket = UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                    .await
+                    .unwrap();
+                let address = socket.local_addr().unwrap();
+                let observed = Arc::new(Mutex::new(Vec::new()));
+                let task_observed = Arc::clone(&observed);
+                let task = tokio::spawn(async move {
+                    let mut buffer = [0_u8; MAX_DATAGRAM];
+                    loop {
+                        let Ok((length, _)) = socket.recv_from(&mut buffer).await else {
+                            return;
+                        };
+                        if let Ok(request) = Message::from_vec(&buffer[..length])
+                            && let Some(query) = request.queries.first()
+                            && let Ok(mut observed) = task_observed.lock()
+                        {
+                            observed.push(query.query_type());
+                        }
+                    }
+                });
+                Self {
+                    address,
+                    observed,
+                    task,
+                }
+            }
+        }
+
+        impl Drop for BlackholeUpstream {
+            fn drop(&mut self) {
+                self.task.abort();
+            }
+        }
+
         impl MockUpstream {
             async fn bind(
                 ip: IpAddr,
@@ -2712,6 +2754,65 @@ mod tests {
                 );
                 assert!(queries.iter().all(|(_, do_set)| *do_set));
             }
+        }
+
+        #[tokio::test]
+        async fn production_deadline_bounds_signed_chain_across_stalled_upstreams() {
+            let fixture = Fixture::new();
+            let blackholes = [
+                BlackholeUpstream::bind().await,
+                BlackholeUpstream::bind().await,
+                BlackholeUpstream::bind().await,
+            ];
+            let answering = MockUpstream::bind(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Arc::new(fixture.responses.clone()),
+                true,
+            )
+            .await;
+            let upstreams = blackholes
+                .iter()
+                .map(|upstream| upstream.address)
+                .chain(std::iter::once(answering.address))
+                .collect();
+            let validator = DnssecDnsHandle::with_trust_anchor(
+                ForwardingHandle {
+                    upstreams: Arc::new(upstreams),
+                    transport: UpstreamTransport::Udp,
+                },
+                fixture.trust_anchor(),
+            )
+            .nsec3_iteration_limits(
+                Some(VALIDATION_NSEC3_SOFT_LIMIT),
+                Some(VALIDATION_NSEC3_HARD_LIMIT),
+            );
+            let request = Message::from_vec(&query("www.example.net.", RecordType::A)).unwrap();
+            let started = Instant::now();
+            let response = validate_with_deadline(
+                VALIDATION_TIMEOUT,
+                validate_with_handle(&request, validator),
+            )
+            .await;
+
+            assert!(response.is_none(), "the stalled chain must fail closed");
+            assert!(started.elapsed() >= Duration::from_secs(4));
+            assert!(started.elapsed() < Duration::from_millis(5_500));
+            assert!(
+                answering
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(kind, _)| *kind == RecordType::A),
+                "the signed answer should arrive through the fourth upstream"
+            );
+            assert!(blackholes.iter().take(2).all(|upstream| {
+                upstream
+                    .observed
+                    .lock()
+                    .unwrap()
+                    .contains(&RecordType::DNSKEY)
+            }));
         }
 
         #[tokio::test]
