@@ -32,4 +32,4 @@ Acceptance must inject abrupt process termination before creation, after creatio
 - [x] Run formatting, Clippy, workspace tests, and relevant privileged integration suites.
 - [x] Update implementation status with measured kernel and acceptance scope.
 - [x] Extend the crash-recovery connectivity scenario to IPv6 workload addresses and run it in both QEMU workload-family jobs; verify IPv4 and IPv6 recovery on the available WSL kernel.
-- [ ] Commit and push to `feature/manual-overlay-reconcile`; verify PR and CodeQL CI on the pushed head.
+- [x] Commit and push to `feature/manual-overlay-reconcile`; verify PR and CodeQL CI on the pushed head.

@@ -1,0 +1,2 @@
+{"output": "/root/vnet-performance/benchmarks/results/2026-12-16-arch-wsl2-full/run-d0_z6zb7/overlay-ipv4.json", "throughput_mbps_median": 726.5622301385649, "rtt_ms_p95": 0.82, "rtt_packet_loss_percent": 0.0}
+{"output": "/root/vnet-performance/benchmarks/results/2026-12-16-arch-wsl2-full/run-d0_z6zb7/overlay-ipv6.json", "throughput_mbps_median": 830.5909103817942, "rtt_ms_p95": 0.788, "rtt_packet_loss_percent": 0.0}

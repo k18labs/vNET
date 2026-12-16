@@ -1,0 +1,3 @@
+idle RSS after warmup: 7.35 MiB
+idle CPU: 0.02% of one logical core
+result: /root/vnet-performance/benchmarks/results/2026-12-16-arch-wsl2-full/run-d0_z6zb7/idle-agent.json

@@ -1,0 +1,1 @@
+{"output": "/root/vnet-performance/benchmarks/results/2026-12-16-arch-wsl2-full/run-d0_z6zb7/gateway-nat-ipv4.json", "throughput_mbps_median": 627.4019733997714, "rtt_ms_p95": 0.026, "rtt_packet_loss_percent": 0.0}

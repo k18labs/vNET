@@ -1,0 +1,2 @@
+{"output": "/root/vnet-performance/benchmarks/results/2026-12-16-arch-wsl2-full/run-d0_z6zb7/gateway-filtering-ipv4.json", "throughput_mbps_median": 837.688662141693, "rtt_ms_p95": 0.025, "rtt_packet_loss_percent": 0.0}
+{"output": "/root/vnet-performance/benchmarks/results/2026-12-16-arch-wsl2-full/run-d0_z6zb7/gateway-filtering-ipv6.json", "throughput_mbps_median": 711.1448400693624, "rtt_ms_p95": 0.028, "rtt_packet_loss_percent": 0.0}

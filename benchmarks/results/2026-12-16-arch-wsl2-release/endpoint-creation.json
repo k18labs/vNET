@@ -1,0 +1,157 @@
+{
+  "host": {
+    "architecture": "x86_64",
+    "cpu": {
+      "logical_count": 8,
+      "model": "AMD Ryzen 7 7800X3D 8-Core Processor"
+    },
+    "kernel": "6.18.58.1-microsoft-standard-WSL2",
+    "os": "Arch Linux",
+    "schema_version": 1,
+    "timestamp_utc": "2026-12-16T10:33:54.101174+00:00",
+    "tools": {
+      "ip": "ip utility, iproute2-7.3.0, libbpf 1.8.0",
+      "iperf3": "iperf 3.22.1 (cJSON 1.7.15)",
+      "nft": "nftables v1.1.7 (Commodore Bullmoose #8)",
+      "python3": "Python 3.14.10"
+    },
+    "virtualization": {
+      "indicators": [
+        "wsl"
+      ],
+      "native_hardware_confirmed": false,
+      "status": "virtualized"
+    }
+  },
+  "samples": [
+    {
+      "accepted_to_reconciled_ms": 142.516271,
+      "cli_end_to_end_ms": 164.056127,
+      "iteration": 1
+    },
+    {
+      "accepted_to_reconciled_ms": 143.740173,
+      "cli_end_to_end_ms": 164.022795,
+      "iteration": 2
+    },
+    {
+      "accepted_to_reconciled_ms": 149.238966,
+      "cli_end_to_end_ms": 163.998805,
+      "iteration": 3
+    },
+    {
+      "accepted_to_reconciled_ms": 157.590513,
+      "cli_end_to_end_ms": 163.947513,
+      "iteration": 4
+    },
+    {
+      "accepted_to_reconciled_ms": 134.743969,
+      "cli_end_to_end_ms": 164.007531,
+      "iteration": 5
+    },
+    {
+      "accepted_to_reconciled_ms": 161.82392,
+      "cli_end_to_end_ms": 214.091042,
+      "iteration": 6
+    },
+    {
+      "accepted_to_reconciled_ms": 140.497612,
+      "cli_end_to_end_ms": 163.964479,
+      "iteration": 7
+    },
+    {
+      "accepted_to_reconciled_ms": 141.592897,
+      "cli_end_to_end_ms": 163.94352,
+      "iteration": 8
+    },
+    {
+      "accepted_to_reconciled_ms": 188.766129,
+      "cli_end_to_end_ms": 214.095299,
+      "iteration": 9
+    },
+    {
+      "accepted_to_reconciled_ms": 140.29196,
+      "cli_end_to_end_ms": 164.018406,
+      "iteration": 10
+    },
+    {
+      "accepted_to_reconciled_ms": 155.522472,
+      "cli_end_to_end_ms": 163.989331,
+      "iteration": 11
+    },
+    {
+      "accepted_to_reconciled_ms": 141.664516,
+      "cli_end_to_end_ms": 164.000006,
+      "iteration": 12
+    },
+    {
+      "accepted_to_reconciled_ms": 156.700397,
+      "cli_end_to_end_ms": 164.19218,
+      "iteration": 13
+    },
+    {
+      "accepted_to_reconciled_ms": 145.162585,
+      "cli_end_to_end_ms": 163.985975,
+      "iteration": 14
+    },
+    {
+      "accepted_to_reconciled_ms": 149.584849,
+      "cli_end_to_end_ms": 163.954912,
+      "iteration": 15
+    },
+    {
+      "accepted_to_reconciled_ms": 144.605352,
+      "cli_end_to_end_ms": 163.975946,
+      "iteration": 16
+    },
+    {
+      "accepted_to_reconciled_ms": 170.173621,
+      "cli_end_to_end_ms": 214.124062,
+      "iteration": 17
+    },
+    {
+      "accepted_to_reconciled_ms": 158.620836,
+      "cli_end_to_end_ms": 214.107542,
+      "iteration": 18
+    },
+    {
+      "accepted_to_reconciled_ms": 131.692088,
+      "cli_end_to_end_ms": 164.013032,
+      "iteration": 19
+    },
+    {
+      "accepted_to_reconciled_ms": 145.894732,
+      "cli_end_to_end_ms": 164.064669,
+      "iteration": 20
+    }
+  ],
+  "scenario": {
+    "accepted_to_reconciled_boundary": "endpoint write start through exact revision reconciliation",
+    "dataplane": "direct_local_reconciliation",
+    "family": "ipv4",
+    "iterations": 20,
+    "name": "local_endpoint_creation",
+    "setup": "freshly_applied_empty_network_per_sample",
+    "vnet_binary": "/root/vnet-target/release/vnet"
+  },
+  "schema_version": 1,
+  "summary": {
+    "accepted_to_reconciled_ms": {
+      "count": 20,
+      "max": 188.766129,
+      "mean": 150.02119290000002,
+      "median": 145.5286585,
+      "min": 131.692088,
+      "p95": 170.173621
+    },
+    "accepted_to_reconciled_status": "available",
+    "cli_end_to_end_ms": {
+      "count": 20,
+      "max": 214.124062,
+      "mean": 174.0276586,
+      "median": 164.01028150000002,
+      "min": 163.94352,
+      "p95": 214.107542
+    }
+  }
+}
