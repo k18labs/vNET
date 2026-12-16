@@ -2458,6 +2458,49 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn validated_mock_traffic_caches_secure_answers_per_registry_generation() {
+            let fixture = Fixture::new();
+            let upstream = MockUpstream::bind(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                Arc::new(fixture.responses.clone()),
+                true,
+            )
+            .await;
+            let validator = DnssecDnsHandle::with_trust_anchor(
+                ForwardingHandle {
+                    upstreams: Arc::new(vec![upstream.address]),
+                    transport: UpstreamTransport::Udp,
+                },
+                fixture.trust_anchor(),
+            );
+            let request = Message::from_vec(&query("www.example.net.", RecordType::A)).unwrap();
+            let validated = validate_with_handle(&request, validator)
+                .await
+                .expect("mock upstream supplies the signed RRset and trust chain");
+            assert!(validated.metadata.authentic_data);
+
+            let now = Instant::now();
+            let generation = 7;
+            let key = cache_key_for_mode(&request, generation, true).unwrap();
+            let mut cache = ResponseCache::default();
+            cache.insert(key.clone(), &request, &validated, now);
+
+            let mut repeated = request.clone();
+            repeated.metadata.id = request.metadata.id.wrapping_add(1);
+            let cached = cache
+                .get(&key, &repeated, now)
+                .expect("validated response is reusable for identical query and generation");
+            assert_eq!(cached.metadata.id, repeated.metadata.id);
+            assert!(cached.metadata.authentic_data);
+            assert!(cached.answers.iter().any(|record| {
+                record.record_type() == RecordType::A && record.proof == Proof::Secure
+            }));
+
+            let replacement_key = cache_key_for_mode(&repeated, generation + 1, true).unwrap();
+            assert!(cache.get(&replacement_key, &repeated, now).is_none());
+        }
+
+        #[tokio::test]
         async fn configured_upstream_ad_spoof_does_not_hide_a_forged_signature() {
             let mut fixture = Fixture::new();
             fixture.corrupt_answer();
