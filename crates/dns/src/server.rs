@@ -1895,6 +1895,7 @@ mod tests {
         #[derive(Clone)]
         struct DelayedMockHandle {
             responses: Arc<HashMap<(LowerName, RecordType), Message>>,
+            observed: Arc<Mutex<Vec<RecordType>>>,
             delay: Duration,
         }
 
@@ -1904,10 +1905,14 @@ mod tests {
 
             fn send(&self, request: DnsRequest) -> Self::Response {
                 let responses = Arc::clone(&self.responses);
+                let observed = Arc::clone(&self.observed);
                 let delay = self.delay;
                 Box::pin(stream::once(async move {
-                    tokio::time::sleep(delay).await;
                     let query = request.queries[0].clone();
+                    observed.lock().unwrap().push(query.query_type);
+                    if query.query_type == RecordType::DNSKEY {
+                        tokio::time::sleep(delay).await;
+                    }
                     let key = (LowerName::from(&query.name), query.query_type);
                     let Some(response) = responses.get(&key) else {
                         return Err(NetError::from(format!(
@@ -2524,9 +2529,11 @@ mod tests {
         #[tokio::test]
         async fn validation_deadline_cancels_a_slow_dnssec_chain_request() {
             let fixture = Fixture::new();
+            let observed = Arc::new(Mutex::new(Vec::new()));
             let validator = DnssecDnsHandle::with_trust_anchor(
                 DelayedMockHandle {
                     responses: Arc::new(fixture.responses.clone()),
+                    observed: Arc::clone(&observed),
                     delay: Duration::from_secs(1),
                 },
                 fixture.trust_anchor(),
@@ -2545,6 +2552,7 @@ mod tests {
 
             assert!(response.is_none());
             assert!(started.elapsed() < Duration::from_millis(250));
+            assert!(observed.lock().unwrap().contains(&RecordType::DNSKEY));
         }
 
         #[tokio::test]
